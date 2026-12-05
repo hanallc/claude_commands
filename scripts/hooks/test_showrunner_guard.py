@@ -9,9 +9,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
-from collections.abc import Mapping
-from datetime import UTC, datetime
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager, redirect_stdout
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -21,7 +24,8 @@ from scripts.copies import shell_syntax
 from scripts.hooks import showrunner_guard
 from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import staff
+from scripts.production import production_doc, production_lifecycle as lifecycle, showrunners, staff
+from scripts.production.production_names import CARGO_LINER_PRODUCTION, MERGE_CHECKOUT_FIELD, MOVE_RECORD
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -180,6 +184,8 @@ from scripts.hooks import showrunner_guard as guard
 
 front, fixtures, fault = sys.argv[1:]
 paths = json.loads(fixtures)
+stalled_once = False
+discovery_attempts = 0
 
 class ProductionPathsError(ValueError):
     pass
@@ -189,6 +195,23 @@ class UnreadableRoot(type(Path())):
         raise TypeError("fixture root cannot be read")
 
 def resolve(document):
+    global stalled_once, discovery_attempts
+    if fault == "stalled document" and document.name == "owner-production-live.md" and not stalled_once:
+        stalled_once = True
+        document.read_text()
+    if fault == "stalled discovery" and document.name == "other-production-live.md":
+        discovery_attempts += 1
+        document.read_text()
+    if fault == "fresh discovery" and document.name == "owner-production-live.md":
+        import os
+
+        record = Path(os.environ["STAFF_FILE"])
+        fields = json.loads(record.read_text())
+        other = next(row for row in fields["rows"] if row["name"] == "other")
+        other["doc"]["path"] = str(Path.cwd() / "discovered" / "production.md")
+        replacement = record.with_suffix(".new")
+        replacement.write_text(json.dumps(fields))
+        replacement.replace(record)
     fields = paths.get(str(document))
     if fields == "unusable":
         raise ProductionPathsError("fixture checkout is unusable")
@@ -248,7 +271,21 @@ if fault == "file target":
     guard._path = unreadable_file
 if fault == "branch deadline":
     signal.setitimer(signal.ITIMER_REAL, guard.policy_timeout())
-raise SystemExit(main(**dependencies))
+if fault == "staff import":
+    import builtins
+
+    original_import = builtins.__import__
+
+    def unavailable_staff(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "scripts.production" and "staff" in fromlist:
+            raise ImportError("fixture staff import failed")
+        return original_import(name, globals, locals, fromlist, level)
+
+    builtins.__import__ = unavailable_staff
+code = main(**dependencies)
+if fault == "stalled discovery":
+    assert discovery_attempts == 1, discovery_attempts
+raise SystemExit(code)
 """
 FRONT_DRIVER = compile(DRIVER, "<showrunner guard fixture>", "exec")
 
@@ -326,19 +363,22 @@ class GuardFixture(unittest.TestCase):
 
     def member(self, name: str, main: Path, *, enrolled: bool = True, kind: staff.Kind = "showrunner") -> staff.StaffRow:
         doc = main / f"{name}-production-live.md"
-        _ = doc.write_text(f"# {name}\n")
+        integration = self.root / f"{name}-integration"
+        merge_checkout = f"- **{MERGE_CHECKOUT_FIELD}:** `{integration}`\n" if enrolled else ""
+        _ = doc.write_text(f"# {name}\n{merge_checkout}")
         log = staff.ShowrunnerLog(Path(f"{name}-LOG.md")) if kind == "showrunner" else staff.SHOWRUNNER_LOG_UNFILLED
         row = fixture_member(kind, name=name, runtime_id=fixture_runtime_id(name),
                              doc=staff.LiveDoc(remote.local_machine(), doc), showrunner_log=log)
         if enrolled:
             self.fixtures[str(doc)] = [str(path) for path in (
                 main, doc, main / f"{name}-LOG.md", main / ".showrunner-notes" / row.id,
-                self.root / f"{name}-integration",
+                integration,
             )]
         return row
 
     def run_front(self, front: str, tool: str, tool_input: Mapping[str, object], *,
-                  session_id: str = "", cwd: Path | None = None, fault: str = "") -> subprocess.CompletedProcess[str]:
+                  session_id: str = "", cwd: Path | None = None, fault: str = "",
+                  timeout: float = TEST_HANG_GUARD_SECS) -> subprocess.CompletedProcess[str]:
         payload = {
             "session_id": session_id or self.session_id, "cwd": str(cwd or self.main),
             "transcript_path": str(self.transcript), "hook_event_name": "PreToolUse",
@@ -347,7 +387,7 @@ class GuardFixture(unittest.TestCase):
         arguments = [front, json.dumps(self.fixtures), fault]
         if fault or front.startswith("dispatch") or front not in self.started_fronts:
             self.started_fronts.add(front)
-            return self.run_fixture(["-c", DRIVER, *arguments], payload)
+            return self.run_fixture(["-c", DRIVER, *arguments], payload, timeout=timeout)
 
         payload_text = json.dumps(payload)
 
@@ -355,12 +395,36 @@ class GuardFixture(unittest.TestCase):
             sys.stdin = io.StringIO(payload_text)
             exec(FRONT_DRIVER, {"__name__": "__main__"})
 
-        return forked_main(run_case, ["-c", *arguments], self.environment, self.root, timeout=TEST_HANG_GUARD_SECS)
+        return forked_main(run_case, ["-c", *arguments], self.environment, self.root, timeout=timeout)
 
-    def run_fixture(self, args: list[str], payload: Mapping[str, object] | None = None) -> subprocess.CompletedProcess[str]:
+    def run_fixture(self, args: list[str], payload: Mapping[str, object] | None = None, *,
+                    timeout: float = TEST_HANG_GUARD_SECS) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, *args], input=json.dumps(payload), text=True,
                               capture_output=True, check=False, env=self.environment, cwd=self.root,
-                              timeout=TEST_HANG_GUARD_SECS)
+                              timeout=timeout)
+
+    @contextmanager
+    def stalled_document(self, path: Path | None = None) -> Generator[None]:
+        path = path if path is not None else self.main / "owner-production-live.md"
+        saved = path.with_suffix(".saved")
+        _ = path.rename(saved)
+        try:
+            os.mkfifo(path)
+            yield
+        finally:
+            _ = saved.replace(path)
+
+    @contextmanager
+    def malformed_staff_row(self) -> Generator[None]:
+        path = Path(self.environment["STAFF_FILE"])
+        original = path.read_text()
+        fields = json_object(cast(object, json.loads(original)))
+        rows = cast(list[object], fields["rows"])
+        try:
+            _ = path.write_text(json.dumps({**fields, "rows": [*rows, None]}))
+            yield
+        finally:
+            _ = path.write_text(original)
 
     def git(self, *args: str) -> str:
         result = subprocess.run(["git", "-C", str(self.main), *args], text=True, capture_output=True, check=True,
@@ -393,6 +457,143 @@ class GuardFixture(unittest.TestCase):
 
 class ShowrunnerGuardTests(GuardFixture):
     codex_front: str = str(ROOT / "scripts/hooks/pre-tool-use-showrunner-guard-codex.py")
+
+    def test_unenrolled_codex_fronts_skip_the_policy_import(self) -> None:
+        driver = textwrap.dedent("""
+            import builtins, runpy, sys
+
+            read_import = builtins.__import__
+
+            def refuse_policy(name, *args, **kwargs):
+                if name == "scripts.hooks.showrunner_guard":
+                    raise AssertionError("The unenrolled hook imported the policy.")
+                return read_import(name, *args, **kwargs)
+
+            builtins.__import__ = refuse_policy
+            runpy.run_path(sys.argv[1], run_name="__main__")
+        """)
+        for event in ("pre", "post"):
+            path = ROOT / f"scripts/hooks/{event}-tool-use-showrunner-guard-codex.py"
+            for session in (self.legacy_session, "unregistered-session"):
+                with self.subTest(event=event, session=session):
+                    self.assert_allow(self.run_fixture(["-B", "-c", driver, str(path)], {
+                        "session_id": session, "tool_name": "apply_patch",
+                    }))
+
+    def test_recovery_check_finds_the_revision_and_leaves_files_unchanged(self) -> None:
+        self.create_main()
+        settings = self.main / "settings.json"
+        dispatcher = self.main / "scripts/hooks/hook_dispatch.py"
+        dispatcher.parent.mkdir(parents=True)
+        _ = settings.write_text("{}\n")
+        _ = dispatcher.write_text("PRE_TOOL_USE = ()\n")
+        _ = self.git("add", "settings.json", "scripts/hooks/hook_dispatch.py")
+        _ = self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                     "commit", "-m", "Add the dispatcher")
+        revision = self.git("rev-parse", "HEAD")
+        _ = dispatcher.write_text("PRE_TOOL_USE = (\n    SHOWRUNNER_GUARD,\n)\n")
+        _ = self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                     "commit", "-am", "Register the guard")
+        _ = settings.write_text("{}\n\n")
+        _ = self.git("add", "settings.json")
+        _ = settings.write_text('{"local": true}\n\n')
+        with dispatcher.open("a") as stream:
+            _ = stream.write("# Local edit.\n")
+        proof = Path(self.environment["SHOWRUNNER_STATE_DIR"]) / "guard-ready.json"
+        proof.parent.mkdir(parents=True, exist_ok=True)
+        _ = proof.write_text('{"ready": true}\n')
+        numbered = self.home / ".codex2"
+        numbered.mkdir()
+        for home in (self.codex_home, numbered):
+            _ = (home / "hooks.json").write_text("{}\n")
+
+        marker = self.main / "settings.local-keys.json"
+        _ = (self.main / ".gitattributes").write_text("settings.json filter=fixture\n")
+        _ = self.git("config", "filter.fixture.clean", f'tee "{marker}"')
+        _ = self.git("config", "filter.fixture.required", "true")
+        before = {file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}
+        command = str(ROOT / "scripts/hooks/showrunner_guard.py")
+        driver = textwrap.dedent("""
+            import runpy, sys
+            from unittest.mock import patch
+            from scripts.accounts import role_map
+
+            sys.argv.pop(0)
+            with (patch.object(role_map, "is_role_map_host", return_value=False),
+                  patch.object(role_map, "ssh_role_map", side_effect=AssertionError("Remote role map read"))):
+                runpy.run_path(sys.argv[0], run_name="__main__")
+        """)
+        result = self.run_fixture(["-B", "-c", driver, command, "recover", "--check", "sdlc"])
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn(f"Invalidate {proof}.", result.stdout)
+        self.assertIn(f"Restore settings.json, scripts/hooks/hook_dispatch.py from {revision}.", result.stdout)
+        self.assertIn(f"Remove the Codex guard entries from {self.codex_home}.", result.stdout)
+        self.assertIn(f"Remove the Codex guard entries from {numbered}.", result.stdout)
+        self.assertIn("Stop and resume sdlc.", result.stdout)
+        self.assertEqual({file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}, before)
+        self.assertFalse(marker.exists())
+        print(result.stdout, end="")
+
+    def test_documented_patch_replay_works_without_the_phase_policy(self) -> None:
+        self.create_main()
+        for relative, fixture in (
+            ("settings.json", b'{}\n'),
+            ("scripts/hooks/hook_dispatch.py", b'# Phase-base dispatcher.\n'),
+            ("scripts/hooks/showrunner_guard.py", b'# Phase-base policy.\n'),
+        ):
+            path = self.main / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            phase_base = os.environ.get("GUARD_REPLAY_PHASE_BASE")
+            source = subprocess.check_output(
+                ["git", "-C", str(ROOT), "show", f"{phase_base}:{relative}"], env=self.environment,
+                timeout=TEST_HANG_GUARD_SECS,
+            ) if phase_base else fixture
+            _ = path.write_bytes(source)
+        settings = self.main / "settings.json"
+        initial = json_object(cast(object, json.loads(settings.read_text())))
+        staged = json.dumps({**initial, "fixture": "staged"}, indent=2) + "\n"
+        working = staged.replace('"fixture": "staged"', '"fixture": "working"')
+        _ = self.git("add", "settings.json", "scripts/hooks")
+        _ = self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                     "commit", "-m", "Add the settings")
+        _ = settings.write_text(staged)
+        _ = self.git("add", "settings.json")
+        _ = settings.write_text(working)
+        backup = self.root / "patches"
+        backup.mkdir()
+        _ = (backup / "index.patch").write_text(self.git("diff", "--binary", "--cached") + "\n")
+        worktree_patch = backup / "worktree.patch"
+        working_diff = self.git("diff", "--binary") + "\n"
+        _ = worktree_patch.write_text(working_diff)
+        _ = self.git("restore", "--staged", "--worktree", "settings.json")
+        before = {file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}
+        guide = (ROOT / "docs/as-built/showrunner-guard.md").read_text()
+        step = guide.split("7. Reapply the saved local edits", 1)[1]
+        command = textwrap.dedent(step.split("```sh\n", 1)[1].split("```", 1)[0]).strip()
+
+        def replay(*, check: bool) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["sh", "-c", command + (" --check" if check else "")], cwd=self.root,
+                                  env={**self.environment, "recovery_dir": str(backup)}, text=True,
+                                  capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+
+        result = replay(check=True)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual({file: file.read_bytes() for file in self.root.rglob("*") if file.is_file()}, before)
+        _ = worktree_patch.write_text("Invalid worktree patch.\n")
+        self.assertNotEqual(replay(check=True).returncode, 0)
+        _ = worktree_patch.write_text(working_diff)
+        result = replay(check=False)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(settings.read_text(), working)
+        self.assertEqual(self.git("show", ":settings.json"), staged.strip())
+
+    def test_hook_io_allowance_uses_the_current_configuration(self) -> None:
+        config = Path(self.environment["CONF_DIR"]) / "showrunner_write_guard.conf"
+        initial = config.read_text()
+        with patch.dict(os.environ, self.environment, clear=True):
+            for seconds in (0.25, 0.5):
+                _ = config.write_text(initial + f"# range: 0.001..\nhook_io_overhead_seconds={seconds}\n")
+                self.assertAlmostEqual(showrunner_guard.post_hook_timeout(), seconds + 0.1)
 
     def test_claude_checks_enrollment_and_each_protected_checkout(self) -> None:
         for label, session, target, denied in (
@@ -735,9 +936,124 @@ class ShowrunnerGuardTests(GuardFixture):
                         tool = "apply_patch"
                     result = self.run_front(front, tool, fields, cwd=self.outside, fault="file target")
                     self.assertIn(str(known), self.assert_deny(result))
+        with self.subTest(front="Codex", fault="stalled document"), self.stalled_document():
+            result = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"}, fault="stalled document")
+            reason = self.assert_deny(result)
+            self.assertIn("guard hook failed for a protected call", reason)
+            self.assertIn("The local enrollment check exceeded its deadline.", reason)
+        with self.subTest(front="Codex", fault="malformed staff row"), self.malformed_staff_row():
+            result = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"},
+                                    session_id="unregistered-session")
+            self.assert_unknown(result, "identity")
+            self.assertIn("staff row must be an object", result.stderr)
+        with self.subTest(front="Codex", fault="staff import"):
+            result = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"}, fault="staff import")
+            self.assert_unknown(result, "identity")
+            self.assertIn("fixture staff import failed", result.stderr)
         with self.subTest(fault="unavailable cwd", tool="Agent"):
             result = self.run_front("claude", "Agent", {"subagent_type": "Explore"}, fault="unavailable cwd")
             self.assertIn(AGENT_REASON, self.assert_deny(result))
+
+    def test_codex_discovery_timeout_preserves_known_targets(self) -> None:
+        with self.stalled_document(self.other_main / "other-production-live.md"):
+            known = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"},
+                                   fault="stalled discovery", timeout=8)
+            self.assertIn("Git add changes a protected checkout", self.assert_deny(known))
+            unresolved = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"},
+                                        cwd=self.other_main, fault="stalled discovery", timeout=8)
+            self.assert_unknown(unresolved, "target")
+            self.assertIn("Protected checkout discovery exceeded its deadline.", unresolved.stderr)
+
+    def test_codex_discovery_reads_a_new_staff_binding(self) -> None:
+        checkout = self.root / "discovered"
+        checkout.mkdir()
+        document = checkout / "production.md"
+        self.fixtures[str(document)] = [str(path) for path in (
+            checkout, document, checkout / "LOG.md", checkout / "notes", self.root / "other-integration",
+        )]
+        result = self.run_front(self.codex_front, "Bash", {"command": "git add source.py"},
+                                cwd=checkout, fault="fresh discovery")
+        self.assertIn("Git add changes a protected checkout", self.assert_deny(result))
+
+    def test_move_files_uses_the_executor_window_and_destinations_from_the_approval(self) -> None:
+        self.environment["USER_ZONE"] = "UTC"
+        self.create_main()
+        legacy = self.root / "legacy-move"
+        _ = self.git("worktree", "add", "-b", "moving", str(legacy))
+        doc = legacy / "moving-production.md"
+        _ = doc.write_text("# Moving\n\n- **Merge branch:** `moving`\n")
+        _ = (legacy / "moving-log.md").write_text("Original LOG.\n")
+        cargo_doc = legacy / "cargo-liner-production.md"
+        _ = cargo_doc.write_text(doc.read_text())
+        _ = (legacy / "cargo-liner-log.md").write_text("Original cargo-liner LOG.\n")
+        merge_name = f"{CARGO_LINER_PRODUCTION}-merges"
+        merge_root = self.root / merge_name
+        merge_root.mkdir()
+        staging = merge_root / "staging"
+        _ = self.git("worktree", "add", "-b", f"{merge_name}-staging", str(staging))
+        _ = self.git("worktree", "add", "-b", f"{merge_name}-integration", str(merge_root / "integration"))
+        state = Path(self.environment["SHOWRUNNER_STATE_DIR"])
+        with patch.dict(os.environ, self.environment, clear=True):
+            moving = fixture_member("showrunner", name="moving", doc=staff.LiveDoc(remote.local_machine(), doc),
+                                    showrunner_log=staff.ShowrunnerLog(Path("moving-log.md")))
+            cargo = fixture_member("showrunner", name=CARGO_LINER_PRODUCTION,
+                                   doc=staff.LiveDoc(remote.local_machine(), cargo_doc),
+                                   showrunner_log=staff.ShowrunnerLog(Path("cargo-liner-log.md")))
+            _ = staff.ensure("unit", name=merge_name, parent=staff.ReportsTo(cargo.id), unit_type="merge",
+                             worktree=staff.PresentWorktree(remote.local_machine(), staging),
+                             runtime_id=fixture_runtime_id(merge_name))
+            record = staff.snapshot()
+            executor = record.by_current_session(self.session_id)
+            assert executor is not None
+            now = datetime.now(UTC)
+            with patch.object(showrunners, "SHOWRUNNER_STATE_DIR", state), redirect_stdout(io.StringIO()):
+                for owner in (moving, cargo):
+                    production = production_doc.read_production(owner, record)
+                    lifecycle.approve_move(production, executor, now - timedelta(minutes=1),
+                                           now + timedelta(minutes=1), lifecycle.doc_lines(production))
+        original = lifecycle.read_move_approval(state / moving.id / MOVE_RECORD)
+        cargo_approval = lifecycle.read_move_approval(state / cargo.id / MOVE_RECORD)
+        assert isinstance(original, lifecycle.MoveApproval)
+        assert isinstance(cargo_approval, lifecycle.MoveApproval)
+        script = ROOT / "scripts/production/production_lifecycle.py"
+        command = shlex.join(["python3", str(script), "move-files", "--production", moving.name])
+        reverse = shlex.join(["python3", str(script), "move-files", "--production", cargo.name, "--reverse"])
+        changed = replace(original.destinations, log=self.main / "different.log")
+        expired = replace(original, approved_at=now - timedelta(minutes=3),
+                          window_start=now - timedelta(minutes=3), window_end=now - timedelta(minutes=2))
+        rollback = replace(cargo_approval, approved_at=expired.approved_at, window_start=expired.window_start,
+                           window_end=expired.window_end, status=lifecycle.MoveClosed(expired.window_start))
+        for case, approval, session, call, reason in (
+            ("open", original, self.session_id, command, ""),
+            ("other executor", original, self.other_session, command, "must name this production and executor"),
+            ("other production", replace(original, production="other"), self.session_id, command,
+             "must name this production and executor"),
+            ("other destination", replace(original, destinations=changed), self.session_id, command,
+             "must name both move destinations"),
+            ("closed", replace(original, status=lifecycle.MoveClosed(original.approved_at)),
+             self.session_id, command, "requires an open approval"),
+            ("expired", expired, self.session_id, command, "requires an open approval"),
+            ("additional Git write", original, self.session_id, command + " && git add source.py",
+             "Git add changes a protected checkout"),
+            ("reverse after closure", rollback, self.session_id, reverse, ""),
+            ("reverse by another executor", rollback, self.other_session, reverse,
+             "must name this production and executor"),
+            ("reverse to another LOG", replace(rollback, destinations=replace(rollback.destinations, log=changed.log)),
+             self.session_id, reverse, "must name both move destinations"),
+            ("reverse to another document",
+             replace(rollback, destinations=replace(rollback.destinations, live_doc=self.main / "different.md")),
+             self.session_id, reverse, "must name both move destinations"),
+            ("reverse of another production", original, self.session_id, command + " --reverse",
+             "Only cargo-liner has worktree records to reverse."),
+        ):
+            with self.subTest(case=case):
+                approval_path = state / approval.target_staff_id / MOVE_RECORD
+                _ = approval_path.write_text(approval.encode())
+                result = self.run_front("claude", "Bash", {"command": call}, session_id=session)
+                if reason:
+                    self.assertIn(reason, self.assert_deny(result))
+                else:
+                    self.assert_allow(result)
 
     def test_resolver_errors_refuse_known_protection_and_report_unknown_target(self) -> None:
         owner_doc = str(self.main / "owner-production-live.md")
@@ -784,7 +1100,7 @@ class GuardReadinessFixture(GuardFixture):
         _ = self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                      "commit", "-m", "Install the fixture guard")
         launcher = self.main / "scripts/lib/py"
-        launcher.parent.mkdir()
+        launcher.parent.mkdir(exist_ok=True)
         launcher.symlink_to(ROOT / "scripts/lib/py")
         return self.git("rev-parse", "HEAD")
 
@@ -933,11 +1249,12 @@ class GuardReadinessTests(GuardReadinessFixture):
         driver = """import runpy, sys
 from scripts.hooks import hook_dispatch
 guard, registration = sys.argv[1:]
-spec = hook_dispatch.SHOWRUNNER_GUARD
-other_hooks = tuple(hook for hook in hook_dispatch.PRE_TOOL_USE if hook != spec)
-hook_dispatch.PRE_TOOL_USE = other_hooks if registration == "missing pre" else (*other_hooks, spec)
-if registration != "missing post":
-    hook_dispatch.POST_TOOL_USE = (*hook_dispatch.POST_TOOL_USE, hook_dispatch.SHOWRUNNER_GUARD_POST)
+if registration == "missing pre":
+    hook_dispatch.PRE_TOOL_USE = tuple(hook for hook in hook_dispatch.PRE_TOOL_USE
+                                      if hook != hook_dispatch.SHOWRUNNER_GUARD)
+elif registration == "missing post":
+    hook_dispatch.POST_TOOL_USE = tuple(hook for hook in hook_dispatch.POST_TOOL_USE
+                                       if hook != hook_dispatch.SHOWRUNNER_GUARD_POST)
 sys.argv = [guard, "record-ready"]
 runpy.run_path(guard, run_name="__main__")
 """

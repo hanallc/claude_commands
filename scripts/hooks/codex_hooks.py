@@ -143,6 +143,8 @@ HOOKS: tuple[CodexHook, ...] = (
     CodexHook("compaction-clear-end", PythonHookScript("compaction-marker-clear.py"),
               "PostCompact", matcher="*"),
     CodexHook("turn-end", PythonHookScript("../herdr/turn_end.py"), "Stop", matcher="*"),
+    SHOWRUNNER_GUARD,
+    SHOWRUNNER_GUARD_POST,
 )
 
 
@@ -1357,10 +1359,10 @@ def _remove_guard_registry(path: Path, aliases: list[Path]) -> None:
     print(f"{path}: removed showrunner guard hooks")
 
 
-def _remove_showrunner_guard() -> int:
+def remove_showrunner_guard(homes: Sequence[Path]) -> int:
     registries: dict[Path, list[Path]] = {}
     failed = False
-    for home in known_codex_homes():
+    for home in homes:
         path = home / "hooks.json"
         try:
             if os.path.lexists(path):
@@ -1402,7 +1404,7 @@ def _run_hooks(action: str, codex_home: str, binary: str, path: str) -> int:
 
 def _run(action: str) -> int:
     if action == "remove-showrunner-guard":
-        return _remove_showrunner_guard()
+        return remove_showrunner_guard(known_codex_homes())
     codex_home = _codex_home()
     binary = _command_binary()
     path = Path(codex_home) / "hooks.json"

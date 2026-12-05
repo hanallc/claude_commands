@@ -43,7 +43,7 @@ TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "script
                      "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
                      "scripts/lib/path_within.py", "scripts/lib/build_folder_lock.py",
                      "scripts/lib/cargo_target_config.py", "scripts/lib/gate_state_paths.py",
-                     "scripts/lib/removal_guard.py", "scripts/lib/atomic_file.py",
+                     "scripts/lib/removal_guard.py", "scripts/lib/atomic_file.py", "scripts/agents/staff_record.py",
                      "scripts/buildlog/repository.py", "scripts/buildlog/store.py", "scripts/production/staff.py",
                      "scripts/production/production_names.py", "scripts/production/gate_modules.py",
                      "scripts/lib/boot_identity.py", "scripts/lib/process_start.py",

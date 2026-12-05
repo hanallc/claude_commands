@@ -6867,6 +6867,36 @@ def _turn_waits_for_marker(marker: dict[str, object], waits: dict[str, dict[str,
     return [previous] if previous is not None else []
 
 
+def _turn_wait_by(kind: TurnWaitKind, supplier: NamedSupplier | NoNamedSupplier) -> str:
+    if kind == "WaitingForUser":
+        return "the user"
+    if isinstance(supplier, NoNamedSupplier):
+        return "a peer"
+    address = supplier.address
+    if address.startswith("showrunner:"):
+        return address.removeprefix("showrunner:")
+    try:
+        membership = staff.local_snapshot()
+        if address.startswith("worker:"):
+            supplier_address = _supplier_address(address, resolver=session_staff.RowResolver(membership))
+            if isinstance(supplier_address, NoNamedSupplier):
+                return "a peer"
+            address = supplier_address.address
+        if address.startswith("uds:"):
+            from scripts.message import sessions
+
+            socket_path = address.removeprefix("uds:")
+            references = {record["sessionId"] for record in sessions.live_sessions()
+                          if record["messagingSocketPath"] == socket_path}
+        else:
+            references = {address.removeprefix("session:").removeprefix("codex:")}
+    except (OSError, ValueError):
+        return "a peer"
+    matches = [row for row in membership.rows
+               if row.current_session in references or row.id in references or row.name in references]
+    return matches[0].name if len(matches) == 1 else "a peer"
+
+
 def record_turn_wait(session_dir: Path, owner_session: str, final_message: str) -> bool:
     """Start a director's declared user/supplier wait once, before the stop."""
     declared = declared_turn_wait(final_message)
@@ -6893,19 +6923,23 @@ def record_turn_wait(session_dir: Path, owner_session: str, final_message: str) 
         identity: dict[str, object] = {"owner_session": owner_session, "wait_kind": kind,
                                        "expected_supplier": supplier_fields,
                                        "phase_instance_id": pass_recorder.string(phase.get("instance_id"))}
+        target = ""
+        if not phase:
+            prefix, _, text = reason.partition(":")
+            work = text.lstrip() or prefix
+            target = work[:1].upper() + work[1:]
+            identity["target_work"] = target
         waits = _waits_by_id(_run_events(state))
         same_declaration = all(marker.get(key) == value for key, value in identity.items())
         declaration = pass_recorder.string(marker.get("declaration_id")) if same_declaration else ""
-        matching = _turn_waits_for_marker(marker, waits) if declaration else []
-        recovered = next((wait for wait in matching if wait.get("event_type") == "wait_started"), None)
-        previous = waits.get(pass_recorder.string(marker.get("wait_id")))
-        if recovered is None and not marker.get("declaration_id") and previous is not None:
-            if previous.get("event_type") == "wait_started" and all(previous.get(key) == value for key, value in identity.items()):
+        matching = _turn_waits_for_marker(marker, waits)
+        previous = next((wait for wait in matching if wait.get("event_type") == "wait_started"), None)
+        if previous is not None:
+            if declaration:
+                _write_run_artifact(marker_path, json.dumps({**marker, "wait_id": previous["wait_id"]}) + "\n")
                 return True
-        if recovered is not None:
-            _write_run_artifact(marker_path, json.dumps({**marker, "wait_id": recovered["wait_id"]}) + "\n")
-            return True
-        if previous is not None and previous.get("event_type") == "wait_started":
+            if not marker.get("declaration_id") and all(previous.get(key) == value for key, value in identity.items()):
+                return True
             _end_wait(state, previous, pass_recorder.now_epoch(), unclosed=True)
         if not declaration or matching:
             declaration = str(uuid.uuid4())
@@ -6913,7 +6947,11 @@ def record_turn_wait(session_dir: Path, owner_session: str, final_message: str) 
         _write_run_artifact(marker_path, json.dumps(marker) + "\n")
         args = argparse.Namespace(session_dir=str(session_dir), missing_reason="", kind=kind, reason=reason,
                                   owner_session=owner_session, unit="", expected_supplier=supplier_fields,
-                                  declaration_id=declaration, director=len(phases) > 1)
+                                  declaration_id=declaration)
+        if target:
+            args.target = target
+            args.by = _turn_wait_by(kind, supplier)
+            args.reason = "the answer arrives"
         result = _record_wait(state, args)
         _write_run_artifact(marker_path, json.dumps({**marker, "wait_id": result.wait_id}) + "\n")
     return True
