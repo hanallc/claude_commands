@@ -34,16 +34,33 @@ from scripts.production import staff, worker_admission
 
 _CODEX_FLAG = re.compile(r"--(?:sandbox|ask-for-approval|approval-policy|no-daemon|ephemeral)\b"
                         + r"|\b(?:model_reasoning_effort|service_tier|projects)=")
-_SHELL_PROGRAM = r'''["']?(?:[^\s"'();|&<>]+/)?codex["']?(?=$|[\s);|&<>])'''
-_SHELL_CODEX_COMMAND = re.compile(
-    r"^\s*(?:(?:[^\s]+/)?(?:exec|env|command|which|if|elif|then|else|while|until|do|time|nohup|local|export|!)\s+"
-    + r"|-[\w-]+\s+|\w+=(?:\"[^\"]*\"|'[^']*'|[^\s'\"]+)\s+|(?:[^\s]+/)?nix\s+.*?\s--\s+)*"
-    + r"(?:\w+=)?" + _SHELL_PROGRAM)
 _SHELL_PART = re.compile(r"""'(?:[^']*)'|"(?:\\.|[^"\\])*"|\\.|(?<!\S)\#[^\n]*|[;&|(){}\n]""")
 _SHELL_SUBSTITUTION = re.compile(r"""\\.|\$\(([^()]*)\)|`([^`]*)`""")
+_SHELL_CONTINUATION = re.compile(r"(?<!\\)(?:\\\\)*\\$")
+_SHELL_INTERPRETERS = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
+_SHELL_PREFIXES = frozenset({"exec", "env", "command", "which", "if", "elif", "then", "else", "while", "until",
+                             "do", "time", "nohup", "local", "export", "!"})
+_SHELL_DEPTH_LIMIT = 6
 _HEREDOC = re.compile(r"""(?<!<)<<(?!<)(-?)[ \t]*((?:'[^']*'|"[^"]*"|\\.|[^\s'"\\;|&<>()])+)""")
-_PROGRAM_CALLS = frozenset({"which", "exec", "executable", "resolve_program", "_launch_program", "Popen", "run",
-                            "execv", "execve", "execvp", "execvpe", "execl", "execlp", "execle", "execlpe", "system"})
+_PROGRAM_LOOKUPS = frozenset({"which", "executable", "resolve_program", "_launch_program"})
+# Each entry gives the input kind, its positional index, and its keyword names.
+_PROCESS_CALLS = {
+    **dict.fromkeys((f"os.exec{suffix}" for suffix in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")),
+                    ("executable", 0, ("path", "file"))),
+    **dict.fromkeys((f"os.spawn{suffix}" for suffix in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe")),
+                    ("executable", 1, ("path", "file"))),
+    **dict.fromkeys((f"subprocess.{name}" for name in ("Popen", "run", "call", "check_call", "check_output")),
+                    ("vector", 0, ("args", "executable"))),
+    "os.posix_spawn": ("vector", 0, ("path", "argv")),
+    "os.posix_spawnp": ("vector", 0, ("path", "argv")),
+    "asyncio.create_subprocess_exec": ("vector", 0, ("program",)),
+    "pty.spawn": ("vector", 0, ("argv",)),
+    "subprocess.getoutput": ("shell", 0, ("cmd",)),
+    "subprocess.getstatusoutput": ("shell", 0, ("cmd",)),
+    "os.system": ("shell", 0, ("command",)),
+    "os.popen": ("shell", 0, ("cmd",)),
+    "asyncio.create_subprocess_shell": ("shell", 0, ("cmd",)),
+}
 
 # Allow only the stated source lines outside the launch builder.
 _NON_LAUNCH_LINES = {
@@ -85,6 +102,9 @@ _NON_LAUNCH_LINES = {
     "scripts/build_hold/cargo": {  # Process family case label.
         ('agent_caller', 'claude|codex|codex-*) return 1 ;;'),
     },
+    "scripts/build_queue/memory_feed.py": {  # Process classification.
+        ('reading', 'group = "Codex servers" if program in ("codex", "codex-real") else "unowned processes"'),
+    },
     "scripts/build_targets/working_set.py": {  # Build category.
         ('', 'Category("Codex", ("codex", "codex-*")),'),
     },
@@ -93,17 +113,25 @@ _NON_LAUNCH_LINES = {
     },
     "scripts/herdr/worker_panes.py": {  # Saved launch policy.
         ('_live_policy', 'required = ("--model", "--sandbox", "--ask-for-approval") if policy.settings.kind == "codex" else ("--model", "--permission-mode")'),
+        ('_live_policy', 'same_permissions = (["--sandbox", policy.sandbox] in pairs and ["--ask-for-approval", "never"] in pairs'),
     },
     "scripts/hooks/codex_hooks.py": {  # Hook app server.
         ('_command_binary', 'return resolve_program("codex", override=os.path.abspath(configured) if configured else "")'),
+    },
+    "scripts/lib/agent_program.py": {  # App server argument parser.
+        ('codex_thread_host', '"-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",'),
     },
     "scripts/lib/models_registry.py": {  # Builder options and argument parser.
         ('codex_model_arguments', 'arguments.extend(("-c", f"model_reasoning_effort={json.dumps(settings.effort)}"))'),
         ('codex_model_arguments', 'arguments.extend(("-c", f"service_tier={json.dumps(settings.service_tier)}"))'),
         ('main', '_ = parser.add_argument("--family", choices=("codex", "claude"))'),
     },
+    "scripts/production/unit_lookup.py": {  # Process lookup.
+        ('_unproved_pane', 'agent = next((process for process in processes if process.command in ("codex", "node", "nodejs", "claude")), None)'),
+    },
     "scripts/shot_report/shot_report.py": {  # Report sources.
         ('_host_coverage', 'else frozenset(("codex", "timings")))'),
+        ('_mac_evidence', 'if not parts or parts[0] not in ("codex", "claude", "timings") or ".." in parts or key in announced:'),
         ('report', '("codex", "Codex transcripts"),'),
         ('scan', 'mac_sources = MEASURED_SOURCES if mac_result.claude_included else frozenset(("codex", "timings"))'),
     },
@@ -161,38 +189,99 @@ def _command_text(node: ast.expr) -> str:
     return ""
 
 
-def _shell_launch(command: str) -> bool:
+def _argv_launch(words: list[str], depth: int = 0) -> bool:
+    remaining = iter(words)
+    wrapped = False
+    for word in remaining:
+        if re.match(r"^[a-zA-Z_]\w*=", word):
+            if word.partition("=")[2].rsplit("/", 1)[-1] == "codex":
+                return True
+            continue
+        name = word.rsplit("/", 1)[-1]
+        if name in _SHELL_PREFIXES:
+            wrapped = True
+            continue
+        if wrapped and word.startswith("-") and word != "-":
+            if word in {"-u", "--unset", "-C", "--chdir", "-a"}:
+                _ = next(remaining, "")
+            continue
+        if name == "nix":
+            if not any(option == "--" for option in remaining):
+                return False
+            continue
+        if name not in _SHELL_INTERPRETERS:
+            return name == "codex"
+        for option in remaining:
+            if option == "--" or not option.startswith("-"):
+                break
+            if option in {"-O", "+O", "-o", "+o", "--rcfile", "--init-file"}:
+                _ = next(remaining, "")
+            elif re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", option):
+                operand = next(remaining, "")
+                return bool(operand) and (depth >= _SHELL_DEPTH_LIMIT or _shell_launch(operand, depth + 1))
+        return False
+    return False
+
+
+def _shell_words_launch(command: str, depth: int) -> bool:
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    return _argv_launch(words, depth)
+
+
+def _shell_launch(command: str, depth: int = 0) -> bool:
     start = 0
     for part in _SHELL_PART.finditer(command):
         token = part[0]
         if token.startswith('"'):
-            if any(_shell_launch(match[1] or match[2]) for match in _SHELL_SUBSTITUTION.finditer(token)
-                   if match[1] or match[2]):
+            if any(depth >= _SHELL_DEPTH_LIMIT or _shell_launch(match[1] or match[2], depth + 1)
+                   for match in _SHELL_SUBSTITUTION.finditer(token) if match[1] or match[2]):
                 return True
         elif token[0] not in "'\\":
-            if _SHELL_CODEX_COMMAND.match(command[start:part.start()]):
+            if _shell_words_launch(command[start:part.start()], depth):
                 return True
             if token.startswith("#"):
                 return False
             start = part.end()
-    return bool(_SHELL_CODEX_COMMAND.match(command[start:]))
+    return _shell_words_launch(command[start:], depth)
 
 
-def _command_program(node: ast.expr) -> bool:
-    return _codex_program(node) or _shell_launch(_command_text(node))
+def _import_names(nodes: list[ast.AST]) -> dict[str, str]:
+    names: dict[str, str] = {}
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            names.update((alias.asname, alias.name) for alias in node.names if alias.asname)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            names.update((alias.asname or alias.name, f"{node.module}.{alias.name}") for alias in node.names)
+    return names
 
 
-def _vector_programs(elements: list[ast.expr]) -> list[ast.expr]:
-    shell = _command_text(elements[0]).rsplit("/", 1)[-1]
-    if shell in {"sh", "bash", "dash", "zsh"}:
-        return [elements[index + 1] for index, option in enumerate(elements[1:-1], 1)
-                if re.fullmatch(r"-[a-z]*c[a-z]*", _command_text(option))]
-    if shell in {"env", "exec", "nix"}:
-        command = " ".join(shlex.quote(word) if " " in word else word
-                           for element in elements if (word := _command_text(element)))
-        if _shell_launch(command):
-            return [element for element in elements[1:] if _codex_program(element)][:1]
-    return elements[:1]
+def _call_name(node: ast.expr, names: dict[str, str]) -> str:
+    match node:
+        case ast.Name(id=name):
+            return names.get(name, name)
+        case ast.Attribute(value=value, attr=attribute):
+            return f"{_call_name(value, names)}.{attribute}"
+        case _:
+            return ""
+
+
+def _process_programs(call: ast.Call, name: str, found: set[int]) -> list[ast.expr]:
+    invokes_shell = any(keyword.arg == "shell" and isinstance(keyword.value, ast.Constant)
+                        and keyword.value.value is True for keyword in call.keywords)
+    if name not in _PROCESS_CALLS and not invokes_shell:
+        return []
+    kind, index, keywords = _PROCESS_CALLS.get(name, ("shell", 0, ("args", "cmd", "command")))
+    programs = call.args[index:index + 1] + [kw.value for kw in call.keywords if kw.arg in keywords]
+    if kind == "shell" or invokes_shell:
+        programs = [program.elts[0] if isinstance(program, (ast.List, ast.Tuple)) and program.elts else program
+                    for program in programs]
+        found.update(program.lineno for program in programs if _shell_launch(_command_text(program)))
+    elif name == "asyncio.create_subprocess_exec" and _argv_launch([_command_text(arg) for arg in call.args]):
+        found.add(call.args[0].lineno)
+    return programs
 
 
 def _function_nodes(function: ast.FunctionDef) -> list[ast.AST]:
@@ -243,26 +332,46 @@ def _accounts_program_lines(tree: ast.Module) -> set[int]:
     return found
 
 
+def _family_data(node: ast.expr) -> bool:
+    match node:
+        case ast.Constant(value="claude" | "codex"):
+            return True
+        case ast.List(elts=items) | ast.Tuple(elts=items):
+            return all(_family_data(item) for item in items)
+        case _:
+            return False
+
+
 def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) -> set[int]:
     found = _accounts_program_lines(tree) if path == "scripts/accounts/accounts.py" else set[int]()
     builders = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "codex_command"
                 and path == "scripts/agents/member_launch.py"]
     builder = set(_function_nodes(builders[0])) if len(builders) == 1 else set[ast.AST]()
     nodes = list(ast.walk(tree))
-    data = {id(part) for node in nodes for expression in (
-        [node.left, *node.comparators] if isinstance(node, ast.Compare) else
-        [node.slice] if isinstance(node, ast.Subscript) and ast.unparse(node.value) == "Literal" else [])
-        for part in ast.walk(expression)}
+    names = _import_names(nodes)
+    calls = {node: _call_name(node.func, names) for node in nodes if isinstance(node, ast.Call)}
+    data: set[ast.expr] = set()
+    for node in nodes:
+        if isinstance(node, ast.Compare):
+            data.update(part for expression in (node.left, *node.comparators) if _family_data(expression)
+                        for part in ast.walk(expression) if isinstance(part, ast.expr))
+        elif isinstance(node, ast.Subscript) and _call_name(node.value, names).rsplit(".", 1)[-1] == "Literal":
+            data.add(node.slice)
+        elif isinstance(node, ast.Call) and calls[node] == "subprocess.CompletedProcess":
+            data.update(node.args[:1])
+            data.update(keyword.value for keyword in node.keywords if keyword.arg == "args")
     variables: set[tuple[str, str]] = set()
     for node in nodes:
         programs: list[ast.expr] = []
-        if isinstance(node, (ast.List, ast.Tuple)) and node.elts and id(node) not in data:
-            programs.extend(_vector_programs(node.elts))
+        if isinstance(node, (ast.List, ast.Tuple)) and node.elts and node not in data:
+            if _argv_launch([_command_text(element) for element in node.elts]):
+                found.add(node.elts[0].lineno)
+            programs.append(node.elts[0])
             found.update(element.lineno for element in node.elts if _CODEX_FLAG.search(_command_text(element)))
         if isinstance(node, ast.Call):
-            name = node.func.id if isinstance(node.func, ast.Name) else (
-                node.func.attr if isinstance(node.func, ast.Attribute) else "")
-            if name in _PROGRAM_CALLS:
+            name = calls[node].rsplit(".", 1)[-1]
+            programs.extend(_process_programs(node, calls[node], found))
+            if name in _PROGRAM_LOOKUPS:
                 programs.extend(node.args[:1])
                 programs.extend(kw.value for kw in node.keywords if kw.arg in {"args", "executable", "program"})
             if name == "codex_model_arguments":
@@ -270,14 +379,14 @@ def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) ->
             if name == "CodexCommand" and node not in builder:
                 found.add(node.lineno)
         for program in programs:
-            if _command_program(program):
+            if _codex_program(program):
                 found.add(program.lineno)
             elif isinstance(program, ast.Name):
                 variables.add((scopes.get(program.lineno, ""), program.id))
     for node in nodes:
-        if isinstance(node, ast.Assign) and _command_program(node.value) and any(
-                isinstance(target, ast.Name) and (scopes.get(target.lineno, ""), target.id) in variables
-                for target in node.targets):
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
+                and (scopes.get(target.lineno, ""), target.id) in variables for target in node.targets
+                ) and (_codex_program(node.value) or _shell_launch(_command_text(node.value))):
             found.add(node.value.lineno)
     return found
 
@@ -286,11 +395,19 @@ def _shell_launch_lines(lines: list[str]) -> set[int]:
     found: set[int] = set()
     markers: deque[tuple[str, bool]] = deque()
     body: list[str] = []
+    command: list[str] = []
     for index, line in enumerate(lines, 1):
         if (not line.lstrip().startswith("#")
-                and (_shell_launch(line) or _CODEX_FLAG.search(line)
-                     or re.search(r"\bagents_codex_args\b", line))):
+                and (_CODEX_FLAG.search(line) or re.search(r"\bagents_codex_args\b", line))):
             found.add(index)
+        continued = _SHELL_CONTINUATION.search(line) and not line.lstrip().startswith("#")
+        command.append(line[:-1] if continued else line)
+        complete = ""
+        if not continued:
+            complete = "".join(command)
+            if _shell_launch(complete):
+                found.add(index - len(command) + 1)
+            command.clear()
         if markers:
             marker, strip_tabs = markers[0]
             if (line.lstrip("\t") if strip_tabs else line) != marker:
@@ -303,8 +420,8 @@ def _shell_launch_lines(lines: list[str]) -> set[int]:
                 pass  # The shell scan also covers heredoc bodies.
             _ = markers.popleft()
             body = []
-        else:
-            for heredoc in _HEREDOC.finditer(line.partition("#")[0]):
+        elif complete:
+            for heredoc in _HEREDOC.finditer(complete.partition("#")[0]):
                 marker, = shlex.split(heredoc[2])
                 markers.append((marker, heredoc[1] == "-"))
     return found
@@ -330,6 +447,7 @@ class CodexCommandTests(unittest.TestCase):
 
         Check command vectors, direct process calls, shell commands, and Python here documents.
         Check visible aliases and CodexCommand construction.
+        Report shell commands that exceed the nesting limit.
         Generated commands and indirect uses can escape this scan. They must use the builder.
         """
         root = Path(__file__).resolve().parents[2]
@@ -349,7 +467,7 @@ class CodexCommandTests(unittest.TestCase):
                 source = header + script.read()
             if source:
                 bypasses.extend(codex_launch_bypasses(relative, source.decode("utf-8")))
-        self.assertEqual(bypasses, [])
+        self.assertEqual(bypasses, [], "\n".join(bypasses))
 
     def test_guard_finds_commands_with_different_program_forms(self) -> None:
         examples = (
@@ -440,8 +558,44 @@ class CodexCommandTests(unittest.TestCase):
         ):
             self.assertEqual(codex_launch_bypasses(path, source), [])
 
+    def test_guard_finds_the_reported_process_and_shell_forms(self) -> None:
+        for path, source, expected_line in (
+            ("launcher.py", 'subprocess.check_call("codex resume t", shell=True)', 1),
+            ("launcher.py", 'if subprocess.check_output(["codex", "resume", "thread"]) == result:\n    pass', 1),
+            ("launcher.sh", 'bash -c "cd work && codex resume thread"', 1),
+            ("launcher.sh", 'bash -c \\\n    "cd work && codex resume thread"', 1),
+            ("launcher.py", 'os.spawnlp(os.P_WAIT, "codex", "codex", "resume", "thread")', 1),
+            ("launcher.py", 'asyncio.create_subprocess_shell(cmd="cd work && codex resume thread")', 1),
+        ):
+            with self.subTest(source=source):
+                line = source.splitlines()[expected_line - 1]
+                self.assertEqual(codex_launch_bypasses(path, source), [f"{path}:{expected_line}: {line}"])
+
+    def test_guard_checks_process_aliases_and_wrapped_interpreters(self) -> None:
+        for source in (
+            'from subprocess import run as launch\nlaunch(args="codex resume thread", shell=True)',
+            'from asyncio import create_subprocess_shell as launch\nlaunch(cmd="codex resume thread")',
+            'import os as process\nprocess.popen("cd work && codex resume thread")',
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(codex_launch_bypasses("launcher.py", source), [f"launcher.py:2: {source.splitlines()[1]}"])
+        command = '''MODE=1 env -i CODEX_HOME="/fixture dir" exec nix develop . -- bash -lc 'cd work && codex resume thread' '''.strip()
+        source = f"subprocess.run({['env', 'bash', '-c', command]!r})"
+        self.assertEqual(codex_launch_bypasses("launcher.py", source), [f"launcher.py:1: {source}"])
+        self.assertEqual(codex_launch_bypasses("launcher.sh", command), [f"launcher.sh:1: {command}"])
+
+    def test_guard_reports_shell_commands_above_the_nesting_limit(self) -> None:
+        command = "true"
+        for _ in range(_SHELL_DEPTH_LIMIT):
+            command = f"bash -c {shlex.quote(command)}"
+        self.assertEqual(codex_launch_bypasses("launcher.sh", command), [])
+        command = f"bash -c {shlex.quote(command)}"
+        self.assertEqual(codex_launch_bypasses("launcher.sh", command), [f"launcher.sh:1: {command}"])
+
     def test_guard_accepts_family_comparisons_and_login_instructions(self) -> None:
         source = 'if kind in ("codex", "claude"):\n    return "env CODEX_HOME=/fixture codex login"\n'
+        self.assertEqual(codex_launch_bypasses("fixture.py", source), [])
+        source = 'from subprocess import CompletedProcess as Result\nResult(args=["codex", "resume", "thread"], returncode=0)'
         self.assertEqual(codex_launch_bypasses("fixture.py", source), [])
 
     def test_guard_scans_python_heredocs_with_shell_delimiters(self) -> None:
