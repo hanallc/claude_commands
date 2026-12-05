@@ -25,8 +25,9 @@ from enum import Enum
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import conf, conf_reads, git_files
+from scripts.lib import build_folders, conf, conf_reads, git_files
 from scripts.lib.process_failure import failure_detail
+from scripts.lib.process_group import send_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.production import production_doc, record_store, staff, unit_lookup
 from scripts.style import style_config, style_ledger, style_plan, style_reader, style_rules, style_stage_times
@@ -338,7 +339,7 @@ def selection_process(command: list[str], environment: dict[str, str]) -> subpro
                 output, errors = child.communicate()
             except BaseException:
                 try:
-                    os.killpg(child.pid, signal.SIGKILL)
+                    send_process_group(child.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 raise
@@ -386,8 +387,11 @@ class SelectionView:
 def selection_view(saved: SelectionSnapshot, folder: Path, private: Path,
                    source: style_config.ReaderSource, bwrap: str) -> SelectionView:
     arguments = [bwrap, "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    # The gate places fixtures in /dev/shm. The private /dev hides that directory.
-    arguments.extend(("--ro-bind-try", "/dev/shm", "/dev/shm"))
+    # Keep the private test files visible when the device mount hides them.
+    test_folder = build_folders.active_test_run_folder() or folder
+    device_root = Path("/dev")
+    if test_folder != device_root and test_folder.is_relative_to(device_root):
+        arguments.extend(("--ro-bind", str(test_folder), str(test_folder)))
     arguments.extend(("--overlay-src", "/tmp", "--tmp-overlay", "/tmp"))
     locks = Path.home() / ".local/state/proposal-issue/locks"
     if not locks.is_dir():

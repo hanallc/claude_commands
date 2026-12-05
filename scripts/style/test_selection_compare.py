@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Literal, cast, override
 from unittest import mock
 
-from scripts.lib import conf, conf_reads
+from scripts.lib import conf_reads
 from scripts.lib.git_blob import git_blob_id
 from scripts.style import selection_compare, style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id
@@ -60,6 +60,10 @@ class SelectionProcessTests(unittest.TestCase):
 
 
 class SelectionCompareFixture(StylePlanFixture):
+    @property
+    def fixture_configuration(self) -> Path:
+        return self.root / "config"
+
     def configure_selection(self, binary: str) -> str:
         if shutil.which("bwrap") is None:
             self.skipTest("requires bubblewrap")
@@ -74,7 +78,7 @@ class SelectionCompareFixture(StylePlanFixture):
         self.finish_judging()
         version = subprocess.run([binary, "--version"], check=True, capture_output=True, text=True).stdout
         _, crate_version, _, protocol = version.split()
-        _ = conf.path("style_reader").write_text(
+        _ = (self.fixture_configuration / "style_reader.conf").write_text(
             f"reader=python\nselection=python\nmembership=python\n# whole: 1..\nprotocol={protocol}\n"
             + f"# text:\nminimum_version={crate_version}\n")
         style_reader.reset_reader_cache()
@@ -166,7 +170,7 @@ class SelectionCompareTests(SelectionCompareFixture):
         config_folder = config_repo / "config"
         config_link = self.root / "active-config"
         next_config = self.root / "next-config"
-        _ = shutil.copytree(conf.directory(), config_folder)
+        _ = shutil.copytree(self.fixture_configuration, config_folder)
         _ = shutil.copytree(config_folder, next_config)
         config_link.symlink_to(config_folder, target_is_directory=True)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config_link)})))
