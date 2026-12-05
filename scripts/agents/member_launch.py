@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -111,8 +110,11 @@ def main(arguments: list[str]) -> int:
     dry_run = arguments[:1] == ["--dry-run"]
     if dry_run:
         arguments = arguments[1:]
+    program = ""
+    if arguments[:1] == ["--program"] and len(arguments) >= 2:
+        _, program, *arguments = arguments
     if len(arguments) < 5 or arguments[0] not in ("interactive", "write", "readonly"):
-        print("member_launch: expected [--dry-run] MODE HOME MODEL EFFORT TIER [REQUEST...]", file=sys.stderr)
+        print("member_launch: expected [--dry-run] [--program PROGRAM] MODE HOME MODEL EFFORT TIER [REQUEST...]", file=sys.stderr)
         return 2
     mode, home, model, effort, tier, *request = arguments
     if mode != "interactive" and len(request) < 2:
@@ -120,11 +122,10 @@ def main(arguments: list[str]) -> int:
         return 2
     try:
         settings = models_registry.LaunchSettings("codex", model, effort, tier)
-        program = resolve_program("codex")
+        program = program or resolve_program("codex")
         if mode == "interactive":
             command = codex_command(request, operation="interactive", program=program,
                                     settings=settings, codex_home=home)
-            directory = ""
         else:
             directory, output, *extra = request
             command = codex_command(extra, operation="exec", program=program, settings=settings, codex_home=home,
@@ -138,10 +139,6 @@ def main(arguments: list[str]) -> int:
                 text=True)
             print(formatted.rstrip(" "), end="")
             return 0
-        if directory:
-            caller = os.environ.get("PWD") or os.getcwd()
-            os.chdir(directory)
-            os.environ.update(PWD=directory, OLDPWD=caller)
         return nix_env.main(launch)
     except OSError as error:
         print(error, file=sys.stderr)

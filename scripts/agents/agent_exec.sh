@@ -58,21 +58,20 @@ agents_exec_main() {
         codex)
             workers_home="$(agents_workers_home)" || return 1
             [[ "$working_dir" == /* ]] || working_dir="$PWD/$working_dir"
-            command=("$script_dir/../lib/py" "$script_dir/member_launch.py")
-            if [[ "${AGENT_EXEC_DRY_RUN:-}" == "1" ]]; then
-                command+=(--dry-run)
-            fi
-            command+=("$mode" "$workers_home"
+            command=("$mode" "$workers_home"
                 "${AGENT_MODEL:-}" "${AGENT_EFFORT:-}" "${AGENT_SERVICE_TIER:-}" "$working_dir" "$output_file")
             command+=(${extra_args[@]+"${extra_args[@]}"})
 
             # Pass the prompt on stdin to support prompts larger than one argument.
             if [[ "${AGENT_EXEC_DRY_RUN:-}" == "1" ]]; then
-                preview="$("${command[@]}")" || return $?
+                program="$(_agents_program codex)" || return 1
+                preview="$("$script_dir/../lib/py" "$script_dir/member_launch.py" --dry-run --program "$program" "${command[@]}")" || return $?
                 printf 'cd %q && %s < %q > %q 2>&1\n' "$working_dir" "$preview" "$prompt_file" "$log_file"
                 return 0
             fi
-            ( models_agent_environment && "${command[@]}" ) < "$prompt_file" > "$log_file" 2>&1
+            ( program="$(_agents_program codex)" && cd -- "$working_dir" && models_agent_environment &&
+                "$script_dir/../lib/py" "$script_dir/member_launch.py" --program "$program" "${command[@]}"
+            ) < "$prompt_file" > "$log_file" 2>&1
             ;;
         claude)
             if [[ -n "${AGENT_EXEC_CLAUDE_MODEL:-}" ]]; then
