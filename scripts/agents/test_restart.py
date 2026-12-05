@@ -40,7 +40,8 @@ from unittest.mock import Mock, call, patch
 
 from scripts.agents import inventory, member_launch
 from scripts.herdr import herdr, pane_launch, turn_end, worker_panes
-from scripts.message import sessions, session_records
+from scripts.message import review_hold, sessions, session_records
+from scripts.message.test_review_hold import write_legacy_hold
 from scripts.agents import code_mode, restart, shutdown
 from scripts.agents.unit_staff_test_support import unit_host
 from scripts.production import fake_unit_host, session_staff, staff, worker, worker_admission
@@ -67,6 +68,7 @@ from scripts.agents.test_support import ShutdownTestCase, registry_confirmation
 from scripts.agents.stop_results import StopResult
 from scripts.lib.script_envelope import script_prompt
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.statusline import adhoc_items
 
 LAUNCH_PREPARED_AGENT = herdr.launch_prepared_agent
 STOP_SESSION = stop_resume.stop
@@ -6144,6 +6146,57 @@ class CodeModeTakeoverTests(RestartTestCase):
                     self.assertEqual(restart.start_row(row, record, case.client, opening=opening), "w1:p9")
                 started.assert_called_once()
                 self.assertEqual(stop_resume.pending_director_opening(row), code_mode.DirectorOpeningDelivery.COMPLETE)
+
+    def test_code_mode_restart_preserves_legacy_reviews_when_the_staff_copy_is_unavailable(self) -> None:
+        row = self.director("showrunner")
+        old = staff.native_id(fixture_runtime_id("restart-review-source"))
+        _ = self.transcript(row.current_session).rename(self.transcript(old))
+        row = staff.update_current_session(row.current_session, old)
+        record = staff.initial_snapshot()
+        count = adhoc_items.count_file(old)
+        write_text_atomic(count, "67")
+        reports = write_legacy_hold(self.folder, old, 10.0)
+        source_hold = count.parent / ".holds" / f"{old}.json"
+        receipt = count.parent / ".legacy-clears" / old
+        key = review_hold.BatchRecipientKey(row.id)
+        key.state_path.parent.mkdir(parents=True)
+        owner_home = self.folder / "owner-home"
+        owner_home.mkdir()
+
+        def publish(arguments: list[str]) -> staff.StaffRow:
+            self.assertEqual(arguments[:3], ["update-current-session", old, self.takeover_session])
+            self.assertEqual(receipt.read_text(encoding="utf-8"), row.id)
+            self.assertTrue(count.exists())
+            self.assertTrue(source_hold.exists())
+            with (patch.object(staff, "is_owner", return_value=True),
+                  patch.dict(os.environ, {"HOME": str(owner_home)})):
+                return staff.update_current_session(old, self.takeover_session, home=staff.SessionHome(self.account))
+
+        def launch(_server: str, _pane: herdr.NewTab, _prepared: herdr.PreparedAgentEnvironment, _kind: str,
+                   _arguments: list[str], opening: herdr.OpeningPrompt, _timeout: int,
+                   **_options: object) -> herdr.AgentLaunched:
+            with patch.object(staff, "local_snapshot", side_effect=staff.StaffAbsent("no Mac staff copy")):
+                _ = opening.before_prompt(herdr.SessionTranscript(self.account, self.takeover_session))
+            return herdr.AgentLaunched("w1:p9", herdr.PromptSubmitted(datetime.now(timezone.utc)))
+
+        with (file_lock.exclusive(count.parent / ".counts.lock"),
+              file_lock.exclusive(key.state_path.with_suffix(".lock")),
+              patch.object(staff, "is_owner", return_value=False), staff.supplied_snapshot(record),
+              patch.object(staff, "_remote_row", side_effect=publish) as owner,
+              patch.object(shutdown_record, "launch_folder", return_value=(remote.local_machine(), self.folder)),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch)):
+            self.assertEqual(restart.start_row(row, record, self.client), "w1:p9")
+        owner.assert_called_once()
+
+        self.assertEqual(staff.by_id(row.id), replace(row, current_session=self.takeover_session))
+        self.assertEqual(adhoc_items.row(self.takeover_session), "67 adhoc items")
+        self.assertFalse(count.exists())
+        self.assertFalse(source_hold.exists())
+        self.assertFalse(receipt.exists())
+        with review_hold.pause_lock(row.id):
+            batch = review_hold.reserve_producer_batch(key, 15.0, force=True, schedule=False)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertEqual(tuple(message.text for message in batch.messages), reports)
 
     def test_agents_resume_starts_a_showrunner_takeover_and_binds_before_the_prompt(self) -> None:
         _ = subprocess.run(["git", "init", "-q", str(self.folder)], check=True, capture_output=True)

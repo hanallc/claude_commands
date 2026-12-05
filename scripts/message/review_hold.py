@@ -506,8 +506,11 @@ def _update_deferred_clear(row: StaffRow, session: str) -> None:
         receipt.unlink(missing_ok=True)
 
 
-def migrate_legacy_before_clear(row: StaffRow, session: str) -> None:
+def migrate_legacy_before_session_change(row: StaffRow, new_session: str) -> None:
     """Move the old files without waiting for a lock or starting a timer."""
+    session = row.current_session
+    if session == new_session:
+        return
     with suppress(*READ_ERRORS):
         if not _has_legacy_review(row, session):
             return

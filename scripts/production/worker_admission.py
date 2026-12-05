@@ -540,7 +540,8 @@ def publish(allowed: WorkerStartAllowed, runtime_id: str, *,
         identity = staff.native_id(runtime_id)
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             if isinstance(allowed.slot, ExistingWorkerSlot):
-                row = staff.update_current_session(allowed.slot.row.current_session, identity)
+                previous = allowed.slot.row
+                row = staff.update_current_session(previous.current_session, identity, previous=previous)
             elif isinstance(allowed.design_claim, staff.DesignWorkerClaim):
                 row = staff.ensure_worker(identity, allowed.name, allowed.parent, design_claim=allowed.design_claim)
             else:

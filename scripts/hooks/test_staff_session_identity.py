@@ -15,7 +15,7 @@ from typing import Callable, cast, override
 from unittest import mock
 
 from scripts.hooks import staff_session_identity
-from scripts.lib import file_lock
+from scripts.lib import atomic_file, file_lock
 from scripts.message import review_hold, sessions
 from scripts.message.test_review_hold import write_legacy_hold
 from scripts.production import staff
@@ -198,8 +198,9 @@ class StaffSessionIdentityTests(StaffTestCase):
     def test_clear_row_removed_during_publication_records_new_launch_without_adopting_another_row(self) -> None:
         remaining: list[bytes] = []
 
-        def removed(old: staff.StaffId, new: staff.StaffId) -> staff.StaffRow:
+        def removed(old: staff.StaffId, new: staff.StaffId, *, previous: staff.StaffRow | None) -> staff.StaffRow:
             self.assertEqual((old, new), (self.fixture.worker.current_session, self.fixture.new_id))
+            self.assertEqual(previous, self.fixture.worker)
             self.forget_rows(self.fixture.worker.id)
             remaining.append(self.staff_file.read_bytes())
             raise staff.StaffNotFound(old)
@@ -282,15 +283,17 @@ class StaffSessionIdentityTests(StaffTestCase):
         _ = count.write_text("67", encoding="utf-8")
         reports = write_legacy_hold(Path.home(), previous, 10.0)
         key = review_hold.BatchRecipientKey(owner)
-        publish = staff.update_current_session
+        publish = atomic_file.write_text_atomic
 
-        def check_migration(old: staff.StaffId, new: staff.StaffId) -> staff.StaffRow:
-            self.assertFalse(count.exists())
-            self.assertEqual(adhoc_items.count_file(owner).read_text(encoding="utf-8"), "67")
-            self.assertTrue(key.state_path.exists())
-            return publish(old, new)
+        def check_migration(path: Path, text: str, *, new_file_mode: int | None = None,
+                            before_replace: Callable[[], None] | None = None) -> None:
+            if path == self.staff_file:
+                self.assertFalse(count.exists())
+                self.assertEqual(adhoc_items.count_file(owner).read_text(encoding="utf-8"), "67")
+                self.assertTrue(key.state_path.exists())
+            publish(path, text, new_file_mode=new_file_mode, before_replace=before_replace)
 
-        with mock.patch.object(staff, "update_current_session", side_effect=check_migration):
+        with mock.patch.object(atomic_file, "write_text_atomic", side_effect=check_migration):
             self.record_start()
 
         with review_hold.pause_lock(owner):

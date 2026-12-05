@@ -3035,8 +3035,9 @@ class WorkerPaneTests(StaffTestCase):
                             _ = self.world.stop(source, self.world)
                             return SourceReleased()
 
-                        def refuse(old: str, new: str) -> staff.StaffRow:
+                        def refuse(old: str, new: str, *, previous: staff.StaffRow) -> staff.StaffRow:
                             self.assertEqual(old, row.current_session)
+                            self.assertEqual(previous, row)
                             pane = next(pane for pane, (pid, _, _) in self.world.foreground.items()
                                         if self.world.processes[pid].current_identity == new)
                             retained.append(pane)

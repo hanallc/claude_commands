@@ -16,7 +16,7 @@ from typing import cast
 
 from scripts.agents import pane_record
 from scripts.herdr import pane_launch
-from scripts.message import review_hold, sessions
+from scripts.message import sessions
 from scripts.production import staff
 
 
@@ -135,11 +135,8 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
         return ClearIdentityResult.UNSTAFFED
     proof = prove(payload, environment)
     if payload.get("hook_event_name") != "SessionEnd":
-        owner = record.by_current_session(proof.old_id)
-        if owner is not None and proof.old_id != proof.new_id:
-            review_hold.migrate_legacy_before_clear(owner, proof.old_id)
         try:
-            _ = staff.update_current_session(proof.old_id, proof.new_id)
+            _ = staff.update_current_session(proof.old_id, proof.new_id, previous=record.by_current_session(proof.old_id))
         except staff.StaffNotFound:
             current = staff.initial_snapshot()
             if current.by_current_session(proof.old_id) is None and current.by_current_session(proof.new_id) is None:

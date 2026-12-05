@@ -54,7 +54,7 @@ def _take(name: str, caller: str, pane: str, client: herdr.Herdr) -> staff.Staff
         for old in old_panes:
             if not client.close_retained_pane(old):
                 raise ValueError(f"{name}: the old pane {old} did not close")
-    row = staff.transfer_producer(row.id, native, home, staff.PresentWorktree(remote.local_machine(), folder))
+    row = staff.transfer_producer(row.id, native, home, staff.PresentWorktree(remote.local_machine(), folder), previous=row)
     entry["name"] = name
     # The pane record is a producer publication after the staff write: the row names this conversation.
     with pane_launch.producer_launch_request(pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path)):
