@@ -42,25 +42,25 @@ def install_stage_cpu_sample(tree: Path, path: Path) -> None:
     # Sample the runner supervisor after it reaps the test and its children.
     copy_test_runner(tree)
     runner = tree / "scripts/test_times/module_run.py"
-    header, future, body = runner.read_text(encoding="utf-8").partition("from __future__ import annotations\n")
+    entry = '\nif __name__ == "__main__":\n'
+    source, marker, body = runner.read_text(encoding="utf-8").rpartition(entry)
+    if not marker:
+        raise AssertionError("The copied runner has no entry point")
     sample = f"""
-import atexit
-import os
-import resource
+    import atexit
 
-sample_runner_pid = os.getpid()
-sample_stage = 'time' if 'TEST_TIMES_OUT' in os.environ else 'trace'
+    sample_runner_pid = os.getpid()
+    sample_stage = 'time' if 'TEST_TIMES_OUT' in os.environ else 'trace'
 
-@atexit.register
-def record_stage_cpu():
-    if os.getpid() != sample_runner_pid:
-        return
-    own = resource.getrusage(resource.RUSAGE_SELF)
-    children = resource.getrusage(resource.RUSAGE_CHILDREN)
-    with open({str(path)!r}, 'a', encoding='utf-8') as output:
-        print(sample_stage, own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime, file=output)
+    @atexit.register
+    def record_stage_cpu():
+        if os.getpid() != sample_runner_pid:
+            return
+        with open({str(path)!r}, 'a', encoding='utf-8') as output:
+            print(sample_stage, cpu_seconds(), file=output)
+
 """
-    _ = runner.write_text(header + future + sample + body, encoding="utf-8")
+    _ = runner.write_text(source + marker + sample + body, encoding="utf-8")
 
 
 class ModuleCostTests(unittest.TestCase):

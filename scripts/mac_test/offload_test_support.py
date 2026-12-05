@@ -92,19 +92,11 @@ with patch.object(remote, "this_machine", return_value=machine), \
     sys.exit(0 if status == os.EX_TEMPFAIL and os.environ.get("MAC_TEST_ZERO_HELD_STATUS") == "1" else status)
 '''
 
-# Build each event before taking the lock on the log.
 OFFLOAD_COMMAND_STUB = r'''
 if [[ ${0##*/} == ssh && ${!#} == *'mac_queue_run.py hold-offload-folder '* ]]; then
     MAC_TEST_ZERO_HELD_STATUS=1 exec "$MAC_TEST_STUB_DIR/fixed-folder-holder" "${!#}"
 fi
-''' + COMMAND_STUB.replace(
-    '{\n    record_command "$@"', 'event=$(\n    record_command "$@"',
-).replace(
-    '} >> "$root/events.jsonl"', r''')
-{
-    flock -x 1 && printf '%s\n' "$event"
-} >> "$root/events.jsonl"''',
-)
+''' + COMMAND_STUB
 
 
 def write_mac_target_registry(directory: Path, settings_name: str, *, stall_timeout_seconds: int = 120) -> None:
