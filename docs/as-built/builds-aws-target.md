@@ -1111,6 +1111,23 @@ A candidate without the entry point publishes `candidate predates guest entry po
 The controller reports the failure to the queue.
 The result fields and transfer links keep their existing format.
 
+### AWS launch problems
+
+The minute `buildlog sample` runs `scripts/aws_target/launch_watch.py` beside the machine watch on natedev.
+The watch reads complete new rows of `cloud-gate-launches.jsonl` in the AWS build-targets state folder.
+It skips `launched` and `finished` rows and the causes in `launch_watch.capacity_codes`.
+The result, error code and reason identify a cause. The watch replaces quoted values in the reason with `<word>`.
+
+`aws-launch-problems.json` saves the journal offset and one line per open cause.
+Each line holds the count, first and last time, steps, a sample row, its unit when available and any mark.
+The first row sends one notice to `launch_watch.receiver` when Alert 70 is on. Repeats increase the count.
+
+1. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --bug L<N>` to record a bug.
+2. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --duplicate L<N>` to mark a duplicate.
+3. Run `scripts/lib/py scripts/aws_target/launch_problems.py clear <key>` to remove the cause.
+
+A later row can open a cleared cause and send a new notice. Causes stay open until someone clears them.
+
 ### Current files for a gate run
 
 A gate deploy omits `source_tool_paths` from `gate-deployment.json`.

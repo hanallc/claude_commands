@@ -47,6 +47,12 @@ class LinuxAlias:
     after: str = ""
 
 
+@dataclass(frozen=True)
+class ConfigText:
+    file: str
+    key: str
+
+
 class Switch(enum.Enum):
     ON = "On"
     LOCKED = "Locked"
@@ -75,7 +81,7 @@ class Alert:
     name: str
     starts: str | LinuxAlias
     threshold: tuple[Part, ...]
-    goes_to: str | LinuxAlias
+    goes_to: str | LinuxAlias | ConfigText
     repeats: tuple[Part, ...]
     clears: str
     program: str
@@ -118,9 +124,15 @@ class Configs:
         return next((entry.alias for entry in workstations if entry.platform == "linux"), "—")
 
 
-def row_text(value: str | LinuxAlias, configs: Configs) -> str:
+def row_text(value: str | LinuxAlias | ConfigText, configs: Configs) -> str:
     if isinstance(value, LinuxAlias):
         return value.before + configs.linux_alias + value.after
+    if isinstance(value, ConfigText):
+        settings = configs.file(value.file)
+        if settings is None:
+            return "—"
+        found = settings.origin(value.key, str)
+        return "—" if isinstance(found, conf.UnavailableValue) else found.value
     return value
 
 
@@ -351,6 +363,9 @@ SECTIONS: tuple[Section, ...] = (
         Alert(66, "AWS machine watch", "AWS starts no run while a run waits",
               (_seconds("build_targets", "excluded_notice_seconds"),), "bob, builds", _fixed("Once per outage"),
               "AWS starts a run", MACHINE_WATCH),
+        Alert(70, "AWS launch problem", "AWS refuses a test run for a cause other than no capacity",
+              NONE, ConfigText("launch_watch", "receiver"), _fixed("Once per open cause"), "bob clears the line",
+              "scripts/aws_target/launch_watch.py"),
     )),
     Section("Accounts and keys", (
         Alert(29, "Low quota", "An account is near its limit", (Setting("showrunners", "threshold_percent", Unit.PERCENT),),

@@ -732,6 +732,11 @@ Takeover retries require cleanup until the owner releases the claim.
 Another worktree of the same repository can take over a lost run.
 The configured platform selects the mirror layout.
 
+## launch_watch.conf
+
+`launch_watch.receiver` names the session that receives the first notice for an open AWS launch problem.
+`launch_watch.capacity_codes` lists the codes and reasons that the watch skips. Separate entries with commas.
+
 ## build_targets.conf
 
 `enabled.<target>` controls new work on one target.
