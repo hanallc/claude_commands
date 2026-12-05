@@ -327,15 +327,50 @@ class InstalledBinaryTests(StylePlanFixture):
             "effects": [{"kind": "write_pending_sync", "target": self.tip}],
         }
         next_phase = style_plan._rust_next_phase  # pyright: ignore[reportPrivateUsage]
-        with mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply):
+        with (mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply),
+              mock.patch.object(berth_board, "read_board", side_effect=AssertionError("resume needs no board"))):
             with mock.patch.object(style_next_adapter, "check_current", side_effect=check):
-                self.assertEqual(next_phase(refill, record), style_plan.Resumed("1"))
+                self.assertEqual(next_phase(refill, record, at_capacity=True), style_plan.Resumed("1"))
             self.assertEqual(pending.read_text(), self.tip + "\n")
             pending.unlink()
             move_revision()
             with self.assertRaisesRegex(StaleSelection, "the ledger revision changed"):
-                _ = next_phase(refill, record)
+                _ = next_phase(refill, record, at_capacity=True)
             self.assertFalse(pending.exists())
+
+    def test_a_ticket_that_leaves_assignment_triggers_the_board_read(self) -> None:
+        self.proposals_field(self.root / "proposals")
+        self.sync()
+        ledger = self.ledger()
+        record = staff.snapshot()
+        config = style_config.config_for_unit("names", record)
+        row = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
+        refill = style_plan.RustRefill(ledger, row, config, self.doc, self.plan, self.repo,
+                                     self.plan.read_text(), frozenset(), 1)
+        reads: list[style_next_adapter.SelectionBoard] = []
+        result: dict[str, object] = {"status": "no_work", "observed": {
+            "main_tip": None, "synced_tip": None, "unit_tip": None, "rule_pins": {}, "ledger_revision": "absent",
+        }}
+        board = self.board()
+
+        def select(_command: str, _repo: Path, _database: Path, _unit: str,
+                   state: style_next_adapter.SelectionState) -> dict[str, object]:
+            reads.append(state.board)
+            if isinstance(state.board, style_next_adapter.BoardNotRead):
+                wire = style_reader.json_object(state.value()["board"])
+                return {"status": "unavailable", "prerequisite": {"kind": "board", "reason": wire["reason"]}}
+            return result
+
+        next_phase = style_plan._rust_next_phase  # pyright: ignore[reportPrivateUsage]
+        publish = style_plan._publish_rust_reply  # pyright: ignore[reportPrivateUsage]
+        outcome = style_plan.WaitingForSync(0)
+        with (mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select),
+              mock.patch.object(berth_board, "read_board", return_value=board) as read,
+              mock.patch.object(style_plan, publish.__name__, return_value=outcome) as written):
+            self.assertEqual(next_phase(refill, record, at_capacity=True), outcome)
+        self.assertEqual(reads, [style_next_adapter.BoardNotRead(), board])
+        read.assert_called_once_with(self.repo)
+        written.assert_called_once_with(refill, result, Observation(None, None, None, {}, NoLedgerRevision()))
 
     def test_a_renumber_failure_keeps_the_proposal_and_ledger_in_agreement(self) -> None:
         rule = self.rule("read")
@@ -376,7 +411,7 @@ class InstalledBinaryTests(StylePlanFixture):
         with (mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply),
               mock.patch.object(style_proposals, "renumber", side_effect=fail_renumber),
               self.assertRaisesRegex(style_ledger.LedgerError, "renumber failed")):
-            _ = next_phase(refill, record)
+            _ = next_phase(refill, record, at_capacity=False)
         self.assertIn(b"status: closed\n", issue.read_bytes())
         committed = self.ledger()
         changed, = committed.named_held([finding.finding_id])

@@ -8,6 +8,7 @@ import re
 import sqlite3
 import statistics
 import subprocess
+import sys
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import closing
@@ -177,6 +178,10 @@ def run_in_scope(report: Path, command: list[str]) -> int:
         "pids_peak": (cgroup / "pids.peak").read_text(),
     }
     _ = report.write_text(json.dumps(readings), encoding="utf-8")
+    events = dict(line.split(maxsplit=1) for line in (cgroup / "memory.events").read_text().splitlines())
+    if int(events["oom_kill"]):
+        print("trial scope: the 2 GiB memory limit killed a process", file=sys.stderr)
+        return 137
     return result.returncode
 
 

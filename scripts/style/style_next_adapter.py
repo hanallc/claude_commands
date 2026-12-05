@@ -60,6 +60,21 @@ class UnitIdentity:
 
 
 @dataclass(frozen=True)
+class BoardNotRead:
+    """The first selection can finish before it needs the board."""
+
+    def required_by(self, reply: Mapping[str, object]) -> bool:
+        if reply["status"] != "unavailable":
+            return False
+        prerequisite = json_object(reply["prerequisite"])
+        return prerequisite["kind"] == "board" and prerequisite["reason"] == _BOARD_NOT_READ_REASON
+
+
+_BOARD_NOT_READ_REASON = "the adapter has not read the reservation board"
+type SelectionBoard = berth_board.Board | berth_board.BoardUnavailable | BoardNotRead
+
+
+@dataclass(frozen=True)
 class SelectionState:
     """The production inputs that `cargo style next` and `cargo style queue` read from the state file."""
 
@@ -68,7 +83,7 @@ class SelectionState:
     families: tuple[rules.Family, ...]
     first_files: frozenset[str]
     family_pilot_scopes: Mapping[rules.Family, PilotScope]
-    board: berth_board.Board | berth_board.BoardUnavailable
+    board: SelectionBoard
     unit_file_holders: Mapping[str, frozenset[str]]
     open_tickets: int
     worktree: Path
@@ -105,7 +120,9 @@ def _scope_value(scope: PilotScope) -> dict[str, object]:
     return {"kind": "all_crates"}
 
 
-def _board_value(board: berth_board.Board | berth_board.BoardUnavailable) -> dict[str, object]:
+def _board_value(board: SelectionBoard) -> dict[str, object]:
+    if isinstance(board, BoardNotRead):
+        return {"status": "unavailable", "reason": _BOARD_NOT_READ_REASON}
     if isinstance(board, berth_board.BoardUnavailable):
         return {"status": "unavailable", "reason": board.reason}
     return {"status": "available", "reservations": [

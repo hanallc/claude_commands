@@ -25,8 +25,6 @@ from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict, cast
 
-from scripts.lib import build_folders
-from scripts.lib import git_index
 from scripts.style.candidate_generators import boilerplate_allows, mask_source
 
 RAW_STRING = re.compile(r'(?:br|cr|r)(#*)"')
@@ -4218,6 +4216,8 @@ _WHOLE_WORKTREE = WholeWorktree()
 
 def worktree_commit(repo: Path, source: WholeWorktree | TicketSourcePaths = _WHOLE_WORKTREE) -> str:
     """Capture source paths through a disposable index without changing the real index."""
+    from scripts.lib import build_folders, git_index
+
     head = git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
     index = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
     with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-footprint-")) as directory:

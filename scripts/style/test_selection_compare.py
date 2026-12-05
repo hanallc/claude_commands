@@ -23,7 +23,7 @@ from unittest import mock
 from scripts.lib import conf, conf_reads
 from scripts.lib.git_blob import git_blob_id
 from scripts.style import selection_compare, style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
-from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id
 from scripts.style.style_plan_test_support import CLASS_RULES, StylePlanFixture, install_unconfigured_board
 from scripts.style.style_selection_compare_support import ScopeReadings, Scenario, Trial, TrialReply, summarize_trials
 
@@ -119,6 +119,41 @@ class SelectionCompareTests(SelectionCompareFixture):
         del ledger_after[live.parent / selection_compare.COMPARE_LOG]
         self.assertEqual(ledger_after, ledger_files)
         self.assertEqual({path: files_in(path) for path in worktrees}, inputs)
+        with self.subTest(capture="new-work"):
+            connection.close()
+            self.style_units(tuple(replace(item, open_tickets=2) if item.unit == "names" else item
+                                   for item in DEFAULT_STYLE_ASSIGNMENTS))
+            target = self.git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Pending sync")
+            _ = pending.write_text(target + "\n")
+            rule = "global:rust/read.md"
+            _ = self.approved_decision(rule, (self.sources[0],), "type")
+            with style_ledger.open_ledger(self.repo) as ledger:
+                ticket = ledger.next_ticket_id()
+                ledger.ticket_add(ticket, ticket_owner_id("names"), "read", "names", "crates/alpha",
+                                  [self.sources[1]], [rule])
+                ledger.ticket_assign(ticket, self.git("symbolic-ref", "HEAD", cwd=self.unit))
+            log = live.parent / selection_compare.COMPARE_LOG
+            before = files_in(self.root)
+            run_selection = selection_compare.run_selection
+            replies: list[str] = []
+
+            def observe(saved: selection_compare.SelectionSnapshot, folder: Path,
+                        source: style_config.ReaderSource, bwrap: str) -> selection_compare.SelectionRun:
+                result = run_selection(saved, folder, source, bwrap)
+                replies.append(result.effects.output)
+                return result
+
+            printed = io.StringIO()
+            with (mock.patch.object(selection_compare, "run_selection", new=observe), redirect_stdout(printed)):
+                code = selection_compare.main(["run", "--repo", str(self.repo), "--unit", "names", "--new-work"])
+            self.assertEqual(code, 0)
+            self.assertTrue(printed.getvalue().endswith(" same\n"), printed.getvalue())
+            self.assertEqual(replies[0], replies[1])
+            self.assertIn("phase written:", replies[0])
+            self.assertNotIn(f"resume {ticket}", replies[0])
+            after = files_in(self.root)
+            self.assertEqual(after.pop(log), cast(bytes, before.pop(log)) + printed.getvalue().encode())
+            self.assertEqual(after, before)
 
     def test_different_selection_logs_the_two_replies(self) -> None:
         run_selection = selection_compare.run_selection
@@ -284,11 +319,14 @@ class SelectionMeasureTests(SelectionCompareFixture):
         output = io.StringIO()
         memory_peak = 2**20
         peak_tasks = 3
+        diagnostics: list[str] = []
 
         def fixture_scope(command: list[str], environment: dict[str, str],
                           metrics: Path) -> subprocess.CompletedProcess[str]:
             started = time.monotonic()
             result = selection_compare.selection_process(command, environment)
+            if result.returncode not in selection_compare.SELECTION_EXIT_CODES:
+                diagnostics.append(result.stderr)
             readings: ScopeReadings = {"seconds": time.monotonic() - started,
                                        "memory_peak": f"{memory_peak}\n", "pids_peak": f"{peak_tasks}\n"}
             _ = metrics.write_text(json.dumps(readings), encoding="utf-8")
@@ -297,7 +335,7 @@ class SelectionMeasureTests(SelectionCompareFixture):
         with redirect_stdout(output), conf_reads.record_reads(read_log):
             code = selection_compare.main(["measure", "--repo", str(self.repo), "--unit", "names",
                                            "--trials", "2", "--report", str(report)], trial_scope=fixture_scope)
-        self.assertEqual(code, 0, output.getvalue())
+        self.assertEqual(code, 0, output.getvalue() + "\n".join(diagnostics))
         after = files_in(self.root)
         del after[report]
         self.assertEqual(after, before)
@@ -331,6 +369,30 @@ class SelectionMeasureTests(SelectionCompareFixture):
                 assert isinstance(stage_report, list)
                 stages = {row["name"]: row["seconds"] for row in stage_report[0]["stages"]}
                 self.assertGreater(stages["facts" if scenario == "cold" else "cache"], 0)
+        with self.subTest(capture="new-work"):
+            with style_ledger.open_ledger(self.repo) as ledger:
+                previous = ledger.next_ticket_id()
+                ledger.ticket_add(previous, ticket_owner_id("names"), "read", "names", "crates/alpha",
+                                  [self.sources[1]], [rule])
+                ledger.ticket_assign(previous, self.git("symbolic-ref", "HEAD", cwd=self.unit))
+            try:
+                before = files_in(self.root)
+                new_report = self.root / "new-work.json"
+                with redirect_stdout(output), conf_reads.record_reads(read_log):
+                    code = selection_compare.main(["measure", "--repo", str(self.repo), "--unit", "names",
+                                                   "--trials", "1", "--report", str(new_report), "--new-work"],
+                                                  trial_scope=fixture_scope)
+                self.assertEqual(code, 0, output.getvalue() + "\n".join(diagnostics))
+                measured = style_reader.json_object(cast(object, json.loads(new_report.read_text())))
+                cold = style_reader.json_object(style_reader.json_object(measured["scenarios"])["cold"])
+                trial, = cast(list[Trial], cold["trials"])
+                self.assertEqual(trial["reply_kind"], "assigned")
+                after = files_in(self.root)
+                del after[new_report]
+                self.assertEqual(after, before)
+            finally:
+                with style_ledger.open_ledger(self.repo) as ledger:
+                    ledger.ticket_drop(previous)
         with self.subTest(reply="resume"):
             self.check_resumed_publication(ticket, rule)
 

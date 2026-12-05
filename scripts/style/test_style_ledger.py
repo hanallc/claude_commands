@@ -321,6 +321,29 @@ class StyleLedgerRecordsTests(LedgerTestCase):
             ledger.record(rule, path, self.initial_tip, blob, "clean", ticket="outside", worker="clean")
             self.assertEqual(next(ledger.cells(rule)).state, "current")
 
+    def test_open_adds_withdrawal_indexes_to_an_existing_ledger(self) -> None:
+        indexes = ("withdrawal_open_findings", "withdrawal_open_tickets", "withdrawal_recent_judgments")
+        rule = self.rule("withdrawal-indexes")
+        with self.ledger() as ledger:
+            database = ledger.database
+            finding = ledger.hold(rule, self.sources[0], 1, "rename", "rename", "old", "new",
+                                  self.blob(rule), "outside")
+        with closing(sqlite3.connect(database)) as connection, connection:
+            _ = connection.execute("DROP INDEX withdrawal_open_findings")
+            _ = connection.execute("DROP INDEX withdrawal_open_tickets")
+            _ = connection.execute("DROP INDEX withdrawal_recent_judgments")
+            version = cast(tuple[int], connection.execute("SELECT version FROM schema_version").fetchone())
+            revision = cast(tuple[int], connection.execute("SELECT revision FROM ledger_revision").fetchone())
+        for _ in range(2):
+            with self.ledger() as ledger:
+                self.assertEqual(ledger.named_held((finding.finding_id,)), (finding,))
+        with closing(sqlite3.connect(database)) as connection:
+            self.assertEqual(connection.execute("SELECT version FROM schema_version").fetchone(), version)
+            self.assertEqual(connection.execute("SELECT revision FROM ledger_revision").fetchone(), revision)
+            self.assertEqual(connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type='index' AND name IN (?,?,?) ORDER BY name", indexes,
+            ).fetchall(), [(name,) for name in indexes])
+
     def test_migration_27_upgrades_copies_at_25_and_26_and_is_repeatable(self) -> None:
         rule = self.rule("pipeline")
         ledger = self.ledger()
@@ -1095,6 +1118,36 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.write(self.sources[1], "pub fn changed() {}\n")
         ledger.set_tip(self.commit("Read file change after checkpoint"), "main")
         self.assertEqual({cell.path: cell.state for cell in ledger.cells(rule=rule)}[path], "stale")
+
+    def test_checkpoint_restamp_ids_do_not_depend_on_phase_indexes(self) -> None:
+        later, earlier = self.rule("z-restamp"), self.rule("a-restamp")
+        path = self.sources[0]
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip, "main")
+        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [later, earlier])
+        ledger.ticket_assign("1", "main")
+        _ = ledger.ticket_base("1")
+        for rule in (later, earlier):
+            self.record(rule, path, self.initial_tip, ticket="1")
+        self.write(path, "pub fn ticket_changed() {}\n")
+        checkpoint = self.commit("Ticket edit")
+        without_indexes = ledger.database.with_name("without-phase-indexes.sqlite")
+        style_ledger.backup_ledger(ledger.database, without_indexes)
+        with style_ledger.Ledger(self.repo, without_indexes) as base:
+            with closing(sqlite3.connect(without_indexes)) as connection, connection:
+                for index in ("judgments_ticket_cell", "proposal_completion", "withdrawal_open_findings",
+                              "withdrawal_open_tickets", "withdrawal_recent_judgments"):
+                    _ = connection.execute(f"DROP INDEX {index}")
+            base.ticket_checkpoint("1", checkpoint)
+        ledger.ticket_checkpoint("1", checkpoint)
+        rows: list[list[tuple[int, str]]] = []
+        for database in (without_indexes, ledger.database):
+            with closing(sqlite3.connect(database)) as connection:
+                rows.append(cast(list[tuple[int, str]], connection.execute(
+                    'SELECT id,rule FROM judgments WHERE "commit"=? ORDER BY id', (checkpoint,),
+                ).fetchall()))
+        self.assertEqual([rule for _, rule in rows[0]], [later, earlier])
+        self.assertEqual(rows[1], rows[0])
 
     def test_rule_reads_latest_declared_scope_supersedes_old_file_verdict(self) -> None:
         rule = self.rule("read", "tier: C\nfamily: types\ninput_scope: crate\n")

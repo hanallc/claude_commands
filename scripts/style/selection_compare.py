@@ -21,6 +21,7 @@ from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import cast
 
@@ -49,6 +50,11 @@ class SelectionRun:
     seconds: float
 
 
+class CaptureStart(Enum):
+    CURRENT = "current"
+    NEW_WORK = "new-work"
+
+
 @dataclass(frozen=True)
 class MountedCopy:
     live: Path
@@ -71,6 +77,7 @@ class SelectionSnapshot:
     repo: Path
     plan: Path
     unit: str
+    staff_id: staff.StaffId
     worktree: Path
     tip: str
     ledger_relative: Path
@@ -280,7 +287,7 @@ def snapshot(root: Path, repo: Path, unit: str, live: style_ledger.LedgerLocatio
                vault / "issues", vault / "backlog-rankings.jsonl", state / "record-ids")
     if git(repo, "rev-parse", "HEAD").decode().strip() != tip:
         raise style_ledger.LedgerError(f"{repo}: HEAD changed while copying the selection inputs")
-    return SelectionSnapshot(repo, plan, row.unit, row.worktree.resolve(), tip, location,
+    return SelectionSnapshot(repo, plan, row.unit, row.staff_id, row.worktree.resolve(), tip, location,
                              staff_file, style_reader.reader_binary().resolve(), mounts, tuple(configuration),
                              configuration_directory, "CONF_DIR" not in os.environ, configuration_commits, objects, effects)
 
@@ -356,12 +363,17 @@ def read_effect_files(report: Path) -> dict[Path, bytes | str]:
     return {Path(path): bytes.fromhex(data) if kind == "bytes" else data for path, kind, data in rows}
 
 
-def prepare_copy(saved: SelectionSnapshot, folder: Path, private: Path) -> None:
-    _ = shutil.copytree(folder / "before", private, symlinks=True)
+def prepare_worktree_copy(saved: SelectionSnapshot, folder: Path, private: Path) -> None:
+    _ = shutil.copytree(folder / "before" / "mounts", private / "mounts", symlinks=True)
     (private / "tmp").mkdir()
     for objects in saved.objects:
         alternates = saved.private_path(private, objects.live) / "info" / "alternates"
         _ = alternates.write_bytes(os.fsencode(objects.private_name) + b"\n")
+
+
+def prepare_copy(saved: SelectionSnapshot, folder: Path, private: Path) -> None:
+    prepare_worktree_copy(saved, folder, private)
+    _ = shutil.copytree(folder / "before" / "ledger", private / "ledger")
 
 
 @dataclass(frozen=True)
@@ -377,6 +389,13 @@ def selection_view(saved: SelectionSnapshot, folder: Path, private: Path,
     # The gate places fixtures in /dev/shm. The private /dev hides that directory.
     arguments.extend(("--ro-bind-try", "/dev/shm", "/dev/shm"))
     arguments.extend(("--overlay-src", "/tmp", "--tmp-overlay", "/tmp"))
+    locks = Path.home() / ".local/state/proposal-issue/locks"
+    if not locks.is_dir():
+        parent = locks.parent
+        while not parent.is_dir():
+            parent = parent.parent
+        # Bubblewrap needs a writable parent to create the missing mount point.
+        arguments.extend(("--overlay-src", str(parent), "--tmp-overlay", str(parent)))
     arguments.extend(("--bind", str(private), str(private)))
     for objects in saved.objects:
         arguments.extend(("--ro-bind", str(objects.live), str(objects.private_name)))
@@ -384,6 +403,7 @@ def selection_view(saved: SelectionSnapshot, folder: Path, private: Path,
         arguments.extend(mount.bind(private))
     for mount in saved.configuration:
         arguments.extend(mount.bind(folder, read_only=True))
+    arguments.extend(("--tmpfs", str(locks)))
     # Redirect config traces inside the namespace, where the trial can write them.
     for name in (conf_reads.CONF_READ_LOG, conf_reads.CONF_SHIFT_READ_LOG):
         if os.environ.get(name):
@@ -404,6 +424,32 @@ def selection_view(saved: SelectionSnapshot, folder: Path, private: Path,
 def python_runner(code: str, *arguments: str) -> list[str]:
     return [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv.pop(1))\n" + code,
             str(Path(__file__).resolve().parents[2]), *arguments]
+
+
+def drop_open_tickets(repo: Path, unit: staff.StaffId) -> None:
+    with style_ledger.open_ledger(repo) as ledger:
+        for ticket in ledger.ticket_open(unit):
+            ledger.ticket_drop(ticket["id"])
+
+
+def prepare_new_work(saved: SelectionSnapshot, folder: Path) -> None:
+    """Drop open tickets and clear the pending sync in the private capture."""
+    private = folder / "new-work"
+    prepare_worktree_copy(saved, folder, private)
+    ledger = private / "ledger"
+    ledger.mkdir()
+    view = selection_view(saved, folder, private, style_config.ReaderSource.PYTHON, _bubblewrap())
+    runner = ("from pathlib import Path\n"
+              + "from scripts.production.staff import StaffId\n"
+              + "from scripts.style.selection_compare import drop_open_tickets\n"
+              + "drop_open_tickets(Path(sys.argv[1]), StaffId(sys.argv[2]))")
+    mounts = [*view.mounts[:-1], "--bind", str(folder / "before" / "ledger"), str(ledger), "--"]
+    result = selection_process([*mounts, *python_runner(runner, str(saved.repo), saved.staff_id)], view.environment)
+    if result.returncode:
+        raise style_ledger.LedgerError(f"new-work capture: {failure_detail(result)}")
+    pending = style_ledger.publication_path(saved.worktree, "pending-sync")
+    saved.private_path(folder / "before", pending).unlink(missing_ok=True)
+    shutil.rmtree(private)
 
 
 def run_selection(saved: SelectionSnapshot, folder: Path, source: style_config.ReaderSource, bwrap: str) -> SelectionRun:
@@ -434,15 +480,25 @@ def append_log(path: Path, text: str) -> None:
         _ = log.write(text)
 
 
-def compare(repo: Path, unit: str) -> str:
+def _bubblewrap() -> str:
     bwrap = shutil.which("bwrap")
     if bwrap is None:
         raise ValueError("selection comparison requires bubblewrap (bwrap) to protect live files")
+    return bwrap
+
+
+def compare(repo: Path, unit: str, start: CaptureStart = CaptureStart.CURRENT) -> str:
+    bwrap = _bubblewrap()
     with tempfile.TemporaryDirectory(prefix="selection-compare-") as temporary:
         folder = Path(temporary).resolve()
         live, saved = private_snapshot(folder, repo, unit)
+        if start is CaptureStart.NEW_WORK:
+            prepare_new_work(saved, folder)
         python = run_selection(saved, folder, style_config.ReaderSource.PYTHON, bwrap)
         rust = run_selection(saved, folder, style_config.ReaderSource.RUST, bwrap)
+        if start is CaptureStart.NEW_WORK and any(
+                run.effects.output.rstrip().endswith("queued main sync") for run in (python, rust)):
+            raise style_ledger.LedgerError("new-work capture: queued main sync blocked selection")
         changes = tuple(differences(python.effects, rust.effects))
     status = "differ" if changes else "same"
     stamp = datetime.now(user_zone()).isoformat(timespec="seconds")
@@ -521,8 +577,9 @@ def run_trial_scope(command: list[str], environment: dict[str, str], metrics: Pa
     runner = ("from pathlib import Path\n"
               + "from scripts.style.style_selection_compare_support import run_in_scope\n"
               + "raise SystemExit(run_in_scope(Path(sys.argv[1]), sys.argv[2:]))")
-    scoped = ["systemd-run", "--user", "--scope", "--collect", "--quiet", "-p", "MemoryAccounting=yes",
-              "-p", "TasksAccounting=yes", "-p", "MemoryMax=2G", "-p", "MemorySwapMax=0", "--",
+    scoped = ["systemd-run", "--user", "--scope", "--slice-inherit", "--collect", "--quiet",
+              "-p", "MemoryAccounting=yes", "-p", "TasksAccounting=yes", "-p", "MemoryMax=2G",
+              "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--",
               *python_runner(runner, str(metrics), *command)]
     return selection_process(scoped, environment)
 
@@ -586,7 +643,8 @@ def measure_scenario(saved: SelectionSnapshot, folder: Path, bwrap: str, scenari
     return report
 
 
-def measure(repo: Path, unit: str, count: int | None, report: Path, trial_scope: TrialScope = run_trial_scope) -> int:
+def measure(repo: Path, unit: str, count: int | None, report: Path, trial_scope: TrialScope = run_trial_scope, *,
+            start: CaptureStart = CaptureStart.CURRENT) -> int:
     bwrap = shutil.which("bwrap")
     if bwrap is None:
         raise ValueError("selection measurement requires bubblewrap (bwrap) to protect live files")
@@ -600,6 +658,8 @@ def measure(repo: Path, unit: str, count: int | None, report: Path, trial_scope:
     with tempfile.TemporaryDirectory(prefix="selection-measure-") as temporary:
         folder = Path(temporary).resolve()
         _, saved = private_snapshot(folder, repo, unit)
+        if start is CaptureStart.NEW_WORK:
+            prepare_new_work(saved, folder)
         measurement: MeasurementReport = {"schema": 1, "tip": saved.tip, "unit": saved.unit, "scenarios": {}}
         for name, default_count, target in SCENARIOS:
             group = measure_scenario(saved, folder, bwrap, name, count if count is not None else default_count,
@@ -643,6 +703,7 @@ class Arguments(argparse.Namespace):
     unit: str = ""
     trials: int | None = None
     report: Path = Path()
+    start: CaptureStart = CaptureStart.CURRENT
 
 
 def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope) -> int:
@@ -653,14 +714,16 @@ def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope) -> int:
     for command in (run, benchmark):
         _ = command.add_argument("--repo", type=Path, required=True)
         _ = command.add_argument("--unit", required=True)
+        _ = command.add_argument("--new-work", dest="start", action="store_const", const=CaptureStart.NEW_WORK,
+                                 default=CaptureStart.CURRENT, help="drop open tickets in the private capture")
     _ = benchmark.add_argument("--trials", type=positive_trials)
     _ = benchmark.add_argument("--report", type=Path, required=True)
     args = parser.parse_args(argv, namespace=Arguments())
     try:
         with stop_on_signal():
             if args.command == "measure":
-                return measure(args.repo, args.unit, args.trials, args.report, trial_scope)
-            print(compare(args.repo, args.unit))
+                return measure(args.repo, args.unit, args.trials, args.report, trial_scope, start=args.start)
+            print(compare(args.repo, args.unit, args.start))
     except SelectionInterrupted as stop:
         return 128 + stop.signum
     except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError,

@@ -5,14 +5,34 @@ from __future__ import annotations
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import json
+import os
 import sqlite3
-from contextlib import closing
+from collections.abc import Generator, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import cast, final
+from typing import cast, final, override
+from unittest.mock import patch
 
 from scripts.style import rules
+from scripts.style import style_config
 from scripts.style import style_ledger
+from scripts.style import style_reader
 from scripts.style.ledger_test_support import LedgerTestCase
+
+
+class WithdrawalReader(style_reader.ReaderClient):
+    """Record source requests sent to the reader oracle."""
+
+    def __init__(self, binary: Path, requests: list[dict[str, object]]) -> None:
+        super().__init__(binary)
+        self.requests: list[dict[str, object]] = requests
+
+    @override
+    @contextmanager
+    def _request(self, repository: Path, **fields: object) -> Generator[Iterator[dict[str, object]]]:
+        self.requests.append(fields)
+        with super()._request(repository, **fields) as rows:
+            yield rows
 
 
 @final
@@ -91,35 +111,73 @@ class HeldCellCorrectionTests(LedgerTestCase):
                 ledger.ticket_drop(ticket)
 
     def test_newer_clean_with_changed_inputs_records_and_withdraws(self) -> None:
-        for index, changed in enumerate(("file", "rule"), 1):
+        for index, changed in enumerate(("file", "rule", "comments", "manifest"), 1):
             with self.subTest(changed=changed), self.ledger() as ledger:
-                rule = self.rule(f"changed-{changed}")
+                family: rules.Family = "modules" if changed in ("comments", "manifest") else "names"
+                tier, scope = ("D", "manifest") if changed == "manifest" else ("C", "file")
+                rule = self.rule(f"changed-{changed}", f"tier: {tier}\nfamily: {family}\ninput_scope: {scope}\n")
                 path = self.sources[0]
+                cell = "crates/alpha" if changed == "manifest" else path
                 base = self.git("rev-parse", "HEAD")
                 ledger.set_tip(base)
-                ticket = self.start_judgment(ledger, rule, path, f"{4000 + index}")
+                ticket = self.start_judgment(ledger, rule, cell, f"{4000 + index}", family)
                 finding = ledger.hold(rule, path, 1, "required change", "restructure", "before", "after", self.blob(rule), ticket)
-                ledger.record(rule, path, base, self.blob(rule), "held", ticket=ticket)
+                ledger.record(rule, cell, base, self.blob(rule), "held", ticket=ticket)
                 ledger.ticket_drop(ticket)
-                if changed == "file":
-                    self.write(path, "pub fn changed() -> u32 { 2 }\n")
+                if changed in ("file", "comments"):
+                    name = "changed" if changed == "file" else "with_comment"
+                    self.write(path, f"pub fn {name}() -> u32 {{ 2 }}\n")
                     tip = self.commit("Change the judged file")
+                elif changed == "manifest":
+                    manifest = self.repo / cell / "Cargo.toml"
+                    _ = manifest.write_text(manifest.read_text() + "# Update the crate manifest.\n")
+                    tip = self.commit("Change the manifest input")
                 else:
                     rule_path = self.rule_dir / "changed-rule.md"
                     _ = rule_path.write_text(rule_path.read_text() + "A new rule condition.\n")
                     tip = base
                 ledger.set_tip(tip)
+                # The newer judgment reads the first finding's cell only.
+                other_findings = (ledger.hold(rule, self.sources[1], 1, "other change", "restructure",
+                                             "before", "after", finding.rule_blob, "other-ticket"),) if changed == "comments" else ()
                 try:
-                    ledger.record(rule, path, tip, self.blob(rule), "clean", ticket="newer")
+                    ledger.record(rule, cell, tip, self.blob(rule), "clean", ticket="newer")
                 except style_ledger.LedgerError as error:
                     self.fail(f"changed inputs must permit a new clean judgment: {error}")
                 definitions = {definition.rule_id: definition for definition in rules.load_rules(self.repo)}
-                result = ledger.withdraw_superseded(definitions)
+                if changed == "comments":
+                    result = self.withdraw_after_comment_edit(ledger, finding, definitions, tip)
+                    self.assertEqual(ledger.named_held(tuple(row.finding_id for row in other_findings)), other_findings)
+                else:
+                    result = ledger.withdraw_superseded(definitions)
                 self.assertIn(finding.finding_id, tuple(item.finding.finding_id for item in result.withdrawn))
                 current, = ledger.named_held((finding.finding_id,))
                 self.assertIsInstance(current.state, style_ledger.Withdrawn)
                 rows = self.judgment_rows(ledger.database)
                 self.assertEqual([row[7] for row in rows if row[1] == rule], ["held", "clean"])
+
+    def withdraw_after_comment_edit(self, ledger: style_ledger.Ledger, finding: style_ledger.HeldFinding,
+                                    definitions: dict[str, rules.Rule], judged: str) -> style_ledger.Withdrawal:
+        source = (self.repo / finding.path).read_text()
+        self.write(finding.path, "// Explain the change.\n" + source)
+        tip = self.commit("Change only a comment")
+        ledger.set_tip(tip)
+        requests: list[dict[str, object]] = []
+        reader = WithdrawalReader(Path(os.environ["STYLE_READER_BINARY"]), requests)
+        with (patch.object(style_config, "refill_reader", lambda: style_config.ReaderSource.RUST),
+              style_reader.use_client(reader)):
+            with self.ledger() as eager:
+                verdict = eager.judged_again_without(finding, definitions[finding.rule])
+            assert isinstance(verdict, style_ledger.SupersedingJudgment)
+            requests.clear()
+            with self.ledger() as lazy:
+                result = lazy.withdraw_superseded(definitions)
+            self.assertEqual(result, style_ledger.Withdrawal((style_ledger.WithdrawnFinding(finding, verdict),), ()))
+        facts = [request for request in requests if request.get("facts")]
+        self.assertEqual([request["facts"] for request in facts], [["rust_code"], ["rust_code"]])
+        self.assertEqual([request["blobs"] for request in facts],
+                         [[self.git("rev-parse", f"{commit}:{finding.path}")] for commit in (judged, tip)])
+        return result
 
     def test_clean_uses_the_existing_manifest_cell_mapping(self) -> None:
         rule = self.rule("manifest", "tier: D\nfamily: modules\ninput_scope: manifest\n")
