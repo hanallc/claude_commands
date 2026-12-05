@@ -123,10 +123,9 @@ A director callback returns after it schedules the later release.
 If a director group timer cannot start, the new message uses normal delivery.
 The timer stops when the batch has no waiting group, reserved group, or pause transfer that needs recovery.
 A pending or unknown receipt keeps the group reserved and its timer active.
-A busy lock delays the next director callback by one to two times `director_batch_lock_backoff_seconds`.
+A busy lock delays the same director timer's next callback by one to two times `director_batch_lock_backoff_seconds`.
 This delay includes the 30-second timer interval, which is also the minimum setting.
-The saved deadline protects that timer during back-off.
-Outside back-off, an earlier release can replace the timer.
+A new release time can replace the timer during that delay.
 After a callback runs without lock contention, the timer uses its usual interval.
 Typed input and session start update batches by staff ID. Director groups use separate keys.
 A normal send checks for a due group before it saves the new message.
