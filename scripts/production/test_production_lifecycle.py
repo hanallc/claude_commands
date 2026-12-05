@@ -43,7 +43,7 @@ from scripts.production import tidy_wrapped
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.production_names import (
     BACKUP_CHECKOUT, CARGO_LINER_PRODUCTION, GUARD_READY_FILE, LEGACY_COPIES, LIVE_DOCUMENT_SUFFIX,
-    MERGE_CHECKOUT_FIELD, MOVE_RECORD,
+    MERGE_CHECKOUT_FIELD, MOVE_RECORD, NOTES_DIRECTORY,
 )
 from scripts.usage import agents_log
 from scripts.worktree import worktrees
@@ -145,9 +145,9 @@ class LifecycleTests(LifecycleFixture):
         tip, index = self.git("rev-parse", "main"), (common / "index").read_bytes()
         offset = timezone(timedelta(hours=-5))
         now = datetime.now(UTC).astimezone(offset)
-        approval_args = ("--production", target.name, "--executor", executor.name,
-                         "--window-start", (now - timedelta(minutes=1)).isoformat(),
-                         "--window-end", (now + timedelta(minutes=10)).isoformat())
+        window_args = ("--window-start", (now - timedelta(minutes=1)).isoformat(),
+                       "--window-end", (now + timedelta(minutes=10)).isoformat())
+        approval_args = ("--production", target.name, "--executor", executor.name, *window_args)
         with mock.patch.object(production_lifecycle, "require_approval_terminal"):
             approved = self.run_lifecycle("approve-move", *approval_args)
         self.assertEqual(approved.returncode, 0, approved.stdout + approved.stderr)
@@ -224,6 +224,36 @@ class LifecycleTests(LifecycleFixture):
         self.assertEqual((restored.log.read_bytes(), restored.log.stat().st_ino),
                          (original_log + b"Entry after the move\n", inode))
         self.assertEqual((self.git("rev-parse", "main"), (common / "index").read_bytes()), (tip, index))
+
+        terminal = self.env.copy()
+        del terminal["CLAUDE_CODE_SESSION_ID"]
+        agent_without_session = {**terminal, "CLAUDECODE": "1"}
+        with mock.patch.dict(self.env, terminal, clear=True), \
+                mock.patch.object(production_lifecycle, "require_approval_terminal"):
+            approved = self.run_lifecycle("approve-move", "--production", target.name,
+                                          "--executor", target.name, *window_args)
+        self.assertEqual(approved.returncode, 0, approved.stdout + approved.stderr)
+
+        for action, environment, refusal in (
+            ("move-files", agent_without_session, "outside an agent session"),
+            ("stage-notes", agent_without_session, "outside an agent session"),
+            ("stage-notes", self.env.copy(), "only the owning showrunner can stage its notes"),
+            ("stage-notes", terminal, ""),
+            ("move-files", terminal, ""),
+        ):
+            with self.subTest(action=action, refusal=refusal):
+                terminal_check = (contextlib.nullcontext() if refusal
+                                  else mock.patch.object(production_lifecycle, "require_approval_terminal"))
+                with mock.patch.dict(self.env, environment, clear=True), terminal_check:
+                    result = self.run_lifecycle(action, "--production", target.name)
+                if refusal:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(refusal, result.stdout + result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        notes = (Path(NOTES_DIRECTORY) / target.id).as_posix()
+        self.assertEqual(self.git("check-ignore", notes), notes)
+        self.assertEqual(worktrees.read_record(made_path), replace(made, merge_branch=f"{merge_name}-integration"))
 
     def test_wrap_preserves_each_units_standing_responsibilities_in_its_parked_file(self) -> None:
         runner, alpha, beta, child = self.staff_tree()

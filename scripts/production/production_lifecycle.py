@@ -20,7 +20,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import Literal, NamedTuple, cast
 
 
 from scripts.production import ci_points, investigation, session_staff, staff, unit_config
@@ -296,12 +296,16 @@ def move_member(reference: str, record: staff.StaffSnapshot) -> staff.StaffRow:
     return matches[0]
 
 
-def move_caller(record: staff.StaffSnapshot) -> staff.StaffRow:
+def move_caller(record: staff.StaffSnapshot, terminal_executor: staff.StaffRow, *,
+                action: Literal["move-files", "stage-notes"]) -> staff.StaffRow:
     identity = staff.caller_identity() or staff.runtime_id()
     row = record.by_current_session(identity)
-    if row is None:
+    if row is not None:
+        return row
+    if identity:
         raise Refusal("the caller has no current staff session")
-    return row
+    require_approval_terminal(action)
+    return terminal_executor
 
 
 def move_plan(production: Production, lines: list[str]) -> MovePlan:
@@ -427,7 +431,7 @@ def approved_move(production: Production, executor: str, plan: MovePlan, *, reve
 
 def move_files(production: Production, lines: list[str], record: staff.StaffSnapshot, *,
                reverse: bool = False) -> None:
-    caller = move_caller(record)
+    caller = move_caller(record, production.owner, action="move-files")
     plan = move_plan(production, lines)
     targets = plan.destinations
     with locked_move(production.owner) as path:
@@ -469,7 +473,7 @@ def move_files(production: Production, lines: list[str], record: staff.StaffSnap
 
 
 def stage_notes(production: Production, lines: list[str], record: staff.StaffSnapshot) -> None:
-    if move_caller(record).id != production.owner.id:
+    if move_caller(record, production.owner, action="stage-notes").id != production.owner.id:
         raise Refusal("only the owning showrunner can stage its notes")
     plan = move_plan(production, lines)
     relative = Path(NOTES_DIRECTORY) / staff.native_id(production.owner.id)
