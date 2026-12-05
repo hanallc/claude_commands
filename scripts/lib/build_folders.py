@@ -3938,6 +3938,19 @@ def verified_guest_removal_root(path: Path, identity: tuple[int, int]) -> Genera
         os.close(descriptor)
 
 
+class _CopyRecordRoot(Protocol):
+    def root(self) -> Path: ...
+
+
+def _is_configured_scratch_root(path: Path) -> bool:
+    # Load the reader here because copy_record imports build_folders.
+    copy_record = cast(_CopyRecordRoot, cast(object, import_module("scripts.lib.copy_record")))
+    try:
+        return path == copy_record.root().absolute()
+    except (OSError, Unusable, RuntimeError):
+        return False
+
+
 def _removal_roots(path: Path, requested: Path | UseConfiguredValue) -> tuple[Path, Path, Path]:
     """Choose a root from the path spelling before walking any target component."""
     configured = _configured_build_root(UseConfiguredValue.CURRENT).absolute()
@@ -3950,8 +3963,13 @@ def _removal_roots(path: Path, requested: Path | UseConfiguredValue) -> tuple[Pa
                    key=lambda pair: len(pair[0].parts), default=None)
     guest = _guest_removal_root.get()
     if isinstance(guest, GuestRemovalRoot) and path.is_relative_to(guest.path):
-        # Keep paths through aliases in the guest walk, which refuses symlinks.
-        if selected is None or selected[0] != selected[1] or guest.path not in selected[0].parents:
+        if selected is None or guest.path not in selected[0].parents:
+            if isinstance(requested, Path):
+                alias = requested.absolute()
+                if guest.path in alias.parents and alias in path.parents and _is_configured_scratch_root(alias):
+                    real = alias.resolve()
+                    if real != alias:
+                        return alias, real, build
             return guest.path, guest.path, build
     _ = _root_for_paths(path)
     if selected is not None:
@@ -4074,6 +4092,9 @@ def authorized_removal_parent(path: Path, *, root: Path | UseConfiguredValue = U
             or in_lock_tree != (area is RemovalArea.UNIT_LOCKS)):
         raise RemovalTreeChanged(f"{path}: the removal path is protected")
     guest = _guest_removal_root.get()
+    if (isinstance(guest, GuestRemovalRoot) and path.is_relative_to(guest.path)
+            and not real.is_relative_to(guest.path)):
+        raise RemovalTreeChanged(f"{path}: the removal alias leaves the guest root")
     start = guest.path if isinstance(guest, GuestRemovalRoot) and real.is_relative_to(guest.path) else real
     mount = ""
     device = -1

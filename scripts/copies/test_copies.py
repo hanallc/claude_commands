@@ -3155,6 +3155,8 @@ with patch.object(subprocess, 'run', pause_clone):
         alias = self.base / "scratch-alias"
         alias.symlink_to(physical, target_is_directory=True)
         os.environ["SCRATCH_ROOT"] = str(alias)
+        info = self.base.stat()
+        self.enterContext(build_folders.verified_guest_removal_root(self.base, (info.st_dev, info.st_ino)))
         return alias
 
     def test_clone_through_symlink_scratch_root(self) -> None:
