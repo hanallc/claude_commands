@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.agents import remote
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import production_doc, session_staff, showrunners, staff
 from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.lib.user_zone import user_zone
@@ -222,6 +223,26 @@ class ProductionDocumentTests(StaffTestCase):
         enrolled_document(document, missing)
         with self.assertRaisesRegex(production_doc.Refusal, f"must name a Git checkout: {missing}"):
             _ = production_doc.read_production(member)
+
+    def test_publication_ignores_an_alias_document_row_without_a_log(self) -> None:
+        repository = self.root / "main"
+        repository.mkdir()
+        _ = self.fixture_git(repository, "init", "-qb", "main")
+        _ = self.fixture_git(repository, "commit", "--allow-empty", "-qm", "Fixture")
+        document = repository / "production-live.md"
+        enrolled_document(document, repository)
+        machine = remote.local_machine()
+        alias = "staff-alternate"
+        config = self.root / "config"
+        _ = write_config_fixture(config / "machines.conf", f"{machine}.hosts={machine} {alias}\n")
+        _ = write_config_fixture(config / "user_zone.conf", "zone=UTC\n")
+        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
+            self.assertEqual(staff.worktree_host(alias), staff.worktree_host(machine))
+            _ = fixture_member("showrunner", name="exact", doc=staff.LiveDoc(machine, document))
+            _ = staff.ensure("showrunner", name="alternate", doc=staff.LiveDoc(alias, document),
+                             runtime_id=fixture_runtime_id("alternate"))
+
+            production_doc.require_no_live_file_conflicts(repository, "HEAD")
 
     def test_remote_merge_checkout_protection_reads_the_branch_with_git(self) -> None:
         document = self.root / "remote" / "production-live.md"

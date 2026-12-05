@@ -878,7 +878,14 @@ The supervisor stays alive to record the exit status and deliver the result.
 A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.
-A committed slice stop cancels the verified owning pass.
+A committed slice stop cancels the verified owning pass unless the worker parked for the result.
+Parking saves confirmation in each pending run record after the pane closes.
+A retry saves the same confirmation when Herdr's pane list proves the saved terminal is absent.
+A retry returns `Closed` without confirmation when it finds a closed worker whose saved launch has no terminal ID.
+A stop that runs before the retry uses the usual cancellation rules if the park still lacks confirmation.
+The stop reads this confirmation under the worker lock.
+A confirmed park keeps the pass active for result delivery and its DONE reply.
+Restoring the pane for another result keeps the confirmation in the run record.
 A group stop with `self_stop: true` keeps the pass active and sends the result to the owning worker.
 Delivery stays pending if the worker cannot receive the result.
 If the worker's staff row is gone, the director receives the run result.
