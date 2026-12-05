@@ -183,7 +183,7 @@ OTHER_CODEX = guard_group("Bash", "fixture-other-hook")
 def allow_slow_guard_fixture(environment: dict[str, str]) -> None:
     # Allow for a slow, loaded guest in tests that do not check the deadline.
     config = Path(environment["CONF_DIR"]) / "showrunner_write_guard.conf"
-    _ = write_config_fixture(config, "policy_timeout_seconds=2\nreport_budget_seconds=0.1\nhook_io_overhead_seconds=15\n")
+    _ = write_config_fixture(config, "hook_io_overhead_seconds=15\n")
     environment["GUARD_PROOF_SETUP_SECONDS"] = "30"
 
 
