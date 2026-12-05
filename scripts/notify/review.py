@@ -1834,8 +1834,11 @@ def rewrite_console_text(context: QuestionReview, draft: ConsoleDraft,
     try:
         timeout = review_timeout_seconds()
         environment, account = reviewer_environment()
-        binary = reviewer_binary()
     except (OSError, ValueError):
+        return "no rewrite"
+    try:
+        binary = reviewer_binary()
+    except (KeyError, OSError, ValueError):
         return "no rewrite"
     if isinstance(binary, MissingReviewerBinary):
         return "no rewrite"

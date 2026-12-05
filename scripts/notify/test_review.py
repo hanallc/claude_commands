@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import pwd
 import select
 import shutil
 import subprocess
@@ -1761,6 +1762,19 @@ class LocalReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(FilingRefused, r"^Revise the list field draft\. omit-file-path: /tmp/layout\.toml$"):
                 console_text.require("See /tmp/layout.toml.", "list field", refusal=FilingRefused)
         self.assertEqual(runner.prompts, [])
+
+    def test_console_require_keeps_original_refusal_when_reviewer_uid_is_unknown(self) -> None:
+        from scripts.console_text import check as console_text
+
+        with (mock.patch.dict(os.environ),
+              mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")),
+              mock.patch.object(pwd, "getpwuid", side_effect=KeyError(os.getuid())) as lookup,
+              mock.patch.object(review, "_review") as reader):
+            _ = os.environ.pop("USER", None)
+            with self.assertRaisesRegex(ValueError, r"^Revise the list field draft\. omit-file-path: /tmp/layout\.toml$"):
+                console_text.require("See /tmp/layout.toml.", "list field")
+        lookup.assert_called_once_with(os.getuid())
+        reader.assert_not_called()
 
     def test_console_filing_holds_send_with_extra_fields_or_blank_rule_names(self) -> None:
         from scripts.console_text import check as console_text
