@@ -31,13 +31,13 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Generator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, get_ident
 from types import SimpleNamespace
 from typing import BinaryIO, Literal, TextIO, cast, final, override
 from unittest import mock
@@ -4091,6 +4091,53 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn(second, self.relayed[2].text)
         self.assertFalse(review_hold.has_producer_batch(review_hold.BatchRecipientKey.director("recipient")))
 
+    def test_concurrent_director_sends_release_the_full_group_and_keep_the_next_message(self) -> None:
+        at = self.director_batch()
+        self.session("reviewer", "reviewer")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        row = self.staff_rows["recipient"]
+        first, second = "A" * 22_500, "B" * 22_500
+        first_sender = get_ident()
+        fits = review_hold.director_batch_fits
+        checked, probed = Event(), Event()
+        concurrent_sends: list[Future[send.Result]] = []
+
+        def send_second() -> send.Result:
+            with review_hold.try_pause_lock(row.id) as available:
+                pass
+            if not available:
+                probed.set()
+            result = self.send_director(second)
+            probed.set()
+            return result
+
+        with (ThreadPoolExecutor(max_workers=1) as callers,
+              mock.patch.object(staff, "runtime_id", side_effect=lambda: "fixture" if get_ident() == first_sender else "reviewer"),
+              mock.patch.object(send, "now", return_value=at)):
+            def capacity(group: review_hold.BatchRecipientKey, message: review_hold.ReviewMessage) -> bool:
+                current = fits(group, message)
+                if message.text == first and not checked.is_set():
+                    checked.set()
+                    concurrent_sends.append(callers.submit(send_second))
+                    self.assertTrue(probed.wait(3))
+                return current
+
+            with mock.patch.object(review_hold, "director_batch_fits", new=capacity):
+                result = self.send_director(first)
+            self.assertEqual(result.outcome, "kept", result.detail)
+        second_send, = concurrent_sends
+        second_result = second_send.result(timeout=3)
+        self.assertEqual(second_result.outcome, "kept", second_result.detail)
+        delivered, = self.relayed
+        self.assertIn(first, delivered.text)
+        self.assertIn("session:fixture", delivered.text)
+        self.assertNotIn(second, delivered.text)
+        self.assertFalse(review_hold.director_batch_fits(key, review_hold.ReviewMessage("fixture", at.timestamp(), first)))
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        self.assertIn(second, self.relayed[-1].text)
+        self.assertIn("session:reviewer", self.relayed[-1].text)
+        self.assertNotIn(first, self.relayed[-1].text)
+
     def test_producer_batch_skips_a_saved_key_without_a_repeat_window(self) -> None:
         at = self.producer_batch()
         key = ["--key", "producer-update"]
@@ -6098,6 +6145,11 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
     def test_director_pause_during_relay_setup_keeps_the_group_without_a_write(self) -> None:
         self.check_director_relay_boundary("pause")
 
+    def test_director_pause_outcome_survives_a_busy_key_lock(self) -> None:
+        for checkpoint in ("pause-busy", "pause-busy-resumed"):
+            with self.subTest(checkpoint=checkpoint):
+                self.check_director_relay_boundary(checkpoint)
+
     def test_director_ready_attempt_cannot_write_after_its_saved_limit(self) -> None:
         for checkpoint in ("timer", "proxy"):
             with self.subTest(checkpoint=checkpoint):
@@ -6196,16 +6248,35 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             assert isinstance(batch, review_hold.ReservedMessageBatch)
             pending, = send.pending_deliveries(send.read_key_states()[batch.receipt]).values()
             clock.return_value = datetime.fromisoformat(pending["started"]) + timedelta(seconds=pending["limit_seconds"])
-            if checkpoint == "pause":
+            if checkpoint.startswith("pause"):
+                expires = clock.return_value
                 clock.return_value = datetime.fromisoformat(pending["started"])
                 paused = staff.set_hold(str(row.id), staff.Paused(at.isoformat(), "operator", "maintenance"))
                 hold = review_hold.director_pause(paused, directory=send.STATE)
                 assert isinstance(hold, review_hold.DirectorPauseHold)
-                resume.set()
-                self.assertEqual(writer.result(timeout=8).outcome, "kept")
-                self.assertEqual(accepted, [])
-                self.assertEqual(hold.path.read_text().count(first_body), 1)
+                if checkpoint == "pause":
+                    resume.set()
+                    self.assertEqual(writer.result(timeout=8).outcome, "kept")
+                else:
+                    with file_lock.exclusive(send.STATE / ".lock", wait=False) as acquired:
+                        self.assertIsNot(acquired, file_lock.LockResult.BUSY)
+                        resume.set()
+                        _ = writer.result(timeout=8)
+                        self.assertEqual(accepted, [])
+                    clock.return_value = expires
+                    if checkpoint == "pause-busy-resumed":
+                        _ = staff.set_hold(str(row.id), staff.Active())
+                    self.assertEqual(send.main(callback.callback), 0)
+                    self.assertEqual(send.main(callback.callback), 0)
+                if checkpoint == "pause-busy-resumed":
+                    delivered, = accepted
+                    self.assertIn(first_body.encode(), delivered)
+                    self.assertFalse(hold.path.exists())
+                else:
+                    self.assertEqual(accepted, [])
+                    self.assertEqual(hold.path.read_text().count(first_body), 1)
                 self.assertEqual(send.read_key_states()[batch.receipt].get("director_relay_failures"), 0)
+                self.assertFalse(key.state_path.with_suffix(".undeliverable").exists())
                 report.assert_not_called()
                 return
             if checkpoint == "timer":

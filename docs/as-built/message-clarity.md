@@ -86,7 +86,7 @@ The recipient is an active Claude showrunner or unit director.
 `send.py` checks the owner of the live socket before it stores each message.
 The first message starts the delay in `session_batch_minutes`, which defaults to 15 minutes.
 The release sends one message with the text, sender, and time of each entry.
-If the formatted group would exceed `director_batch_bytes` in `config/send.conf`, `send.py` releases the current group before it stores the next message.
+If the next message would exceed `director_batch_bytes` in `config/send.conf`, `send.py` reserves the current group.
 A message larger than the group limit uses direct delivery.
 Urgent messages and messages with `--key` bypass the group.
 The prefixes `URGENT:`, `FAULT:`, `OUTAGE:`, and `BLOCKED:` bypass the group.
@@ -100,11 +100,20 @@ If staff admission reuses a sender's ID, the notice can reach the replacement (L
 If an older group lacks proof of a sender's staff ID, the release logs the missed report.
 A failed release keeps the saved messages and lets the lifecycle operation continue.
 
-An ordinary send releases any due director group outside its pause locks.
+An ordinary send checks group capacity under the director and conversation pause locks.
+It reserves a due or full group and stores the incoming message if it fits.
+It releases both locks before it sends the reserved group.
+The release checks the reservation ID before transport and checks it again before settlement.
 The release checks admission under the pause locks and releases them before relay setup.
 The proxy checks the current pause under the director's pause lock before it writes.
 The proxy releases that lock when the frame write ends.
-If the pause prevents the write, the group moves to the pause hold without a transport refusal.
+If the pause prevents the write, the proxy saves a separate outcome for that entry ID.
+The proxy can save the outcome while the key lock is busy.
+Recovery applies the outcome to the matching ready claim before it checks expiry.
+Recovery saves the decision before it removes the outcome file.
+If the director is still paused, the group moves to the pause hold.
+If the director resumed, the group follows normal routing.
+The pause outcome keeps the transport refusal count unchanged.
 The timer settles an existing attempt under the conversation and key locks, even while the proxy holds the director's pause lock.
 The proxy and timer check the saved deadline under the key lock.
 If the ready attempt expires, the release saves its cancellation and timing before it archives the group.
