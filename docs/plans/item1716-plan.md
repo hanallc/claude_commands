@@ -206,12 +206,12 @@ Existing staff rows and native event fixtures supply identities for both familie
 
 **Goal:** Deliver worker results and parent notices exactly once to the current director.
 
-**Test roles.** Parent showrunner, unit director, worker and successor director on the peer host.
+**Test roles.** Producer, parent showrunner, unit director, worker and successor director on the peer host.
 
 **Spec:**
 
 1. Resolve staff ID, family, native address, owner generation, host and parent from the durable staff record. Native addresses stay bound to their original sessions. Use conditional owner updates. Record delivery IDs before acknowledgment. A late result retains its dispatch and reaches the current parent once. An ad hoc result uses its job ID and verified caller.
-2. Register a Codex showrunner without a Claude environment variable. Route legacy scheduled notices through the staff ID. Make local and peer rosters, broadcast, watchdog and stall checks follow the current owner. Distinguish a fence, missing proof and a stopped session. A missing host cannot authorize a second owner.
+2. Register a Codex showrunner without a Claude environment variable. Route legacy scheduled notices through the staff ID. Make local and peer rosters, broadcast, watchdog and stall checks follow the current owner. Distinguish a fence, missing proof and a stopped session. A missing host cannot authorize a second owner. For each producer start or owner change, keep a dated owner receipt with staff ID, native session ID, family and host. Test both families. Phase 18 uses these receipts for usage at the time of work.
 
 **Files:**
 
@@ -459,14 +459,15 @@ Existing native account identities support standalone claim and pin tests.
 **Spec:**
 
 1. Exercise the quota refusal call and both registry writes at `scripts/whoami/quota_alert.py:3685,1240,1381`. Disable automatic family edits on refusal, credits-off exhaustion, scheduled fallback and recovery. Close pending legacy switches and restorations once. Record their original IDs or state identity and disposition. Suppress replay of their family edits. Preserve the currently saved family, including an operator edit since the fallback.
-2. Before publication, deploy the compatible quota handler on natedev and the Mac. Verify each active timer and refusal route uses it. Drain in-flight quota writers before taking the base snapshot. Keep the manual-family policy active through migration recovery. Preserve same-family account recovery. Only an operator request can change the saved family.
+2. Before publication, deploy the compatible quota handler and Codex pacer on natedev and the Mac. Verify the refusal route and pacer timer use that revision. Drain in-flight quota writers before taking the base snapshot. Keep the manual-family policy active through migration recovery. Preserve same-family account recovery. Only an operator request can change the saved family.
 3. Build `[roles]` with the four continuing role types and two ad hoc role defaults. Use the final keys `designer` and `reviewer` and retain `role.name` overrides. The config comment above the two rows says: A call for a designer or a reviewer asks for a high end design or a high end review. Preserve each effective family, model and effort during conversion. Keep catalogs, compact windows and unrelated settings. Move CLI-only choices into `config/cli.conf`. Use example overrides only in fixtures.
 4. Map role Codex tiers into `[role_service_tiers]` in `config/models.conf`. Map each old function default to its corresponding role defaults. Map each task override to its canonical role key. For example, `[direct.options] codex_service_tier=flex` becomes `worker=flex`. Its `codex_service_tier.impl=fast` becomes `worker.implement=fast`. Try the worker pass tier, then the worker default, then the native setting. Preserve explicit `default`, `pace` and dormant Codex tiers on Claude roles. The old reader uses `scripts/agents/models_config.sh:610–641`.
 5. Compare current and candidate settings offline for every installed profile, worker pass, exception and CLI task. Verify named launch, rename and transfer on both hosts. Preserve the ordinary unit default, unrelated drafts and staged files. Build both files against the same base. Move CLI family overrides and CLI tiers to `config/cli.conf`. Show both diffs and effective settings in the preview.
-6. Before publishing, run the real quota entry points against each private configuration format. Repeat with a pending switch and with a pending restoration. Seed saved Codex and Claude families in separate tests. Reload state between exhaustion and recovery. Compare the saved rows after each event. Require zero family edits and zero cross-family starts. Launch the next authorized worker from a fresh process. Match its native family to the saved row for each case. Record the handler revision and proofs for both hosts. Hold publication if either proof is missing.
+6. Before publishing, run the real quota entry points against each private configuration format. Repeat with a pending switch and with a pending restoration. Seed saved Codex and Claude families in separate tests. Reload state between exhaustion and recovery. Compare the saved rows after each event. Require zero family edits and zero cross-family starts. Launch the next authorized worker from a fresh process. Match its native family to the saved row for each case. Supply the frozen account selection to the refusal handler. Fail the test on a second account lookup. Verify the supplied selection and saved family survive refusal. Replace the switch assertion at `scripts/whoami/test_quota_alert_claude.py:788–796`. Record the handler revision and proofs for both hosts. Hold publication if either proof is missing.
 7. Use a legacy fixture with different families for interactive and merge tasks. Interrupt before publication, after remote acceptance and between the two local file writes. From a fresh process, run `cli_agent.sh` and `cli_agent.sh merge_branch` with fixture native executables. Record the selected family and arguments before and after retry. Require the old or new complete pair and one migration commit. Test worker tier arguments against both formats before live publication.
+   The pacer reads `direct.options` at `scripts/whoami/codex_pacer.py:445–451`. Read the worker default from the same configuration snapshot as the launcher. In each format, run a private pacer tick and read its status and saved history. Set the worker tier to `fast` and the native default to a different tier. Require status to show `fast` as the registry tier and history to record `fast` in that time slot. Test inheritance and a fixed `pace` decision. Verify a pass override changes that launch without replacing the recorded worker default. Keep per-pass launch tiers separate from the pacer’s worker default. Preserve native thread overrides and the existing history buckets for `flex` and `default`. Repeat after migration and restart. See `scripts/whoami/codex_pacer.py:299–310,489–499`.
 8. Extend the private-index commit path at `scripts/lib/models_registry.py:557–567` for this migration. Stage only the intended changes in `config/models.conf` and `config/cli.conf`. Write one tree and one commit. Keep ordinary single-file saves on their existing path.
-9. Journal the migration ID, parent, two before hashes, two candidate blob IDs and target commit. Publish one conditional branch update after both hosts pass the quota and tier checks. Check the remote tree after a lost acknowledgment. If the recorded migration commit is in the remote history, verify its two blobs and finish the same operation. If the tip advanced, check preconditions for both files before retrying. Preserve concurrent edits or return a conflict.
+9. Journal the migration ID, parent, two before hashes, two candidate blob IDs and target commit. Publish one conditional branch update after both hosts confirm the quota, launch-tier and pacer proofs. Check the remote tree after a lost acknowledgment. If the recorded migration commit is in the remote history, verify its two blobs and finish the same operation. If the tip advanced, check preconditions for both files before retrying. Preserve concurrent edits or return a conflict.
 10. Reconcile both paths under the shared checkout lock and recovery marker. Readers use the last complete pair until the new pair is ready. Verify both blobs, the revision and effective CLI selections on each host. Record both host names, the deployed reader revision, configuration hashes and successful reads. Keep the compatible reader while any host lacks proof. On failure, recover the last complete pair under the journal.
 
 **Files:**
@@ -476,12 +477,15 @@ Existing native account identities support standalone claim and pin tests.
 - `scripts/lib/models_registry.py` — impl owns migration and conditional publication.
 - `scripts/lib/waiting_rows.py` — impl owns reconciliation and recovery for both paths.
 - `scripts/whoami/quota_alert.py` — impl owns refusal, scheduled fallback and restart under manual family selection.
+- `scripts/whoami/codex_pacer.py` — impl owns compatible tier resolution, status and history before publication.
 - `scripts/lib/test_waiting_rows.py` — test owns interrupted checkout regression cases.
 - `scripts/lib/test_models_registry.py` — test owns migration equivalence and idempotence.
 - `scripts/whoami/quota_alert_test_support.py` — test owns private fallback records and retained account controls.
 - `scripts/agents/test_models_conf_publish.py` — test owns publication, conflict and peer fixtures.
 - `scripts/whoami/test_codex_alert_accounts.py` — test owns quota coverage under manual family selection.
 - `scripts/whoami/test_quota_alert.py` — test owns quota coverage under manual family selection.
+- `scripts/whoami/test_quota_alert_claude.py` — test owns the supplied account selection and saved-family refusal case.
+- `scripts/whoami/test_codex_pacer.py` — test owns tier status and history in both formats.
 - `scripts/whoami/test_quota_alert_delivery.py` — test owns quota coverage under manual family selection.
 - `scripts/whoami/test_quota_alert_recovery.py` — test owns quota coverage under manual family selection.
 - `scripts/whoami/test_quota_alert_recovery_failure.py` — test owns quota coverage under manual family selection.
@@ -500,7 +504,7 @@ Existing native account identities support standalone claim and pin tests.
 
 **Decision (Nate, Dec 5 14:20 EST):** the two ad hoc role keys are `designer` and `reviewer`.
 
-**Acceptance gate:** Require both prepublication quota proofs and matching installed migration receipts. Run all launch and interruption trials in the private checkouts. Require one remote commit containing both blobs after two retries. Verify CLI family, model, effort and tier at each interruption. Capture native worker arguments before and after migration. Require `-c service_tier="fast"` for `worker.implement` and `-c service_tier="flex"` for a pass inheriting `worker`. Confirm an absent tier inherits the native setting and Claude receives no Codex tier argument. See `scripts/herdr/worker_panes.py:1542–1554`. Run the listed quota suites, `scripts.lib.test_models_registry`, `scripts.agents.test_models_conf_publish`, `scripts.lib.test_waiting_rows` and the affected gate.
+**Acceptance gate:** Require quota and pacer proofs from both hosts before publication and matching installed migration receipts. Run all launch and interruption trials in the private checkouts. Require one remote commit containing both blobs after two retries. Verify CLI family, model, effort and tier at each interruption. Capture native worker arguments before and after migration. Require `-c service_tier="fast"` for `worker.implement` and `-c service_tier="flex"` for a pass inheriting `worker`. Confirm an absent tier inherits the native setting and Claude receives no Codex tier argument. See `scripts/herdr/worker_panes.py:1542–1554`. Run the listed quota and pacer suites, `scripts.lib.test_models_registry`, `scripts.agents.test_models_conf_publish`, `scripts.lib.test_waiting_rows` and the affected gate.
 
 ### Phase 10 — Prove the first live Codex unit  · status: todo
 
@@ -563,7 +567,7 @@ Existing native account identities support standalone claim and pin tests.
 1. Require Phase 9 receipts for both migration blobs on natedev and the Mac. Verify that each installed revision descends from that migration. Check both current files against their published revisions, including Phase 10’s pilot row. Finish open migrations and queued old-format edits before removing compatibility. At activation, reject stale writes against earlier revisions. Keep the compatible reader if either host lacks proof.
 2. Remove the old reader, writer, family switches and migration-only code. Remove the `production`, `direct`, `director`, `design_roles` and `assignments` role sections, including family and options variants. Remove the old producer-default lookup. Keep `[role_service_tiers]` in `config/models.conf` and CLI tiers in `config/cli.conf`. Preserve catalogs, aliases, compact windows and creation records. Preserve recovery for ordinary publications.
 3. Replace role syntax throughout command parsing, status, help, examples and maintained guides. Use `agents set-model` for role edits and the current CLI settings for CLI choices. Use the resolved worker key for new Claude pass records and missing-effort diagnostics. See `scripts/direct/assign_claude.py:224` and `scripts/direct/test_assign_claude_effort.py:25`. Keep catalog and tier operations. Regenerate installed skills from the command sources. Keep historical work receipts readable.
-4. Delete fixtures and positive tests used only by the old reader. Convert fixtures shared with other tests to the new form. Use short invalid strings inside the refusal test. The shared loader and its old sample are at `scripts/lib/test_models_registry.py:30,107`. Retain coverage for the same launch, family, effort, tier and publication behaviors.
+4. Delete fixtures and positive tests used only by the old reader. Convert fixtures shared with other tests to the new form. Use short invalid strings inside the refusal test. The shared loader and its old sample are at `scripts/lib/test_models_registry.py:30,107`. Retain coverage for the same launch, family, effort, tier and publication behaviors. Write `worker.implement` as `--called-task` in all three verification fixtures. Preserve the `impl` pass kind and existing wait and history checks.
 5. Test an old-only file and a mixed file through the Python reader, shell resolver and public command. Require a nonzero exit naming the file, rejected section and required `[roles]` form. For example, report `models.conf: obsolete section [production.claude]. Use [roles]`. Verify zero writes, publication, launches and sends. Then test a valid new file through the same entries.
 6. Deploy only the reader, callers and generated instructions. Compare the live hashes immediately before and after deployment on each machine. Preserve the current profiles and any later valid publication. Use only test staff for live probes. If a probe fails, restore the compatible executable against the migrated configuration. Keep the full legacy runtime reachable by admitted design jobs until Phase 15 records both cutover receipts. Verify the bound edit and completion hooks in private fixtures before deploying shared reader changes.
 
@@ -634,6 +638,9 @@ Existing native account identities support standalone claim and pin tests.
 - `scripts/direct/test_claude_worker.py` — convert the test setup or assertion.
 - `scripts/direct/test_progress_history.py` — convert the test setup or assertion.
 - `scripts/direct/test_review_launcher.py` — convert the test setup or assertion.
+- `scripts/direct/test_verify_hold_history.py` — update the new pass at line 26.
+- `scripts/direct/verify_hold_wait_test_support.py` — update the new pass at line 461.
+- `scripts/direct/verify_token_wait_test_support.py` — update the new pass at line 361.
 - `scripts/herdr/test_herdr.py` — convert the test setup or assertion.
 - `scripts/herdr/test_herdr_sessions.py` — convert the test setup or assertion.
 - `scripts/herdr/test_pane_launch.py` — convert the test setup or assertion.
@@ -684,7 +691,7 @@ Existing native account identities support standalone claim and pin tests.
 
 **Constraints from prior phases:** Use the host receipts from Phase 9 and the accepted test pilot from Phase 10. Preserve both live configuration files during strict-reader deployment.
 
-**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.lib.test_models_registry scripts.lib.test_models_registry_fixture scripts.agents.test_models_conf_publish scripts.direct.test_assign_claude_effort` and the affected gate. Run `bash scripts/agents/test_models_config.sh` with private homes. Repeat the Phase 9 worker tier argument checks with the strict reader. Exercise both CLI entry points and generated help. Run `git grep` across the entire tracked tree for retired sections, task literals, constructed prefixes and command examples. Classify each match, including matches outside this file list. Require zero active old-form writers, readers, instructions or positive fixtures. Keep refusal examples and historical evidence identifiable. Verify both host receipts and zero production member actions.
+**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.lib.test_models_registry scripts.lib.test_models_registry_fixture scripts.agents.test_models_conf_publish scripts.direct.test_assign_claude_effort` and the affected gate. Run `bash scripts/agents/test_models_config.sh` with private homes. Repeat the Phase 9 launch and pacer checks with the strict reader. Run the hold-history, hold-wait and token-wait tests. Verify newly recorded task keys through the public recorder. Exercise both CLI entry points and generated help. Run `git grep` across the entire tracked tree for retired sections, task literals, constructed prefixes and command examples. Classify each match, including matches outside this file list. Require zero active old-form writers, readers, instructions or positive fixtures. Keep refusal examples and historical evidence identifiable. Verify both host receipts and zero production member actions.
 
 ### Phase 12 — Perform one recoverable live switch  · status: todo
 
@@ -814,26 +821,27 @@ Existing native account identities support standalone claim and pin tests.
 
 ### Phase 15 — Replace persistent design sessions with ad hoc jobs  · status: todo
 
-**Depends on:** Phase 13
+**Depends on:** Phase 13, Phase 18
 
-13 finishes the shared dispatcher, worker, pass recorder and turn-end hook. Its prerequisites supply profile resolution, native launch, permissions and staff publication.
+13 finishes the shared dispatcher, worker, pass recorder and turn-end hook. Its prerequisites supply profile resolution, native launch, permissions and staff publication. Phase 18 supplies the usage receipt writer for both native clients.
 
 #### Work Order
 
 **Goal:** Any producer, showrunner or unit director can start a fresh designer or reviewer for one document job.
 
-**Test roles.** Use three test parents, one of each kind. Give each parent named designer and reviewer profiles. Include an ordinary named worker as a control. Use private staff, registries, documents and accounts on both hosts.
+**Test roles.** Use three test parents, one of each kind. Give each parent named designer and reviewer profiles. Include an ordinary named worker as a control. Use private staff, registries, documents and accounts on both hosts. Include an unregistered caller for standalone `/astra_review`.
 
 **Spec:**
 
-1. Expose `assign.sh --role ROLE --request-id ID --prompt BRIEF --cwd CHECKOUT [--profile-name NAME]`. Accept either approved role key. Verify the caller’s staff ID and kind. Admit producers, showrunners and unit directors with or without an open unit phase. Use normal dispatch, staff validation, admission and completion for all six combinations. Keep ordinary worker admission and `--new-worker` name validation. The role text of both jobs says: A call for a designer or a reviewer asks for a high end design or a high end review. The normal code review of a unit stays `worker.review`.
+1. Expose `assign.sh --role ROLE --request-id ID --prompt BRIEF --cwd CHECKOUT [--profile-name NAME]`. Accept either approved role key. For staff dispatch, verify the caller’s staff ID and kind. Admit producers, showrunners and unit directors with or without an open unit phase. Use normal dispatch, staff validation, admission and completion for all six combinations. Keep ordinary worker admission and `--new-worker` name validation. The role text of both jobs says: A call for a designer or a reviewer asks for a high end design or a high end review. The normal code review of a unit stays `worker.review`.
 2. Accept the raw profile name separately from the temporary worker address. Use the Phase 1 encoder for lookup. For `--profile-name 'layout #1'`, try `ROLE.layout%20%231`, then the role default. Generate a valid temporary worker address from the job ID. Keep the ordinary worker name check at `scripts/direct/assign.py:186–188`.
 3. Save one family-neutral brief with the caller, plan or code, prior findings, rulings, Nate’s decisions and allowed plan paths. Record an empty list when there are no earlier findings or decisions. Bind the brief and its document revisions before launch. The caller keeps the brief, reply and acceptance receipt. The trusted recorder saves the reply.
 4. Enforce read-only review on Claude and Codex. Restrict each designer to its canonical plan paths. Allow edits only through a tool that checks the job’s file list at write time. Disable shell and other tools that can bypass that check. Reject symlink escapes and renames outside the list. Verify the native policy before prompt delivery. Test allowed edits and denied writes through both clients. Deny the start if enforcement is unavailable.
 5. Route generic jobs through the configured family, model and effort. Preserve the explicit `/astra_review` requirement for Codex, literal `gpt-6-astra` and `xhigh`. Verify all three before delivery. Exercise both managed and standalone review, including the behavior-review caller. Use the job receipt for completion.
-6. Before launch, atomically bind the caller’s staff ID and request ID to one job ID. Save the role, raw profile name, requested paths, input digest, effective profile and launch state. The current launcher allocates a pass ID at `scripts/direct/assign.py:832–834`. Find the saved native launch or its receipt by job ID before any retry. Permit a start only when the journal proves no start occurred. A retry returns its running state or saved result. Refuse changed inputs under the same request ID. Keep the request pending when native state is uncertain. Test concurrent retries and lost launch and completion acknowledgments. Require one job, one native start and one accepted reply.
-7. Start each distinct request from its documents, including concurrent requests for the same profile. Use a native session without persistence or a disposable job-only session store. Isolate the store from ordinary worker history and backups. Close the pane, retire the temporary row and remove resumable state on completion or interruption. Recover unfinished cleanup after restart. Keep the caller’s documents and receipt. Ordinary named workers resume as before.
-8. On interruption, record the outcome under the same request and job IDs. Record one notice ID for the original caller. Retry delivery with that ID until the caller acknowledges it. Reconcile that receipt after host or acknowledgment loss. Test interruption and duplicate hook delivery on both native clients. Require one notice, zero automatic replacement jobs and no resumable session. A caller can authorize a new request using the saved documents.
+   For standalone consultation, use the private run folder that `/astra_review` creates. See `scripts/astra/astra_review.py:84–88,147–155,249–256`. Reserve a unique folder before dispatch and return its path as the retry handle. Use the host and canonical folder as the consultation request identity. Persist the brief digest and job ID there before native launch. Use `/astra_review --retry RUN` to reopen that folder and reconcile its receipt. Keep `--read` read-only. A new consultation gets a new folder. Reject retry paths outside the runner’s consultation root. This route permits only explicit read-only Astra review.
+6. Before launch, atomically bind the request identity to one job ID. Staff requests use the caller’s staff ID and request ID. Standalone requests use the consultation identity. Save the role, raw profile name, requested paths, input digest, effective profile and launch state. The current launcher allocates a pass ID at `scripts/direct/assign.py:832–834`. Find the saved native launch or its receipt by job ID before any retry. Permit a start only when the journal proves no start occurred. A retry returns its running state or saved result. Refuse changed inputs under either saved identity. Keep the request pending when native state is uncertain. Test concurrent retries and lost launch and completion acknowledgments. Require one job, one native start and one accepted reply.
+7. Start each distinct request from its documents. Record the host, account, checkout, native ID and actual session-store path in the launch receipt. Verify the path selected by the running client. Record any disposable root and any native option that disables persistence. Record the dated job role against its native ID before delivering the prompt. Keep private stores outside ordinary worker history and backups. Capture usage in a separate, nonresumable receipt through Phase 18’s writer. Capture native usage events during the job when the client has no persistent log. On completion or interruption, stop the writer of native session data. Flush final usage under the job ID before removing session data. Remove only job-owned session data and retire the temporary row. Keep the caller’s documents, outcome and usage receipt. Recover unfinished capture and cleanup by job ID after a crash. Publish final cleanup only after usage and store checks agree.
+8. On interruption, record the outcome under the same request and job IDs. Record one notice ID for the original caller. Retry delivery with that ID until the caller acknowledges it. Reconcile that receipt after host or acknowledgment loss. Test interruption and duplicate hook delivery on both native clients. Require one notice, zero automatic replacement jobs and no resumable session. A caller can authorize a new request using the saved documents. Finalize cleanup from the stored launch paths on both completion and interruption. A repeated cleanup preserves the same usage totals.
 9. Rehearse the Phase 15 live cutover with private old rows, active jobs and queued messages on both hosts. Stage the new revision separately. Exercise the old edit guard at `scripts/hooks/pre-tool-use-berth.py:89–97` and completion after pane closure at `scripts/herdr/turn_end.py:617–622`. Simulate a host loss and a lost acknowledgment during the drain.
 10. Close new legacy admissions on natedev and the Mac under one cutover ID. Fence opens, adoptions, dispatch to existing seats and new queue writes at their authority. The existing `new_open` switch guards new opens at `scripts/astra/design_roles.py:1032–1045`. Confirm both fences before taking the final inventory. Direct new notes to the owning caller. Keep the entire old runtime reachable on both hosts. Bind admitted jobs to its launcher, hooks, imported modules, edit checks, completion, routing and configuration throughout the drain. Preserve their pending records.
 11. Let admitted jobs finish under their old permissions. Reconcile each job, reply, final hook and reservation with its holder. For each queued message ID, verify accepted delivery or a durable handoff acknowledged by the owning caller. Preserve its source, text and disposition. Follow the recorded destination for transferred ownership. Keep both fences and the old runtime if any job, note or host receipt is unresolved.
@@ -843,7 +851,7 @@ Existing native account identities support standalone claim and pin tests.
 **Files:**
 
 - `codex/AGENTS-messaging.md` — remove role-holder routing from the installed instructions.
-- `commands/astra_review.md` — update role instructions and references.
+- `commands/astra_review.md` — document the standalone run folder, retry and read-only result lookup.
 - `commands/message.md` — update role instructions and references.
 - `commands/producer/produce.md` — update role instructions and references.
 - `commands/showrunner/produce.md` — update role instructions and references.
@@ -861,7 +869,8 @@ Existing native account identities support standalone claim and pin tests.
 - `docs/as-built/script-rerun-recovery.md` — update role instructions and references.
 - `docs/as-built/session-roster.md` — update role instructions and references.
 - `docs/as-built/staff-accessors.md` — update role instructions and references.
-- `docs/as-built/usage-ledger.md` — update role instructions and references.
+- `docs/as-built/usage-ledger.md` — document the job receipt and usage capture before session cleanup.
+- `docs/as-built/unit-rename.md` — replace the retired worker examples at lines 29–30 with a current ordinary worker example.
 - `docs/direct/ad_hoc_design_roles.md` — add the caller instructions for both roles.
 - `docs/direct/held_astra_roles.md` — remove.
 - `docs/plans/build-followups-worker-seats.md` — update role instructions and references.
@@ -877,6 +886,7 @@ Existing native account identities support standalone claim and pin tests.
 - `docs/plans/sdlc-rerun-sweep.md` — update role instructions and references.
 - `docs/plans/sdlc-roles-design.md` — update role instructions and references.
 - `docs/plans/staff-lifecycle.md` — update role instructions and references.
+- `scripts/accounts/test_new_account.py` — remove the retired role colors at lines 50–51 and retain the account color selection test.
 - `scripts/agents/member_launch.py` — use the job and its receipt.
 - `scripts/agents/set_model.py` — use the job and its receipt.
 - `scripts/agents/staff_record.py` — read old staff data without restoring design claims.
@@ -887,12 +897,12 @@ Existing native account identities support standalone claim and pin tests.
 - `scripts/agents/test_shutdown_cli.py` — update fixtures and checks.
 - `scripts/agents/test_stop_resume.py` — update fixtures and checks.
 - `scripts/agents/worker_lifecycle.py` — remove design slot cleanup.
-- `scripts/astra/astra_review.py` — run a fresh explicit review and report its result.
+- `scripts/astra/astra_review.py` — bind standalone retries to the original consultation folder.
 - `scripts/astra/astra_roles.py` — remove.
 - `scripts/astra/astra_work.py` — record the caller, job brief, allowed files and reply.
 - `scripts/astra/design_role_test_support.py` — remove.
 - `scripts/astra/design_roles.py` — remove.
-- `scripts/astra/test_astra_review.py` — update fixtures and checks.
+- `scripts/astra/test_astra_review.py` — retry the unregistered caller at line 88 after a lost launch acknowledgment.
 - `scripts/astra/test_astra_roles.py` — remove.
 - `scripts/astra/test_astra_work.py` — update fixtures and checks.
 - `scripts/astra/test_design_roles.py` — remove.
@@ -957,9 +967,11 @@ Existing native account identities support standalone claim and pin tests.
 - `impl` — hub: `scripts/direct/assign.py`. Own runtime code, configuration, package manifest and the designer brief.
 - `test` — opens as impl. Own tests, fixture helpers, command text, guides and generated instruction sources.
 
-**Constraints from prior phases:** Use Phase 9’s published keys for both roles. Phase 11 removes old-format readers. Use the ordinary dispatch receipt from Phase 13. The new roles require only job documents.
+**Constraints from prior phases:** Use Phase 9’s published keys for both roles. Phase 11 removes old-format readers. Use the ordinary dispatch receipt from Phase 13. Use Phase 18’s numeric usage receipt. Give the new roles only their job documents.
 
-**Acceptance gate:** Start each role from each parent on both families. Test the default, `'layout #1'`, and two concurrent requests for that name. Use a distinct private marker in the first session. Omit it from the next brief and verify the next session cannot read it. On each family, attempt resume by native session ID using the completed job’s original account and checkout. Use the normal resume commands from `scripts/herdr/worker_panes.py:1597–1603`. Require an explicit missing-session result. Exclude authentication, network and permission errors as proof. Verify an ordinary named worker resumes through the same client. Read the completed job’s brief, reply and receipt as its caller. Repeat the group-move test with active jobs from the new launcher.
+**Acceptance gate:** Start each role from each parent on both families. Test the default, `'layout #1'`, and concurrent requests for that name. Verify a later job cannot read a private marker from the first. Retry the unregistered fixture at `scripts/astra/test_astra_review.py:88` from its original folder after a lost acknowledgment. Require one read-only native launch and one saved reply without a caller staff row. Verify a separate folder starts a separate job.
+
+On both families, test one completed job and one interrupted job. Inspect the actual store path in each launch receipt, including any private root. Verify the store contains no session file or index entry that can restore the native ID. Invoke native resume with that exact store selection, original account and checkout. Also probe the normal account store if it differs. Require an explicit missing-session result. Exclude permission, authentication and network errors as proof. Confirm an ordinary named worker resumes through the same client. Use `scripts/herdr/worker_panes.py:1597–1603`. Verify caller access to the brief, reply or interruption notice, and final usage receipt. Repeat the group move with active jobs from the new launcher.
 
 Run the four added suites for the direct command, showrunner guard, side pane and kill action. Check both registered showrunner hooks and the native read-only launch arguments. Keep the ordinary review worker control. Run the Astra work, Astra review, worker admission, Berth hook and behavior review suites. Run the affected gate. Require both live cutover receipts and zero active callers of retired entries across tracked files, installed skills and the package manifest.
 
@@ -973,12 +985,13 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 
 **Goal:** Recover an exhausted member through the existing account policy and one move claim.
 
-**Test roles.** Unit director and workers with simulated quota exhaustion and account capacity.
+**Test roles.** Unit director and workers with simulated quota exhaustion and account capacity. Include two active test producers on separate native Claude and Codex accounts.
 
 **Spec:**
 
 1. For continuing members, keep account selection, scheduled moves, numbered pins, credits-off stops and same-family worker fallback. Try an eligible same-family move before stopping. Recheck credits, capacity and the admitted claim immediately before stop. Keep the existing authorized no-worker behavior. Record unfinished work and restart it after an admitted hand move.
 2. Resolve mixed pools and role eligibility from the registry and current owner. Nate selected manual family changes on December 5. After same-family recovery fails, retain the family until an operator selects another. Resume a continuing member’s pending claim after host loss. Show pending, failed and completed members separately.
+3. Count each producer under its observed native account on the Accounts status board. Match the verified session and host to the current staff owner. Use the Claude process configuration or the Codex process home. Remove the shared family filters at `scripts/accounts/accounts.py:8303–8306,8378–8380`. Deduplicate by current owner and native session. Report missing native account evidence separately. Preserve the existing lifecycle status for inactive members.
 
 **Files:**
 
@@ -986,6 +999,7 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 - `scripts/accounts/next_moves.py` — impl owns policy and next account selection.
 - `scripts/accounts/test_accounts.py` — impl owns regression coverage for accounts.
 - `scripts/accounts/test_next_moves.py` — impl owns regression coverage for next moves.
+- `scripts/accounts/test_status_board.py` — impl owns simultaneous Claude and Codex producer counts and models.
 - `scripts/accounts/unit_watchdog.py` — test owns director recovery by verified ownership.
 - `scripts/production/codex_hard_stop.py` — test owns verify ownership before stop.
 - `scripts/production/worker_capacity.py` — test owns prove eligible capacity.
@@ -998,7 +1012,7 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 
 **Constraints from prior phases:** Use Phase 8’s family-scoped pins and Phase 12’s admitted claim. A watchdog observes Phase 3’s generation before acting.
 
-**Acceptance gate:** Compare preview with actual recipients. Test zero weekly allowance, credits off, no capacity, a hand move, a stop race, quota refusal and unknown peer reach. Verify the saved family through exhaustion, recovery and the next authorized launch under the Phase 9 policy. Run `./scripts/lib/py -m unittest scripts.accounts.test_next_moves scripts.accounts.test_unit_watchdog scripts.accounts.test_accounts` and the affected gate.
+**Acceptance gate:** Compare preview with actual recipients. Test zero weekly allowance, credits off, no capacity, a hand move, a stop race, quota refusal and unknown peer reach. Verify the saved family through exhaustion, recovery and the next authorized launch under the Phase 9 policy. Keep both live producers in the expected counts and models at `scripts/accounts/test_status_board.py:288–292`. Change the default from Claude to Codex with both producers active. Require each producer once under its observed account before and after the change. Run `./scripts/lib/py -m unittest scripts.accounts.test_next_moves scripts.accounts.test_unit_watchdog scripts.accounts.test_accounts scripts.accounts.test_status_board` and the affected gate.
 
 ### Phase 17 — Use one Accounts move form  · status: todo
 
@@ -1042,13 +1056,16 @@ The fixed request contract in Delegation Context and a fixture adapter allow an 
 
 **Goal:** Display the correct member and deliver each console action to its current owner.
 
-**Test roles.** Producer, showrunner, unit, worker and Mac caller in a private console and List store.
+**Test roles.** Use a producer, showrunner, unit, ordinary worker and Mac caller in a private console and List store. Use dated designer and reviewer receipts on both hosts.
 
 **Spec:**
 
 1. Read owner and reach through the common staff resolver on every route in the inventory. Resolve native family and host at action time. Carry the action ID through retry. Preserve List redirects, question ownership and the deciding user.
 2. Replace the Change page’s constructed Claude address. Preserve the Codex thread ID on a Mac New item submission. Forward the family-qualified caller and generation. Reject stale caller proof. Preserve author, assignee and return route. Resolve open cards again after transfer.
 3. Attribute historical usage to the role at event time. Deduplicate shared transcript files. Keep host totals and provider token categories separate. Enumerate configured and server-only routes, including pages with no role keywords. Exercise common controls and the desktop and mobile layouts.
+4. Add `producer`, `designer` and `reviewer` to the usage ledger’s role type and validator. See `scripts/usage/agents_log.py:25–27,60–63`. Import the producer’s dated native owner receipts from Phase 3. Record each document job’s role under its native ID and job ID. Use the original event time on delayed import. Keep historical role values readable. Keep ordinary `worker.review` distinct from high end review.
+5. Provide a durable usage receipt writer keyed by job ID on the launch host. Store the host, role, family, native ID, outcome and dated usage per native turn. Keep turn timestamps, token categories and native turn keys. Save only numeric usage and identifying metadata. Keep the receipt outside the session store. Commit it atomically before cleanup. Repeated capture of a turn counts once. Preserve incomplete capture for retry and report any unmeasured interval.
+6. Import these receipts alongside ordinary transcripts in both local collection and Mac collection. The existing scans read native folders at `scripts/usage/collect.py:1104–1105,1211–1212`. Link the job ID to the same native turns when both sources cover them. Reuse the turn identity at `scripts/usage/collect.py:418–430`. Verify job identity and turn counts when importing each receipt. Expose totals by job, role, family and host after the native store disappears.
 
 **Files:**
 
@@ -1062,6 +1079,11 @@ The fixed request contract in Delegation Context and a fixture adapter allow an 
 - `scripts/review_links/org_chart.py` — test owns resolve hierarchy and role labels.
 - `scripts/review_links/review_page.py` — test owns resolve review owners.
 - `scripts/review_links/test_org_chart.py` — test owns regression coverage for org chart.
+- `scripts/usage/agents_log.py` — test owns dated producer and document-job roles.
+- `scripts/usage/collect.py` — test owns the receipt writer, local and Mac imports, and turn deduplication.
+- `scripts/usage/test_agents_log.py` — test owns role validation and historical reads.
+- `scripts/usage/test_collect.py` — test owns local imports, retry and duplicate native turns.
+- `scripts/usage/test_collect_mac.py` — test owns delayed and repeated Mac imports.
 - `scripts/usage/usage_report.py` — test owns attribute usage at event time.
 - `scripts/usage/test_usage_report.py` — test owns regression coverage for usage report.
 
@@ -1070,9 +1092,9 @@ The fixed request contract in Delegation Context and a fixture adapter allow an 
 - `impl` — hub: `scripts/review_links/change_page.py`. Own the files marked impl for staff actions, filing and question delivery.
 - `test` — opens as impl. Own the files marked test for owner displays and historical usage.
 
-**Constraints from prior phases:** Phase 3 resolves family, host, native reach and owner generation by staff ID. Keep native addresses scoped to their sessions.
+**Constraints from prior phases:** Phase 3 resolves family, host, native reach and owner generation by staff ID. Keep native addresses scoped to their sessions. Use private numeric receipts to test the writer and both readers before Phase 15 integrates them.
 
-**Acceptance gate:** Deliver and retry one staff action after a switch. File once from a Codex thread on the Mac. Verify one item, original author and current assignee. Check each inventory route and historical totals. Run `./scripts/lib/py -m unittest scripts.review_links.test_change_page scripts.review_links.test_new_item scripts.review_links.test_org_chart scripts.usage.test_usage_report` and the affected gate.
+**Acceptance gate:** Deliver and retry one staff action after a switch. File once from a Codex thread on the Mac. Verify one item, original author and current assignee. Check each inventory route and historical totals. Verify measured producer, designer and reviewer totals through the reporting command on both hosts. Seal fixture job usage, remove its native store, and collect again after restart. Compare every provider category by job and role with the original measurements. Include an overlapping native scan and peer replay. Require each turn once. Run `./scripts/lib/py -m unittest scripts.review_links.test_change_page scripts.review_links.test_new_item scripts.review_links.test_org_chart scripts.usage.test_usage_report scripts.usage.test_agents_log scripts.usage.test_collect scripts.usage.test_collect_mac` and the affected gate.
 
 ### Phase 19 — Connect the Accounts move endpoint  · status: todo
 
@@ -1111,9 +1133,9 @@ The fixed request contract in Delegation Context and a fixture adapter allow an 
 
 ### Phase 20 — Run the six-role acceptance pilot  · status: todo
 
-**Depends on:** Phase 14, Phase 15, Phase 16, Phase 18, Phase 19
+**Depends on:** Phase 14, Phase 15, Phase 16, Phase 19
 
-14 restores reservations. 15 proves both document jobs and includes 13’s worker recovery. 16 handles quota. 18 proves console reach. 19 connects Accounts. The first unit and the strict reader already passed.
+14 restores reservations. 15 proves fresh jobs and includes 13’s worker recovery and 18’s console and usage work. 16 handles quota. 19 connects Accounts. The first unit and the strict reader already passed.
 
 #### Work Order
 
@@ -1128,7 +1150,7 @@ The fixed request contract in Delegation Context and a fixture adapter allow an 
 3. Run steps 1–9 of Pilot acceptance in Delegation Context. Record every matched pair, receipt, missing trial and failure. Require the median, p95 and every long-history trial to meet their matched controls.
 4. Verify full transcript access, owner, native permissions and receipt count for each continuing role. Through the CLI and Accounts, change each ad hoc role’s next-job profile. Start distinct jobs on both families. Record each job ID, document inputs, effective profile, allowed outputs and reply. Verify that the other job’s history never enters the new session.
 5. Have the test parents schedule matched work for each of the two observation windows. Start the first window after functional acceptance and schedule readiness on both hosts. Reserve distinct request IDs for each window. Record the host, role, caller, input digest, expected output, profile and scheduled time for each pair. Use equivalent private inputs and separate output paths.
-6. In each window, assign one task per continuing role on each host. Assign one fresh job per document role on each host. Run the first window under the control profiles and the second under the comparison profiles. Match task, host, acceptance rule and time within the window. Each parent records the dispatch or job ID and supplies the acceptance receipt ID to the observer. Keep the earlier functional receipts separate.
+6. In each window, assign one task per continuing role on each host. Assign one fresh job per document role on each host. Run the first window under the control profiles and the second under the comparison profiles. Match task, host, acceptance rule and time within the window. Each parent records the dispatch or job ID and supplies the acceptance receipt ID to the observer. Include the native usage reference for continuing roles and the usage receipt keyed by job ID for each fresh job. Keep earlier functional receipts separate.
 
 **Files:**
 
@@ -1159,7 +1181,7 @@ The fixed request contract in Delegation Context and a fixture adapter allow an 
 **Spec:**
 
 1. Observe two consecutive 24-hour windows after functional acceptance. Record their exact boundaries and the two schedules. The observer reads the receipts and usage on natedev and the Mac. Only the test parents start the scheduled work.
-2. Match each request to its caller, host and acceptance receipt. Verify the continuing staff ID or the fresh document job ID. Count only work started and accepted in its assigned window. Count each accepted request once. Record retries, extra work, failures, missing receipts and shared resource use separately.
+2. Match each request to its caller, host and acceptance receipt. Verify the continuing staff ID or the fresh document job ID. Count only work started and accepted in its assigned window. Count each accepted request once. Record retries, extra work, failures, missing receipts and shared resource use separately. After job cleanup, join each job ID to its usage receipt and each continuing session to its dated role. Compare provider categories with the local and Mac ledger totals for all six roles. Deduplicate shared turns across sources.
 3. Require at least one matched accepted pair for each of six roles on each host. This requires 12 accepted results per window, including four fresh document jobs. Require different job IDs across windows. Match the accepted outputs before comparing resource use. An incomplete pair makes rollout eligibility inconclusive. Report the shortfall and retain the pilot limit.
 
 **Files:**
@@ -1174,7 +1196,7 @@ The fixed request contract in Delegation Context and a fixture adapter allow an 
 
 **Constraints from prior phases:** Phase 20 owns the schedules and parent delivery. The observer has read-only access to receipts and usage. Both windows exclude production staff.
 
-**Acceptance gate:** Reconcile both windows against the parents’ receipt IDs and installed usage totals. Publish the sample by role and host after the second window. Report rollout eligibility to Nate before wider use. Verify both as-built documents with `git diff --check`.
+**Acceptance gate:** Reconcile both windows against the parents’ receipt IDs and installed usage totals. Require matching native and ledger counts for each token category, role, family and host. Treat missing, duplicate or incomplete usage as an inconclusive comparison. Publish the sample by role and host after the second window. Report rollout eligibility to Nate before wider use. Verify both as-built documents with `git diff --check`.
 
 ## Sequencing
 
@@ -1190,32 +1212,32 @@ The table supplies the proposed List titles and predecessor items. Use 1716 as t
 | 6 | Guard terminal input in Herdr | — | H | 0.59 | 0.70 | 0 | 0.00–0.70 |
 | 7 | Read and retain full cross-family history | — | D | 1.06 | 1.11 | 0 | 0.00–1.11 |
 | 8 | Fence account moves and retain family pins | — | L | 8.94 | 31.70 | 0 | 0.00–31.70 |
-| 9 | Publish the approved role configuration | 4, 5 | 3G + H | 5.58 | 7.03 | 0 | 10.10–17.13 |
-| 10 | Prove the first live Codex unit | 9 | T + 2F | 2.17 | 3.24 | 0 | 17.13–20.37 |
-| 11 | Remove the old role configuration | 9, 10 | 3M + G | 11.39 | 10.85 | 0 | 20.37–31.22 |
-| 12 | Perform one recoverable live switch | 6, 7, 8, 11 | G + D | 2.73 | 3.22 | 0 | 31.70–34.92 |
-| 13 | Restore assignments and review artifacts | 12 | D | 1.06 | 1.11 | 0 | 34.92–36.03 |
-| 14 | Keep Berth reservations and parent operations | 12 | B | 8.23 | 8.08 | 0 | 34.92–43.00 |
-| 15 | Replace persistent design sessions with ad hoc jobs | 13 | 2M + 2T + H + D | 10.07 | 10.22 | 0 | 36.03–46.25 |
-| 16 | Recover from quota and account stops | 12 | G | 1.66 | 2.11 | 0 | 34.92–37.03 |
+| 9 | Publish the approved role configuration | 4, 5 | 3G + 2H | 6.16 | 7.73 | 0 | 10.10–17.83 |
+| 10 | Prove the first live Codex unit | 9 | T + 2F | 2.17 | 3.24 | 0 | 17.83–21.07 |
+| 11 | Remove the old role configuration | 9, 10 | 3M + G | 11.39 | 10.85 | 0 | 21.07–31.92 |
+| 12 | Perform one recoverable live switch | 6, 7, 8, 11 | G + D | 2.73 | 3.22 | 0 | 31.92–35.14 |
+| 13 | Restore assignments and review artifacts | 12 | D | 1.06 | 1.11 | 0 | 35.14–36.25 |
+| 14 | Keep Berth reservations and parent operations | 12 | B | 8.23 | 8.08 | 0 | 35.14–43.22 |
+| 15 | Replace persistent design sessions with ad hoc jobs | 13, 18 | 2M + 3T + H + D | 11.04 | 11.52 | 0 | 36.25–47.76 |
+| 16 | Recover from quota and account stops | 12 | 1.5G | 2.50 | 3.17 | 0 | 35.14–38.30 |
 | 17 | Use one Accounts move form | — | M | 3.24 | 2.91 | 0 | 0.00–2.91 |
-| 18 | Resolve console owners and attribute usage | 3 | V | 7.24 | 6.97 | 0 | 3.79–10.76 |
-| 19 | Connect the Accounts move endpoint | 12, 17 | T | 0.97 | 1.29 | 0 | 34.92–36.21 |
-| 20 | Run the six-role acceptance pilot | 14, 15, 16, 18, 19 | 1.5T | 1.45 | 1.94 | 0 | 46.25–48.19 |
-| 21 | Compare the two rollout observation windows | 20 | T | 0.97 | 1.29 | 48 | 48.19–97.48 |
+| 18 | Resolve console owners and attribute usage | 3 | V + G + D | 9.97 | 10.20 | 0 | 3.79–13.98 |
+| 19 | Connect the Accounts move endpoint | 12, 17 | T | 0.97 | 1.29 | 0 | 35.14–36.43 |
+| 20 | Run the six-role acceptance pilot | 14, 15, 16, 19 | 1.5T | 1.45 | 1.94 | 0 | 47.76–49.70 |
+| 21 | Compare the two rollout observation windows | 20 | T | 0.97 | 1.29 | 48 | 49.70–99.00 |
 
 1. Start **1, 2, 3, 6, 7, 8 and 17** together. Prioritize 1, 2 and 3 for the first unit.
 2. Start **4, 5 and 18** when their own inputs finish. Their write sets are disjoint.
-3. Start **9** after 4 and 5. Gate publication on quota and tier proofs. Start **10** after both hosts confirm publication.
+3. Start **9** after 4 and 5. Gate publication on quota, native tier and pacer history proofs. Start **10** after both hosts confirm publication.
 4. Start **11** after the all-host migration receipts and Phase 10’s last shared-file change. It can overlap Phase 8.
-5. Start **12** after 6, 7, 8 and 11. Start **13, 14, 16 and 19** as their inputs finish. Start **15** after 13. Its live cutover can overlap 14.
-6. Start **20** after 14, both Phase 15 cutover receipts, 16, 18 and 19. Start **21** when the pilot passes and both window schedules are ready.
+5. Start **12** after 6, 7, 8 and 11. Start **13, 14, 16 and 19** as their inputs finish. Start **15** after 13 and 18. Its live cutover can overlap 14.
+6. Start **20** after 14, both Phase 15 cutover receipts, 16 and 19. Phase 15 includes Phase 18’s console and usage proofs. Start **21** after functional acceptance and schedule verification.
 
-**First live unit.** The parent’s first accepted result follows **1 → 4 → 9 → 10** at **20.37 hours**. Phase 5 finishes at 10.05 hours. Phase 4 releases Phase 9 at 10.10 hours. Phase 9 finishes at 17.13 hours. The estimate assumes timely key selection, quota proofs, host receipts and available workers pool capacity.
+**First live unit.** The parent’s first accepted result follows **1 → 4 → 9 → 10** at **21.07 hours**. Phase 4 releases publication work at 10.10 hours. Phase 9 finishes at 17.83 hours. The estimate assumes both host receipts, quota and pacer proofs, and available workers pool capacity.
 
-**Critical path.** Phases **8 → 12 → 13 → 15 → 20 → 21** take **49.48 phase hours**. Two consecutive observation windows add 48 hours, for **97.48 elapsed hours**. Phase 11 finishes at 31.22 hours, before Phase 8 at 31.70 hours. Phase 15 finishes at 46.25 hours, after Phase 14 at 43.00 hours. Serial work takes **116.36 phase hours**, or **164.36 hours** with observation. Add actual native pilot trial time and any wait for capacity, old jobs, message disposition or host receipts. Scheduled window jobs run within the 48 hours.
+**Critical path.** Phases **1 → 4 → 9 → 10 → 11 → 12 → 13 → 15 → 20 → 21** take **51.00 phase hours**. Two 24-hour windows bring the estimate to **99.00 elapsed hours**. Phase 11 finishes at 31.92 hours, after Phase 8 at 31.70 hours. Phase 18 finishes at 13.98 hours, before Phase 13 at 36.25 hours. Serial work takes **122.63 phase hours**, or **170.63 hours** with observation. Add actual native pilot trial time and any wait for capacity, old jobs, message disposition or host receipts. Scheduled window jobs run within the 48 hours.
 
-**Shared files.** The registry follows 1 → 5 → 9 → 11 → 15. The pilot launcher follows 4 → 10 → 11. The role command follows 1 → 11 → 12 → 15. The staff writer follows 3 → 5 → 12 → 15. The dispatcher, pass recorder, worker command and turn-end hook require 13 before 15. Phase 17 precedes 19 for the Accounts form tests. The registry guide follows 11 → 15 → 20 → 21. Quota code and fixtures follow 1 → 9 → 11. Phase 20 schedules the work that Phase 21 observes.
+**Shared files.** The registry follows 1 → 5 → 9 → 11 → 15. The pilot launcher follows 4 → 10 → 11. The role command follows 1 → 11 → 12 → 15. The staff writer follows 3 → 5 → 12 → 15. The dispatcher, pass recorder, worker command and turn-end hook require 13 before 15. Phase 17 precedes 19 for the Accounts form tests. The registry guide follows 11 → 15 → 20 → 21. Quota code and fixtures follow 1 → 9 → 11. The pacer follows 9 → 11. Phase 18 reads Phase 3’s dated owner receipts. Phase 15 uses Phase 18’s usage writer before native cleanup. Phase 20 schedules the work that Phase 21 observes.
 
 **Before assignment.** An independent Astra reviewer reviews the plan and sequence from the documents. Supply the earlier findings, rulings and Nate’s decisions in the brief. Dwight then runs greenlight and creates or reconciles all List records. He records their IDs and dependencies and presents the complete sequence to Nate before assignment. See `~/rust/hanadocs/dwight/open-for-nate.md:5523–5527`.
 
@@ -1224,6 +1246,8 @@ The table supplies the proposed List titles and predecessor items. Use 1716 as t
 The cost basis uses ten completed phase records. Round 12 replaced the old T + F design-role phase with 2M + T + H. Phases 7, 8, 12 and 13 retain their allowances for continuing roles. Price live switch trials and fresh document jobs from the first native measurements.
 
 Round 13 adds G + H to Phase 9 for quota and tier proofs. Phase 15 adds T + D for cutover and native session cleanup. Phases 20 and 21 each add 0.5T for scheduling and checking matched receipts. The encoder, mixed-group tests, strict reader cleanup and continuing-member quota tests fit their existing allowances. The additions total **5.25 worker-hours and 6.51 serial phase hours**. Use unrounded ledger seconds for all path totals.
+
+Round 14 adds H to Phase 9 for the compatible pacer. Phase 15 adds T for consultation retries, exact-store probes and usage capture. Phase 16 adds 0.5G for producer counts. Phase 18 adds G + D for durable usage and collection on both hosts. The fixture and observation checks fit their existing allowances. These additions total **5.11 worker-hours and 6.27 serial phase hours**.
 
 | Basis | Recorded phase | Ledger lines | Codex passes | Worker seconds | Elapsed seconds | Worker input M | Director input M |
 |---|---|---|---:|---:|---:|---:|---:|
@@ -1242,10 +1266,10 @@ Ledger references use `~/.local/state/plan-delegate/runs/`. A is `21e184f7-e493-
 
 | Build resource | Estimate and basis |
 |---|---|
-| Time | 87.05 worker-hours and 49.48 hours of parallel phase work. Add 48 hours of observation, native pilot trials and external waits. |
-| Tokens | The ledger mix gives about 1,700.3M worker input, including 1,648.7M cached and 51.6M other input. Estimated worker output is 4.75M. Claude implementation directors would use about 979.7M input and 2.81M output. |
+| Time | 92.17 worker-hours and 51.00 hours of parallel phase work. Add 48 hours of observation, native pilot trials and external waits. |
+| Tokens | The ledger mix gives about 1,839.6M worker input, including 1,783.8M cached and 55.8M other input. Estimated worker output is 5.14M. Claude implementation directors would use about 1,046.8M input and 3.00M output. |
 | Disk | Three tracked checkouts × 84.24 MiB, eight 64-MiB traces, two 1,626.66-MiB history copies and 2 GiB of native logs total about 5.9 GiB. Each extra checkout adds about 84.24 MiB before artifacts. Add 16 GiB per host for Herdr inputs, temporary files and outputs. |
-| CPU | 46 focused batches × 313.5 CPU-seconds = 4.01 core-hours. Nineteen gates × 16 cores × 10 minutes = 50.67 core-hours. Clients add (87.05 + 116.36) × 0.04 = 8.14 core-hours. Two package builds add 2.00 core-hours. The total is about 64.82 core-hours. |
+| CPU | 46 focused batches × 313.5 CPU-seconds = 4.01 core-hours. Nineteen gates × 16 cores × 10 minutes = 50.67 core-hours. Clients add (92.17 + 122.63) × 0.04 = 8.59 core-hours. Two package builds add 2.00 core-hours. The total is about 65.27 core-hours. |
 | Memory | Four Codex clients × 148.1 MiB and one Claude client × 478.6 MiB use about 1.05 GiB. Eight 128-MiB test processes bring one focused group to 2.05 GiB. Add 2–8 GiB per concurrent 16-process gate. Reserve 10 GiB per host for a four-job Herdr build. Scale peak capacity with concurrent groups. |
 | AWS | Local execution adds $0. Nineteen cloud gates at $0.483 per box-hour cost $1.53 for ten minutes each or $4.59 for thirty minutes each. The $76.21 monthly inventory floor has zero delta. Measure storage and network charges separately. |
 
