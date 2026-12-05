@@ -7491,17 +7491,16 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         write_atomic(archive, json.dumps(saved), new_file_mode=0o600)
                     sync_folder(archive.parent)
                     report = f"{reason} The undeliverable group is saved in {archive}."
-                    entry: LogEntry = {
-                        "time": now().isoformat(), "machine": machine(), "from": "send.py", "to": f"session:{session}",
-                        "key": batch.receipt, "summary": heading, "text": "", "outcome": "failed", "detail": report,
-                    }
                     try:
-                        append_record(STATE / "log.jsonl", entry, durable=True)
+                        append_record(STATE / "log.jsonl", {
+                            "time": now().isoformat(), "machine": machine(), "from": "send.py", "to": f"session:{session}",
+                            "key": batch.receipt, "summary": heading, "text": "", "outcome": "failed", "detail": report,
+                        }, durable=True)
+                        sync_folder(STATE)
                     except OSError:
                         pass
-                    else:
-                        sync_folder(STATE)
-                    print(report, file=sys.stderr)
+                    with suppress(OSError, ValueError):
+                        print(report, file=sys.stderr)
                     if not relay_limit_reached:
                         remove_undeliverable_director_queue(session, owner, batch.receipt)
                     if relay_limit_reached or report_undeliverable_director_batch(remaining, archive, result.detail):

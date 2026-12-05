@@ -3128,25 +3128,56 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertFalse(review_hold.has_producer_batch(key))
 
     def test_director_group_settles_when_the_message_log_is_unwritable(self) -> None:
+        error = PermissionError(errno.EACCES, "Permission denied", str(send.STATE / "log.jsonl"))
+        append = mock.Mock(side_effect=error)
+        self.assert_director_group_settles_after_report_error(mock.patch.object(send, "append_record", append),
+                                                              log_written=False)
+        append.assert_called_once()
+
+    def test_director_group_settles_when_the_message_log_sync_fails(self) -> None:
+        def sync(path: Path) -> None:
+            if path == send.STATE:
+                raise OSError(errno.EIO, "Input/output error", str(path))
+            atomic_file.sync_folder(path)
+
+        self.assert_director_group_settles_after_report_error(mock.patch.object(send, "sync_folder", sync),
+                                                              log_written=True)
+
+    def test_director_group_settles_when_the_log_cannot_read_the_machine_name(self) -> None:
+        error = OSError(errno.EIO, "Cannot read the machine name")
+        self.assert_director_group_settles_after_report_error(mock.patch.object(send, "machine", side_effect=error),
+                                                              log_written=False)
+
+    def test_director_group_settles_when_standard_error_is_broken(self) -> None:
+        broken_stderr = io.StringIO()
+        with mock.patch.object(broken_stderr, "write", side_effect=BrokenPipeError(errno.EPIPE, "Broken pipe")) as write:
+            self.assert_director_group_settles_after_report_error(redirect_stderr(broken_stderr),
+                                                                  log_written=True, stderr_written=False)
+        write.assert_called_once()
+
+    def assert_director_group_settles_after_report_error(self, fault: AbstractContextManager[object], *,
+                                                        log_written: bool, stderr_written: bool = True) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at, owner_alive=True, ready=True)
         self.assertEqual(self.send_director("Next report.").outcome, "kept")
         timers = FakeProducerTimers(self.root)
-        log_error = PermissionError(errno.EACCES, "Permission denied", str(send.STATE / "log.jsonl"))
         archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
-        with (mock.patch.object(send, "append_record", side_effect=log_error) as append,
-              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
-            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)):
-                self.assertEqual(send.main(timers.active_callbacks()[-1].callback), send.EXIT["failed"], output.getvalue())
-            append.assert_called_once()
-            self.assertTrue(archive.is_file())
-            self.assertIn(f"Group {batch.id} is undeliverable.", errors.getvalue())
-            self.assertIn(str(archive), errors.getvalue())
-            self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
-            self.assertEqual(self.relayed, [])
-            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=1000)):
-                self.assertEqual(send.main(timers.active_callbacks()[-1].callback), 0, output.getvalue())
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors, fault):
+            self.assertEqual(send.main(timers.active_callbacks()[-1].callback), send.EXIT["failed"], output.getvalue())
+        saved = cast(dict[str, object], json.loads(archive.read_bytes()))
+        self.assertIn(f"Group {batch.id} is undeliverable.", str(saved["reason"]))
+        report = f"{saved['reason']} The undeliverable group is saved in {archive}."
+        self.assertEqual(errors.getvalue(), report + "\n" if stderr_written else "")
+        reports = [entry["detail"] for entry in self.log() if entry.get("key") == batch.receipt]
+        self.assertEqual(reports, [report] if log_written else [])
+        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+        self.assertEqual(self.relayed, [])
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=1000)),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(send.main(timers.active_callbacks()[-1].callback), 0, output.getvalue())
         delivered, = self.relayed
+        self.assertNotEqual(delivered.key, batch.receipt)
         self.assertIn("Next report.", delivered.text)
         self.assertFalse(review_hold.has_producer_batch(key))
 
