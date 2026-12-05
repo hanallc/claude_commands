@@ -45,7 +45,7 @@ def state(board: berth_board.Board | berth_board.BoardUnavailable) -> style_next
 
 class ObservationTests(unittest.TestCase):
     def test_an_equal_observation_passes(self) -> None:
-        for revision in ("absent", {"revision": 3}):
+        for revision in ("absent", 3, {"revision": 3}):
             with self.subTest(revision=revision):
                 observed = style_next_adapter.observation({
                     "main_tip": OBSERVED.main_tip, "synced_tip": OBSERVED.synced_tip,
@@ -54,6 +54,16 @@ class ObservationTests(unittest.TestCase):
                 })
                 expected = OBSERVED if revision == "absent" else replace(OBSERVED, ledger_revision=PresentLedgerRevision(3))
                 style_next_adapter.check_current(observed, expected)
+
+    def test_boolean_revisions_are_refused(self) -> None:
+        for revision in (True, {"revision": True}):
+            with self.subTest(revision=revision), self.assertRaisesRegex(
+                style_ledger.LedgerError, "expected an unsigned 64-bit integer"
+            ):
+                _ = style_next_adapter.observation({
+                    "main_tip": None, "synced_tip": None, "unit_tip": None, "rule_pins": {},
+                    "ledger_revision": revision,
+                })
 
     def test_each_moved_field_refuses_and_names_the_field(self) -> None:
         observed_revision = style_next_adapter.observation({
@@ -283,6 +293,11 @@ def _installed_protocol(binary: str) -> int:
 class InstalledBinaryTests(StylePlanFixture):
     """The Rust selection through the installed `cargo style next` writes what the Python selection writes."""
 
+    def ledger_revision_row(self, database: Path) -> tuple[int, int]:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+            row, = cast(list[tuple[int, int]], connection.execute("SELECT id,revision FROM ledger_revision").fetchall())
+        return row
+
     def selection(self, source: style_config.ReaderSource) -> SelectionEffects:
         with mock.patch.object(style_config, "refill_selection", return_value=source):
             code, output, errors = self.run_next()
@@ -426,10 +441,13 @@ class InstalledBinaryTests(StylePlanFixture):
         self.proposals_field(self.root / "proposals")
         self.sync()
         self.finish_judging()
+        database = style_ledger.ledger_location(self.repo).database
+        revision_id, initial_revision = self.ledger_revision_row(database)
         saved = self.root.parent / "before-selection"
         _ = shutil.copytree(self.root, saved, symlinks=True)
         self.addCleanup(shutil.rmtree, saved)
         python = self.selection(style_config.ReaderSource.PYTHON)
+        python_revision = self.ledger_revision_row(database)
         shutil.rmtree(self.root)
         _ = shutil.copytree(saved, self.root, symlinks=True)
         self.addCleanup(style_reader.reset_reader_cache)
@@ -437,6 +455,10 @@ class InstalledBinaryTests(StylePlanFixture):
         with (mock.patch.dict(os.environ, {"STYLE_READER_BINARY": INSTALLED_CARGO_STYLE}),
               mock.patch.object(style_config, "reader_protocol", return_value=_installed_protocol(INSTALLED_CARGO_STYLE))):
             rust = self.selection(style_config.ReaderSource.RUST)
+        rust_revision = self.ledger_revision_row(database)
+        for row_id, revision in (python_revision, rust_revision):
+            self.assertEqual(row_id, revision_id)
+            self.assertNotEqual(revision, initial_revision)
         changes = tuple(differences(python, rust))
         self.assertFalse(changes, "".join(changes))
         self.assertTrue(python.tables["tickets"])

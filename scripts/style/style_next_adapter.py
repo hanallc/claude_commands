@@ -168,6 +168,8 @@ def _revision_number(value: object) -> PresentLedgerRevision:
 def _revision(value: object) -> LedgerRevision:
     if value == "absent":
         return NoLedgerRevision()
+    if isinstance(value, int):
+        return _revision_number(value)
     fields = json_object(value)
     if fields.keys() != {"revision"}:
         raise style_ledger.LedgerError("ledger_revision: expected a revision field")

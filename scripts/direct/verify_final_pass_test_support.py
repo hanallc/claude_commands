@@ -13,6 +13,7 @@ from typing import ClassVar, override
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct.test_verify_untested_examples import ExampleWorkspaceFixture, VERIFY, workspace_metadata
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 
@@ -61,6 +62,7 @@ class FinalPassFixture(ExampleWorkspaceFixture):
         _ = git.write_text(f'#!/bin/sh\nexec "{real_git}" "$@"\n')
         git.chmod(0o755)
         self.root = fixture / "repo"
+        _ = write_config_fixture(fixture / "build_targets.conf", "lanes.natedev.repo=unlimited\n")
         _ = self.package()
         with (self.root / "Cargo.toml").open("a") as stream:
             _ = stream.write('\n[workspace.metadata.dev]\nfeatures = ["extra", "extra"]\n')

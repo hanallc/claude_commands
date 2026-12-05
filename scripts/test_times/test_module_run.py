@@ -818,6 +818,22 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(first.returncode, 0, stdout + stderr)
         self.assertEqual(list((output / "test-runs").iterdir()), [])
 
+    def test_gate_runner_uses_one_directory_after_a_symlink_and_parent_step(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            actual = root / "actual"
+            (actual / "nested").mkdir(parents=True)
+            alias = root / "alias"
+            alias.symlink_to(actual / "nested", target_is_directory=True)
+            owner = module_run.GateModuleLease(alias / "..")
+
+            with module_run.runner_folder(owner, "module") as folder:
+                self.assertEqual(folder, actual / "module")
+                self.assertTrue(folder.is_dir())
+                self.assertFalse((root / "module").exists())
+
+            self.assertFalse(folder.exists())
+
     def test_runner_folders_use_the_checkout_output(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         checkout = root / "worktrees/claude/verify/work"
@@ -931,7 +947,7 @@ class Reads(unittest.TestCase):
                     _ = fixture_path.write_text(source + f"""
         import json
         from pathlib import Path
-        module = Path(os.environ['TMPDIR'])
+        module = Path(os.environ['TMPDIR']).resolve()
         self.assertNotIn('GATE_PARENT_PID', os.environ)
         self.assertNotIn('MERGE_GATE_MODULE_DIR', os.environ)
         paths = [Path(os.environ[name]) for name in ('SCRATCH_ROOT', 'ASTRA_REVIEW_DIR', 'CONF_READ_LOG')]
@@ -1445,7 +1461,14 @@ class GateParent(unittest.TestCase):
 """, encoding="utf-8")
         environment = direct_test_fixture_environment(root)
         environment.update(GATE_PARENT_PID=str(os.getpid()), HOME=str(root / "home"), PYTHONPATH=str(root))
-        entry = "import runpy, sys; sys.platform = 'darwin'; runpy.run_path(sys.argv.pop(1), run_name='__main__')"
+        entry = """
+import runpy, sys
+from types import SimpleNamespace
+from scripts.lib import build_folders, removal_guard
+build_folders.sys = removal_guard.sys = SimpleNamespace(**vars(sys))
+sys.platform = 'darwin'
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"""
         result = subprocess.run(
             [str(gate.python_shim(RUNNER.parents[2])), "-c", entry, str(RUNNER), str(root), case.name],
             cwd=RUNNER.parents[2], env=gate.test_module_environment(module, environment),

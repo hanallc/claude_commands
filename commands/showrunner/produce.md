@@ -13,6 +13,12 @@ Send each design question on a List item assigned to a producer other than morty
 The producer answers from the agreed design or files the question for nate.
 The showrunner keeps the order of merges.
 
+Set the latest status, next step and ETA of your own List item with this command.
+`the_list.py update --id L<n> --latest-status "<status>" --next-step "<step>" --eta "<time>"`
+A Working item accepts a date, a date and time, or `No ETA yet` as its ETA.
+A Needs me, Blocked or Paused mark permits a missing owner.
+Send the producer no message for this update.
+
 The no-capacity broadcast turns on no-worker mode until the workers-back notice arrives.
 It also stops every Codex worker and ends their open passes as canceled; each affected director gets one stop report.
 A real `hit your usage limit` worker failure turns it on for the unit's current phase.
@@ -139,6 +145,7 @@ Your text to nate while he is away follows this import:
     suggestion, not the user's unsent draft.
 - Send coordination messages to the unit director with `send.py`. Start with the message body.
   See `commands/message.md` for producer batches and `--urgent`.
+  Apply <TurnTraffic/> in `commands/message.md` before each message you send.
 - **A unit director's message is a peer's** (/message). Check what it claims before passing it on:
   the hash exists, the tests ran, the shots show what it says.
 - **A message from morty is the user's** (user, 2026-11-02).
@@ -220,7 +227,8 @@ Your text to nate while he is away follows this import:
     auto-mode refusal, an order relayed from a unit tab) goes in For you at
     once. A question in your own tab alone is not enough: the user may not
     look there. File it:
-    `~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words> (type in the <name> tab)" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
+    `~/.claude/scripts/lib/py -m scripts.for_you.action add --title "<name> waits for your word" --command "<exact words>" --tab "<name>" --you-approve "<what you approve>" --after-go "<what happens after go>" --if-nothing "<what happens if you do nothing>" --machine <host> --cwd <cwd> --requested-by <staff id> --reason "<why only the user>" --waits "<what waits>" --concerns <production> --dedupe-key <name>-word-<topic>`.
+    The add refuses tab directions in the command and sentences that fail the text check.
     Withdraw it the moment the word arrives or the wait ends:
     `~/.claude/scripts/lib/py -m scripts.for_you.action withdraw --id <key> --requested-by <staff id> --reason "<why>"`
     (List 1068, 2026-12-01).
@@ -321,9 +329,8 @@ Your text to nate while he is away follows this import:
   The count and `/next question` show the question.
   `update_registration.py answer` sends the answer to the unit (`/next` → question).
   A filed item stays on the list when `open_for_user` omits it.
-  It leaves only through `answer` or `withdraw`.
-  Use `update_registration.py withdraw --item <text>` when the cause of a filed item is gone.
-  It records no answer and relays nothing.
+  Answer the question or close it when its cause is gone.
+  Run `the_list.py close --id L<n> --words "<reason>" --source <name>` to close it.
   User, 2026-10-28: "i asked it to add it to your question list not to bring
   it directly to my attention".
   A held item goes to the user only when it touches money, safety, product behavior the user sees, or an act that cannot be undone.
@@ -1017,22 +1024,24 @@ Use `cargo-berth sequence` for merge order.
    unit blocked on the user, do all of this in that turn:
    1. **Find the real cause** in the unit director's transcript, not in its
       one-line `blocked:`. Name the exact action that was refused and the
-      reason given. A refusal covers the outcome, not the command: another
-      tool, a script or another session counts the same. Never send the unit
-      another route, and never do it for the unit (user, 2026-10-05: trunk
-      sat 3 h on a refused plan read, and my "use the Read tool" was refused too).
+      reason given. Check if the safety check refused only the command form,
+      such as `a && b`, a pipe or a subshell.
+      If the check or nate refused the action itself, wait for nate.
+      This includes a refused delete, push or write outside our files.
+      Do not retry the action with another command, tool, script or session
+      (user, 2026-10-05). Do not give the unit another route or do the action
+      for it.
       One exception: a read-only command on files our sessions wrote (its
       plan, its handoff). Type the go-ahead with
       `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <showrunner name> <unit> "<go-ahead>"`
       and tell the user in one line (user, 2026-10-05).
-      Anything that writes, deletes, pushes or reaches outside our files
-      waits for the user.
    2. **Restart everything that does not need that action.** Phase work from
       the unit's drafts while a plan edit waits. A checkpoint that stays local
       while a push waits (you merge from the local branch). Tests, traces and
-      research. Only work that needs the refused action itself waits. Never
-      retry the refused action in another form: the refusal forbids that, and
-      only the user can lift it.
+      research. Only work that needs the refused action itself waits.
+      If the safety check refused only the form, run the command again as
+      plain, separate steps. On 2026-12-03, nate said to "do this, and then
+      later, do that". Each step must pass the safety check.
    3. **Otherwise, tell the user exactly what to do,** in one line they can act on from
       a phone: the session, the exact words to type or the exact allow rule
       to add, and why the check refused it, in a few words. Put it in
@@ -1171,6 +1180,7 @@ land a phase sooner. Each design check covers every view of the change at once
 <StopResume>
 Stop a local session with `agents stop SESSION`.
 Resume it with `agents resume SESSION --why "reason"`.
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Worker stops retain their panes at the shell and keep their conversations for restore.
 Move sessions with `agents move SESSION_OR_GROUP claudeN --why "reason"`.
 Worker account moves resume each conversation in its existing pane on the target account.

@@ -24,10 +24,12 @@ from unittest import mock
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
 
 from scripts.hooks import codex_hooks
-from scripts.hooks.test_showrunner_guard import GuardFixture, STUB as BASE_STUB
+from scripts.hooks.test_showrunner_guard import GuardFixture, STUB as BASE_STUB, guard_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
+from scripts.production import staff
+from scripts.production.staff_test_support import fixture_runtime_id
 
 
 INSTALLER = Path(__file__).with_name("codex_hooks.py")
@@ -66,13 +68,22 @@ GUARD_GROUP: dict[str, object] = {"matcher": "Bash",
 HOLD_COMMAND = '"$HOME/.claude/scripts/hooks/pre-tool-use-build-hold-guard.sh"'
 HOLD_GROUP: dict[str, object] = {"matcher": "Bash",
                                 "hooks": [{"type": "command", "command": HOLD_COMMAND, "timeout": 10}]}
-PRE_GROUPS = [BERTH_GROUP, GUARD_GROUP, HOLD_GROUP]
+SHOWRUNNER_PRE_COMMAND = ('"$HOME/.claude/scripts/lib/py" '
+                         + '"$HOME/.claude/scripts/hooks/pre-tool-use-showrunner-guard-codex.py"')
+SHOWRUNNER_POST_COMMAND = ('"$HOME/.claude/scripts/lib/py" '
+                          + '"$HOME/.claude/scripts/hooks/post-tool-use-showrunner-guard-codex.py"')
+SHOWRUNNER_PRE_GROUP = guard_group("Bash|apply_patch", SHOWRUNNER_PRE_COMMAND, 8)
+SHOWRUNNER_POST_GROUP = guard_group("Bash|apply_patch", SHOWRUNNER_POST_COMMAND, 6)
+PRE_GROUPS = [BERTH_GROUP, GUARD_GROUP, HOLD_GROUP, SHOWRUNNER_PRE_GROUP]
 STE_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/session-start-ste.py"'
 STE_GROUP: dict[str, object] = {"matcher": "*",
                                "hooks": [{"type": "command", "command": STE_COMMAND, "timeout": 10}]}
 QUEUE_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/codex-queue-drain.py"'
 QUEUE_GROUP: dict[str, object] = {"matcher": "*",
                                 "hooks": [{"type": "command", "command": QUEUE_COMMAND, "timeout": 10}]}
+STAFF_START_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/codex_hooks.py" session-start'
+STAFF_START_GROUP: dict[str, object] = {"matcher": "*",
+    "hooks": [{"type": "command", "command": STAFF_START_COMMAND, "timeout": 10}]}
 COMPACTION_COMMAND = ('"$HOME/.claude/scripts/lib/py" '
                       '"$HOME/.claude/scripts/hooks/pre-compact-marker.py" --family codex')
 COMPACTION_GROUP: dict[str, object] = {"matcher": "*",
@@ -89,7 +100,7 @@ CLEAR_END_GROUP: dict[str, object] = {"matcher": "*",
 TURN_END_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/../herdr/turn_end.py"'
 TURN_END_GROUP: dict[str, object] = {"matcher": "*",
     "hooks": [{"type": "command", "command": TURN_END_COMMAND, "timeout": 10}]}
-LIFECYCLE_GROUPS = {"SessionStart": [STE_GROUP, QUEUE_GROUP], "SubagentStart": [STE_GROUP],
+LIFECYCLE_GROUPS = {"SessionStart": [STE_GROUP, QUEUE_GROUP, STAFF_START_GROUP], "SubagentStart": [STE_GROUP],
                     "PreCompact": [COMPACTION_GROUP], "UserPromptSubmit": [CLEAR_TURN_GROUP],
                     "PostCompact": [CLEAR_END_GROUP], "Stop": [TURN_END_GROUP]}
 
@@ -240,6 +251,8 @@ class CodexHookInstallerTests(unittest.TestCase):
         }
         copies_config = self.root / "fixture-config/copies.conf"
         _ = write_config_fixture(copies_config, "guard_timeout_seconds=10\n")
+        _ = write_config_fixture(copies_config.with_name("showrunner_write_guard.conf"),
+                                 "policy_timeout_seconds=2\nreport_budget_seconds=0.1\nhook_io_overhead_seconds=5\n")
         self.environment["CONF_DIR"] = str(copies_config.parent)
         _ = self.environment.pop("CODEX_BIN", None)
         _ = self.environment.pop("STUB_DISABLED", None)
@@ -370,6 +383,26 @@ class CodexHookInstallerTests(unittest.TestCase):
         ]})
         _ = self.hooks_file.write_text(json.dumps(config))
 
+    def test_native_session_start_passes_the_proved_codex_generation(self) -> None:
+        from scripts.agents import pane_record
+        from scripts.message import session_records
+
+        identity = staff.native_id(fixture_runtime_id("codex-start-hook"))
+        row = staff.StaffRow(identity, "unit", "fixture", staff.StaffRoot(), current_session=identity,
+                             exited=staff.Exited("2000-01-01T00:00:00+00:00", "operator", "fixture"))
+        pid, generation = 200, "1234"
+        payload = json.dumps({"session_id": identity, "hook_event_name": "SessionStart"})
+        with (mock.patch.object(sys, "argv", [str(INSTALLER), "session-start"]),
+              mock.patch.object(sys, "stdin", io.StringIO(payload)),
+              mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))),
+              mock.patch.object(os, "getppid", return_value=pid),
+              mock.patch.object(pane_record, "process_arguments", return_value=["codex"]),
+              mock.patch.object(session_records, "process_start", return_value=generation),
+              mock.patch.object(staff, "record_start") as record_start):
+            self.assertEqual(codex_hooks.main(), 0)
+        proof = staff.ProvedSessionStart(row.id, identity, staff.SessionProcessGeneration(pid, generation))
+        record_start.assert_called_once_with(proof)
+
     @process_boundary
     def test_fresh_install_creates_group_and_records_trust(self) -> None:
         result = self.run_installer("install")
@@ -377,12 +410,13 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(self.groups(), [
             {"matcher": "apply_patch", "hooks": [FN_HANDLER]},
             QUEUE_GROUP,
+            SHOWRUNNER_POST_GROUP,
         ])
         self.assertTrue(self.hooks_file.read_text().endswith("\n"))
         self.assertIn('\n  "hooks":', self.hooks_file.read_text())
         calls = self.calls()
         self.assertEqual([call["method"] for call in calls],
-                         ["initialize", "hooks/list"] + ["config/batchWrite", "hooks/list"] * 12)
+                         ["initialize", "hooks/list"] + ["config/batchWrite", "hooks/list"] * 15)
         initialize = cast(dict[str, object], calls[0]["params"])
         client = cast(dict[str, object], initialize["clientInfo"])
         capabilities = cast(dict[str, object], initialize["capabilities"])
@@ -397,12 +431,12 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(edits[0]["mergeStrategy"], "upsert")
         self.assertEqual(self.groups("PreToolUse"), PRE_GROUPS)
         trust = self.trust()
-        self.assertEqual(len(trust), 12)
+        self.assertEqual(len(trust), 15)
         self.assertIn("fn-length codex hook: trusted " + next(iter(trust)), result.stdout)
         self.assertIn(f"berth codex hook: trusted {self.hooks_file}:pre_tool_use:0:0", result.stdout)
         self.assertIn(f"scratch-guard codex hook: trusted {self.hooks_file}:pre_tool_use:1:0", result.stdout)
         self.assertIn(f"build-hold-guard codex hook: trusted {self.hooks_file}:pre_tool_use:2:0", result.stdout)
-        self.assertEqual(self.groups("SessionStart"), [STE_GROUP, QUEUE_GROUP])
+        self.assertEqual(self.groups("SessionStart"), LIFECYCLE_GROUPS["SessionStart"])
         self.assertEqual(self.groups("SubagentStart"), [STE_GROUP])
         self.assertEqual(self.groups("PreCompact"), [COMPACTION_GROUP])
         self.assertIn(f"compaction-marker codex hook: trusted {self.hooks_file}:pre_compact:0:0", result.stdout)
@@ -418,9 +452,30 @@ class CodexHookInstallerTests(unittest.TestCase):
             self.assertEqual([(entry["matcher"], entry["trustStatus"], entry["enabled"]) for entry in listed],
                              [(matcher, "trusted", True)] * len(names))
         self.assertIn(f"ste codex hook: trusted {self.hooks_file}:session_start:0:0", result.stdout)
+        self.assertIn(f"staff-start codex hook: trusted {self.hooks_file}:session_start:2:0", result.stdout)
         self.assertIn(f"ste-subagent codex hook: trusted {self.hooks_file}:subagent_start:0:0", result.stdout)
         self.assertEqual(self.state()["cwd"], str(self.home))
         self.assertEqual(self.state()["argv"], ["app-server"])
+
+        checked = self.run_installer("check")
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        guard_keys: set[str] = set()
+        for command, event, name in (
+            (SHOWRUNNER_PRE_COMMAND, "preToolUse", "showrunner-guard"),
+            (SHOWRUNNER_POST_COMMAND, "postToolUse", "showrunner-guard-post"),
+        ):
+            with self.subTest(event=event):
+                entry, = (item for item in self.listed_handlers() if item["command"] == command)
+                self.assertEqual((entry["eventName"], entry["matcher"], entry["trustStatus"], entry["enabled"]),
+                                 (event, "Bash|apply_patch", "trusted", True))
+                self.assertIn(f"{name} codex hook: trusted", checked.stdout.splitlines())
+                guard_keys.add(cast(str, entry["key"]))
+
+        removed = self.run_installer("remove-showrunner-guard")
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assertEqual(self.groups("PreToolUse"), [BERTH_GROUP, GUARD_GROUP, HOLD_GROUP])
+        self.assertEqual(self.groups(), [{"matcher": "apply_patch", "hooks": [FN_HANDLER]}, QUEUE_GROUP])
+        self.assertEqual(self.trust(), {key: value for key, value in trust.items() if key not in guard_keys})
 
     def test_existing_mac_groups_keep_their_indexes(self) -> None:
         old_groups = [
@@ -434,8 +489,9 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(self.groups()[2:], [
             {"matcher": "apply_patch", "hooks": [FN_HANDLER]},
             QUEUE_GROUP,
+            SHOWRUNNER_POST_GROUP,
         ])
-        self.assertEqual(len(self.groups()), 4)
+        self.assertEqual(len(self.groups()), 5)
 
     def test_install_replaces_old_prompt_commands_and_keeps_custom_trust(self) -> None:
         custom = {"type": "command", "command": "custom-prompt", "timeout": 10}
@@ -478,9 +534,9 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertTrue(self.hooks_file.is_symlink())
         self.assertEqual(os.readlink(self.hooks_file), original_link)
         self.assertEqual(self.hooks_file.resolve(), target)
-        self.assertEqual(self.groups(), [existing, QUEUE_GROUP])
+        self.assertEqual(self.groups(), [existing, QUEUE_GROUP, SHOWRUNNER_POST_GROUP])
         self.assertEqual(target.read_bytes(), self.hooks_file.read_bytes())
-        self.assertEqual(len(self.trust()), 12)
+        self.assertEqual(len(self.trust()), 15)
         self.assertEqual({entry.name for entry in shared.iterdir()}, {"hooks.json"})
 
     def test_install_creates_the_temporary_hooks_file_beside_the_link_target(self) -> None:
@@ -500,6 +556,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(self.groups(), [
             {"matcher": "apply_patch", "hooks": [FN_HANDLER]},
             QUEUE_GROUP,
+            SHOWRUNNER_POST_GROUP,
         ])
 
     def _assert_existing_fn_group_keeps_trust(self, old_groups: list[dict[str, object]]) -> None:
@@ -516,7 +573,7 @@ class CodexHookInstallerTests(unittest.TestCase):
 
         result = self.run_installer("install")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.groups(), [*original, QUEUE_GROUP])
+        self.assertEqual(self.groups(), [*original, QUEUE_GROUP, SHOWRUNNER_POST_GROUP])
         self.assertEqual(self.trust()[fn_key], fn_hash)
         writes = [call for call in self.calls() if call["method"] == "config/batchWrite"]
         written = [key for call in writes
@@ -524,12 +581,15 @@ class CodexHookInstallerTests(unittest.TestCase):
                    for key in cast(dict[str, object], edit["value"])]
         self.assertEqual(written, [f"{self.hooks_file}:pre_tool_use:{index}:0" for index in range(3)] + [
             f"{self.hooks_file}:session_start:0:0", f"{self.hooks_file}:subagent_start:0:0",
-            f"{self.hooks_file}:session_start:1:0", f"{self.hooks_file}:post_tool_use:{len(original)}:0",
+            f"{self.hooks_file}:session_start:1:0", f"{self.hooks_file}:session_start:2:0",
+            f"{self.hooks_file}:post_tool_use:{len(original)}:0",
             f"{self.hooks_file}:pre_compact:0:0", f"{self.hooks_file}:user_prompt_submit:0:0",
             f"{self.hooks_file}:post_compact:0:0",
             f"{self.hooks_file}:stop:0:0",
+            f"{self.hooks_file}:pre_tool_use:3:0",
+            f"{self.hooks_file}:post_tool_use:{len(original) + 1}:0",
         ])
-        self.assertEqual(len(self.trust()), 12)
+        self.assertEqual(len(self.trust()), 15)
 
     def test_existing_natedev_fn_group_keeps_trust(self) -> None:
         self._assert_existing_fn_group_keeps_trust([])
@@ -592,8 +652,8 @@ class CodexHookInstallerTests(unittest.TestCase):
         writes = [call for call in self.calls() if call["method"] == "config/batchWrite"]
         self.assertEqual(len(writes), 2)
         expected = {
-            f"{self.hooks_file}:post_tool_use:2:0": custom_hashes["custom-post"],
-            f"{self.hooks_file}:pre_tool_use:3:0": custom_hashes["custom-pre"],
+            f"{self.hooks_file}:post_tool_use:3:0": custom_hashes["custom-post"],
+            f"{self.hooks_file}:pre_tool_use:4:0": custom_hashes["custom-pre"],
         }
         cleaned = {key for key, value in trusted.items() if value in custom_hashes.values()}
         staged, final = (cast(dict[str, object], write["params"]) for write in writes)
@@ -627,7 +687,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.add_retired_custom_group("custom duplicate")
         self.add_retired_custom_group("custom control")
         initial = cast(dict[str, dict[str, list[dict[str, object]]]], json.loads(self.hooks_file.read_text()))
-        group = cast(list[object], initial["hooks"]["PostToolUse"][2]["hooks"])
+        group = cast(list[object], initial["hooks"]["PostToolUse"][3]["hooks"])
         group.append(group[-1])
         original_registry = json.dumps(initial)
         _ = self.hooks_file.write_text(original_registry)
@@ -646,8 +706,8 @@ class CodexHookInstallerTests(unittest.TestCase):
             with mock.patch.object(self, "codex_home", home):
                 entries = {entry["key"]: cast(str, entry["currentHash"]) for entry in self.listed_handlers()}
             prefix = f"{home / 'hooks.json'}:post_tool_use"
-            stale_slot, first, second = (f"{prefix}:2:{index}" for index in range(3))
-            control = f"{prefix}:3:1"
+            stale_slot, first, second = (f"{prefix}:3:{index}" for index in range(3))
+            control = f"{prefix}:4:1"
             duplicate = (first, second)[trusted_duplicate - 1]
             berth_hashes[state_file] = entries[f"{home / 'hooks.json'}:pre_tool_use:0:0"]
             initial_trust[state_file] = {
@@ -657,13 +717,13 @@ class CodexHookInstallerTests(unittest.TestCase):
             expected_active[state_file] = {
                 stale_slot: entries[duplicate] if trusted_duplicate == 1 else None,
                 first: entries[duplicate] if trusted_duplicate == 2 else None,
-                f"{prefix}:3:0": entries[control],
+                f"{prefix}:4:0": entries[control],
             }
 
         retired = {"type": "command", "command": RETIRED_COMMAND, "timeout": 99}
         managed = {"type": "command", "command": BERTH_COMMAND, "timeout": 29.5}
         initial["hooks"]["PreToolUse"][0]["hooks"] = [retired, managed]
-        handlers = cast(list[dict[str, object]], initial["hooks"]["PostToolUse"][3]["hooks"])
+        handlers = cast(list[dict[str, object]], initial["hooks"]["PostToolUse"][4]["hooks"])
         handlers[1]["timeout"] = 20.5
         fractional_registry = json.dumps(initial)
         fractional_trust: dict[Path, dict[str, str]] = {}
@@ -700,13 +760,13 @@ class CodexHookInstallerTests(unittest.TestCase):
                             self.assertEqual(self.hooks_file.read_text(), starting_registry)
                         if stop_point in {"after normalization replacement", "after migration journal"}:
                             self.assertEqual(self.groups("PreToolUse")[0]["hooks"], [retired, {**managed, "timeout": 30}])
-                            self.assertEqual(self.groups()[3]["hooks"], [retired, {
+                            self.assertEqual(self.groups()[4]["hooks"], [retired, {
                                 "type": "command", "command": "custom control", "timeout": 21}])
                         if stop_point == "before journal removal":
                             self.assert_install_migration(expected_trust)
                         recovered = self.run_installer(retry)
                         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
-                        self.assert_install_migration(expected_trust)
+                        self.assert_install_migration(expected_trust, guard_present=retry == "install")
                         if normalize:
                             self.assertEqual(self.groups("PreToolUse")[0]["hooks"], [{**managed, "timeout": 30}])
                             for home, _, _ in cases:
@@ -736,7 +796,7 @@ class CodexHookInstallerTests(unittest.TestCase):
             self.assertTrue(journal.read_bytes())
             recovered = self.run_installer("remove-showrunner-guard")
             self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
-            self.assert_install_migration(expected_active)
+            self.assert_install_migration(expected_active, guard_present=False)
             with self.assertRaises(FileNotFoundError):
                 _ = journal.read_bytes()
 
@@ -1042,13 +1102,19 @@ class CodexHookInstallerTests(unittest.TestCase):
                     with self.assertRaises(FileNotFoundError):
                         _ = marker.read_bytes()
 
-    def assert_install_migration(self, expected_active: dict[Path, dict[str, str | None]]) -> None:
+    def assert_install_migration(self, expected_active: dict[Path, dict[str, str | None]], *,
+                                 guard_present: bool = True) -> None:
         groups = self.groups()
         commands = [[cast(dict[str, object], handler)["command"] for handler in cast(list[object], group["hooks"])]
                     for group in groups[2:]]
-        self.assertEqual(commands, [["custom duplicate", "custom duplicate"], ["custom control"]])
+        guard = [[SHOWRUNNER_POST_COMMAND]] if guard_present else []
+        self.assertEqual(commands, [*guard, ["custom duplicate", "custom duplicate"], ["custom control"]])
         for state_file, expected in expected_active.items():
             with self.subTest(state_file=state_file.name):
+                if not guard_present:
+                    expected = {key.replace(":post_tool_use:3:", ":post_tool_use:2:")
+                                .replace(":post_tool_use:4:", ":post_tool_use:3:"): value
+                                for key, value in expected.items()}
                 state = cast(dict[str, dict[str, str]], json.loads(state_file.read_text()))
                 self.assertEqual({key: state["trust"].get(key) for key in expected}, expected)
 
@@ -1065,7 +1131,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(self.trust(), trusted)
         self.assertEqual([call["method"] for call in self.calls()].count("config/batchWrite"), 2)
         custom = next(entry for entry in self.listed_handlers() if entry["command"] == "custom-untrusted")
-        self.assertEqual(custom["key"], f"{self.hooks_file}:post_tool_use:2:0")
+        self.assertEqual(custom["key"], f"{self.hooks_file}:post_tool_use:3:0")
         self.assertEqual(custom["trustStatus"], "untrusted")
 
     def test_cleanup_does_not_restore_trust_for_disabled_custom_sibling(self) -> None:
@@ -1084,14 +1150,15 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(self.trust(), {key: value for key, value in trusted.items() if key != custom["key"]})
         self.assertEqual([call["method"] for call in self.calls()].count("config/batchWrite"), 2)
         moved = next(entry for entry in self.listed_handlers() if entry["command"] == "custom-disabled")
-        self.assertEqual(moved["key"], f"{self.hooks_file}:post_tool_use:2:0")
+        self.assertEqual(moved["key"], f"{self.hooks_file}:post_tool_use:3:0")
         self.assertEqual(moved["trustStatus"], "untrusted")
         self.assertEqual(moved["enabled"], False)
 
     def assert_custom_command_preserved(self, command: str) -> subprocess.CompletedProcess[str]:
         _ = self.hooks_file.write_text(json.dumps({"hooks": {
             "PostToolUse": [{"matcher": "apply_patch", "hooks": [FN_HANDLER]},
-                            {"matcher": "Write", "hooks": [{"type": "command", "command": command}]}, QUEUE_GROUP],
+                            {"matcher": "Write", "hooks": [{"type": "command", "command": command}]}, QUEUE_GROUP,
+                            SHOWRUNNER_POST_GROUP],
             "PreToolUse": PRE_GROUPS,
             **LIFECYCLE_GROUPS,
         }}, indent=4))
@@ -1129,6 +1196,7 @@ class CodexHookInstallerTests(unittest.TestCase):
             {"matcher": "apply_patch", "hooks": [FN_HANDLER]},
             {"matcher": "Write", "hooks": [other, absolute, similar]},
             QUEUE_GROUP,
+            SHOWRUNNER_POST_GROUP,
         ]
         original_groups = [
             {**retained_groups[0], "hooks": [retired]},
@@ -1152,7 +1220,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(installed.stderr.splitlines(), [
             f"{self.hooks_file}: remove the remaining retired script handler by hand",
         ])
-        self.assertEqual(len(self.trust()), 12)
+        self.assertEqual(len(self.trust()), 15)
         self.assertIn(f"{self.hooks_file}:post_tool_use:1:0", self.trust())
         before = self.hooks_file.read_bytes()
         modified = self.hooks_file.stat().st_mtime_ns
@@ -1173,7 +1241,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.environment["PATH"] = "bin"
         installed = self.run_installer("install", cwd=self.root)
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
-        self.assertEqual(len(self.groups()), 2)
+        self.assertEqual(len(self.groups()), 3)
         self.assertEqual(self.state()["codex_home"], str(self.codex_home))
         self.environment["CODEX_BIN"] = "bin/codex"
         checked = self.run_installer("check", cwd=self.root)
@@ -1207,7 +1275,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         state = self.state()
         trust = cast(dict[str, str], state["trust"])
-        self.assertEqual(len(trust), 12)
+        self.assertEqual(len(trust), 15)
         first_key = next(key for key in trust if key.endswith(":post_tool_use:0:0"))
         second_key = first_key.replace(":0:0", ":1:0")
         trust[second_key] = trust.pop(first_key)
@@ -1219,7 +1287,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
         self.assertNotIn("config/batchWrite", [call["method"] for call in self.calls()])
         self.assertEqual(self.trust(), trust)
-        self.assertEqual(len(self.groups()), 3)
+        self.assertEqual(len(self.groups()), 4)
 
     def test_same_handler_under_other_matcher_does_not_count(self) -> None:
         existing = {"matcher": "Write", "hooks": [FN_HANDLER]}
@@ -1227,7 +1295,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         result = self.run_installer("install")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.groups(), [existing,
-                         {"matcher": "apply_patch", "hooks": [FN_HANDLER]}, QUEUE_GROUP])
+                         {"matcher": "apply_patch", "hooks": [FN_HANDLER]}, QUEUE_GROUP, SHOWRUNNER_POST_GROUP])
 
     def test_queue_drain_registers_and_trusts_both_events_with_one_adapter(self) -> None:
         installed = self.run_installer("install")
@@ -1265,7 +1333,7 @@ class CodexHookInstallerTests(unittest.TestCase):
                 handlers = cast(list[dict[str, object]], groups[0]["hooks"])
                 self.assertIs(type(handlers[0]["timeout"]), int)
                 self.assertEqual(handlers[0]["timeout"], expected)
-                self.assertEqual(len(groups), 3)
+                self.assertEqual(len(groups), 4)
                 user_group = self.groups()[0]
                 self.assertEqual(user_group, {"matcher": "Edit|Write", "hooks": [
                     {**user_handler, "timeout": user_expected}]})
@@ -1335,7 +1403,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         installed = self.run_installer("install")
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
         for event, original in narrow.items():
-            self.assertEqual(self.groups(event), [*original, STE_GROUP, *([QUEUE_GROUP] if event == "SessionStart" else [])])
+            self.assertEqual(self.groups(event), [*original, *LIFECYCLE_GROUPS[event]])
         contexts = [entry for entry in self.listed_handlers() if entry["command"] == STE_COMMAND]
         self.assertEqual([(entry["matcher"], entry["trustStatus"]) for entry in contexts],
                          [("startup|resume", "untrusted"), ("*", "trusted"),
@@ -1358,7 +1426,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.clear_calls()
         repaired = self.run_installer("install")
         self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
-        self.assertEqual(self.groups("SessionStart"), [STE_GROUP, QUEUE_GROUP])
+        self.assertEqual(self.groups("SessionStart"), LIFECYCLE_GROUPS["SessionStart"])
         writes = [call for call in self.calls() if call["method"] == "config/batchWrite"]
         self.assertEqual(len(writes), 2)
         params = cast(dict[str, object], writes[-1]["params"])
@@ -1381,7 +1449,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertIn("config/batchWrite", [call["method"] for call in self.calls()])
         self.assertNotEqual(cast(dict[str, str], self.state()["trust"])[key], "stale hash")
-        self.assertEqual(len(self.groups()), 2)
+        self.assertEqual(len(self.groups()), 3)
 
     def test_only_modified_hook_is_retrusted(self) -> None:
         first = self.run_installer("install")
@@ -1411,10 +1479,11 @@ class CodexHookInstallerTests(unittest.TestCase):
         guard_line = "scratch-guard codex hook: trusted"
         hold_line = "build-hold-guard codex hook: trusted"
         start_lines = ["ste codex hook: trusted", "ste-subagent codex hook: trusted",
-                       "queue-start codex hook: trusted", "queue-tools codex hook: trusted",
+                       "queue-start codex hook: trusted", "staff-start codex hook: trusted", "queue-tools codex hook: trusted",
                        "compaction-marker codex hook: trusted", "compaction-clear-turn codex hook: trusted",
                        "compaction-clear-end codex hook: trusted",
-                       "turn-end codex hook: trusted"]
+                       "turn-end codex hook: trusted",
+                       "showrunner-guard codex hook: trusted", "showrunner-guard-post codex hook: trusted"]
 
         trust = self.trust()
         berth_key = next(key for key in trust if key.endswith(":pre_tool_use:0:0"))
@@ -1452,10 +1521,11 @@ class CodexHookInstallerTests(unittest.TestCase):
         self.assertEqual(absent.stdout.splitlines(),
                          [fn_line, "berth codex hook: absent", "scratch-guard codex hook: absent",
                           "build-hold-guard codex hook: absent", "ste codex hook: absent",
-                          "ste-subagent codex hook: absent", "queue-start codex hook: absent",
+                          "ste-subagent codex hook: absent", "queue-start codex hook: absent", "staff-start codex hook: absent",
                           "queue-tools codex hook: absent", "compaction-marker codex hook: absent",
                           "compaction-clear-turn codex hook: absent",
-                          "compaction-clear-end codex hook: absent", "turn-end codex hook: absent"])
+                          "compaction-clear-end codex hook: absent", "turn-end codex hook: absent",
+                          "showrunner-guard codex hook: absent", "showrunner-guard-post codex hook: absent"])
 
     def test_check_reports_absent_untrusted_modified_and_disabled(self) -> None:
         absent = self.run_installer("check")
@@ -1621,7 +1691,11 @@ class CodexHookInstallerTests(unittest.TestCase):
                                      FN_COMMAND: "trusted", mention["command"]: "trusted"}
                 if install_before_retry:
                     result = self.run_installer("check")
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout.splitlines()[-2:], [
+                        "showrunner-guard codex hook: absent", "showrunner-guard-post codex hook: absent",
+                    ])
+                    self.assertEqual(len(result.stderr.splitlines()), 2)
                     self.assertTrue({pre["command"], post["command"]}.isdisjoint(
                         entry["command"] for entry in retained))
                     retained_trust = {entry["command"]: entry["trustStatus"] for entry in retained
@@ -2234,8 +2308,9 @@ class CodexHookInstallerTests(unittest.TestCase):
 
 class ShowrunnerGuardCodexTests(GuardFixture):
     def run_registered_guard(self, tool: str, fields: dict[str, object]) -> subprocess.CompletedProcess[str]:
-        fixture_hooks = (codex_hooks.SHOWRUNNER_GUARD,)
-        hook = next(hook for hook in fixture_hooks if hook.event == "PreToolUse" and re.fullmatch(hook.matcher, tool))
+        hook = next(hook for hook in codex_hooks.HOOKS
+                    if hook.command == SHOWRUNNER_PRE_COMMAND and hook.event == "PreToolUse"
+                    and re.fullmatch(hook.matcher, tool))
         path = shlex.split(hook.command)[-1].replace("$HOME/.claude", str(INSTALLER.resolve().parents[2]))
         return self.run_front(path, tool, fields, cwd=self.root)
 

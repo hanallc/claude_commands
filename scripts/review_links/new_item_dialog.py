@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import re
+import sys
 import zlib
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -418,6 +419,12 @@ def is_list_submission_page(page: object) -> bool:
     return page in ("studio", "list")
 
 
+def log_page_send(page: str, request_id: str) -> None:
+    """Log the page when a Send files an item."""
+    if page:
+        print(f"review-links New item Send {request_id} from {page}", file=sys.stderr)
+
+
 class DefaultSubmissionNotice(StrEnum):
     FILED_KIND_FROM_REVIEW = "filed-kind-from-review"
 
@@ -476,7 +483,6 @@ class ReviewSubmission:
     request_digest: str
     evidence: Evidence
     images: tuple[ImageReference, ...]
-    page: str = ""
     page_state: BugPageState | NoBugPageState = NoBugPageState()
     page_state_data: PageDataEvidence | None = None
     capture_intent: SubmissionCaptureIntent = NoDeferredCapture.ABSENT
@@ -960,9 +966,6 @@ def read_submission(value: object) -> ReviewSubmission:
         if identity not in image_ids or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
             raise SubmissionError("Invalid saved image digest.")
         image_digests.append((identity, digest))
-    page = _text(row.get("page", ""), "Console page", 32, allow_empty=True)
-    if page and page not in page_frame.OWNER_PAGES:
-        raise SubmissionError("Invalid page in Review submission.")
     data = read_evidence(row["page_state_data"]) if row.get("page_state_data") is not None else None
     if data is not None and not isinstance(data, PageDataEvidence):
         raise SubmissionError("Invalid page data in Review submission.")
@@ -981,7 +984,7 @@ def read_submission(value: object) -> ReviewSubmission:
         page_state = read_bug_page_state(row["page_state"], url_chars) or NoBugPageState()
     return ReviewSubmission(
         read_request_id(row.get("request_id")), _text(row.get("request_digest"), "Request digest", 64),
-        read_evidence(row.get("evidence")), images, page, page_state, data,
+        read_evidence(row.get("evidence")), images, page_state, data,
         capture_intent=_read_capture_intent(row["capture_intent"]) if "capture_intent" in row else NoDeferredCapture.ABSENT,
         reply_wait_revision=reply_proofs.ReplyWaitRevision(revision),
         image_digests=tuple(image_digests),

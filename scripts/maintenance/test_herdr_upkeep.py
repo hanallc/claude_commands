@@ -14,7 +14,7 @@ from typing import Literal, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts
-from scripts.agents import pane_record, remote, restart, shutdown, shutdown_record, stop_resume, test_stop_resume, worker_lifecycle
+from scripts.agents import member_launch, pane_record, remote, restart, shutdown, shutdown_record, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.maintenance import herdr_upkeep as job
 from scripts.herdr import herdr, detection_rules, herdr_types
 from scripts.lib import operation_deadline
@@ -22,6 +22,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import sessions
+from scripts.message.codex_test_support import write_codex_account
 from scripts.production import gate, staff, the_list
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.whoami import account
@@ -164,6 +165,7 @@ class UpkeepTests(unittest.TestCase):
         case = test_stop_resume.StopResumeTests()
         case.setUp()
         self.addCleanup(case.doCleanups)
+        write_codex_account(case.root / ".codex1", case.root / "notes", "codex1")
         _ = case.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
         _ = case.enterContext(patch.object(remote, "other_machine", return_value="mac"))
         self.write_cadence(120, 60)
@@ -172,17 +174,16 @@ class UpkeepTests(unittest.TestCase):
         machine = remote.local_machine()
         other = "mac" if machine == "natedev" else "natedev"
         folders = {name: case.root / name for name in
-                   ("alpha", "own-codex", "paused", "remote", "invalid", "failed", "exited")}
+                   ("alpha", "paused", "remote", "failed", "exited", "omega")}
         for folder in folders.values():
             folder.mkdir()
+        # The staff record orders rows by id. The id of "omega" puts a row that starts after the exited row.
         rows = {name: fixture_member("producer", name=name,
                     worktree=staff.PresentWorktree(other if name == "remote" else machine, folder))
                 for name, folder in folders.items()}
         _ = staff.set_hold(str(rows["paused"].id), staff.Paused("now", "user", "keep stopped"))
         _ = staff.set_hold(str(rows["exited"].id), staff.Exited("now", "user", "keep stopped"))
-        _ = write_registry(case.root / "configuration/models.conf", {"producers": {
-            name: "codex:gpt-test:high" if name == "own-codex" else
-                  "invalid" if name == "invalid" else "claude:opus:max" for name in rows}})
+        _ = write_registry(case.root / "configuration/models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
         ready = False
         restores: list[str] = []
         attempts: list[str] = []
@@ -216,9 +217,11 @@ class UpkeepTests(unittest.TestCase):
                    prepared: herdr.PreparedAgentEnvironment, kind: Literal["claude", "codex"], arguments: list[str],
                    opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
                    reported_unknown: str = "", codex: herdr.CodexConversations | herdr.CodexLaunchRead = herdr.CodexLaunchRead.CURRENT,
-                   client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW
+                   client: herdr.Herdr | herdr.LaunchClientSource = herdr.LaunchClientSource.NEW,
+                   configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff =
+                   member_launch.LAUNCH_WITHOUT_STAFF,
                    ) -> herdr.AgentLaunched:
-            del opening, reported_unknown, codex, client
+            del opening, reported_unknown, codex, client, configured
             self.assertTrue(ready)
             self.assertIsInstance(destination, herdr.NewTab)
             self.assertGreater(timeout_ms, 0)
@@ -281,15 +284,13 @@ class UpkeepTests(unittest.TestCase):
             self.assertEqual(shutdown_record.read(), [str(rows["alpha"].id)])
             job.upkeep()
             self.assertEqual(shutdown_record.read(), [])
-            self.assertEqual(set(launches), {rows[name].current_session for name in ("alpha", "own-codex")})
+            self.assertEqual(set(launches), {rows[name].current_session for name in ("alpha", "omega")})
             self.assertEqual(attempts.count("failed"), 1)
             self.assertEqual(errors.getvalue().count("fixture start failed"), 1)
             self.assertEqual(errors.getvalue().splitlines().count(
                 "herdr-upkeep: exited: stopped on purpose; agents resume brings it back"), 1)
-            self.assertEqual([line.startswith("accounts: anomaly: invalid: ")
-                              for line in errors.getvalue().splitlines() if "invalid:" in line], [True])
             self.assertEqual(launches[rows["alpha"].current_session][2]["CLAUDE_CONFIG_DIR"], str(case.root / ".claude3"))
-            self.assertEqual(launches[rows["own-codex"].current_session][2]["CODEX_HOME"], str(case.root / ".codex1"))
+            self.assertEqual(launches[rows["omega"].current_session][2]["CLAUDE_CONFIG_DIR"], str(case.root / ".claude3"))
             before = dict(launches)
             _ = errors.truncate(0)
             _ = errors.seek(0)
@@ -297,16 +298,12 @@ class UpkeepTests(unittest.TestCase):
             job.upkeep()
             self.assertEqual(attempts.count("failed"), 2)
             self.assertEqual(attempts.count("alpha"), 1)
-            self.assertEqual(attempts.count("own-codex"), 1)
+            self.assertEqual(attempts.count("omega"), 1)
             self.assertEqual(set(launches), {*before, rows["failed"].current_session})
-            self.assertEqual([line.startswith("accounts: anomaly: invalid: ")
-                              for line in errors.getvalue().splitlines() if "invalid:" in line], [True])
             _ = errors.truncate(0)
             _ = errors.seek(0)
-            with patch.object(account, "process_codex_home", return_value=account.ProcessEnvironmentUnread("fixture account is unreadable")):
-                job.upkeep()
-            self.assertEqual(errors.getvalue().count("fixture account is unreadable"), 1)
-            self.assertEqual(attempts.count("own-codex"), 1)
+            job.upkeep()
+            self.assertEqual(attempts.count("omega"), 1)
             self.assertEqual(restores, ["agents"] * 3)
 
             with self.subTest(case="held producer row"):
@@ -322,12 +319,12 @@ class UpkeepTests(unittest.TestCase):
                       patch.dict(os.environ, {f"STAFF_ROW_FD_{busy.id}": ""})):
                     job.upkeep()
                 self.assertEqual(set(launches),
-                    {rows[name].current_session for name in ("alpha", "failed", "own-codex")} - {busy.current_session})
+                    {rows[name].current_session for name in ("alpha", "failed", "omega")} - {busy.current_session})
                 self.assertEqual(errors.getvalue().count(f"{busy.name}: another operation holds this row"), 1)
                 _ = errors.truncate(0)
                 _ = errors.seek(0)
                 job.upkeep()
-                self.assertEqual(set(attempts), {"alpha", "failed", "own-codex"})
+                self.assertEqual(set(attempts), {"alpha", "failed", "omega"})
                 self.assertEqual(attempts.count(busy.name), 1)
                 self.assertNotIn("another operation holds this row", errors.getvalue())
 
@@ -345,7 +342,7 @@ class UpkeepTests(unittest.TestCase):
                     job.upkeep()
                     self.assertEqual(len(attempts), expected)
                     self.assertEqual(len(set(attempts)), expected)
-                    self.assertLessEqual(set(attempts), {"alpha", "failed", "own-codex"})
+                    self.assertLessEqual(set(attempts), {"alpha", "failed", "omega"})
                     self.assertEqual(launches, {})
                     self.assertEqual(errors.getvalue().count("deadline passed"), expected)
                     self.assertEqual("producer budget ended" in errors.getvalue(), budget < 60)
@@ -356,7 +353,7 @@ class UpkeepTests(unittest.TestCase):
                             clock.interval_time = at
                             job.upkeep()
                             served.update(attempts)
-                        self.assertEqual(served, {"alpha", "failed", "own-codex"})
+                        self.assertEqual(served, {"alpha", "failed", "omega"})
 
             with self.subTest(case="parent deadline after worker startup"):
                 self.write_cadence(120, 60)
@@ -378,5 +375,5 @@ class UpkeepTests(unittest.TestCase):
                 pane_record.save("agents", {})
                 with patch.dict(os.environ, {"HERDR_UPKEEP_DEADLINE": inherited_deadline}):
                     job.upkeep()
-                self.assertEqual(set(attempts), {"alpha", "failed", "own-codex"})
+                self.assertEqual(set(attempts), {"alpha", "failed", "omega"})
                 self.assertLessEqual(max(start_deadlines), parent_deadline)

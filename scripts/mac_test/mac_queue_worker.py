@@ -6,22 +6,25 @@ command line. This module loads only what the workers need, not the queue client
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Mapping
 import fcntl
 import json
 import os
 from pathlib import Path
 import select
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-from typing import TypedDict, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 import uuid
 
 from scripts.lib import conf, process_group
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
+
+if TYPE_CHECKING:
+    from scripts.lib import build_folders
 
 # The first word of a worker command line, and the number of words after it.
 ACTIONS = {"watch-caller": 2, "smoke-work": 2, "smoke-status": 1, "hold-offload-folder": 4,
@@ -41,14 +44,54 @@ def smoke_status_path(episode: str) -> Path:
 
 def take_smoke_status(episode: str) -> int:
     """Return the status and remove its scratch folder."""
+    from scripts.lib import build_folders
+
     path = smoke_status_path(episode)
     try:
-        status = path.read_bytes()
+        with build_folders.authorized_removal_parent(path.parent) as parent:
+            _publish_and_remove_smoke_status(path, parent)
     except FileNotFoundError:
         return 1
-    shutil.rmtree(path.parent)
-    _ = sys.stdout.buffer.write(b"mac_smoke_status=" + status)
+    except (OSError, ValueError) as error:
+        print(f"mac queue: {error}", file=sys.stderr)
+        return 1
     return 0
+
+
+def _publish_smoke_status(status: bytes) -> None:
+    _ = sys.stdout.buffer.write(b"mac_smoke_status=" + status)
+    _ = sys.stdout.buffer.flush()
+
+
+def _publish_and_remove_smoke_status(path: Path, parent: build_folders.AuthorizedRemovalParent) -> None:
+    source = parent.canonical(path.parent)
+    intent = f".{source.name}.smoke-status-removal.json"
+    stage = None
+    if parent.contains(intent):
+        fields = _read_smoke_removal_intent(parent, intent)
+        stage = _smoke_removal_stage(source, fields)
+        result = fields.get("status_hex")
+        if not isinstance(result, str):
+            raise ValueError(f"{source}: invalid saved smoke status")
+        status = bytes.fromhex(result)
+        try:
+            info = parent.check_entry(source.name)
+        except FileNotFoundError:
+            _publish_smoke_status(status)
+            _recover_smoke_removal(source, parent, intent, stage)
+            return
+        if (info.st_dev, info.st_ino) != (stage.device, stage.inode):
+            raise OSError(f"{source}: the saved smoke status directory changed")
+    else:
+        info = parent.check_entry(source.name)
+    with parent.scan_child(source.name, info) as checked, checked.open_file(path.name) as descriptor:
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            status = stream.read()
+    _publish_smoke_status(status)
+    if stage is not None:
+        _recover_smoke_removal(source, parent, intent, stage)
+    if not _stage_smoke_removal(source, parent, intent, info, {"status_hex": status.hex()}):
+        raise OSError(f"{source}: guarded smoke status removal refused")
 
 
 def run_smoke_copy(command: list[str]) -> int:
@@ -73,19 +116,33 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
     """Hold the folder until the offload coordinator confirms clearance."""
     from scripts.agents import remote
     from scripts.lib import build_folders
-    from scripts.mac_test.offload import retire_fixed_offload_fence
+    from scripts.mac_test.offload import check_fixed_folder_clearance, recover_idle_fixed_offload_folder, retire_fixed_offload_fence
 
     if "/" in repository_request:
         raise ValueError("the offload request must name only a repository")
     if state.is_absolute() or ".." in state.parts or state.suffix != ".folder":
         raise ValueError("the offload record must name a relative folder record")
+    target = machine
     if machine != "mac-linux":
         machine = remote.this_machine()
     record = Path.home() / state
-    if record.exists() or record.is_symlink():
+    if os.path.lexists(record):
         raise BlockingIOError(f"{record}: the attempt already has a saved build folder")
     name = build_folders.build_repository_name(repository_request)
-    with build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit) as checkout:
+    with contextlib.ExitStack() as lease:
+        try:
+            checkout = lease.enter_context(build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit))
+        except BlockingIOError:
+            path = build_folders.check_fixed_repository_placement(name, machine=machine)
+            try:
+                recovered = recover_idle_fixed_offload_folder(path, target)
+            except (OSError, ValueError) as error:
+                raise BlockingIOError(str(error)) from error
+            if not recovered:
+                raise
+            checkout = lease.enter_context(build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit))
+        if os.path.lexists(record):
+            raise BlockingIOError(f"{record}: the attempt already has a saved build folder")
         _ = build_folders.fixed_cargo_folder(checkout)
         fence = record.with_suffix(".lock")
         fence.parent.mkdir(parents=True, exist_ok=True)
@@ -93,7 +150,7 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
         with fence.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if not os.path.samestat(fence.stat(), os.fstat(lock.fileno())):
-                return os.EX_TEMPFAIL
+                raise BlockingIOError(f"{fence}: the dispatch fence changed")
             print("build_folder=" + json.dumps(str(checkout)), flush=True)
             if sys.stdin.read(1) != "+":
                 fence.unlink()
@@ -105,10 +162,16 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
         if sys.stdin.read(1) != "\n":
             return 1
         with retire_fixed_offload_fence(fence):
+            try:
+                check_fixed_folder_clearance(checkout)
+            except BlockingIOError as error:
+                print(f"mac queue: {error}", file=sys.stderr, flush=True)
+                raise
             marker.unlink()
             sync_folder(marker.parent)
             record.unlink()
             sync_folder(record.parent)
+        print("build_folder_cleared", flush=True)
         return 0
 
 
@@ -116,6 +179,7 @@ class SavedSmokeFolder(TypedDict):
     checkout: str
     launch: str
     bundle: str
+    upload_root_resolved: Literal[True]
 
 
 def smoke_folder_record(episode: str) -> Path:
@@ -129,17 +193,91 @@ def smoke_launch_token(checkout: Path, episode: str) -> Path:
     return checkout / f".mac-smoke-launch-{episode}"
 
 
-def clear_smoke_bundle(bundle: Path, episode: str) -> None:
-    """Remove the upload directory before a delayed SFTP open can use it."""
+def _read_smoke_removal_intent(parent: build_folders.AuthorizedRemovalParent, intent: str) -> dict[str, object]:
+    fields = cast(object, json.loads(parent.read_file(intent)))
+    if not isinstance(fields, dict):
+        raise ValueError(f"{parent.path / intent}: invalid smoke removal intent")
+    return cast(dict[str, object], fields)
+
+
+def _smoke_removal_stage(path: Path, fields: Mapping[str, object]) -> build_folders.StagedRemoval:
+    from scripts.lib import build_folders
+
+    stage = build_folders.StagedRemoval.read(fields)
+    if stage is None:
+        raise ValueError(f"{path}: invalid smoke removal intent")
+    return stage
+
+
+def _recover_smoke_removal(path: Path, parent: build_folders.AuthorizedRemovalParent,
+                           intent: str, stage: build_folders.StagedRemoval) -> None:
+    from scripts.lib import build_folders
+
+    if not stage.recover(path, parent=parent):
+        raise OSError(f"{path}: cannot recover the staged smoke folder")
+    if not parent.contains(path.name):
+        released = build_folders.release_removed_folder(path, parent=parent)
+        if released not in (build_folders.FolderPairRelease.RELEASED, build_folders.FolderPairRelease.PAIR_ABSENT):
+            raise OSError(f"{path}: {released.value}")
+    parent.unlink(intent)
+
+
+def _stage_smoke_removal(path: Path, parent: build_folders.AuthorizedRemovalParent,
+                         intent: str, info: os.stat_result, record: Mapping[str, object]) -> bool:
+    from scripts.lib import build_folders
+
+    def save_stage(tree: build_folders.CheckedRemovalTree) -> None:
+        tree.write_intent(intent, {**record, **build_folders.StagedRemoval.from_tree(tree).fields()})
+
+    removed = build_folders.remove_build_folder(path, parent=parent, expected=info, wait=False,
+                                                transient_lock=True, before_stage=save_stage)
+    if removed:
+        parent.unlink(intent)
+    return removed
+
+
+def _remove_smoke_upload(path: Path, parent: build_folders.AuthorizedRemovalParent) -> None:
+    intent = f".{path.name}.smoke-removal.json"
+    if parent.contains(intent):
+        stage = _smoke_removal_stage(path, _read_smoke_removal_intent(parent, intent))
+        _recover_smoke_removal(path, parent, intent, stage)
+    with contextlib.suppress(FileNotFoundError):
+        info = parent.check_entry(path.name)
+        if not _stage_smoke_removal(path, parent, intent, info, {}):
+            raise OSError(f"{path}: guarded smoke bundle removal refused")
+
+
+def _resolve_smoke_upload(bundle: Path, episode: str) -> Path:
     directory = bundle.parent
     if directory.name != f"{bundle.name}.{episode}":
-        bundle.unlink(missing_ok=True)
+        raise ValueError("the smoke bundle must use the episode upload directory")
+    return directory.parent.resolve() / directory.name / bundle.name
+
+
+def clear_smoke_bundle(bundle: Path, episode: str) -> None:
+    """Remove the upload directory before a delayed SFTP open can use it."""
+    from scripts.lib import build_folders
+
+    if bundle.parent.name != f"{bundle.name}.{episode}":
+        with contextlib.suppress(FileNotFoundError), build_folders.authorized_removal_parent(bundle) as parent:
+            parent.unlink(bundle.name)
         return
+    _clear_resolved_smoke_upload(_resolve_smoke_upload(bundle, episode), episode)
+
+
+def _clear_resolved_smoke_upload(bundle: Path, episode: str) -> None:
+    from scripts.lib import build_folders
+
+    directory = bundle.parent
+    if not directory.is_absolute() or directory.name != f"{bundle.name}.{episode}":
+        raise ValueError("the smoke bundle must use the resolved episode upload directory")
     retired = directory.with_name(directory.name + ".retired")
     with contextlib.suppress(FileNotFoundError):
-        _ = directory.rename(retired)
-    with contextlib.suppress(FileNotFoundError):
-        shutil.rmtree(retired)
+        with build_folders.authorized_removal_parent(directory) as parent:
+            if parent.path != directory.parent:
+                raise build_folders.RemovalTreeChanged(f"{directory.parent}: the smoke upload root changed")
+            for path in (directory, retired):
+                _remove_smoke_upload(path, parent.for_target(path))
 
 
 def recover_smoke_folder(episode: str) -> int:
@@ -156,7 +294,9 @@ def recover_smoke_folder(episode: str) -> int:
         raise ValueError(f"{record}: the smoke recovery record is invalid")
     values = cast(dict[str, object], fields)
     checkout_path, launch, bundle = values.get("checkout"), values.get("launch"), values.get("bundle")
-    if not isinstance(checkout_path, str) or not isinstance(launch, str) or not isinstance(bundle, str):
+    upload_root_resolved = values.get("upload_root_resolved", False)
+    if (not isinstance(checkout_path, str) or not isinstance(launch, str) or not isinstance(bundle, str)
+            or not isinstance(upload_root_resolved, bool)):
         raise ValueError(f"{record}: the smoke recovery record is invalid")
     checkout = Path(checkout_path)
     if not checkout.is_absolute() or checkout.resolve() != checkout:
@@ -164,7 +304,10 @@ def recover_smoke_folder(episode: str) -> int:
     keep = build_folders.copy_keep_file(checkout)
     with build_folders.fixed_folder_cleanup_lease(checkout, record) as lease:
         if bundle:
-            clear_smoke_bundle(Path(bundle), episode)
+            if upload_root_resolved:
+                _clear_resolved_smoke_upload(Path(bundle), episode)
+            else:
+                clear_smoke_bundle(Path(bundle), episode)
         if isinstance(lease, build_folders.HeldFixedFolderCleanup):
             environment = {**os.environ, "MAC_SMOKE_LAUNCH_TOKEN": str(smoke_launch_token(checkout, episode)),
                            build_folders.COPY_KEEP_ENV: str(keep)}
@@ -185,6 +328,10 @@ def run_smoke_folder(source: Path, unit: str, commit: str, bundle: str, ref: str
     from scripts.lib import build_copies, build_folders
     from scripts.mac_test import floor_claims
 
+    episode = os.environ["MAC_PLACEMENT"].partition("/")[0]
+    record = smoke_folder_record(episode)
+    if ref:
+        bundle = str(_resolve_smoke_upload(Path(bundle), episode))
     machine = remote.this_machine()
     registration = build_folders.FixedCheckoutRegistration.MAC_SMOKE
     checkout_source = build_folders.FixedCheckoutSource(source, registration)
@@ -193,13 +340,12 @@ def run_smoke_folder(source: Path, unit: str, commit: str, bundle: str, ref: str
           copies.local_mirror_lease(checkout, unit, create_tree=False)):
         locks = tuple(dict.fromkeys((*build_folders.held_build_folder_descriptors(), *copies.COMMAND_LOCKS.get())))
         timeout = build_folders.repository_git_timeout()
-        episode = os.environ["MAC_PLACEMENT"].partition("/")[0]
-        record = smoke_folder_record(episode)
         if os.path.lexists(record):
             raise ValueError(f"{record}: the smoke run already has a saved folder")
-        marker = build_folders.copy_keep_file(checkout)
-        saved: SavedSmokeFolder = {"checkout": str(checkout.resolve()), "launch": launch,
-                                   "bundle": bundle if ref else ""}
+        saved_checkout = checkout.resolve(strict=True)
+        marker = build_folders.copy_keep_file(saved_checkout)
+        saved: SavedSmokeFolder = {"checkout": str(saved_checkout), "launch": launch,
+                                   "bundle": bundle if ref else "", "upload_root_resolved": True}
         write_text_atomic(record, json.dumps(saved), new_file_mode=0o600)
         registration_permitted = False
         try:
@@ -213,8 +359,6 @@ def run_smoke_folder(source: Path, unit: str, commit: str, bundle: str, ref: str
         write_text_atomic(marker, str(record) + "\n", new_file_mode=0o600)
         if ref:
             upload = Path(bundle)
-            if upload.parent.name != f"{upload.name}.{episode}":
-                raise ValueError("the smoke bundle must use the episode upload directory")
             upload.parent.mkdir(mode=0o700)
             try:
                 print(f"mac_smoke_upload={episode}", flush=True)
@@ -224,11 +368,11 @@ def run_smoke_folder(source: Path, unit: str, commit: str, bundle: str, ref: str
                                     "--", bundle, ref], stdin=subprocess.DEVNULL,
                                    pass_fds=locks, timeout=timeout, check=True)
             finally:
-                clear_smoke_bundle(upload, episode)
+                _clear_resolved_smoke_upload(upload, episode)
         target = build_folders.fixed_cargo_folder(checkout)
         environment = {**os.environ,
                        "CARGO_TARGET_DIR": str(target), "CARGO_BUILD_BUILD_DIR": str(target),
-                       build_folders.COPY_KEEP_ENV: str(build_folders.copy_keep_file(checkout)),
+                       build_folders.COPY_KEEP_ENV: str(marker),
                        "MAC_SMOKE_SAVED_FOLDER": str(record),
                        "COPIES_COMMAND_LEASE_FDS": ",".join(map(str, locks))}
 
@@ -354,9 +498,12 @@ def main(words: list[str]) -> int:
         machine, repository, unit, state = arguments
         try:
             return hold_offload_folder(machine, repository, unit, Path(state))
+        except BlockingIOError as error:
+            print("build_folder_held=" + json.dumps(str(error)), flush=True)
+            return os.EX_TEMPFAIL
         except (OSError, ValueError) as error:
             print(f"mac queue: {error}", file=sys.stderr)
-            return os.EX_TEMPFAIL if isinstance(error, BlockingIOError) else 2
+            return 2
     if action == "smoke-recover":
         try:
             return recover_smoke_folder(arguments[0])

@@ -339,8 +339,8 @@ class AssignClaudeLauncherFixture(LauncherFixture):
         _ = (self.root / "scripts/__init__.py").write_text(
             "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n")
         # Keep each copied module in the fixture checkout.
-        for relative in ("astra/astra_roles.py", "astra/astra_work.py", "astra/design_roles.py",
-                     "direct/simplify_daily.py", "lib/nix_env.py", "lib/scratch.py",
+        for relative in ("agents/staff_record.py", "astra/astra_roles.py", "astra/astra_work.py",
+                     "astra/design_roles.py", "direct/simplify_daily.py", "lib/nix_env.py", "lib/scratch.py",
                      "message/relay_identity.py", "message/repeat_guard.py",
                      "production/showrunners.py", "production/staff.py", "whoami/account.py"):
             destination = self.root / "scripts" / relative
@@ -536,7 +536,9 @@ printf '%s\\n' '{answer}'
                        for path in (self.root / "sessions").glob("*.json")]
             session_id = next((str(row["sessionId"]) for row in records if row["name"] == to), "")
             if session_id:
-                transcript = next((self.root / ".claude/projects").rglob(f"{session_id}.jsonl"))
+                transcript = next((path for home in (".claude2", ".claude")
+                                   for path in (self.root / home / "projects").rglob(f"{session_id}.jsonl")), None)
+                assert transcript is not None, f"Missing fixture transcript for {session_id}"
                 environment.update({"STUB_TRANSCRIPT": str(transcript),
                                     "CLAUDE_PROJECTS_DIR": str(transcript.parent.parent),
                                     "CLAUDE_WORKER_SEND_SCRIPT": str(self.root / "send"),

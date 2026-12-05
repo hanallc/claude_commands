@@ -1,6 +1,5 @@
 """Exercise guarded deployment with a private AWS executable and no network."""
 from __future__ import annotations
-from scripts.lint.memory_test_support import write_config_fixture
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -8,6 +7,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from decimal import Decimal
 import fcntl
+from fnmatch import fnmatchcase
 from functools import lru_cache
 from hashlib import sha256
 from io import StringIO
@@ -27,16 +27,20 @@ from typing import ClassVar, Literal, cast, override
 from unittest import mock
 
 
-from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gate_source, gpu_size_trial, hana_box, hana_image, hana_render, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote
+from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, hana_box, hana_image, hana_render, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote
+from scripts.aws_target import gate_retirement
 from scripts.aws_target.control_test_support import TestClock
 from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, hana_command_lock
+from scripts.aws_target import machines
+from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import CostFixture, account_reply, numeric_settings, text_setting, write_hana_config
 from scripts.aws_target.hana_provider import AwsHanaProvider
 from scripts.aws_target.measurement_test_support import DAY, narrow
 from scripts.aws_target.test_box import SYSTEM, FakeTailnet, write_aws_claim
 from scripts.aws_target.test_spot_end import Disk, FakeEc2, TAG as HANA_TAG
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import conf, file_lock
+from scripts.lib import atomic_file, conf, file_lock
 from scripts.mac_test import mac_test
 from scripts.build_targets import target_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -71,6 +75,10 @@ with (root / 'commands.jsonl').open('a') as output:
 def reply(value):
     print(json.dumps(value))
 override = root / (operation + '.json')
+if '--bucket' in args:
+    bucket_override = root / (operation + '-' + args[args.index('--bucket') + 1] + '.json')
+    if bucket_override.exists():
+        override = bucket_override
 if override.exists():
     reply(json.loads(override.read_text()))
     sys.exit(0)
@@ -267,6 +275,18 @@ elif operation == 'describe-spot-price-history':
                                  'SpotPrice': '0.1'}]})
 elif operation == 'get-service-quota':
     reply({'Quota': {'Value': 128}})
+elif operation == 'list-buckets':
+    reply({'Buckets': []})
+elif operation == 'delete-objects':
+    (root / 'list-objects-v2.json').write_text('{}')
+    reply({})
+elif operation == 'delete-bucket':
+    name = args[args.index('--bucket') + 1]
+    buckets = root / 'list-buckets.json'
+    current = json.loads(buckets.read_text())
+    current['Buckets'] = [row for row in current['Buckets'] if row['Name'] != name]
+    buckets.write_text(json.dumps(current))
+    reply({})
 elif operation == 'get-cost-and-usage':
     period = args[args.index('--time-period') + 1]
     assert all(len(part.split('=')[1]) == 10 for part in period.split(','))
@@ -353,6 +373,83 @@ class FixtureExecutor:
         if check:
             result.check_returncode()
         return result
+
+
+class RegionalRetirementAws:
+    """Keep CloudFormation status and storage counts for the retirement tests."""
+
+    def __init__(self, regions: Sequence[str], fault: str) -> None:
+        self.fault: str = fault
+        self.calls: list[tuple[str, str]] = []
+        self.deletes: list[str] = []
+        self.waits: list[str] = []
+        self.status: dict[str, str] = dict.fromkeys(regions, 'UPDATE_COMPLETE')
+
+    @staticmethod
+    def stack_id(region: str) -> str:
+        return f'arn:aws:cloudformation:{region}:123456789012:stack/fixture-build-gates-{region}/fixture'
+
+    def run(self, arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+        region_index = arguments.index('--region') + 1
+        region, operation = arguments[region_index], arguments[region_index + 2]
+        self.calls.append((region, operation))
+        assert '--profile' not in arguments
+        assert ledger.mapping(options['env'])['AWS_ACCESS_KEY_ID'] == 'fixture-admin-id'
+        reply: dict[str, object]
+        if operation == 'get-caller-identity':
+            reply = {'Account': '999999999999' if self.fault == 'account' else '123456789012'}
+        else:
+            reply = self.regional_reply(region, operation, arguments)
+        error = reply.get('failure', '')
+        return subprocess.CompletedProcess(arguments, 254 if error else 0, json.dumps(reply), str(error))
+
+    def regional_reply(self, region: str, operation: str, arguments: Sequence[str]) -> dict[str, object]:
+        status = self.status[region]
+        stack_id = self.stack_id(region)
+        second = region == next(reversed(self.status))
+        if operation == 'list-stacks':
+            return {'StackSummaries': [{'StackName': f'fixture-build-gates-{region}', 'StackStatus': status,
+                    'StackId': stack_id + '-new' if second and self.fault == 'replaced' else stack_id}]}
+        if operation == 'get-template':
+            resources = {'GateSecurityGroup': {'Type': 'AWS::EC2::SecurityGroup'}}
+            if second and self.fault == 'template':
+                resources['OtherBucket'] = {'Type': 'AWS::S3::Bucket'}
+            if second and self.fault == 'template-text':
+                return {'TemplateBody': 'Resources:\n  GateSecurityGroup:\n    Type: AWS::EC2::SecurityGroup\n'}
+            return {'TemplateBody': {'Resources': resources}}
+        if operation == 'list-stack-resources':
+            summaries = [{'LogicalResourceId': 'GateSecurityGroup', 'ResourceType': 'AWS::EC2::SecurityGroup',
+                          'PhysicalResourceId': 'sg-fixture-retired'}]
+            if second and self.fault == 'resource':
+                summaries.append({'LogicalResourceId': 'OtherBucket', 'ResourceType': 'AWS::S3::Bucket'})
+            return {'StackResourceSummaries': summaries}
+        if operation == 'describe-instances':
+            return {'Reservations': [{'Instances': [{}]}] if second and self.fault == 'instance' else []}
+        if operation == 'describe-spot-instance-requests':
+            return {'SpotInstanceRequests': [{'State': 'open'}] if second and self.fault == 'spot' else []}
+        if operation == 'describe-snapshots':
+            if second and (self.fault == 'storage' or self.fault == 'after-storage' and status == 'DELETE_COMPLETE'):
+                return {'failure': 'An error occurred (AccessDenied) when calling the DescribeSnapshots operation'}
+            return {'Snapshots': [{'StorageTier': 'archive'}, {'StorageTier': 'standard'}]}
+        if operation == 'describe-volumes':
+            volumes = [{'VolumeType': 'gp3', 'Size': 24}]
+            if second:
+                volumes.extend([{'VolumeType': 'gp3', 'Size': 40}, {'VolumeType': 'io2', 'Size': 128}])
+            return {'Volumes': volumes}
+        if operation == 'describe-log-groups':
+            return {'logGroups': [] if status == 'DELETE_COMPLETE' else [{'storedBytes': 123}]}
+        if operation == 'list-buckets':
+            return {'Buckets': [{'Name': 'private-fixture-bucket'}]}
+        if operation == 'delete-stack':
+            self.deletes.append(arguments[arguments.index('--stack-name') + 1])
+            self.status[region] = 'DELETE_IN_PROGRESS'
+            return {}
+        if operation == 'wait':
+            self.waits.append(arguments[arguments.index('--stack-name') + 1])
+            if not (second and self.fault == 'unconfirmed'):
+                self.status[region] = 'DELETE_COMPLETE'
+            return {}
+        raise AssertionError(f'Unexpected regional AWS operation: {operation}')
 
 
 class GateImageAws:
@@ -657,6 +754,7 @@ class HanaSetupFailureTests(CostFixture):
 
     def test_hana_setup_reports_another_host_override_that_blocks_tune(self) -> None:
         key = 'spot_max_usd_per_hour'
+        _ = write_config_fixture(conf.path('machines'), 'aliases=other-host\n')
         text_setting(self.workload, key, '0.15')
         text_setting(self.workload, f'{key}.other-host', '0.20')
         subject = self.subject(FakeEc2(), spot_prices=(('us-east-2b', '0.18'),))
@@ -1511,6 +1609,7 @@ class HanaSetupFailureTests(CostFixture):
                 self.assertEqual(self.policy_calls, [])
 
     def test_hana_setup_takes_the_box_at_the_deadline_and_holds_it_through_the_probe(self) -> None:
+        _ = write_config_fixture(conf.path('build_targets'), 'enabled.hana-aws=on\n')
         subject, _ = self.policy_update_fixture([{
             'LogicalResourceId': 'ScalerPolicy', 'ResourceType': 'AWS::IAM::ManagedPolicy',
             'Action': 'Modify', 'Replacement': 'False',
@@ -2219,7 +2318,7 @@ class DeploymentTests(CostFixture):
             self.replace(key, value)
         gates = self.root / 'cloud_gate.conf'
         self.configure_gate(
-            "regions=us-east-1\nroot_gib=40\nspot_max_usd_per_hour=0.8\nshared_usd_per_month=1\n")
+            "regions=us-east-1\nroot_gib=40\nshared_usd_per_month=1\n")
         # Quota cases assume these targets; pin them in place so a /tune of the shipped values never breaks a test.
         _ = gates.write_text(re.sub(r'^(gpu_spot_quota_request_vcpus)=.*$', r'\1=4',
                                     re.sub(r'^(spot_quota_request_vcpus)=.*$', r'\1=128', gates.read_text(), flags=re.M), flags=re.M))
@@ -2741,8 +2840,8 @@ sys.exit(7)
                      ) -> tuple[deploy.Deployment, list[list[str]]]:
         subject = self.update_fixture()
         self.set_clock(self.now + 1)
-        self.configure_gate('instance_types.default=m7a.8xlarge m7a.4xlarge\n'
-            + 'hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n'
+        self.configure_gate('machines=m7a.8xlarge cpu 32, m7a.4xlarge cpu 16\n'
+            + 'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n'
             + 'spot_candidate_regions=us-east-2\n'
             + 'gpu_setup_dry_run_retry_timeout_s=1\ngpu_setup_dry_run_retry_interval_s=1')
         text_setting(self.settings, 'region', 'us-east-2')
@@ -2832,8 +2931,6 @@ sys.exit(7)
             'build-admin', 'us-east-1', 1, execute=execute)))
         _ = self.enterContext(mock.patch.object(subject, '_stack', return_value=outputs))
         _ = self.enterContext(mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value='fixture-revision'))
-        _ = self.enterContext(mock.patch.object(gate_source, 'prepare_tools',
-                                               return_value=('/nix/store/' + 'a' * 32 + '-fixture',)))
 
         def scaler(arguments: Sequence[str], *, env: dict[str, str] | None = None,
                    **_options: object) -> subprocess.CompletedProcess[str]:
@@ -2977,6 +3074,9 @@ sys.exit(7)
     def test_gate_up_records_regional_stack_after_home_stack(self) -> None:
         subject, commands = self.gate_fixture()
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
+        write_text_atomic(self.state / 'gate-deployment.json', json.dumps({
+            'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture'],
+        }))
         west: dict[str, object] = {'region': 'us-west-2', 'image': 'ami-west', 'subnets': [],
             'template': 'lt-west', 'version': '1', 'security_group': 'sg-west', 'stack': 'fixture-west'}
         network = deploy.RegionalNetwork('us-west-2', 'vpc-fixture-west', [], 'ami-west')
@@ -3000,6 +3100,7 @@ sys.exit(7)
         self.assertTrue(vpcs[1].endswith(':vpc/vpc-fixture-west'))
         self.assertTrue(ledger.text(passed['GateRegionImages'], 'ParameterValue').endswith(':ec2:us-west-2::image/ami-west'))
         saved = remote.read_record(self.state / 'gate-deployment.json')
+        self.assertNotIn('source_tool_paths', saved)
         self.assertEqual([row['region'] for row in ledger.rows(saved, 'regions')], ['us-east-2', 'us-west-2'])
         self.assertEqual(ledger.rows(saved, 'regions')[1], west)
         self.assertEqual(saved['instance_types'], ['m7a.8xlarge', 'm7a.4xlarge'])
@@ -3066,8 +3167,7 @@ sys.exit(7)
             self.assertEqual(deployed(), list(stacks))
 
             commands.clear()
-            home_change = source.replace('"ec2:DescribeInstanceTypeOfferings",',
-                                         '"ec2:DescribeInstanceTypeOfferings", "ec2:DescribeInstanceTypes",', 1)
+            home_change = source.replace('                "ec2:DescribeInstanceTypes",\n', '', 1)
             self.assertNotEqual(home_change, source)
             write_text_atomic(template, home_change)
             self.assertTrue(subject.gate_up(approve_resources=True))
@@ -3282,8 +3382,8 @@ sys.exit(7)
         text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-west-2 us-east-1 us-east-2 us-west-2')
         gpu_types = ('g6.xlarge', 'g4dn.xlarge', 'g4ad.xlarge', 'g5.xlarge')
         # The fixture names its own types, so a tuned live value never changes this test.
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.8xlarge')
-        text_setting(self.root / 'cloud_gate.conf', 'gpu_instance_types', ' '.join(gpu_types))
+        text_setting(self.root / 'cloud_gate.conf', 'machines', 'm7a.8xlarge cpu 32')
+        text_setting(self.root / 'cloud_gate.conf', 'test_machines', machine_entries(gpu_types, 'gpu'))
         price_regions: list[str] = []
         def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
             args = list(arguments)
@@ -3330,17 +3430,14 @@ sys.exit(7)
             ('m7a.4xlarge m7a.8xlarge', {'us-east-1': 'timeout', 'us-west-2': 32}, 32),
             ('m7a.xlarge', {'us-east-1': 2, 'us-west-2': 4}, 4),
             ('m7a.large', {'us-east-1': 1, 'us-west-2': 2}, 2),
-            ('m7a', {'us-east-1': 1, 'us-west-2': 32}, 0),
-            ('m7a.metal', {'us-east-1': 1, 'us-west-2': 32}, 0),
-            ('m7a.unknown', {'us-east-1': 1, 'us-west-2': 32}, 0),
-            ('m7a m7a.metal m7a.large m7a.8xlarge m7a.xlarge', {'us-east-1': 16, 'us-west-2': 32}, 32))
+            ('m7a.large m7a.8xlarge m7a.xlarge', {'us-east-1': 16, 'us-west-2': 32}, 32))
         for command in ('prices',):
             for instance_types, quotas, largest in cases:
                 with self.subTest(command=command, quotas=quotas, instance_types=instance_types):
                     gates = self.root / 'cloud_gate.conf'
                     text_setting(gates, 'regions', ' '.join(quotas))
                     text_setting(gates, 'spot_candidate_regions', ' '.join(quotas))
-                    text_setting(gates, 'instance_types.default', instance_types)
+                    text_setting(gates, 'machines', machine_entries(instance_types.split()))
                     subject = self.deployment()
                     subject.admin.credentials = subject.admin.get()
                     calls: list[tuple[str, str]] = []
@@ -3403,9 +3500,7 @@ sys.exit(7)
                             expected.append(line)
                         else:
                             expected.append(f'{region}: Spot quota {quota} vCPUs')
-                            if largest == 0:
-                                expected.append(f'{region}: gate vCPU count is unknown')
-                            elif quota < largest:
+                            if quota < largest:
                                 expected.append(f'{region}: cannot run one gate ({largest} vCPUs); ask AWS for a Spot vCPU quota increase in this region.')
                     self.assertEqual(lines, expected)
                     self.assertNotIn('fixture-admin-secret', output)
@@ -3485,7 +3580,7 @@ sys.exit(7)
         other, candidate = 'us-west-2', 'eu-north-1'
         text_setting(gates, 'regions', home + ' ' + other)
         text_setting(gates, 'spot_candidate_regions', other + ' ' + candidate)
-        text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', '{"g6.8xlarge": "1"}')
+        text_setting(gates, 'test_machines', 'g6.8xlarge gpu 32')
         applied = {'L-34B43A08': 120, 'L-3819A6DF': 32}
         day_ago = datetime.fromtimestamp(self.now - 86400, UTC)
         hours_ago = datetime.fromtimestamp(self.now - 10800, UTC).isoformat()
@@ -3591,7 +3686,7 @@ sys.exit(7)
         home = conf.read(self.settings).text('region')
         other = 'us-west-2'
         text_setting(gates, 'regions', home + ' ' + other)
-        text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', '{"g6.8xlarge": "1"}')
+        text_setting(gates, 'test_machines', 'g6.8xlarge gpu 32')
         history = 'list-requested-service-quota-change-history-by-quota'
         cases = (
             ('get-service-quota', 'AccessDeniedException'), (history, 'AccessDeniedException'),
@@ -3661,7 +3756,7 @@ sys.exit(7)
         applied = 4
         for size, needed in (('g4dn.xlarge', 4), ('g6.8xlarge', 32)):
             with self.subTest(size=size):
-                text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', json.dumps({size: '1'}))
+                text_setting(gates, 'test_machines', machine_entries((size,), 'gpu'))
                 subject = self.deployment()
                 def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
                     operation = arguments[arguments.index('service-quotas') + 1]
@@ -3686,7 +3781,7 @@ sys.exit(7)
         home = conf.read(self.settings).text('region')
         other = 'us-west-2'
         text_setting(gates, 'regions', home + ' ' + other)
-        text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', '{"g6.8xlarge": "1"}')
+        text_setting(gates, 'test_machines', 'g6.8xlarge gpu 32')
         needed = 32
         history = 'list-requested-service-quota-change-history-by-quota'
         for failure in ('get-service-quota', history):
@@ -3715,7 +3810,7 @@ sys.exit(7)
 
     def test_quota_status_omits_identifiers_from_a_closed_request(self) -> None:
         gates = self.root / 'cloud_gate.conf'
-        text_setting(gates, 'gpu_size_trial_spot_max_usd_per_hour', '{"g6.xlarge": "1"}')
+        text_setting(gates, 'test_machines', 'g6.xlarge gpu 4')
         subject = self.deployment()
 
         def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
@@ -4365,10 +4460,17 @@ sys.exit(7)
         gates = conf.read(self.root / 'cloud_gate.conf')
         regions = gates.words('spot_candidate_regions')
         partition, account = 'aws', '1' * 12
+        settings = aws_config.read_deployment_settings(self.settings)
+        networks = [deploy.RegionalNetwork(region, 'vpc-' + 'f' * 17, [], 'ami-' + 'f' * 17)
+                    for region in regions[1:]]
+        parameters = deploy.gate_parameters(settings, gates, partition, account, 'd' * 32, networks, [])
         values: dict[str, object] = {
             'GateVpcs': [f'arn:{partition}:ec2:{region}:{account}:vpc/vpc-{"f" * 17}' for region in regions],
             'GateRegionImages': [f'arn:{partition}:ec2:{region}::image/ami-{"f" * 17}' for region in regions[1:]],
-            'GateInstanceTypes': gates.words('instance_types.default'), 'GateGpuInstanceTypes': gates.words('gpu_instance_types')}
+            'GateInstanceTypes': machines.listed('cpu', gates), 'GateGpuInstanceTypes': machines.listed('gpu', gates),
+            'GateGpuBucketArns': parameters['GateGpuBucketArns'].split(','),
+            'GateGpuInputArns': parameters['GateGpuInputArns'].split(','),
+            'GateGpuCreationArn': parameters['GateGpuCreationArn']}
         names = {'AWS::Partition': partition, 'AWS::AccountId': account, 'AWS::Region': regions[0]}
         def render(value: object) -> object:
             if isinstance(value, str):
@@ -4461,6 +4563,147 @@ sys.exit(7)
         self.assertEqual(snapshots, ['snap-west'])
         self.assertFalse(teardown.remove_regional_gates(api, self.state))
 
+    def retirement_fixture(self, *retired: str, fault: str = '') -> RegionalRetirementAws:
+        text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-1 us-west-2')
+        kept = ('us-west-2',)
+        names = {region: f'fixture-build-gates-{region}' for region in (*retired, *kept)}
+        if fault == 'home':
+            names[retired[-1]] = 'fixture-build'
+        digests = {region: {'StackId': RegionalRetirementAws.stack_id(region),
+                            'digest': 'b' * 64, 'LastUpdatedTime': None} for region in names}
+        if fault == 'digest-only':
+            del names[retired[-1]]
+        if fault == 'missing-digest':
+            del digests[retired[-1]]
+        manifest = {'regions': [{'region': region} for region in ('us-east-1', *kept)]}
+        home = {'stack_id': 'arn:aws:cloudformation:us-east-1:123456789012:stack/fixture-build/fixture'}
+        for file, record in (('regional-stacks.json', names), ('regional-stack-digests.json', digests),
+                             ('gate-deployment.json', manifest), ('deployment.json', home)):
+            write_text_atomic(self.state / file, json.dumps(record))
+        return RegionalRetirementAws(retired, fault)
+
+    def run_retirement(self, cloud: RegionalRetirementAws, *flags: str) -> tuple[int, str, str]:
+        def run(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            with account_stack_lock(self.state) as access:
+                self.assertIs(access, file_lock.LockResult.BUSY)
+            return cloud.run(arguments, **options)
+
+        process = SimpleNamespace(**{**cast(Mapping[str, object], vars(subprocess)), 'run': run})
+        command = ['deploy.py', 'retire-gate-regions', '--settings', str(self.settings), *flags]
+        with (mock.patch.object(aws_cli, 'subprocess', process), mock.patch.object(sys, 'argv', command),
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
+            result = deploy.main()
+        return result, output.getvalue(), errors.getvalue()
+
+    def test_retire_gate_regions_deletes_verified_stacks_and_reports_storage(self) -> None:
+        retired = ('ap-northeast-1', 'sa-east-1')
+        cloud = self.retirement_fixture(*retired)
+        result, output, errors = self.run_retirement(cloud, '--approve-destroy')
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(output.splitlines()[0], 'Retire gate regions: ap-northeast-1, sa-east-1')
+        self.assertEqual(cloud.deletes, [cloud.stack_id(region) for region in retired])
+        self.assertEqual(cloud.deletes, cloud.waits)
+        first_delete = next(index for index, call in enumerate(cloud.calls) if call[1] == 'delete-stack')
+        storage = (('ap-northeast-1', 1, {'gp3': 1}, {'gp3': 24}),
+                   ('sa-east-1', 3, {'gp3': 2, 'io2': 1}, {'gp3': 64, 'io2': 128}))
+        for region, total, counts, gib in storage:
+            self.assertIn((region, 'list-stack-resources'), cloud.calls[:first_delete])
+            self.assertIn((region, 'list-buckets'), cloud.calls[:first_delete])
+            for phase, logs in (('before delete', 1), ('after delete', 0)):
+                prefix = f'{region}: {phase} '
+                line = next(line for line in output.splitlines() if line.startswith(prefix))
+                self.assertEqual(cast(object, json.loads(line.removeprefix(prefix))), {
+                    'snapshots_by_tier': {'archive': 1, 'standard': 1}, 'volumes': total,
+                    'volume_count_by_type': counts, 'volume_gib_by_type': gib, 'log_groups': logs,
+                    'log_stored_bytes': 123 if logs else 0, 'general_purpose_buckets': 1,
+                })
+            self.assertIn(f'{region}: DELETE_COMPLETE', output)
+        self.assertNotRegex(output + errors, r'arn:|123456789012|sg-fixture|private-fixture')
+        for name in ('regional-stacks.json', 'regional-stack-digests.json'):
+            self.assertEqual(set(remote.read_record(self.state / name)), {'us-west-2'})
+
+    def test_retire_gate_regions_refuses_all_deletes_when_preflight_fails(self) -> None:
+        for fault, reason in (('resource', 'resource outside'), ('template', 'resource outside'),
+                              ('template-text', 'must be a JSON object'),
+                              ('home', 'regional gate stack'), ('account', 'saved build account'),
+                              ('digest-only', 'requires DELETE_COMPLETE'), ('missing-digest', 'StackId is missing'),
+                              ('replaced', 'different StackId'), ('instance', 'gate instance'),
+                              ('spot', 'Spot request'), ('storage', 'AccessDenied')):
+            with self.subTest(fault=fault):
+                cloud = self.retirement_fixture('ap-northeast-1', 'sa-east-1', fault=fault)
+                records = [self.state / name for name in ('regional-stacks.json', 'regional-stack-digests.json')]
+                before = [path.read_bytes() for path in records]
+                result, output, errors = self.run_retirement(cloud, '--approve-destroy')
+                self.assertEqual(result, 1, output + errors)
+                self.assertIn(reason, errors)
+                self.assertEqual(cloud.deletes, [])
+                self.assertEqual([path.read_bytes() for path in records], before)
+                if fault == 'account':
+                    self.assertEqual(cloud.calls, [('us-east-1', 'get-caller-identity')])
+
+    def test_retire_gate_regions_resumes_when_deletion_or_storage_read_is_incomplete(self) -> None:
+        retired = ('ap-northeast-1', 'sa-east-1')
+        names, digests = 'regional-stacks.json', 'regional-stack-digests.json'
+        kept = {'us-west-2'}
+        pending_records = kept | {'sa-east-1'}
+        cases = (
+            ('unconfirmed', '', 'did not confirm DELETE_COMPLETE', pending_records, pending_records),
+            ('after-storage', '', 'after delete storage read failed', pending_records, pending_records),
+            ('before-publish', names, 'interrupted', pending_records, pending_records),
+            ('after-publish', names, 'durability unconfirmed', kept, pending_records),
+            ('before-publish', digests, 'interrupted', kept, pending_records),
+            ('after-publish', digests, 'durability unconfirmed', kept, kept),
+        )
+        for fault, record, reason, saved_names, saved_digests in cases:
+            with self.subTest(fault=fault, record=record):
+                cloud = self.retirement_fixture(*retired, fault=fault)
+
+                def stop_before_publish() -> None:
+                    raise KeyboardInterrupt
+
+                def fail_sync(folder: Path) -> None:
+                    raise OSError(f'Fixture could not sync {folder.name}')
+
+                def write(path: Path, data: str, *, new_file_mode: int) -> None:
+                    if path.name != record or retired[-1] in ledger.mapping(cast(object, json.loads(data))):
+                        write_text_atomic(path, data, new_file_mode=new_file_mode)
+                    elif fault == 'before-publish':
+                        write_text_atomic(path, data, new_file_mode=new_file_mode, before_replace=stop_before_publish)
+                    else:
+                        with mock.patch.object(atomic_file, 'sync_folder', fail_sync):
+                            write_text_atomic(path, data, new_file_mode=new_file_mode)
+
+                with mock.patch.object(gate_retirement, 'write_text_atomic', write):
+                    result, output, errors = self.run_retirement(cloud, '--approve-destroy')
+                self.assertEqual(result, 1)
+                self.assertIn('Retired regions done: ap-northeast-1', output)
+                pending = 'sa-east-1' if fault == 'unconfirmed' else 'none'
+                self.assertIn(f'Retired regions not done: {pending}', output)
+                self.assertIn(reason, errors)
+                self.assertEqual(set(remote.read_record(self.state / names)), saved_names)
+                self.assertEqual(set(remote.read_record(self.state / digests)), saved_digests)
+                cloud.fault = ''
+                result, output, errors = self.run_retirement(cloud, '--approve-destroy')
+                self.assertEqual(result, 0, output + errors)
+                self.assertEqual(cloud.deletes, [cloud.stack_id(region) for region in retired])
+                waits = (*retired, 'sa-east-1') if fault == 'unconfirmed' else retired
+                self.assertEqual(cloud.waits, [cloud.stack_id(region) for region in waits])
+                for name in (names, digests):
+                    self.assertEqual(set(remote.read_record(self.state / name)), kept)
+
+    def test_retire_gate_regions_requires_destroy_approval_and_skips_an_empty_set(self) -> None:
+        cloud = self.retirement_fixture('ap-northeast-1')
+        result, output, errors = self.run_retirement(cloud)
+        self.assertEqual(result, 0, errors)
+        self.assertIn('Retire gate regions: ap-northeast-1', output)
+        self.assertIn('--approve-destroy', output)
+        self.assertEqual(cloud.calls, [])
+        cloud = self.retirement_fixture()
+        result, output, errors = self.run_retirement(cloud, '--approve-destroy')
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(output, 'Retire gate regions: none\n')
+        self.assertEqual(cloud.calls, [])
+
     def test_down_removes_regional_stack_and_copied_image_before_snapshot(self) -> None:
         from scripts.aws_target import teardown
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
@@ -4510,11 +4753,9 @@ sys.exit(7)
                     self.assertEqual(progress[0], f'{command}: {title} (can take several minutes)')
                     self.assertRegex(progress[1], '^' + re.escape(f'{command}: {title}') + r' done in \d+ s$')
 
-    def test_gate_up_allows_each_default_and_testing_type(self) -> None:
-        # List 1051: a --box-type run can launch a type allowed for testing, so the stack allows both lists.
+    def test_gate_up_grants_every_cpu_type(self) -> None:
         subject, commands = self.gate_fixture()
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.8xlarge')
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types.allowed_for_testing', 'c7a.4xlarge m7a.8xlarge')
+        text_setting(self.root / 'cloud_gate.conf', 'machines', 'm7a.8xlarge cpu 32, c7a.4xlarge cpu 16')
         self.assertTrue(subject.gate_up(approve_resources=True))
         arguments = next(args for args in commands if 'create-change-set' in args)
         parameters = ledger.rows({'rows': cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))}, 'rows')
@@ -4534,7 +4775,7 @@ sys.exit(7)
             self.assertEqual(by_name[key], {'ParameterKey': key, 'UsePreviousValue': True})
         self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,m7a.4xlarge')
         self.assertEqual(by_name['GateRootGiB']['ParameterValue'], '40')
-        self.assertEqual(by_name['GateSpotMaxPrice']['ParameterValue'], '0.8')
+        self.assertEqual(by_name['GateSpotMaxPrice']['ParameterValue'], '0.80')
         saved = remote.read_record(self.state / 'gate-deployment.json')
         self.assertEqual(saved['artifact_prefix'], 'artifacts/fixture-role:')
         self.assertEqual(saved['revision'], 'fixture-revision')
@@ -4543,16 +4784,15 @@ sys.exit(7)
         self.assertEqual(after, before + (ledger.PricedResource('gate-shared', Decimal(1)),))
         self.assertTrue(any('execute-change-set' in args for args in commands))
 
-    def test_gate_setup_grants_and_records_the_sorted_union_of_gpu_trial_types(self) -> None:
+    def test_gate_setup_grants_the_test_machines_in_list_order(self) -> None:
         subject, commands = self.gate_fixture()
         self.configure_gate(
-            'regions=us-east-2\nhana_gpu_instance_types=g6.2xlarge g4dn.2xlarge\n' +
-            'gpu_size_trial_spot_max_usd_per_hour={"g6.2xlarge":0.98,"g4dn.xlarge":0.5}')
+            'regions=us-east-2\ntest_machines=g6.2xlarge gpu 8, g4dn.2xlarge gpu 8, g4dn.xlarge gpu 4')
         self.assertTrue(subject.gate_up(approve_resources=True))
         arguments = next(args for args in commands if 'create-change-set' in args)
         parameters = ledger.rows({'rows': cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))}, 'rows')
         applied = next(row['ParameterValue'] for row in parameters if row['ParameterKey'] == 'GateGpuInstanceTypes')
-        expected = ['g4dn.2xlarge', 'g4dn.xlarge', 'g6.2xlarge']
+        expected = ['g6.2xlarge', 'g4dn.2xlarge', 'g4dn.xlarge']
         self.assertEqual(applied, ','.join(expected))
         self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['gpu_instance_types'], expected)
 
@@ -4575,8 +4815,7 @@ sys.exit(7)
     def test_gate_setup_proves_each_saved_gpu_type_and_the_result_transfer(self) -> None:
         subject, commands = self.gate_fixture()
         self.configure_gate(
-            'regions=us-east-2\nhana_gpu_instance_types=g4dn.2xlarge\n' +
-            'gpu_size_trial_spot_max_usd_per_hour={"g6.2xlarge":0.98}')
+            'regions=us-east-2\ntest_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8')
         subject.clock = lambda: self.now + 3 if any('abort-multipart-upload' in args for args in commands) else self.now
         with (mock.patch.dict(os.environ, {'AWS_ACCESS_KEY_ID': 'fixture-admin', 'AWS_PROFILE': 'build-admin'}),
               redirect_stdout(StringIO()) as output):
@@ -4921,9 +5160,69 @@ sys.exit(7)
         self.assertNotIn('GateScalerPolicy', regional)
         self.assertNotIn('GateGpuTrialScalerPolicy', regional)
         gpu_statements = ledger.rows(ledger.mapping(properties[1]['PolicyDocument']), 'Statement')
+        vcpu_grants: list[tuple[object, object]] = []
+        for row in gpu_statements:
+            action = row['Action']
+            actions = (action,) if isinstance(action, str) else gpu_size_trial.string_list(action)
+            if 'ec2:DescribeInstanceTypes' in actions:
+                vcpu_grants.append((row['Effect'], row['Resource']))
+        self.assertEqual(vcpu_grants, [('Allow', '*')])
         gpu_instance = gpu_statements[0]
         self.assertEqual(ledger.mapping(ledger.mapping(gpu_instance['Condition'])['Null'])['aws:RequestTag/GpuSizeTrial'], 'false')
         self.assertIn('ec2:InstanceProfile', ledger.mapping(ledger.mapping(gpu_instance['Condition'])['ArnEquals']))
+        granted = [statement for statement in gpu_statements if 's3:ResourceAccount' in
+                   ledger.mapping(ledger.mapping(statement.get('Condition', {})).get('StringEquals', {}))]
+        bucket_scope, object_scope = granted
+        self.assertIn('s3:ListBucket', cast(list[str], bucket_scope['Action']))
+        self.assertCountEqual(cast(list[str], object_scope['Action']),
+                              ('s3:GetObject', 's3:PutObject', 's3:AbortMultipartUpload'))
+        text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-east-1 eu-central-1 ap-south-1')
+        gates = conf.read(self.root / 'cloud_gate.conf')
+        settings = aws_config.read_deployment_settings(self.settings)
+        deployment = 'd' * 32
+        prefix = f'arn:aws:s3:::cloud-claude-gate-{deployment}-'
+        parameters = deploy.gate_parameters(settings, gates, 'aws', '123456789012', deployment, [], [])
+        refs: dict[str, object] = {'GateGpuBucketArns': parameters['GateGpuBucketArns'].split(','),
+                                  'GateGpuInputArns': parameters['GateGpuInputArns'].split(','),
+                                  'GateGpuCreationArn': parameters['GateGpuCreationArn']}
+        for statement, suffix in ((bucket_scope, ''), (object_scope, '/requests/gpu-size-trial/*')):
+            self.assertEqual(ledger.mapping(ledger.mapping(statement['Condition'])['StringEquals'])['s3:ResourceAccount'],
+                             {'Ref': 'AWS::AccountId'})
+            arns = plan_run.resolve_template(statement['Resource'], refs, {})
+            self.assertCountEqual(cast(list[str], arns),
+                                  [prefix + region + suffix for region in ('us-east-1', 'eu-central-1')])
+        object_arns = cast(list[str], plan_run.resolve_template(object_scope['Resource'], refs, {}))
+        for region, key, allowed in (
+            ('eu-central-1', 'requests/gpu-size-trial/closure/key', True),
+            ('eu-central-1', 'nested/requests/gpu-size-trial/closure/key', False),
+            ('ap-south-1', 'requests/gpu-size-trial/closure/key', False),
+        ):
+            with self.subTest(region=region, key=key):
+                self.assertEqual(any(fnmatchcase(prefix + region + '/' + key, arn) for arn in object_arns), allowed)
+        create, = (statement for statement in gpu_statements
+                   if statement['Effect'] == 'Allow' and 's3:CreateBucket' in cast(list[str], statement['Action']))
+        self.assertEqual(create['Resource'], bucket_scope['Resource'])
+        deny_name, = (statement for statement in gpu_statements if 'NotResource' in statement)
+        deny_location, = (statement for statement in gpu_statements
+                          if statement['Effect'] == 'Deny' and 'Resource' in statement)
+        self.assertEqual((deny_name['Effect'], deny_name['Action']), ('Deny', 's3:CreateBucket'))
+        self.assertEqual(deny_location['Action'], 's3:CreateBucket')
+        self.assertEqual(deny_location['Resource'], deny_name['NotResource'])
+        self.assertEqual(ledger.mapping(deny_location['Condition']),
+                         {'StringNotEquals': {'aws:RequestedRegion': 'us-east-1'}, 'Null': {'s3:LocationConstraint': 'true'}})
+        self.assertEqual(ledger.mapping(ledger.mapping(create['Condition'])['StringEqualsIfExists']),
+                         {'s3:LocationConstraint': '${aws:RequestedRegion}'})
+        bucket_arns = cast(list[str], plan_run.resolve_template(create['Resource'], refs, {}))
+        enforced_arn = plan_run.resolve_template(deny_name['NotResource'], refs, {})
+        assert isinstance(enforced_arn, str)
+        for name_region, endpoint, allowed in (('eu-central-1', 'eu-central-1', True),
+                                                ('us-east-1', 'us-east-1', True),
+                                                ('eu-central-1', 'us-east-1', False),
+                                                ('ap-south-1', 'ap-south-1', False)):
+            with self.subTest(name_region=name_region, endpoint=endpoint):
+                requested = prefix + name_region
+                self.assertEqual(requested in bucket_arns
+                    and requested == enforced_arn.replace('${aws:RequestedRegion}', endpoint), allowed)
 
     def test_gate_deployment_rejects_a_change_to_a_rust_resource(self) -> None:
         subject, commands = self.gate_fixture('Instance')
@@ -5439,6 +5738,46 @@ else: raise AssertionError(args)
         self.assertIn('admin.gpg, and the box image', output.getvalue())
         self.assertIn('--approve-destroy', output.getvalue())
         self.assertEqual({path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()}, before)
+
+    def test_down_removes_only_the_deployments_lazy_gpu_buckets(self) -> None:
+        _ = self.removal_fixture()
+        identity = remote.read_record(self.state / 'deployment.json')
+        deployment = ledger.text(identity, 'deployment_id')
+        prefix = 'cloud-claude-gate-' + deployment
+        region = 'eu-central-1'
+        bucket = prefix + '-' + region
+        unrelated = [prefix, 'cloud-claude-gate-another-us-west-2']
+        operations = ('abort-multipart-upload', 'delete-objects', 'delete-bucket')
+        for refused in ([], [prefix + '-eu-south-1', prefix + '-us-west-2']):
+            with self.subTest(refused=refused):
+                before = {operation: len(self.commands(operation)) for operation in operations}
+                for file, contents in (
+                    ('list-buckets', {'Buckets': [{'Name': name} for name in [*refused, bucket, *unrelated]]}),
+                    ('get-bucket-tagging', {'TagSet': [{'Key': 'GateDeployment', 'Value': deployment},
+                                                      {'Key': 'Workload', 'Value': 'cloud-claude-gate'}]}),
+                    ('list-multipart-uploads', {'Uploads': [
+                        {'Key': 'requests/gpu-size-trial/incomplete', 'UploadId': 'one'}]}),
+                    ('list-objects-v2', {'Contents': [{'Key': 'requests/gpu-size-trial/closure/export'}]}),
+                    ('abort-multipart-upload', {}),
+                ):
+                    write_text_atomic(self.root / (file + '.json'), json.dumps(contents))
+                for name in refused:
+                    write_text_atomic(self.root / f'get-bucket-tagging-{name}.json', '{"TagSet":[]}')
+
+                success, output = self.down_output()
+
+                self.assertEqual(success, not refused, output)
+                self.assertIn(f'removed: regional GPU bucket {bucket}', output)
+                for name in refused:
+                    self.assertIn(f'{name}: The bucket has incorrect ownership tags', output)
+                for operation in operations:
+                    command, = self.commands(operation)[before[operation]:]
+                    args = cast(list[str], command['args'])
+                    self.assertEqual(args[args.index('--bucket') + 1], bucket)
+                    self.assertEqual(args[args.index('--expected-bucket-owner') + 1], identity['account_id'])
+                    self.assertEqual(args[args.index('--region') + 1], region)
+                remaining = ledger.rows(remote.read_record(self.root / 'list-buckets.json'), 'Buckets')
+                self.assertEqual([row['Name'] for row in remaining], [*refused, *unrelated])
 
     def test_down_removes_resources_and_preserves_spend_and_other_profiles(self) -> None:
         devices = self.removal_fixture()

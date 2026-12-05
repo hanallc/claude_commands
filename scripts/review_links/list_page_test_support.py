@@ -16,14 +16,12 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import BinaryIO, ClassVar, Literal, cast, final, override
+from typing import BinaryIO, ClassVar, Concatenate, Literal, NotRequired, TypedDict, cast, final, override
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
-from xml.etree import ElementTree
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock
@@ -56,7 +54,7 @@ NOW = datetime(2026, 11, 16, 18, tzinfo=UTC)
 STATE_CHIPS = {
     the_list.ItemState.NEW: list_page.ListChip.NEW,
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
-    the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERED,
+    the_list.ItemState.ANSWERED: list_page.ListChip.DELIVERED,
     the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
     the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
     the_list.ItemState.QUEUED: list_page.ListChip.NEW,
@@ -69,17 +67,53 @@ def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
 
 
+class FixtureCardFields(TypedDict):
+    parked: bool
+    visibility: the_list.WaitingForAnswer | the_list.QuestionAttention
+    replies: list_page.UnreadItemReplies
+    schedule: list_page.DisplayedSchedule
+    mark: list_page.TopPriorityMark
+    links: list_page.ListLinks
+    change_keys: NotRequired[frozenset[str]]
+
+
+def rows_with_fixture_cards[**P](
+    render: Callable[Concatenate[list_page.ListRecord, staff_names.StaffNames, datetime, int, str,
+                                 list_page.ReviewDisplay, P], str],
+) -> Callable[Concatenate[list_page.ListRecord, staff_names.StaffNames, datetime, int, str,
+                          list_page.ReviewDisplay, P], str]:
+    """Put card details in rows for tests that supply their own HTTP responses."""
+    def render_row(entry: list_page.ListRecord, names: staff_names.StaffNames, today: datetime, index: int,
+                   secret: str, reviews: list_page.ReviewDisplay, /, *args: P.args, **kwargs: P.kwargs) -> str:
+        row = render(entry, names, today, index, secret, reviews, *args, **kwargs)
+        # Use the same row data for the card, including deferred review links.
+        fields = cast(FixtureCardFields, cast(object, kwargs))
+        item = entry.item
+        links = fields["links"]
+        schedule = fields["schedule"]
+        parking_label = list_page.field_html("parked_until", item.parked_until, today, names) if fields["parked"] else ""
+        body = list_page.details(
+            entry, today, secret, reviews, names, fields["visibility"], fields["replies"],
+            parking_label=parking_label, schedule=schedule, mark=fields["mark"],
+            progress=list_page.item_progress(item, names, schedule),
+            routing=list_page.list_routing(names.members, conf.read("review_links")),
+            linked_items=list_page.sequence_html(entry, links.group(item, today), names.members, secret),
+            change_keys=fields.get("change_keys", frozenset()), links=links,
+        )
+        revision = list_page.detail_revision(item, body, secret)
+        start, end, _ = row.rpartition("</td></tr></tbody>")
+        assert end
+        start = re.sub(r'data-detail-revision="[^"]+"', f'data-detail-revision="{revision}"', start, count=1)
+        return start + body + end
+
+    return render_row
+
+
 # List 1088: the linked items table shows only the date of each fixture ETA.
 FIXTURE_DATE = "Nov 16"
 # A New item send in the live window test makes up to three real server saves and a recipient read.
 # A loaded gate machine can take more than 5 s for them, so each step has 30 s; a hang still fails.
 LIVE_WINDOW_STEP_MS = 30_000
-
-
-def linked_rows(section: ElementTree.Element) -> list[tuple[str, ...]]:
-    """Read each linked item row as its item, state and ETA cells."""
-    return [tuple(''.join(cell.itertext()) for cell in list(row)[:3])
-            for row in section.findall('ul/li') if row.get('data-link-head') is None and row.get('data-link-add') is None]
 
 
 AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
@@ -271,7 +305,7 @@ class ListPageFixture(unittest.TestCase):
                             query: str = "") -> bytes:
         """Build row and card fixtures for the tests that supply their own responses."""
         with (self._card_fixture_lock,
-              patch.object(list_page, "item_rows", new=partial(list_page.item_rows, embedded_detail=True))):
+              patch.object(list_page, "item_rows", new=rows_with_fixture_cards(list_page.item_rows))):
             return list_page.render(root, include_counts=include_counts, defer_counts=defer_counts,
                                     status=status, review_records=review_records, query=query)
 
@@ -298,6 +332,13 @@ class ListPageFixture(unittest.TestCase):
         results: list[object] = []
         complete = threading.Event()
         clock_due = threading.Event()
+        refresh_trace: list[str] = []
+        warm_once = studio_cache.StudioPageCache._warm_once  # pyright: ignore[reportPrivateUsage]
+
+        def warm_clock(cache: studio_cache.StudioPageCache) -> None:
+            if clock_due.is_set():
+                warm_once(cache)
+
         case = self
         probe = r'''<script>
 (async()=>{
@@ -418,6 +459,15 @@ class ListPageFixture(unittest.TestCase):
 
         class Handler(serve.ReviewLinksHandler):
             @override
+            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool) -> None:
+                previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
+                refresh_trace.append(
+                    f"{self.path} requested {self.headers.get('If-None-Match')} "
+                    + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
+                )
+                super().studio_response(page, delivery, conditional=conditional)
+
+            @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
                 if (self.path == studio_page.PAGE_PATH and content_type.startswith("text/html")
@@ -464,7 +514,10 @@ class ListPageFixture(unittest.TestCase):
         with (patch.object(serve, "ReviewLinksHandler", Handler),
               patch.object(serve, "loaded_module_stamps", return_value={}),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(serve.ReviewLinksServer, "list_review_version", return_value=""),
               patch.object(list_page, "recover_pending"),
+              # The fixture controls when the background worker publishes a clock refresh.
+              patch.object(studio_cache.StudioPageCache, "_warm_once", warm_clock),
               patch.object(studio_cache, "clock_seconds", side_effect=lambda: 0.0 if clock_due.is_set() else 3600.0),
               started_review_server(("127.0.0.1", 0), self.root / "reviews") as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -484,7 +537,7 @@ class ListPageFixture(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
-        self.assertEqual(results, [[]])
+        self.assertEqual(results, [[]], "\n".join(refresh_trace))
         self.assertEqual(the_list.load(MORTY.id, "L12").title, "Edit the kept Studio row")
 
     @classmethod
@@ -1279,22 +1332,11 @@ async function studioUntil(condition,message){
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
 
-    def check_list_tag_editor(self, steps: str) -> None:
-        self.check_list_browser_actions(r'''
- const summary=()=>row().querySelector('.list-row');
- const editor=()=>row().querySelector('.list-row [data-tag-editor]');
- const input=()=>editor().querySelector('[data-tag-input]');
- const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
- const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
- const enter=text=>{type(text);input().dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));};
- await wait(()=>editor());
- input().focus();
-''' + steps, open_number=1)
-
-    def check_list_browser_actions(self, steps: str, *, open_number: int) -> None:
+    def check_list_browser_actions(self, steps: str, *, open_number: int, undo_seconds: int = 10,
+                                   remove_undo_seconds: int = 5) -> None:
         root = self.root / "reviews"
         config = self.root / "config" / "review_links.conf"
-        _ = config.write_text(config.read_text().replace("undo_seconds=0", "undo_seconds=10"))
+        _ = write_config_fixture(config, f"undo_seconds={undo_seconds}\nundo_seconds.remove={remove_undo_seconds}\n")
         results: list[list[str]] = []
         complete = threading.Event()
         probe = r'''<script>
@@ -1320,8 +1362,11 @@ async function studioUntil(condition,message){
             @override
             def send_head(self) -> BinaryIO | None:
                 if self.path == list_page.PAGE_PATH:
-                    markup = list_page.render(root, include_counts=False).decode()
-                    self.html_response(200, markup.replace("</body>", probe + "</body>").encode())
+                    server = cast(serve.ReviewLinksServer, self.server)
+                    markup = list_page.render(root, include_counts=False,
+                                              held_unlinks=server.send_holds.sequence_unlinks()).decode()
+                    content = markup.replace("</body>", probe + "</body>").encode()
+                    self.html_response(200, self.studio_picture_deletes(content))
                     return None
                 return super().send_head()
 
@@ -1610,7 +1655,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   await ready(()=>change(number).querySelector('.studio-change-card'),'the open change C'+number);
  };
  const itemRead=()=>row(1).querySelector('[data-feedback-form] [value="read"]');
- const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="needs-me"]');
+ const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]');
  const turn=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const refreshList=async()=>{
   const fetchList=window.fetch;
@@ -2059,7 +2104,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                                 names: staff_names.StaffNames, unread_answers: frozenset[str], *,
                                 schedule: list_page.DisplayedSchedule = the_list.NoSchedule.UNSET) -> str:
         progress = list_page.item_progress(entry.item, names, schedule)
-        return list_page.detail_panel(entry, sections, today, names, unread_answers, progress, schedule=schedule)
+        return list_page.detail_panel(entry, sections, today, names, list_page.UnreadItemReplies({identity: today for identity in unread_answers}),
+                                      progress, schedule=schedule)
 
     def legacy_log(self, *lines: str) -> str:
         item = self.add("Keep the original log")
@@ -2096,6 +2142,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         environment.update({"CONF_DIR": str(config), "CHANGE_REVIEW_DIR": str(changes),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "STAFF_FILE": str(self.root / "staff.json"),
+            "XDG_STATE_HOME": str(self.root / "xdg-state"),
             "USER_ZONE": "America/New_York", "REVIEW_LINKS_ROOT": str(self.root / "reviews")})
         _ = cast(object, self.enterContext(patch.dict(os.environ, environment, clear=True)))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
@@ -2152,8 +2199,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
     def fields(self, item: the_list.ListItem, action: str, **changes: str) -> dict[str, str]:
         folder = change_page.console_folder(self.root / "reviews")
         secret = change_browser.browser_manifest(folder)[0]
-        form = list_page.signed_form_fields(list_page.ListRecord(MORTY.id, item), secret)
-        fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form))
+        replies = list_page.unread_item_replies(item, list_page.ItemChangesSection())
+        form = list_page.signed_form_fields(list_page.ListRecord(MORTY.id, item), secret,
+                                            change_read=replies.read_data() if action == "read" else "")
+        fields = {match[1]: html.unescape(match[2]) for match in
+                  re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
         return {**fields, "action": action, "words": "", "until": "", **changes}
 
     def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:
@@ -3517,14 +3567,17 @@ try{
   'a zero chip stays in the row, dimmed and enabled');
  show('blocked');
  check(visible().length===0 && count('working')===2,'Selecting a zero chip keeps the other status counts.');
- // Item 1018: the Owner chips live in the Owner pop-up, so open it to see them.
- const ownerPicker=document.querySelector('[data-picker="owner"] [data-picker-open]');
- ownerPicker.click();
- const zeroStaff=[staffChip('owner',OWNER),staffChip('producer',DWIGHT)];
- check(zeroStaff.every(button=>button.dataset.filterCount==='0' && !button.hidden && !button.disabled &&
-  Number(getComputedStyle(button).opacity)<1 && button.getBoundingClientRect().width>0),
-  'The zero staff chips stay visible, enabled and dimmed.');
- ownerPicker.click();
+ const ownerPicker=document.querySelector('#list-owner-type');
+ ownerPicker.focus();
+ const ownerMenu=document.getElementById(ownerPicker.getAttribute('aria-controls'));
+ const zeroOwner=ownerMenu.querySelector('[data-value-option="staff:'+OWNER+'"]');
+ check(ownerMenu.matches(':popover-open') && zeroOwner?.querySelector('b').textContent==='0' &&
+  zeroOwner.getBoundingClientRect().width>0,'The Owner menu shows the suggestion with a count of zero.');
+ const zeroProducer=staffChip('producer',DWIGHT);
+ check(zeroProducer.dataset.filterCount==='0' && !zeroProducer.hidden && !zeroProducer.disabled &&
+  Number(getComputedStyle(zeroProducer).opacity)<1 && zeroProducer.getBoundingClientRect().width>0,
+  'The Producer chip with a count of zero stays visible, enabled and dimmed.');
+ ownerPicker.blur();
 
  show('working');select('owner',OWNER);select('producer',DWIGHT);
  check(visible().length===0 && staffCount('owner','all')===1 && staffCount('producer','all')===1 && count('all')===1,

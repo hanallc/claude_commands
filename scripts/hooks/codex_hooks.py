@@ -135,6 +135,7 @@ HOOKS: tuple[CodexHook, ...] = (
     CodexHook("ste", PythonHookScript("session-start-ste.py"), "SessionStart", 10, "*"),
     CodexHook("ste-subagent", PythonHookScript("session-start-ste.py"), "SubagentStart", 10, "*"),
     CodexHook("queue-start", PythonHookScript("codex-queue-drain.py"), "SessionStart", matcher="*"),
+    CodexHook("staff-start", PythonHookScript("codex_hooks.py", ("session-start",)), "SessionStart", matcher="*"),
     CodexHook("queue-tools", PythonHookScript("codex-queue-drain.py"), matcher="*"),
     CodexHook("compaction-marker", PythonHookScript("pre-compact-marker.py", ("--family", "codex")),
               "PreCompact", matcher="*"),
@@ -142,6 +143,8 @@ HOOKS: tuple[CodexHook, ...] = (
     CodexHook("compaction-clear-end", PythonHookScript("compaction-marker-clear.py"),
               "PostCompact", matcher="*"),
     CodexHook("turn-end", PythonHookScript("../herdr/turn_end.py"), "Stop", matcher="*"),
+    SHOWRUNNER_GUARD,
+    SHOWRUNNER_GUARD_POST,
 )
 
 
@@ -1356,10 +1359,10 @@ def _remove_guard_registry(path: Path, aliases: list[Path]) -> None:
     print(f"{path}: removed showrunner guard hooks")
 
 
-def _remove_showrunner_guard() -> int:
+def remove_showrunner_guard(homes: Sequence[Path]) -> int:
     registries: dict[Path, list[Path]] = {}
     failed = False
-    for home in known_codex_homes():
+    for home in homes:
         path = home / "hooks.json"
         try:
             if os.path.lexists(path):
@@ -1401,7 +1404,7 @@ def _run_hooks(action: str, codex_home: str, binary: str, path: str) -> int:
 
 def _run(action: str) -> int:
     if action == "remove-showrunner-guard":
-        return _remove_showrunner_guard()
+        return remove_showrunner_guard(known_codex_homes())
     codex_home = _codex_home()
     binary = _command_binary()
     path = Path(codex_home) / "hooks.json"
@@ -1423,6 +1426,15 @@ def _run(action: str) -> int:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["session-start"]:
+        from scripts.hooks import staff_start
+
+        payload = cast(object, json.load(sys.stdin))
+        if isinstance(payload, dict):
+            fields = cast(dict[str, object], payload)
+            if fields.get("hook_event_name") == "SessionStart" and isinstance(session := fields.get("session_id"), str):
+                staff_start.record_hook_start(session, "codex")
+        return 0
     if len(sys.argv) != 2 or sys.argv[1] not in {"install", "check", "remove-showrunner-guard"}:
         print("usage: codex_hooks.py <install|check|remove-showrunner-guard>", file=sys.stderr)
         return 1

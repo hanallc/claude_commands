@@ -64,32 +64,34 @@ from scripts.for_you.action import ActionStore, review_place
 from scripts.message import send_result, session_send
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
-from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text, shared_chrome
+from scripts.review_links.browser_test_support import Chrome, Firefox, MarionetteFirefox, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
-    change_review, change_routing, delivery_state, investigation, log_backup, next_item, proposal_issue,
+    change_review, change_routing, delivery_state, investigation, issues, log_backup, next_item, proposal_issue,
     record_store, staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import read_new_production
 from scripts.production.staff_test_support import fixture_member, production_staff_record
-from scripts.review_links import test_change_page, version_notice
+from scripts.rebuild import need
+from scripts.review_links import test_change_page
 from scripts.review_links import (
-    console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
+    console_tune, for_you_page, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
     reply_proofs, reply_tokens, review_link, review_submissions, studio_cache,
 )
 from scripts.review_links import (
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
-    placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
+    placement_disk, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
+    settings_page, studio_page, test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
+from scripts.lib import atomic_file, conf, file_lock, models_registry, process_group, process_start, scratch, session_folder, user_zone
 from scripts.lib.process_group import run_process_group
 from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.lib.process_supervisor import launch as launch_process
 from scripts.feature_log import feature_log
 from scripts.lib.fsync_test_support import fsync_skipped
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.statusline import assignment, rebuild_row
 from scripts.whoami import agent_accounts, github_unlock, usage_store
@@ -103,167 +105,59 @@ ROLE_COLOR_CONFIG = (
 )
 
 
-def version_probe(actions: bytes) -> bytes:
+def console_probe(actions: bytes) -> bytes:
     return br"""<script>
 (async()=>{
  const failures=[],check=(ok,message)=>{if(!ok) throw new Error(message);};
  const step=async message=>{
-  const response=await fetch('/version-step',{method:'POST',body:message});
+  const response=await fetch('/console-step',{method:'POST',body:message});
   check(response.ok,'The fixture could not record the probe step.');
  };
  const until=async(test,message)=>{
   await step(message);
-  while(!test()) await new Promise(resolve=>requestAnimationFrame(resolve));
- };
- const publish=async()=>{
-  await step('Publish the notice.');
-  check((await fetch('/version-publish')).ok,'The fixture could not publish the notice.');
-  window.dispatchEvent(new Event('focus'));
+  const deadline=performance.now()+7500;
+  while(!test() && performance.now()<deadline) await new Promise(resolve=>requestAnimationFrame(resolve));
+  check(test(),message);
  };
  try{
 """ + actions + br"""
  }catch(error){failures.push(String(error));}
- finally{await fetch('/version-results',{method:'POST',body:JSON.stringify(failures)});}
+ finally{await fetch('/console-results',{method:'POST',body:JSON.stringify(failures)});}
 })();
 </script>"""
 
 
-VERSION_BROWSER_PROBE = version_probe(br"""
- const notice=document.querySelector('.version-notice');
- const links=()=>[...notice.querySelectorAll('li a')];
- const list=()=>document.querySelector('iframe[data-console-page="studio"]');
- const frame=()=>document.querySelector('iframe[data-version-card]');
- const overlay=()=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] [data-list]');
- const workspace=document.querySelector('.workspace');
- // The item shows whole under its row, above the next row, and the Studio page moves down below the notice.
- const fitted=()=>{
-  const card=frame(),window=card?.contentDocument.querySelector('[data-version-list-dialog][open]');
-  return window && Math.abs(card.clientHeight-window.getBoundingClientRect().bottom)<=1;
- };
- const placedUnder=async index=>{
-  await until(fitted,'The item did not take its whole height.');
-  const card=frame(),window=card.contentDocument.querySelector('[data-version-list-dialog][open]');
-  const row=links()[index].closest('li'),next=links()[index+1]?.closest('li');
-  const box=card.getBoundingClientRect();
-  check(notice.contains(card) && box.top>=row.getBoundingClientRect().bottom-1,'The item opens under its row.');
-  check(!next || next.getBoundingClientRect().top>=box.bottom-1,'The next row moves below the item.');
-  check(window.scrollHeight<=window.clientHeight+1 && notice.scrollHeight<=notice.clientHeight+1,
-        'The item and the notice have no scroll bar of their own.');
-  const area=document.querySelector('.frame-area').getBoundingClientRect();
-  check(area.top>=notice.getBoundingClientRect().bottom && Math.abs(area.height-workspace.clientHeight)<=1,
-        'The Studio page moves down below the notice with its full height.');
-  const buttons=[...window.querySelectorAll('button')].filter(button=>button.getClientRects().length);
-  // A tall item can pass the window bottom; the page scroll must reach its last button.
-  const bottom=workspace.getBoundingClientRect().bottom;
-  workspace.scrollTop+=Math.max(0,box.top+buttons.at(-1).getBoundingClientRect().bottom-bottom);
-  const last=card.getBoundingClientRect().top+buttons.at(-1).getBoundingClientRect().bottom;
-  check(last<=bottom+1,'The page scroll shows the item down to its buttons.');
-  workspace.scrollTop=0;
- };
-  await until(()=>list()?.contentDocument.querySelector('[data-list-count]')?.textContent,'Studio did not load.');
-  const page=list().contentDocument;
-  const proof=new URLSearchParams(location.search).has('shot');
-  if(!proof){
-   check(notice.hidden,'The notice starts hidden.');
-   await publish();
-  }
-  await until(()=>links().length===3,'The open page did not show the three changes.');
-  check(list().contentDocument===page,'The live update preserves the open page.');
-  check(links().map(link=>link.textContent).join(',')==='#504,#499,#493','The notice shows the List numbers.');
-  check(!notice.hidden && matchMedia('(prefers-color-scheme:dark)').matches &&
-        innerWidth===1440 && innerHeight===900,'The notice shows in a 1440 by 900 dark console.');
-  if(proof) return;
-  links()[0].click();
-  check(links()[0].getAttribute('aria-expanded')==='false','The link waits for the item to open.');
-  await until(()=>overlay()?.querySelector('[data-number="504"]'),'The List 504 overlay did not open.');
-  const card=frame();
-  const close=card.contentDocument.querySelector('dialog[open] [data-close]');
-  check(close?.textContent==='Close','The shared List overlay shows Close.');
-  check(new URL(card.src).pathname==='/console/studio.html','The overlay uses the Studio route.');
-  check(close.getBoundingClientRect().bottom<overlay().getBoundingClientRect().top,
-        'The Close button is above the List row.');
-  check(links()[0].getAttribute('aria-expanded')==='true','The link is selected when the item opens.');
-  await placedUnder(0);
-  const relatedReview=()=>overlay()?.querySelector('a[data-list-review-card]');
-  await until(relatedReview,'The List item did not show its Review link.');
-  relatedReview().click();
-  await until(()=>card.contentDocument.querySelector('dialog[open] iframe[title="Review card"]')
-   ?.contentDocument.querySelector('[data-review-body]'),'The linked Review card did not open.');
-  const review=card.contentDocument.querySelector('dialog[open] iframe[title="Review card"]').contentDocument;
-  links()[1].click();
-  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-  check(frame()===card && card.contentDocument.querySelector('dialog[open] iframe')?.contentDocument===review,
-        'The notice keeps the open Review card.');
-  check(notice.querySelector('a[aria-expanded="true"]')===null,'The notice selects no link over a Review card.');
-  review.defaultView.frameElement.closest('dialog').querySelector('[data-close]').click();
-  await until(()=>!frame(),'Close did not close the Review card.');
-  links()[0].click();
-  await until(()=>overlay()?.querySelector('[data-number="504"]'),'List 504 did not reopen.');
-  const listCard=frame();
-  links()[1].click();
-  await until(()=>overlay()?.querySelector('[data-number="499"]'),'List 499 did not replace List 504.');
-  check(frame()===listCard && overlay().querySelectorAll('[data-list-item]').length===1,
-        'One overlay shows the selected item.');
-  check(notice.querySelector('a[aria-expanded="true"]')===links()[1],'The replacement link is selected.');
-  await placedUnder(1);
-  const dialog=listCard.contentDocument.querySelector('dialog[open]');
-  const realm=listCard.contentWindow;
-  dialog.dispatchEvent(new realm.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-  await until(()=>!frame(),'Escape did not close the overlay.');
-  check(list().contentDocument===page && document.activeElement===links()[1],'Escape restores the page and link.');
-  check(workspace.scrollTop===0 && workspace.scrollHeight<=workspace.clientHeight,'Escape gives back the page in place.');
-  links()[2].click();
-  await until(()=>overlay()?.textContent.includes('The List item is closed.'),'The closed List item did not open.');
-  frame().contentDocument.querySelector('dialog[open] [data-close]').click();
-  await until(()=>!frame(),'Close did not close the overlay.');
-  const send=window.fetch;
-  const refuseClear=()=>{
-   window.fetch=(url,options)=>{
-    if(url.endsWith('/version-notice') && options?.method==='POST') options.body.set('token','bad-token');
-    return send(url,options);
-   };
-  };
-  refuseClear();
-  notice.querySelector('li button').click();
-  const failure=notice.querySelector('[role=alert]');
-  await until(()=>!failure.hidden,'The refusal did not show the failure line.');
-  check(links().length===3,'A refused Clear keeps the lines.');
-  window.fetch=send;
-  notice.querySelector('li button').click();
-  await until(()=>links().length===2,'Clear did not remove the first line.');
-  check(failure.hidden && links()[0].textContent==='#499','Clear removes only its line.');
-  refuseClear();
-  notice.querySelector('header button').click();
-  await until(()=>!failure.hidden,'The refused Clear all did not show the failure line.');
-  window.fetch=send;
-  const endpoint=notice.querySelector('form').action;
-  const {revision,token}=await (await fetch(endpoint)).json();
-  const response=await fetch(endpoint,{method:'POST',body:new URLSearchParams({revision,token,clear:'all'})});
-  check(response.ok,'Clear all from a second request removes the remaining lines.');
-  window.dispatchEvent(new Event('focus'));
-  await until(()=>links().length===0,'The notice did not read the other clear.');
-  check(!notice.hidden && !failure.hidden,'The notice keeps the failure line after the other clear.');
-  notice.querySelector('header button').click();
-  await until(()=>notice.hidden,'The retry did not hide the empty notice.');
-  await publish();
-  await until(()=>!notice.hidden && links().length===3,'The notice did not show the fixture lines again.');
-  notice.querySelector('header button').click();
-  await until(()=>notice.hidden && links().length===0,'Clear all did not remove the populated notice.');
-  check(list().contentDocument===page,'Clear all leaves Studio open.');
-""")
-
-
-def version_card_probe(actions: bytes) -> bytes:
-    return version_probe(br"""
- const banner=number=>document.querySelector('.version-notice a[data-version-item$="/L'+number+'"]');
- const frame=()=>document.querySelector('iframe[data-version-card]');
- const item=number=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] [data-number="'+number+'"]');
-  await publish();
-  await until(()=>banner(504),'The notice did not load.');
-  banner(504).click();
-  await until(()=>item(504),'The notice item did not open.');
-  const card=frame(),page=card.contentDocument;
-""" + actions)
+def retired_delivered_page() -> bytes:
+    """Serve the refresh and draft checks from the retired Delivered script."""
+    return ('''<!doctype html><meta name="referrer" content="no-referrer">
+<meta data-page-status data-script-version="delivered-test">
+<form data-delivered data-request-timeout-seconds="10">
+<iframe class="delivered-item" src="/console-browser-old-item"></iframe>
+</form><script>''' + page_frame.REFRESH_SCRIPT + r'''
+const content=document.querySelector('[data-delivered]'),saving=false;
+const listDrafts=new Map(),reviewDraftsByItem=new Map();
+function deliveredHoldsReload(keys){
+ return saving || keys.some(key=>{
+  const draft=listDrafts.get(key);
+  return draft?.words || draft?.schedule || draft?.unconfirmed?.size || reviewDraftsByItem.get(key)?.size;
+ }) || [...content.querySelectorAll('.delivered-item')].some(card=>
+  card.hasAttribute('data-repair-delivery-pending') ||
+  keys.includes(card.dataset.itemKey) && card.contentDocument?.listItemHasWork?.());
+}
+async function refresh(_supersede,current){
+ const response=await fetch(location.pathname,{cache:'no-store',
+  signal:AbortSignal.timeout(Number(content.dataset.requestTimeoutSeconds)*1000)});
+ if(!response.ok) throw new Error('The delivered items are unavailable.');
+ const page=new DOMParser().parseFromString(await response.text(),'text/html');
+ if(!current() || saving || window.frameElement?.hidden) return;
+ const form=page.querySelector('[data-delivered]');
+ if(!form) throw new Error('The delivered items are unavailable.');
+ const keys=[...form.querySelectorAll('[data-delivered-key]')].map(row=>row.dataset.deliveredKey);
+ const newer=reloadForNewScript(page,()=>deliveredHoldsReload(keys));
+ if(newer) return newer;
+ throw new Error('The refresh did not offer a new script version.');
+}
+</script>''').encode()
 
 
 def png_chunk(kind: bytes, data: bytes) -> bytes:
@@ -318,6 +212,7 @@ def write_server_config(configuration: Path) -> dict[str, str]:
         + "# whole: 1..8192\nnew_item.max_page_url_chars=8192\n"
         + f"# whole: 1..{FIXTURE_CAPTURE_LIMIT}\npage_capture.max_active={FIXTURE_CAPTURE_LIMIT}\n"
         + "undo_seconds_slider_min=1\nundo_seconds_slider_max=10\n"
+        + "undo_seconds.remove=5\n"
         + f"studio_avatar_root={configuration / 'studio-avatars'}\n")
     _ = write_config_fixture(configuration / "console.conf",
         "page.review.title=Review\npage.review.url=python:scripts.review_links.review_page:page_url\n"
@@ -424,44 +319,7 @@ def read_new_item_notices(log: Path) -> list[NewItemNotice]:
     return [cast(NewItemNotice, json.loads(line)) for line in log.read_text().splitlines()]
 
 
-VERSION_NOTICE_EXIT_POLL_SECS = 0.2
-
-
-class _VersionNoticeFirefox:
-    """Hold the Firefox that the version notice tests of this module share, with its folder.
-
-    A Firefox start costs about 2.6 s of CPU. Each page clears the cookies, storage, caches and history.
-    """
-
-    held: tuple[Firefox, Path] | None = None
-
-
-def version_notice_firefox() -> tuple[Firefox, Path]:
-    """Return the shared version notice Firefox and its folder; start it on first use and again after it stopped."""
-    held = _VersionNoticeFirefox.held
-    if held is not None and held[0].process.poll() is not None:
-        close_version_notice_firefox()
-    if _VersionNoticeFirefox.held is None:
-        root = Path(tempfile.mkdtemp(prefix="version-notice-browser-"))
-        try:
-            browser = Firefox(root, timeout=TEST_HANG_GUARD_SECS)
-        except BaseException:
-            shutil.rmtree(root, ignore_errors=True)
-            raise
-        _VersionNoticeFirefox.held = browser, root
-        unittest.addModuleCleanup(close_version_notice_firefox)
-    return _VersionNoticeFirefox.held
-
-
-def close_version_notice_firefox() -> None:
-    """Close the shared version notice Firefox and remove its folder."""
-    held, _VersionNoticeFirefox.held = _VersionNoticeFirefox.held, None
-    if held is not None:
-        browser, root = held
-        try:
-            browser.close()
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
+CONSOLE_EXIT_POLL_SECS = 0.2
 
 
 class HandlerCalls:
@@ -695,6 +553,20 @@ class ReviewLinksServerTests(unittest.TestCase):
                   "assignee_id": new_item_dialog.assignment_id(request.assignment)}
         _ = fields.pop("assignment")
         return json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
+
+    def assert_no_saved_submission_page(self, path: Path) -> None:
+        note = Issue(path, record_store.read_header(path, strict=True))
+        if note.value("record_type") == "question":
+            registration = cast(dict[str, object], json.loads(note.value("registration")))
+            fields = registration["review_submission"]
+        elif note.value("kind") in ("bug", "investigation"):
+            with path.open(encoding="utf-8", newline="\n") as stream:
+                header = issues.numbered_header_fields(issues.read_numbered_header(stream))
+            fields = cast(object, json.loads(header["review_submission"].text))
+        else:
+            fields = cast(object, json.loads(note.value("review_submission")))
+        assert isinstance(fields, dict)
+        self.assertNotIn("page", cast(dict[str, object], fields))
 
     def test_remote_staff_reads_reuse_the_snapshot_until_it_expires(self) -> None:
         case = self.review_fixture(changes=1)
@@ -1176,7 +1048,8 @@ addEventListener('DOMContentLoaded', async () => {
         item = next(item for item in cache.get().records.values() if item.title == bug.title and item.owner == morty.id)
         details = review_items.submission_origin(item)
         assert isinstance(details, new_item_dialog.ReviewSubmission)
-        self.assertEqual((details.page, details.assignment), ("builds", new_item_dialog.ProducerAssigns()))
+        self.assert_no_saved_submission_page(review_items.source_path(item))
+        self.assertEqual(details.assignment, new_item_dialog.ProducerAssigns())
         row, = the_list.records(morty.id)
         self.assertEqual((row.owner, row.producer, row.unit), (morty.id, morty.id, ""))
         self.assertEqual(investigation.records(bob.id), [])
@@ -1585,6 +1458,56 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(len(investigation.records(owner.id)), 2)
         self.assertEqual(len(the_list.records(morty.id)), 2)
 
+        _ = write_config_fixture(conf.path("console"), f"page.review.owner={owner.id}\n")
+        for page, route, old_receipt in (
+                ("list", new_item_dialog.PageRecipient.SELECTED, False),
+                ("list", new_item_dialog.PageRecipient.SELECTED, True),
+                ("review", new_item_dialog.PageRecipient.SELECTED, False),
+                ("review", new_item_dialog.PageRecipient.PRODUCER, False)):
+            with self.subTest(page=page, route=route, old_receipt=old_receipt):
+                draft = replace(request, page=page, request_id="r6-" + uuid4().hex,
+                                words=f"File from {page} with {route}. Old receipt: {old_receipt}.",
+                                page_recipient=route)
+                body = self.new_item_body(draft)
+                with (patch.object(server, "review_cache", cache),
+                      patch.object(server, "delivery_status", case.status),
+                      capture_sender("send_message") as send):
+                    with patch.object(review_actions, "prepare_submission_deliveries",
+                                      side_effect=OSError("Delivery setup stopped.")):
+                        self.assertEqual(self.new_item_http(body, finished=True).status, 503)
+                    filed, = (record for record in investigation.records(owner.id) if record.question == draft.words)
+                    if old_receipt:
+                        folder = self.submission_draft_folder(draft.request_id)
+                        for location in (folder, folder.parent / ".draft-index" / folder.name):
+                            receipt = location / "receipt.json"
+                            fields = cast(dict[str, object], json.loads(receipt.read_bytes()))
+                            del fields["draft_delivery_replay"]
+                            _ = receipt.write_text(json.dumps(fields))
+                    if page == "review":
+                        studio_retry = self.new_item_http(
+                            self.new_item_body(replace(draft, page="studio")), finished=True)
+                        self.assertEqual(studio_retry.status, 409, studio_retry.body)
+                        fields = cast(dict[str, object], json.loads(studio_retry.body))
+                        self.assertEqual((fields["id"], fields["code"]), (filed.id, "already_filed"))
+                        self.assertNotIn("key", fields)
+                        send.assert_not_called()
+                    edited = self.new_item_body(replace(draft, page="studio", words="Edited after the delivery stopped."))
+                    retry = self.new_item_http(edited, finished=True)
+                    self.assertEqual(retry.status, 409, retry.body)
+                    fields = cast(dict[str, object], json.loads(retry.body))
+                    self.assertEqual((fields["id"], fields["code"]), (filed.id, "already_filed"))
+                    if page == "list" and not old_receipt:
+                        self.assertEqual(fields["key"], f"investigation/{owner.id}/{filed.id}")
+                        self.assertEqual(self.new_item_http(edited, finished=True).status, 409)
+                        send.assert_called_once()
+                    else:
+                        self.assertNotIn("key", fields)
+                        send.assert_not_called()
+                        if page == "review":
+                            self.assertEqual(self.new_item_http(body, finished=True).status, 200)
+                            send.assert_called_once()
+
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_shared_dialog_opens_from_all_served_console_pages(self) -> None:
         from scripts.disks import disks_page
@@ -1638,6 +1561,7 @@ addEventListener('DOMContentLoaded', async () => {
 })();
 </script>"""
         self.assertEqual(pages.keys(), page_frame.OWNER_PAGES)
+        pages["for-you"] = for_you_page.PAGE_PATH
         fixtures: dict[int, DialogFixture] = {}
         documents: dict[int, bytes] = {}
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
@@ -1745,7 +1669,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((item.owner, item.type), (producer.id, review_items.ReviewType.PROPOSAL))
         details = review_items.submission_origin(item)
         assert isinstance(details, new_item_dialog.ReviewSubmission)
-        self.assertEqual(details.page, "review")
+        self.assert_no_saved_submission_page(review_items.source_path(item))
         self.assertEqual(details.assignment, request.assignment)
 
     def test_page_owner_dialog_files_for_the_selected_recipient(self) -> None:
@@ -1891,7 +1815,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertFalse((self.root / settings_page.SETTINGS_FILE).exists())
 
     def test_settings_saves_the_studio_closed_items_switch(self) -> None:
-        switch = rb'name="studio-closed" value="%s" class="mac-switch" role="switch" aria-checked="%s"'
+        switch = (b'<button type="submit" class="setting-switch" role="switch" aria-checked="%s" '
+                  b'aria-label="Show closed items in The Studio" name="studio-closed" value="%s"')
         form = {"Content-Type": "application/x-www-form-urlencoded"}
 
         def post(value: str, token: str) -> tuple[int, object]:
@@ -1901,11 +1826,11 @@ addEventListener('DOMContentLoaded', async () => {
 
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             # Item 1009: the switch is off until the user turns it on.
-            self.assertIn(switch % (b"on", b"false"), self.request(settings_page.PAGE_PATH).body)
+            self.assertIn(switch % (b"false", b"on"), self.request(settings_page.PAGE_PATH).body)
             self.assertIn(b'data-show-closed="false"', self.request(studio_page.PAGE_PATH).body)
             self.assertEqual(post("on", self.server.new_item_token), (200, {"show_closed": True}))
             self.assertTrue(settings_page.studio_shows_closed(self.root))
-            self.assertIn(switch % (b"off", b"true"), self.request(settings_page.PAGE_PATH).body)
+            self.assertIn(switch % (b"true", b"off"), self.request(settings_page.PAGE_PATH).body)
             # The saved switch reaches the cached Studio page at once.
             self.assertIn(b'data-show-closed="true"', self.request(studio_page.PAGE_PATH).body)
             self.assertEqual(post("maybe", self.server.new_item_token)[0], 400)
@@ -2352,8 +2277,8 @@ addEventListener('DOMContentLoaded', async () => {
  link.click();
  const frame=document.querySelector('.workspace iframe[data-console-page=settings]');
  settingsCheck(link.getAttribute('aria-current')==='page' && frame && !frame.hidden,'Settings opens in the main area.');
- settingsCheck(link.parentElement.firstElementChild.matches('.for-you-slot') && link===link.parentElement.lastElementChild,
-  'Settings is below For you.');
+ settingsCheck(link.parentElement.matches('.nav-bottom') && link===link.parentElement.lastElementChild,
+  'Settings stays at the bottom of navigation.');
  if(!frame.contentDocument?.querySelector('#undo-time')) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
  window.settingsDocument=frame.contentDocument;
  const input=settingsDocument.querySelector('#undo-time input[type=range]');
@@ -2372,7 +2297,7 @@ addEventListener('DOMContentLoaded', async () => {
  const toast=document.querySelector('[data-send-undo]');
  settingsCheck(toast.querySelector('span').textContent==='Saved.' && toast.querySelector('button').textContent==='Undo',
   'The shared Saved. message offers Undo.');
- await settingsWhen(document.body,()=>document.querySelector('.for-you-slot button[data-state=quiet]'));
+ settingsCheck(document.querySelector('[data-page=for-you]').hidden,'Zero actions keep For you hidden.');
 })();
 """)
             if proof := os.environ.get("SETTINGS_PROOF"):
@@ -4286,7 +4211,8 @@ addEventListener('DOMContentLoaded', async () => {
                         assert isinstance(other_origin, new_item_dialog.ReviewSubmission)
                         index = review_submissions.image_folder(other_origin).parent.with_name(
                             f"r4-{other_origin.request_digest}")
-                        marker = index / f"page-list-{later_owner.id}"
+                        binding = index / f"binding-owner-{later_owner.id}"
+                        marker = binding.rename(index / f"page-list-{later_owner.id}")
                         other_body = self.new_item_body(replace(request, recipient_id=later_owner.id))
 
                         def check_retry() -> None:
@@ -4504,11 +4430,11 @@ addEventListener('DOMContentLoaded', async () => {
         chosen_record, = investigation.records(other.id)
         self.assertEqual(chosen_record.id, chosen["id"])
         assert isinstance(chosen_record.submission, new_item_dialog.ReviewSubmission)
-        self.assertEqual(chosen_record.submission.page, "")
+        self.assert_no_saved_submission_page(investigation.review_record_path(other.id, chosen_record.id))
         owner_record, = investigation.records(owner.id)
         self.assertEqual(owner_record.id, owner_item["id"])
         assert isinstance(owner_record.submission, new_item_dialog.ReviewSubmission)
-        self.assertEqual(owner_record.submission.page, "review")
+        self.assert_no_saved_submission_page(investigation.review_record_path(owner.id, owner_record.id))
 
     def test_f019_page_owner_send_reuses_standard_item_for_same_recipient(self) -> None:
         case = self.review_fixture()
@@ -4535,7 +4461,7 @@ addEventListener('DOMContentLoaded', async () => {
         item, = investigation.records(owner.id)
         self.assertEqual(item.id, saved["id"])
         assert isinstance(item.submission, new_item_dialog.ReviewSubmission)
-        self.assertEqual(item.submission.page, "")
+        self.assert_no_saved_submission_page(investigation.review_record_path(owner.id, item.id))
 
     def test_f023_remote_owner_replies_to_question_in_sender_store(self) -> None:
         self.check_reply_from_another_machine(new_item_dialog.SubmissionKind.QUESTION)
@@ -4930,7 +4856,8 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(self.server, "delivery_status", case.status), patch.object(change_page, "send_to_staff"),
               patch.object(review_submissions, "this_machine", return_value="natedev"),
               patch.object(shutil, "which", side_effect=fake_firefox),
-              patch.object(serve, "page_screenshot", return_value=image) as capture):
+              patch.object(serve, "page_screenshot", return_value=image) as capture,
+              redirect_stderr(StringIO()) as log):
             for checked in (False, True):
                 with self.subTest(checked=checked):
                     viewport = new_item_dialog.PageViewport(1280, 800, True)
@@ -4958,7 +4885,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertIsNotNone(datetime.fromisoformat(str(record["filed_at"])).utcoffset())
                     self.assertEqual(record, {
                         "request_id": origin.request_id, "item_key": item.key, "filed_at": record["filed_at"],
-                        "machine": "natedev", "page": "review", "url": url,
+                        "machine": "natedev", "url": url,
                         **({"viewport": asdict(viewport)} if checked else {}),
                         "render_seconds": 2.4, "notices": ["Could not load brain."],
                         "script_errors": [asdict(error) for error in state.script_errors],
@@ -4973,6 +4900,9 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(json.loads(again.body)["key"], saved["key"])
                     self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
                     self.assertEqual(json.loads(path.read_text()), record)
+                    self.assert_no_saved_submission_page(review_items.source_path(item))
+                    self.assertEqual(log.getvalue().splitlines().count(
+                        f"review-links New item Send {origin.request_id} from review"), 1)
                     self.assertEqual(self.request("/page-states/" + path.name).status, 404)
                     self.assertEqual(capture.call_count, int(checked))
             capture.assert_called_once_with(
@@ -5315,10 +5245,12 @@ addEventListener('DOMContentLoaded', async () => {
                     reply = self.new_item_http(json.dumps(fields).encode(), finished=True)
                     self.assertEqual(reply.status, 200, reply.body)
                     result = cast(dict[str, str], json.loads(reply.body))
-                    details = review_items.submission_origin(cache.get().records[result["key"]])
+                    item = cache.get().records[result["key"]]
+                    details = review_items.submission_origin(item)
                     assert isinstance(details, new_item_dialog.ReviewSubmission)
-                    self.assertEqual((details.page, details.page_state, details.evidence, details.images),
-                                     ("builds", attempt.page_state, attempt.evidence, ()))
+                    self.assert_no_saved_submission_page(review_items.source_path(item))
+                    self.assertEqual((details.page_state, details.evidence, details.images),
+                                     (attempt.page_state, attempt.evidence, ()))
                     if choice == "renew":
                         self.assertEqual(details.capture_intent, new_item_dialog.DeferredCaptureIntent(
                             key, attempt.request_id, capture))
@@ -6871,7 +6803,7 @@ addEventListener('DOMContentLoaded', async () => {
                 release.set()
             self.assertTrue(captured.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(cache.get().records, {})
-            origin = new_item_dialog.ReviewSubmission(request.request_id, "", request.evidence, (), "")
+            origin = new_item_dialog.ReviewSubmission(request.request_id, "", request.evidence, ())
             self.assertFalse(review_submissions.image_folder(origin).parent.parent.exists())
             self.assertEqual(self.page_capture_preview(key).status, 404)
 
@@ -6922,7 +6854,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(item.owner, morty.id)
                     details = review_items.submission_origin(item)
                     assert isinstance(details, new_item_dialog.ReviewSubmission)
-                    self.assertEqual(details.page, page)
+                    self.assert_no_saved_submission_page(review_items.source_path(item))
                     send.assert_called_once_with(f"session:{morty.current_session}", change_page.SENDER, ANY)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Scheduled browser test.")
@@ -7991,375 +7923,263 @@ addEventListener('DOMContentLoaded', async () => {
             connection.close()
 
     def studio_detail(self, keeper: staff.StaffId, item: the_list.ListItem) -> HttpReply:
-        query = urlencode({"item": f"{keeper}/{item.id}", "version-card": "1", "detail": "1"})
+        query = urlencode({"item": f"{keeper}/{item.id}", "detail": "1"})
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             detail = self.request(f"{studio_page.PAGE_PATH}?{query}")
         self.assertEqual(detail.status, 200, detail.body)
         return detail
 
-    def test_version_notice_publishes_after_bind_and_before_serving(self) -> None:
-        root = self.root / "startup"
-        revision = "a" * 40
+    def studio_mark_read_fields(self, keeper: staff.StaffId, item: the_list.ListItem) -> dict[str, str]:
+        detail = self.studio_detail(keeper, item)
+        panel = re.search(r'<form method="post" data-feedback-form\b[^>]*>(.*?)</form>', detail.body.decode(), re.S)
+        assert panel is not None
+        self.assertIn('value="read">Mark read</button>', panel[1])
+        fields = {field[1]: html.unescape(field[2]) for field in re.finditer(
+            r'<input type="hidden" name="(keeper|id|request|token|change_read)" value="([^"]+)">', panel[1])}
+        self.assertIn("change_read", fields)
+        return fields
 
-        def check_notice(server: serve.ReviewLinksServer) -> None:
-            self.assertGreater(server.server_port, 0)
-            self.assertEqual(version_notice.read(root), version_notice.Notice(revision))
+    def test_legacy_delivered_refresh_waits_for_a_complete_list_read(self) -> None:
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "A List item", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        path = the_list.folder(keeper.id) / f"{item.id}.md"
+        saved = path.read_text(encoding="utf-8")
+        headers = {"Accept": "*/*"}
+        place = serve.LEGACY_DELIVERED_PATH
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            with patch.object(record_store, "state_root", return_value=self.root / "missing-list"):
+                missing = self.request(place, headers=headers)
+            _ = path.write_text("Unreadable List record", encoding="utf-8")
+            deferred = self.request(place, headers=headers)
+            _ = path.write_text(saved, encoding="utf-8")
+            refresh = self.request(place, headers=headers)
+            navigation = self.request(place, headers={**headers, "Sec-Fetch-Mode": "navigate"})
+        self.assertEqual(missing.status, 503)
+        self.assertNotIn(b"data-script-version", missing.body)
+        self.assertEqual(deferred.status, 503)
+        self.assertNotIn(b"data-script-version", deferred.body)
+        self.assertEqual(refresh.status, 200)
+        self.assertIn(f'data-delivered-key="{keeper.id}/{item.id}"'.encode(), refresh.body)
+        self.assertEqual(navigation.status, 303)
+        self.assertEqual(navigation.headers["location"], serve.STUDIO_DELIVERED_PLACE)
 
-        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(change_routing, "review_root", return_value=root),
-              patch.object(version_notice, "git", return_value=revision + "\n") as git,
-              patch.object(serve.ReviewLinksServer, "serve_forever", autospec=True, side_effect=check_notice) as run,
-              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
-            self.assertEqual(serve.main(["--port", str(self.port)]), 1)
-            self.assertFalse((root / version_notice.FILE).exists())
-            git.assert_not_called()
-            run.assert_not_called()
-            self.assertEqual(serve.main(["--port", "0"]), 0)
-            git.assert_called_once()
-            run.assert_called_once()
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
+    def test_legacy_delivered_links_open_the_studio_filter_and_item(self) -> None:
+        _ = self.check_console_browser(console_probe(br"""
+ const delivered=page=>page?.querySelector(
+  '[data-filter-row="show"] [data-filter-value="delivered"][aria-pressed="true"]');
+ const openFrame=place=>{
+  const frame=document.createElement('iframe');
+  frame.src=place;
+  document.body.append(frame);
+  return frame;
+ };
+ const reviewPlace='/console/review.html#type=change';
+ const saved=new URLSearchParams({page:'delivered','at.review':reviewPlace,'at.studio':'/console/studio.html?show=parked',
+  'at.delivered':'/console/delivered.html'});
+ const shell=openFrame('/console/?'+saved);
+ const studio=()=>shell.contentDocument?.querySelector('iframe[data-console-page="studio"]');
+ await until(()=>delivered(studio()?.contentDocument),'The legacy console URL did not select Delivered in Studio.');
+ const redirected=new URL(shell.contentWindow.location.href).searchParams;
+ check(redirected.get('page')==='studio' && redirected.get('at.review')===reviewPlace,
+  'The redirect did not preserve the saved Review location.');
+ check(!redirected.has('at.delivered'),'The redirect kept the old Delivered location.');
+ check(!shell.contentDocument.querySelector('[data-page="delivered"]'),'The console still has a Delivered page.');
+ shell.remove();
+ const page=openFrame('/console/delivered.html');
+ const item=frame=>frame.contentDocument?.querySelector('[data-list-item][data-number="504"]');
+ await until(()=>delivered(page.contentDocument) && item(page),'The old Delivered page did not open its Studio filter.');
+ const key=item(page).dataset.key;
+ check(!item(page).hidden && item(page).dataset.state==='Delivered','The fixture item is not visible in Delivered.');
+ page.remove();
+ const linked=openFrame('/console/delivered-item/'+encodeURIComponent(key));
+ await until(()=>delivered(linked.contentDocument) && item(linked) && !item(linked).hidden &&
+  linked.contentWindow.recordIsOpen?.(item(linked)), 'The old item URL did not open the fixture item in Delivered.');
+ linked.remove();
+ const oldPage=openFrame('/console-browser-old-delivered');
+ const itemFrame=()=>oldPage.contentDocument?.querySelector('.delivered-item');
+ await until(()=>itemFrame()?.contentDocument?.listItemHasWork,'The refresh script did not load.');
+ const old=oldPage.contentWindow;
+ const card=itemFrame();
+ card.dataset.itemKey=key;
+ const words=card.contentDocument.querySelector('textarea');
+ words.value='An unsaved draft.';
+ words.dispatchEvent(new card.contentWindow.Event('input',{bubbles:true}));
+ check(card.contentDocument.listItemHasWork(),'The item frame did not hold the draft.');
+ old.history.replaceState(null,'','/console/delivered.html');
+ const response=await old.fetch(old.location.pathname,{cache:'no-store'});
+ const markup=await response.text();
+ const update=new old.DOMParser().parseFromString(markup,'text/html');
+ const form=update.querySelector('[data-delivered]');
+ check(response.ok && form,'The old tab did not receive a refresh marker.');
+ const shown=[...form.querySelectorAll('[data-delivered-key]')].map(row=>row.dataset.deliveredKey);
+ check(shown.includes(key),'The old tab cannot check for a draft on the item.');
+ const result=await old.refresh(false,()=>true);
+ check(result.busy==='','The refresh did not wait for the item draft.');
+ check(old.location.pathname==='/console/delivered.html','The old tab reloaded while a draft was open.');
+ check(words.value==='An unsaved draft.','The draft changed during the refresh.');
+ const documentFrame=document.createElement('iframe');
+ documentFrame.srcdoc=markup;
+ document.body.append(documentFrame);
+ await until(()=>documentFrame.contentWindow.location.pathname==='/console/studio.html' &&
+  delivered(documentFrame.contentDocument),'The refresh response did not open Studio as a document.');
+ documentFrame.remove();
+ words.value='';
+ words.dispatchEvent(new card.contentWindow.Event('input',{bubbles:true}));
+ old.reloadWhenHoldEnds();
+ await until(()=>old.location.pathname==='/console/studio.html' && delivered(oldPage.contentDocument),
+  'The open tab did not reload into the Studio Delivered filter.');
+"""), delivered_item=True)
 
-    def test_version_notice_clears_one_all_and_concurrent_requests(self) -> None:
-        self.server.verified_tailscale_address = "127.0.0.1"
-        revision = "a" * 40
-        changes = tuple(version_notice.Change(number, f"fixture/L{number}", f"Change {number}")
-                        for number in (493, 499, 504, 512))
-        record = version_notice.Notice(revision, changes)
-        state = self.root / version_notice.FILE
-        atomic_file.write_text_atomic(state, json.dumps(asdict(record)))
-        origin = f"http://127.0.0.1:{self.port}"
-
-        def clear(number: int | str, token: str = self.server.new_item_token, seen: str = revision) -> int:
-            code, _ = self.post(version_notice.PATH, urlencode(
-                {"token": token, "revision": seen, "clear": number}), origin=origin)
-            return code
-
-        self.assertEqual(clear("all", "bad-token"), 403)
-        self.assertEqual(clear("all", seen="b" * 40), 409)
-        self.assertEqual(clear(""), 400)
-        self.assertEqual(version_notice.read(self.root), record)
-        self.assertEqual(clear(493), 200)
-        self.assertEqual(version_notice.read(self.root).changes[0], replace(changes[0], cleared=True))
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            self.assertEqual(list(workers.map(clear, (499, 504))), [200, 200])
-        self.assertEqual([line.cleared for line in version_notice.read(self.root).changes], [True, True, True, False])
-        self.assertEqual(clear("all"), 200)
-        self.assertEqual(self.request(version_notice.PATH).body,
-                         json.dumps({"revision": revision, "token": self.server.new_item_token, "changes": []}).encode())
-        self.assertTrue(all(line.cleared for line in version_notice.read(self.root).changes))
-        self.assertEqual(self.request("/" + state.name).status, 404)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_clears_lines_and_opens_the_shared_overlay(self) -> None:
-        notice, root = self.check_version_notice_browser(VERSION_BROWSER_PROBE, allow_proof=True)
-        cleared = replace(notice, changes=tuple(replace(change, cleared=True) for change in notice.changes))
-        self.assertEqual(version_notice.read(root), cleared)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_item_scrolls_with_the_page_and_its_clear_closes_it(self) -> None:
-        _ = self.check_version_notice_browser(version_card_probe(br"""
-  const studio=document.querySelector('iframe[data-console-page="studio"]');
-  await until(()=>studio?.contentDocument.querySelector('[data-list]'),'Studio did not load.');
-  const studioStyle=studio.contentWindow.getComputedStyle(studio.contentDocument.documentElement);
-  const dialog=page.querySelector('[data-version-list-dialog][open]');
-  const workspace=document.querySelector('.workspace'),workspaceStyle=getComputedStyle(workspace);
-  const colors='rgb(154, 152, 143) rgb(18, 18, 17)';
-  check(studioStyle.scrollbarGutter==='stable','Studio keeps its scrollbar gutter.');
-  check(page.defaultView.getComputedStyle(dialog).overflowY==='visible','The item has no scroll bar of its own.');
-  check(workspaceStyle.overflowY==='auto' && workspace.scrollHeight>workspace.clientHeight,
-        'The page scrolls while the item is open.');
-  check(studioStyle.scrollbarColor===colors && workspaceStyle.scrollbarColor===colors,
-        'Studio and the page use dark scrollbar colors. Found '+
-        studioStyle.scrollbarColor+' and '+workspaceStyle.scrollbarColor+'.');
-  banner(504).closest('li').querySelector('button').click();
-  await until(()=>!banner(504) && !frame(),'The Clear of the open item did not close it.');
-  check(getComputedStyle(workspace).overflowY!=='auto','The page stops its scroll when the item closes.');
-"""))
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_reads_again_after_focus_during_a_read(self) -> None:
-        setup = br"""<script>
- const staleNotice=Promise.withResolvers();
- let noticeReads=0;
- {
-  const fetchPage=window.fetch;
-  window.fetch=(url,options)=>{
-   if(new URL(url,location.href).pathname===VERSION_PATH && ++noticeReads===1) return staleNotice.promise;
-   return fetchPage(url,options);
-  };
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
+    def test_browser_studio_tell_saves_in_a_filtered_row(self) -> None:
+        with capture_sender("send_to_staff") as send:
+            keeper = self.check_console_browser(console_probe(br"""
+ const frame=document.querySelector('iframe[data-console-page="studio"]');
+ const row=()=>frame.contentDocument.querySelector('[data-number="504"]');
+ const ready=()=>frame.contentDocument.readyState==='complete' && row() &&
+  typeof frame.contentWindow.recordDetails==='function';
+ await until(ready,'Studio did not open.');
+ const page=frame.contentDocument,realm=frame.contentWindow;
+ await new Promise(resolve=>realm.requestAnimationFrame(()=>realm.requestAnimationFrame(resolve)));
+ const end=()=>page.querySelector('[data-closed-rows-end]');
+ await until(end,'Studio did not show the end of the open rows.');
+ end().scrollIntoView();
+ const closed=()=>page.querySelector('[data-closed-row][data-number="493"]');
+ try{await until(closed,'The Closed row did not load.');}
+ catch(error){
+  const markup=await (await fetch('/console/studio.html?closed-rows=1')).text();
+  throw new Error(error.message+' Endpoint row: '+markup.includes('data-number="493"')+
+   '. Frame paint: '+realm.performance.getEntriesByType('paint').map(entry=>entry.name).join(',')+'.');
  }
-</script>""".replace(b"VERSION_PATH", json.dumps(version_notice.PATH).encode())
-        _ = self.check_version_notice_browser(version_probe(br"""
-  await until(()=>noticeReads===1,'Start the first notice read.');
-  await publish();
-  window.dispatchEvent(new Event('focus'));
-  check(noticeReads===1,'Focus does not start a concurrent read.');
-  staleNotice.resolve({ok:true,json:async()=>({changes:[]})});
-  // Let refresh read the response and then its JSON.
-  await Promise.resolve();
-  await Promise.resolve();
-  check(noticeReads===2,'Focus during the first read starts one more read.');
-  await until(()=>document.querySelectorAll('.version-notice li').length===3,'Show the new notice after focus.');
-"""), setup=setup)
+ realm.scrollTo(0,0);
+ const filter=()=>page.querySelector('[data-filter-row="producer"] [data-filter-value="'+
+  CSS.escape('staff:'+row().dataset.producer)+'"]');
+ const visible=()=>page.querySelectorAll('tbody[data-list-item]:not([hidden])');
+ filter().click();
+ check(filter().getAttribute('aria-pressed')==='true' && !row().hidden,'The producer filter shows the row.');
+ check(!closed().hidden && visible().length===52,'The producer filter shows the Closed row among all 52 items.');
+ row().querySelector('.list-toggle').click();
+ const details=()=>realm.recordDetails(row());
+ const tell=()=>details()?.querySelector('[data-feedback-form]');
+ await until(tell,'The Tell form did not load.');
+ const form=tell();
+ form.elements.words.value='Tell from the filtered row.';
+ form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
+ form.querySelector('[value="tell"]:enabled').click();
+ const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
+ await until(undo,'Tell did not show Undo.');
+ check(undo().previousElementSibling.textContent==='Sent to morty.','Tell names the recipient.');
+ await until(()=>realm.recordIsOpen(row()) && details()?.textContent.includes('Tell from the filtered row.'),
+  'Tell did not save in the open filtered row.');
+ check(filter().getAttribute('aria-pressed')==='true','The producer filter stays active.');
+ check(closed() && !closed().hidden && visible().length===52,'The Closed row stays visible after Tell saves.');
+"""), undo_seconds=1, show_closed=True)
+        item = the_list.load(keeper, "L504")
+        self.assertEqual([entry.words for entry in the_list.feedback_requests(item).values()],
+                         ["Tell from the filtered row."])
+        send.assert_called_once()
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_keeps_the_review_send_available_for_undo(self) -> None:
-        with capture_sender("send_message") as send:
-            _ = self.check_version_notice_browser(version_card_probe(br"""
-  const dialog=page.querySelector('[data-list-review-dialog]:not([data-version-list-dialog])');
-  item(504).querySelector('a[data-list-review-card]').click();
-  const review=()=>dialog.querySelector('iframe');
-  const form=()=>review()?.contentDocument.querySelector('[data-review-form]');
-  await until(form,'The linked Review card did not open.');
-  const words='Keep these words after Undo.';
-  form().elements.feedback.value=words;
-  form().requestSubmit(form().querySelector('[value="feedback"]'));
-  const undo=()=>document.querySelector('[data-send-undo] button');
-  await until(()=>!dialog.open && review()?.hasAttribute('data-saving') && undo(),'The Review send did not wait for Undo.');
-  const reviewFrame=review();
-  const before=card.src;
-  banner(499).click();
-  check(card.src===before,'A second notice link must keep the Review frame during Undo.');
-  document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-  check(frame()===card && card.hidden && undo(),'Escape hides the List frame and keeps Review Undo.');
-  banner(504).click();
-  check(frame()===card && !card.hidden,'The notice reuses the frame during Undo.');
-  undo().click();
-  await until(()=>dialog.open && !reviewFrame.hasAttribute('data-saving'),'Undo did not reopen the Review card.');
-  check(review()===reviewFrame && form().elements.feedback.value===words,'Undo restores the Review draft.');
-  dialog.querySelector('[data-close]').click();
-  await until(()=>!frame(),'Close did not close the Review card after Undo.');
-  banner(499).click();
-  await until(()=>item(499),'The other notice item did not open after Undo.');
-"""), hold_review=True)
-        send.assert_not_called()
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
+    def test_browser_studio_reload_keeps_an_accepted_tell(self) -> None:
+        with capture_sender("send_to_staff") as send:
+            keeper = self.check_console_browser(console_probe(br"""
+ const key='studio-reload-hold';
+ const words='Save these words after reload.';
+ const saved=sessionStorage.getItem(key);
+ if(saved){
+  const {id,started,seconds}=JSON.parse(saved);
+  check(!document.querySelector('[data-send-undo]:not([hidden])'),'Reload removes the old Undo toast.');
+  const result=await fetch('/send-hold/'+id,{cache:'no-store'});
+  check(result.ok && result.headers.get('X-Send-Hold')!=='pending','The server must finish the held Tell.');
+  check(Date.now()-started>=seconds*1000,'The server must wait for the hold time.');
+  return;
+ }
+ const frame=document.querySelector('iframe[data-console-page="studio"]');
+ const row=()=>frame.contentDocument.querySelector('[data-number="504"]');
+ await until(()=>row() && typeof frame.contentWindow.recordDetails==='function','Studio did not open.');
+ const realm=frame.contentWindow,send=realm.fetch.bind(realm),hold=Promise.withResolvers();
+ realm.fetch=async(url,init)=>{
+  const path=new URL(url,location.href).pathname;
+  if(path.startsWith('/send-hold/')) return new Response(null,{status:503});
+  const response=await send(url,init);
+  if(response.headers.get('X-Send-Hold')==='held') hold.resolve(await response.clone().json());
+  return response;
+ };
+ row().querySelector('.list-toggle').click();
+ const tell=()=>realm.recordDetails(row())?.querySelector('[data-feedback-form]');
+ await until(tell,'The Tell form did not load.');
+ const form=tell();
+ form.elements.words.value=words;
+ form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
+ const started=Date.now();
+ form.querySelector('[value="tell"]:enabled').click();
+ const {hold:id,seconds}=await hold.promise;
+ await until(()=>document.querySelector('[data-send-undo]:not([hidden]) button'),'Tell must show Undo before reload.');
+ sessionStorage.setItem(key,JSON.stringify({id,started,seconds}));
+ location.reload();
+ await new Promise(()=>{});
+"""), undo_seconds=5)
+        item = the_list.load(keeper, "L504")
+        self.assertEqual([entry.words for entry in the_list.feedback_requests(item).values()],
+                         ["Save these words after reload."])
+        send.assert_called_once()
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_blocks_navigation_until_tag_undo_ends(self) -> None:
-        _ = self.check_version_notice_browser(version_card_probe(br"""
-  const tagCell=()=>item(504)?.querySelector('.list-row [data-tag-editor]');
-  const removeButton=()=>tagCell()?.querySelector('[aria-label="Remove tag review flow"]');
-  const pending=()=>tagCell().querySelector('[data-tag-pending]');
-  const undo=()=>card.contentDocument.querySelector('[aria-label="Undo removal of review flow"]');
-  const removeTag=async()=>{
-   removeButton().click();
-   await until(()=>!removeButton() && undo() && pending().hidden,'The tag removal did not finish.');
-   const before=card.src;
-   banner(499).click();
-   check(card.src===before && item(504) && undo(),'Tag Undo blocks the other notice link after the save.');
-  };
-  await removeTag();
-  undo().click();
-  await until(()=>removeButton() && !undo() && pending().hidden,'Undo did not restore the tag.');
-  banner(499).click();
-  await until(()=>item(499),'The other notice item did not open after Undo.');
-  banner(504).click();
-  await until(()=>item(504) && removeButton(),'The restored tag did not persist.');
-  await removeTag();
-  undo().closest('.list-tag-notice').getAnimations()[0].finish();
-  await until(()=>!undo(),'Tag Undo did not expire.');
-  banner(499).click();
-  await until(()=>item(499),'The other notice item did not open after expiry.');
-"""), item_tag=the_list.Tag("review flow"), undo_seconds=60)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_opens_related_and_blocking_items(self) -> None:
-        _ = self.check_version_notice_browser(version_card_probe(br"""
-  const list=()=>document.querySelector('iframe[data-console-page="studio"]');
-  await until(()=>list()?.contentDocument?.querySelector('[data-list-count]')?.textContent,
-   'Studio did not finish loading.');
-  const underlying=list().contentDocument;
-  const follow=(source,target)=>frame().contentWindow.recordDetails(item(source))
-   .querySelector('a:is([data-record-jump],[data-list-linked-card])[href$="L'+target+'"]').click();
-  check(!banner(492) && !banner(491),'Neither linked item is in the notice.');
-  follow(504,492);
-  check(new URL(card.src).searchParams.get('item')?.endsWith('/L492'),'The Related link requests List 492.');
-  await until(()=>item(492),'The Related link did not open List 492.');
-  check(frame()===card,'The Related link keeps the overlay frame.');
-  check(list().contentDocument===underlying,'The Related link keeps the Studio document.');
-  follow(492,491);
-  await until(()=>item(491),'The Blocked by link did not open closed List 491.');
-  check(frame()===card && card.contentDocument.querySelectorAll('[data-list-item]').length===1,
-        'The Blocked by link replaces the item in the same overlay.');
-  card.contentDocument.querySelector('[data-version-list-dialog] [data-close]').click();
-  await until(()=>!frame(),'Close did not close the linked item.');
-  check(list().contentDocument===underlying && document.activeElement===banner(504),'Close returns focus to the notice link.');
-"""), linked_items=True)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_keeps_the_tell_draft_after_following_a_link(self) -> None:
-        _ = self.check_version_notice_browser(version_card_probe(br"""
-  const details=number=>frame().contentWindow.recordDetails(item(number));
-  const wordsBox=number=>details(number).querySelector('textarea[name="words"]');
-  const words='Keep these words for the source item.';
-  const source=wordsBox(504);
-  source.value=words;
-  source.dispatchEvent(new page.defaultView.Event('input',{bubbles:true}));
-  details(504).querySelector('a[data-list-linked-card][href$="L492"]').click();
-  await until(()=>item(492),'The Related link did not open List 492.');
-  check(wordsBox(492).value==='','The related item has its own draft.');
-  banner(504).click();
-  await until(()=>item(504),'The source item did not reopen.');
-  check(wordsBox(504).value===words,'Reopening the source item restores its Tell draft.');
-  check(!wordsBox(504).form.querySelector('[value="tell"]').disabled,'The restored draft can be sent.');
-  frame().contentDocument.querySelector('[data-version-list-dialog] [data-close]').click();
-  await until(()=>!frame(),'Close did not close the overlay.');
-  banner(504).click();
-  await until(()=>item(504),'The source item did not reopen after Close.');
-  check(wordsBox(504).value===words,'Closing the overlay keeps the Tell draft.');
-
-  const studio=document.querySelector('iframe[data-console-page="studio"]');
-  studio.src=banner(504).href;
-  const studioWords=()=>studio.contentDocument?.querySelector('textarea[name="words"][id$="-L504"]');
-  await until(studioWords,'The Studio did not open the same item.');
-  const pasteImage=async box=>{
-   const win=box.ownerDocument.defaultView;
-   const canvas=box.ownerDocument.createElement('canvas');
-   canvas.width=canvas.height=4;
-   const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
-   const clipboard=new win.DataTransfer();
-   clipboard.items.add(new win.File([png],'pasted.png',{type:'image/png'}));
-   const paste=new win.ClipboardEvent('paste',{bubbles:true,cancelable:true});
-   Object.defineProperty(paste,'clipboardData',{value:clipboard});
-   box.focus();
-   box.setSelectionRange(box.value.length,box.value.length);
-   box.dispatchEvent(paste);
-   return paste.defaultPrevented;
-  };
-  for (const [view,box] of [['Studio',studioWords()],['New version loaded',wordsBox(504)]]) {
-   check(await pasteImage(box),view+' did not handle the image paste.');
-   const preview=()=>box.nextElementSibling?.querySelector('img');
-   await until(preview,view+' did not show the pasted image preview.');
-   const saved=await fetch(preview().src);
-   const image=await createImageBitmap(await saved.blob());
-   check(saved.ok && box.value.includes('Image: ') && image.width===4,view+' did not add the saved image.');
-   image.close();
-  }
-
-  const uploading=frame(),realm=uploading.contentWindow,send=realm.fetch.bind(realm);
-  const savedImage=Promise.withResolvers(),releaseUpload=Promise.withResolvers();
-  realm.fetch=async (url,init)=>{
-   const response=await send(url,init);
-   if(url==='/console/pasted-image' && init?.method==='POST'){
-    savedImage.resolve(await response.clone().json());
-    await releaseUpload.promise;
-   }
-   return response;
-  };
-  const draft=wordsBox(504).value;
-  const close=uploading.contentDocument.querySelector('[data-version-list-dialog] [data-close]');
-  check(await pasteImage(wordsBox(504)),'The card did not handle the second image paste.');
-  await step('The image upload did not reach the server.');
-  const {path}=await savedImage.promise;
-  check(typeof path==='string','The server did not save the second image.');
-  try{
-   close.click();
-   const hidden=uploading.isConnected && uploading.hidden;
-   banner(504).click();
-   await until(()=>item(504) && !frame().hidden,'The card did not reopen during the image upload.');
-   check(hidden && frame()===uploading,'Close discarded the item while the image was uploading.');
-   close.click();
-  }finally{
-   releaseUpload.resolve();
-  }
-  await until(()=>!uploading.isConnected,'The hidden card did not close after the image upload.');
-  banner(504).click();
-  await until(()=>item(504),'The card did not reopen after the image upload.');
-  const restored=wordsBox(504).value;
-  check(restored.startsWith(draft) && restored.slice(draft.length).split('\n').includes('Image: '+path),
-        'Reopening the card did not restore the draft with the second image.');
-"""), linked_items=True)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_tell_hides_the_item_during_undo(self) -> None:
-        # The Studio shows the Closed rows under All only with the Settings switch on.
-        with (capture_sender("send_to_staff") as send,
-              patch.object(settings_page, "studio_shows_closed", return_value=True)):
-            _ = self.check_version_notice_browser(version_probe(br"""
-  const studio=()=>document.querySelector('iframe[data-console-page="studio"]');
-  const card=()=>document.querySelector('iframe[data-version-card]');
-  const toast=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
-  const frame=studio();
-  await until(()=>frame.contentDocument.readyState==='complete' &&
-   frame.contentDocument.querySelector('[data-number="504"]'),'The Studio did not open.');
-  const page=frame.contentDocument,win=frame.contentWindow;
-  const openRow=()=>page.querySelector('[data-number="504"]');
-  const visibleRows=()=>page.querySelectorAll('tbody[data-list-item]:not([hidden])');
-  const producer=CSS.escape('staff:'+openRow().dataset.producer);
-  // All shows Closed items too; their rows load when the reader comes near the end of the open rows.
-  page.querySelector('[data-closed-rows-end]').scrollIntoView();
-  await until(()=>page.querySelector('[data-closed-row]'),'The Closed rows did not load.');
-  win.scrollTo(0,0);
-  page.querySelector('[data-filter-row="producer"] [data-filter-value="'+producer+'"]').click();
-  check(visibleRows().length===52,'The producer filter must show 52 items.');
-  const tell=async(realm,item,words)=>{
-   const feedbackForm=()=>realm.recordDetails(item)?.querySelector('[data-feedback-form]');
-   await until(feedbackForm,'The Tell form did not load.');
-   const form=feedbackForm();
-   form.elements.words.value=words;
-   form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
-   form.querySelector('[value="tell"]:enabled').click();
-  };
-  openRow().querySelector('.list-toggle').click();
-  await tell(win,openRow(),'Tell from the row.');
-  await until(toast,'Tell from the row did not show Undo.');
-  check(toast().previousElementSibling.textContent==='Sent to morty.','Tell from the row names the recipient.');
-  await until(()=>win.recordIsOpen(openRow()) &&
-   win.recordDetails(openRow()).textContent.includes('Tell from the row.'),'Tell did not save in the open row.');
-  await publish();
-  const link=()=>document.querySelector('a[data-version-item$="/L504"]');
-  await until(link,'The notice did not load.');
-  link().click();
-  const dialog=()=>card()?.contentDocument.querySelector('[data-version-list-dialog][open]');
-  const item=()=>dialog()?.querySelector('[data-number="504"]');
-  await until(item,'The notice item did not open.');
-  await tell(card().contentWindow,item(),'Tell from the notice.');
-  await until(toast,'Tell from the notice did not show Undo.');
-  check(card().hidden && !link().getClientRects().length,'Tell hides the notice item and its row during Undo.');
-  await until(()=>!card() && !link(),'The saved Tell did not close the item and clear its row.');
-  check(studio().contentDocument===page && visibleRows().length===52,'The saved Tell keeps the filtered Studio.');
-"""), undo_seconds=2, extra_items=49)
-        tells = [cast(str, call.args[2]) for call in send.call_args_list]
-        self.assertTrue(any(words.endswith("Tell from the row.") for words in tells))
-        self.assertTrue(any(words.endswith("Tell from the notice.") for words in tells))
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_tell_closes_the_item_and_clears_its_row(self) -> None:
-        self.check_browser_close_during_tell(from_notice=True, seconds=1)
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
+    def test_browser_studio_item_accepts_a_pasted_image(self) -> None:
+        _ = self.check_console_browser(console_probe(br"""
+ const studio=document.querySelector('iframe[data-console-page="studio"]');
+ const row=()=>studio.contentDocument.querySelector('[data-number="504"]');
+ const ready=()=>row() && typeof studio.contentWindow.recordDetails==='function';
+ await until(ready,'Studio did not open.');
+ const page=studio.contentDocument,win=studio.contentWindow;
+ row().querySelector('.list-toggle').click();
+ const words=()=>win.recordDetails(row())?.querySelector('textarea[name="words"]');
+ await until(words,'The Studio item did not show the words box.');
+ const box=words();
+ const canvas=page.createElement('canvas');
+ canvas.width=canvas.height=4;
+ const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+ const clipboard=new win.DataTransfer();
+ clipboard.items.add(new win.File([png],'pasted.png',{type:'image/png'}));
+ const paste=new win.ClipboardEvent('paste',{bubbles:true,cancelable:true});
+ Object.defineProperty(paste,'clipboardData',{value:clipboard});
+ box.focus();
+ box.setSelectionRange(box.value.length,box.value.length);
+ box.dispatchEvent(paste);
+ check(paste.defaultPrevented,'Studio did not handle the image paste.');
+ const preview=()=>box.nextElementSibling?.querySelector('img');
+ await until(preview,'Studio did not show the pasted image preview.');
+ const saved=await fetch(preview().src);
+ check(saved.ok,'The pasted image could not be read.');
+ const image=await createImageBitmap(await saved.blob());
+ check(box.value.includes('Image: ') && image.width===4,'Studio did not add the saved image.');
+ image.close();
+"""))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_browser_studio_row_closes_one_second_after_tell(self) -> None:
-        self.check_browser_close_during_tell(from_notice=False, seconds=1)
+        self.check_browser_close_during_tell(seconds=1)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_browser_studio_row_escape_preserves_tell_undo(self) -> None:
-        self.check_browser_close_during_tell(from_notice=False, seconds=1, escape=True, undo=True)
+        self.check_browser_close_during_tell(seconds=1, escape=True, undo=True)
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_undo_brings_back_the_item_and_row(self) -> None:
-        self.check_browser_close_during_tell(from_notice=True, seconds=1, undo=True)
-
-    def check_browser_close_during_tell(self, *, from_notice: bool, seconds: int,
+    def check_browser_close_during_tell(self, *, seconds: int,
                                        escape: bool = False, undo: bool = False) -> None:
         words = "Save these words after Close."
-        options = json.dumps(dict(fromNotice=from_notice, seconds=seconds, escape=escape, undo=undo, words=words))
+        options = json.dumps(dict(seconds=seconds, escape=escape, undo=undo, words=words))
         with capture_sender("send_to_staff") as send:
-            notice, _ = self.check_version_notice_browser(version_probe(br"""
-  const {fromNotice,seconds,escape,undo:undoSend,words}=PROBE_OPTIONS;
-  const noticeLink=()=>document.querySelector('a[data-version-item$="/L504"]');
-  const frame=()=>document.querySelector('iframe[data-version-card]');
+            keeper = self.check_console_browser(console_probe(br"""
+  const {seconds,escape,undo:undoSend,words}=PROBE_OPTIONS;
   const studio=document.querySelector('iframe[data-console-page="studio"]');
   const row=page=>page?.querySelector('[data-number="504"]');
   // The row can parse before the frame's script defines recordDetails.
   const ready=f=>row(f?.contentDocument) && typeof f.contentWindow.recordDetails==='function';
-  if(fromNotice){
-   await publish();await until(noticeLink,'The notice did not load.');
-   noticeLink().click();
-   await until(()=>ready(frame()),'The notice card did not open.');
-  }else await until(()=>ready(studio),'Studio did not open.');
-  const source=fromNotice ? frame() : studio;
-  const page=source.contentDocument,realm=source.contentWindow;
-  const toggle=()=>row(page).querySelector('.list-toggle');
-  if(!fromNotice) toggle().click();
+  await until(()=>ready(studio),'Studio did not open.');
+  const page=studio.contentDocument,realm=studio.contentWindow;
+  row(page).querySelector('.list-toggle').click();
   const feedbackForm=()=>realm.recordDetails(row(page))?.querySelector('[data-feedback-form]');
   await until(feedbackForm,'The Tell form did not load.');
   const form=feedbackForm();
@@ -8369,43 +8189,27 @@ addEventListener('DOMContentLoaded', async () => {
   form.querySelector('[value="tell"]:enabled').click();
   const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
   await until(undo,'Tell did not show Undo.');
-  if(!fromNotice) check(!row(page).getClientRects().length,'The Studio row leaves when the Undo toast appears.');
+  check(!row(page).getClientRects().length,'The Studio row leaves when the Undo toast appears.');
   await new Promise(resolve=>setTimeout(resolve,Math.max(0,seconds*1000-(performance.now()-start))));
   const pressEscape=control=>control.dispatchEvent(new realm.KeyboardEvent('keydown',{
    key:'Escape',bubbles:true,cancelable:true}));
-  const noticeRow=()=>noticeLink()?.closest('li');
-  const notice=document.querySelector('.version-notice');
-  if(fromNotice){
-   check(source.hidden && noticeRow()?.hidden,'The notice item and its row leave when the Undo toast appears.');
-   check(notice.hidden===!notice.querySelector('li:not([hidden])'),'The notice leaves with its last row.');
-  }else check(!row(page).getClientRects().length,'The Studio row stays hidden during Undo.');
+  check(!row(page).getClientRects().length,'The Studio row stays hidden during Undo.');
   check(undo()?.getClientRects().length && undo().previousElementSibling.textContent==='Sent to morty.',
    'The console must keep the recipient and Undo visible.');
   if(undoSend) undo().click();
-  await until(()=>!undo() && (fromNotice ? (undoSend ? !source.hidden : !source.isConnected)
-   : !form.hasAttribute('data-sending')),'The held action did not finish.');
-  if(fromNotice && !undoSend){
-   await until(()=>!noticeLink(),'The saved Tell did not clear its notice row.');
-   check(!frame(),'The saved Tell closes the notice item.');
-  }
-  if(fromNotice && undoSend)
-   check(frame()===source && !notice.hidden && !noticeRow().hidden,'Undo brings back the notice item and its row.');
+  await until(()=>!undo() && !form.hasAttribute('data-sending'),'The held action did not finish.');
   if(undoSend){
-   const restored=fromNotice ? frame() : studio;
-   const details=restored.contentWindow.recordDetails(row(restored.contentDocument));
+   const details=realm.recordDetails(row(page));
    const draft=details.querySelector('[name="words"]');
    check(draft.value===words,'Undo must keep the draft.');
-   if(!fromNotice && escape){
+   if(escape){
     check(realm.recordIsOpen(row(page)),'Undo must reopen the Studio row.');
     pressEscape(draft);
     check(!realm.recordIsOpen(row(page)),'Escape must close the focused Studio row.');
    }
   }
-""".replace(b"PROBE_OPTIONS", options.encode())), undo_seconds=seconds + 3,
-                                                          console_page="accounts" if from_notice else "studio")
-        change = next(change for change in notice.changes if change.number == 504)
-        keeper, identity = change.key.split("/")
-        item = the_list.load(staff.StaffId(keeper), identity)
+""".replace(b"PROBE_OPTIONS", options.encode())), undo_seconds=seconds + 3)
+        item = the_list.load(keeper, "L504")
         saved_words = [entry.words for entry in the_list.feedback_requests(item).values()]
         if undo:
             self.assertNotIn(words, saved_words)
@@ -8414,56 +8218,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(saved_words.count(words), 1)
             send.assert_called_once()
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
-    def test_browser_version_notice_reload_keeps_the_server_hold(self) -> None:
-        with capture_sender("send_to_staff") as send:
-            notice, _ = self.check_version_notice_browser(version_probe(br"""
-  const key='version-reload-hold';
-  const words='Save these words after reload.';
-  if(sessionStorage.getItem(key)){
-   const {id,started,seconds}=JSON.parse(sessionStorage.getItem(key));
-   check(!document.querySelector('[data-version-card]'),'Reload must close the item.');
-   check(!document.querySelector('[data-send-undo]'),'Reload removes the old Undo toast.');
-   const result=await fetch('/send-hold/'+id,{cache:'no-store'});
-   check(result.ok && result.headers.get('X-Send-Hold')!=='pending','The server must finish the held Tell.');
-   check(Date.now()-started>=seconds*1000,'The server must wait for the hold time.');
-   return;
-  }
-  await publish();
-  const link=()=>document.querySelector('a[data-version-item$="/L504"]');
-  await until(link,'The notice did not load.');link().click();
-  const frame=()=>document.querySelector('[data-version-card]');
-  const item=()=>frame()?.contentDocument.querySelector('[data-version-list-dialog][open] [data-number="504"]');
-  await until(item,'The notice card did not open.');
-  const realm=frame().contentWindow,send=realm.fetch.bind(realm),hold=Promise.withResolvers();
-  realm.fetch=async (url,init)=>{
-   const path=new URL(url,location.href).pathname;
-   if(path.startsWith('/send-hold/')) return new Response(null,{status:503});
-   const response=await send(url,init);
-   if(response.headers.get('X-Send-Hold')==='held') hold.resolve(await response.clone().json());
-   return response;
-  };
-  const form=realm.recordDetails(item()).querySelector('[data-feedback-form]');
-  form.elements.words.value=words;
-  form.elements.words.dispatchEvent(new realm.Event('input',{bubbles:true}));
-  const started=Date.now();
-  form.querySelector('[value="tell"]:enabled').click();
-  const {hold:id,seconds}=await hold.promise;
-  await new Promise(resolve=>setTimeout(resolve,Math.max(0,2000-(Date.now()-started))));
-  check(document.querySelector('[data-send-undo]:not([hidden]) button'),'Tell must show Undo before reload.');
-  sessionStorage.setItem(key,JSON.stringify({id,started,seconds}));
-  location.reload();
-  await new Promise(()=>{});
-"""), undo_seconds=5, console_page="accounts")
-        change = next(change for change in notice.changes if change.number == 504)
-        keeper, identity = change.key.split("/")
-        item = the_list.load(staff.StaffId(keeper), identity)
-        saved_words = [entry.words for entry in the_list.feedback_requests(item).values()]
-        self.assertEqual(saved_words.count("Save these words after reload."), 1)
-        send.assert_called_once()
-
-    def test_version_notice_probe_closes_firefox_when_watcher_start_fails(self) -> None:
-        _ = self.enterContext(patch.object(_VersionNoticeFirefox, "held", None))
+    def test_console_probe_closes_firefox_when_watcher_start_fails(self) -> None:
         handler = self.server.RequestHandlerClass
         failure = RuntimeError("The watcher did not start.")
         process = self.enterContext(launch_process([sys.executable, "-c", "pass"]))
@@ -8479,7 +8234,7 @@ addEventListener('DOMContentLoaded', async () => {
 
             _ = patches.enter_context(patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser))
             with self.assertRaises(RuntimeError) as raised:
-                _ = self.check_version_notice_browser(b"")
+                _ = self.check_console_browser(b"")
 
         self.assertIs(raised.exception, failure)
         start.assert_called_once_with()
@@ -8487,8 +8242,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIs(self.server.RequestHandlerClass, handler)
         join.assert_not_called()
 
-    def test_version_notice_probe_reports_the_firefox_exit_status(self) -> None:
-        _ = self.enterContext(patch.object(_VersionNoticeFirefox, "held", None))
+    def test_console_probe_reports_the_firefox_exit_status(self) -> None:
         process = self.enterContext(launch_process([sys.executable, "-c", "raise SystemExit(7)"]))
 
         @contextmanager
@@ -8502,11 +8256,10 @@ addEventListener('DOMContentLoaded', async () => {
 
         with patch.object(sys.modules[__name__], "Firefox", side_effect=open_browser), \
              self.assertRaisesRegex(AssertionError, "Firefox exited with status 7"):
-            _ = self.check_version_notice_browser(b"")
+            _ = self.check_console_browser(b"")
 
     def test_late_firefox_watcher_uses_the_exit_event_registered_before_cleanup(self) -> None:
         # The workload runs until the browser closes, so the watch registers before the exit.
-        _ = self.enterContext(patch.object(_VersionNoticeFirefox, "held", None))
         process = self.enterContext(launch_process([sys.executable, "-c", "import sys; sys.stdin.read(); raise SystemExit(7)"],
                                                    stdin=subprocess.PIPE))
         failure = RuntimeError("The page did not open.")
@@ -8521,7 +8274,7 @@ addEventListener('DOMContentLoaded', async () => {
                 operations.append("register")
                 return []
             self.assertEqual(process.returncode, 7)
-            self.assertEqual((count, timeout), (1, VERSION_NOTICE_EXIT_POLL_SECS))
+            self.assertEqual((count, timeout), (1, CONSOLE_EXIT_POLL_SECS))
             operations.append("read exit")
             return [event]
 
@@ -8550,15 +8303,13 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(process_group, "sys", SimpleNamespace(platform="darwin")),
               patch.object(process_group, "os", SimpleNamespace()), patch.object(process_group, "select", mac_select),
               self.assertRaises(RuntimeError) as raised):
-            _ = self.check_version_notice_browser(b"")
+            _ = self.check_console_browser(b"")
 
         self.assertIs(raised.exception, failure)
         self.assertEqual(operations, ["register", "read exit", "close"])
 
-    def check_version_notice_browser(self, probe: bytes, *, allow_proof: bool = False, hold_review: bool = False,
-                                     linked_items: bool = False, item_tag: the_list.Tag | None = None,
-                                     undo_seconds: int | None = None, setup: bytes = b"",
-                                     extra_items: int = 0, console_page: str = "studio") -> tuple[version_notice.Notice, Path]:
+    def check_console_browser(self, probe: bytes, *, undo_seconds: int | None = None,
+                              show_closed: bool = False, delivered_item: bool = False) -> staff.StaffId:
         self.server.verified_tailscale_address = "127.0.0.1"
         case = self.review_fixture(changes=1)
         keeper = fixture_member("producer", name="morty")
@@ -8567,75 +8318,62 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.enterContext(patch.object(self.server, "root", case.root))
         _ = self.enterContext(patch.object(self.server, "review_cache", cache))
         _ = self.enterContext(patch.object(self.server, "delivery_status", case.status))
-        if console_page == "accounts":
-            _ = self.enterContext(patch.object(accounts_page, "render_with_facts", return_value=
-                                              accounts_page.AccountsRender(b"<main>Accounts fixture</main>", 0, 0)))
+        _ = self.enterContext(patch.object(self.server, "news_items", console.NewsItemCache(case.root)))
         if undo_seconds is not None:
             _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo_seconds}\n")
-        if hold_review:
-            # Keep the server hold and its Undo toast active past the result deadline.
-            _ = self.enterContext(patch.object(settings_page, "undo_seconds", return_value=2 * TEST_HANG_GUARD_SECS))
         change = next(item for item in cache.get().records.values() if item.type == review_items.ReviewType.CHANGE)
-        if linked_items:
-            blocker = the_list.add(keeper.id, "The closed blocker", number=491, owner=the_list.UnassignedOwner.NATE,
-                                   source="nate", changes={})
-            _ = the_list.close(keeper.id, blocker.id, "The blocker is closed.", source="nate")
-            _ = the_list.add(keeper.id, "The related item", number=492, owner=the_list.UnassignedOwner.NATE,
-                             source="nate", changes={"blocked_by": (the_list.ItemDependency(491, "Check the blocker."),)})
-        changes: list[version_notice.Change] = []
         for number, title in (
             (493, "Umbrella items show their linked items and state."),
             (499, "The Review window shows its List item number."),
-            # The row's type icon takes title width, so a long title wraps past the 900 px console.
             (504, "The Studio filters stay in view."),
         ):
+            changes_for_item: the_list.ItemChanges = {"next_step": "Read the change in the console."}
             item = the_list.add(keeper.id, title, owner=the_list.UnassignedOwner.NATE, source="nate", number=number,
-                                changes={"next_step": "Read the change in the console."})
+                                changes=changes_for_item)
             if number == 493:
                 _ = the_list.close(keeper.id, item.id, "The List item is closed.", source="nate")
             if number == 504:
                 _ = the_list.link(keeper.id, item.id, (change.key,), source="nate")
-                if item_tag is not None:
-                    _ = the_list.add_tag(keeper.id, item.id, item_tag, source="nate")
-                if linked_items:
-                    _ = the_list.update(keeper.id, item.id, {"related_to": (492,)}, source="nate")
-            changes.append(version_notice.Change(number, f"{keeper.id}/{item.id}", title))
-        for number in range(600, 600 + extra_items):
-            _ = the_list.add(keeper.id, f"Producer item {number}", owner=the_list.UnassignedOwner.NATE,
-                             source="nate", number=number, changes={})
-        notice = version_notice.Notice("b" * 40, tuple(reversed(changes)))
-        state = case.root / version_notice.FILE
+                if delivered_item:
+                    _ = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="nate")
+        if show_closed:
+            _ = settings_page.save_studio_closed(case.root, "on")
+            for number in range(600, 649):
+                _ = the_list.add(keeper.id, f"Producer item {number}", owner=the_list.UnassignedOwner.NATE,
+                                 source="nate", number=number, changes={})
+
         class FirefoxExited(Exception):
             pass
 
         results: queue.Queue[list[str] | FirefoxExited] = queue.Queue()
         step = "Load the console."
-        root = case.root
-        shell = self.request("/console/").body.replace(b"</head>", setup + b"</head>", 1)
+        shell = self.request("/console/").body
         page = shell.replace(b"</body>", probe + b"</body>", 1)
-        self.assertEqual(self.request(studio_page.PAGE_PATH + "?version-card=1&item=missing").status, 404)
+        self.assertEqual(self.request(studio_page.PAGE_PATH + "?detail=1&item=missing").status, 404)
 
-        class VersionBrowser(serve.ReviewLinksHandler):
+        class ConsoleBrowser(serve.ReviewLinksHandler):
             @override
             def send_head(self) -> BinaryIO | None:
                 route = urlsplit(self.path)
-                if route.path == "/version-browser":
-                    if parse_qs(route.query).get("shot") == ["1"]:
-                        atomic_file.write_text_atomic(state, json.dumps(asdict(notice)))
+                if route.path == "/console-browser":
                     self.html_response(200, page)
                     return None
-                if route.path == "/version-publish":
-                    atomic_file.write_text_atomic(state, json.dumps(asdict(notice)))
-                    self.json_response(200, {})
+                if delivered_item and route.path == "/console-browser-old-delivered":
+                    self.html_response(200, retired_delivered_page())
+                    return None
+                if delivered_item and route.path == "/console-browser-old-item":
+                    self.html_response(200, ('<!doctype html><textarea aria-label="Words"></textarea><script>'
+                                             + page_frame.REFRESH_SCRIPT
+                                             + 'document.listItemHasWork=pageHoldsInput;</script>').encode())
                     return None
                 return super().send_head()
 
             @override
             def do_POST(self) -> None:
                 nonlocal step
-                if self.path in ("/version-step", "/version-results"):
+                if self.path in ("/console-step", "/console-results"):
                     payload = self.rfile.read(int(self.headers["Content-Length"]))
-                    if self.path == "/version-step":
+                    if self.path == "/console-step":
                         step = payload.decode("utf-8")
                     else:
                         results.put(cast(list[str], json.loads(payload)))
@@ -8643,24 +8381,23 @@ addEventListener('DOMContentLoaded', async () => {
                     return
                 super().do_POST()
 
-        proof = os.environ.get("VERSION_NOTICE_PROOF") if allow_proof else None
-        route = "/version-browser?" + urlencode({"page": console_page})
+        route = "/console-browser?page=studio"
 
         origin = f"http://127.0.0.1:{self.port}"
-        with ExitStack() as process_watches:
+        with tempfile.TemporaryDirectory(prefix="console-browser-") as temporary, ExitStack() as process_watches:
             handler = self.server.RequestHandlerClass
             started_watcher: threading.Thread | None = None
-            browser, folder = version_notice_firefox()
+            folder = Path(temporary)
+            browser = Firefox(folder, timeout=TEST_HANG_GUARD_SECS)
             passed = False
             test_ended = threading.Event()
             try:
                 wait_for_exit = process_watches.enter_context(browser.process.exit_watch())
 
                 def watch_exit() -> None:
-                    # The shared Firefox stays open after a test that passes, so the watch stops at the test end.
                     while not test_ended.is_set():
                         try:
-                            wait_for_exit(VERSION_NOTICE_EXIT_POLL_SECS)
+                            wait_for_exit(CONSOLE_EXIT_POLL_SECS)
                         except subprocess.TimeoutExpired:
                             continue
                         results.put(FirefoxExited())
@@ -8668,27 +8405,22 @@ addEventListener('DOMContentLoaded', async () => {
 
                 watcher = threading.Thread(target=watch_exit, daemon=True)
 
-                def run(place: str, picture: Path | None = None) -> None:
+                def run(place: str) -> None:
                     nonlocal step
                     step = "Load the console."
                     with browser.page(origin + place, 1440, 900, dark=True, reduced_motion=True):
                         try:
                             result = results.get(timeout=TEST_HANG_GUARD_SECS)
                         except queue.Empty:
-                            self.fail(f"The version notice probe stopped at this step. {step}")
+                            self.fail(f"The console probe stopped at this step. {step}")
                         if isinstance(result, FirefoxExited):
                             log = (folder / "firefox.log").read_text(errors="replace")
                             raise FirefoxExited(f"during this step. {step}\n{log}")
                         self.assertEqual(result, [])
-                        if picture is not None:
-                            browser.screenshot(picture)
 
-                self.server.RequestHandlerClass = VersionBrowser
+                self.server.RequestHandlerClass = ConsoleBrowser
                 watcher.start()
                 started_watcher = watcher
-                if proof:
-                    run(route + "&shot=1", Path(proof))
-                    state.unlink()
                 run(route)
                 passed = True
             except FirefoxExited as error:
@@ -8699,12 +8431,12 @@ addEventListener('DOMContentLoaded', async () => {
                 self.server.RequestHandlerClass = handler
                 if passed:
                     test_ended.set()
-                else:
-                    # A failed test can leave Firefox in an unknown state, so the next test starts a new Firefox.
-                    close_version_notice_firefox()
-                if started_watcher is not None:
-                    started_watcher.join(TEST_HANG_GUARD_SECS)
-        return notice, root
+                try:
+                    browser.close()
+                finally:
+                    if started_watcher is not None:
+                        started_watcher.join(TEST_HANG_GUARD_SECS)
+        return keeper.id
 
     def test_console_page_gzip_matches_identity(self) -> None:
         page = b"<main><h1>The List</h1></main>"
@@ -9820,6 +9552,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn('The fixture cleanup failed.', deliveries[0].message)
 
     def test_review_does_not_close_the_feature_log_when_verdict_preparation_fails(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
         case = self.review_fixture(changes=1, feature_project=True)
         key = 'page-owner/C1'
         self.propose_feature(key)
@@ -9846,6 +9580,43 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
                     self.assertIn(status, (400, 503), body)
                     self.assertIn(b'could not be saved', body)
+
+            with self.subTest(operation='read picture answers for a Not works verdict'):
+                keeper = fixture_member('producer', name='morty')
+                shot = case.fixture.temporary / 'picture.png'
+                _ = shot.write_bytes(base64.b64decode(PNG))
+                directory = images.images_root(case.root)
+                picture = image_store.register_file(shot, directory, 'Picture to delete')
+                identity = picture['id']
+                live_identity = image_store.register_file(shot, directory, 'Picture to keep')['id']
+                item = the_list.add(keeper.id, 'Check the picture', owner=case.fixture.unit.id, source='nate',
+                                    changes={'evidence': f'See {images.PAGE_PATH}#image={live_identity}.'})
+                words = f'Check {images.PAGE_PATH}#image={identity}.'
+                _ = the_list.file_change_verdict_report(item.id, key, words, title=item.title)
+                image_store.write_answers(directory, image_store.new_answers(picture))
+                shutil.rmtree(directory / identity)
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(images.main(['clean-links', '--write']), 0)
+                answers, = directory.glob(f'*{identity}.json')
+                saved_answers = answers.read_bytes()
+                answers.unlink()
+                answers.mkdir()
+                form = case.card_body(cache.get(), key, 'not works', words)
+
+                status, body = self.post(review_page.PAGE_PATH, form)
+                self.assertEqual(status, 400, body)
+                self.assertIn(b'Cannot check the picture links. Try again.', body)
+                page = change_page.ReviewPage(case.fixture.review_list, case.fixture.production, ('C1',), '')
+                self.assertIsInstance(case.status.slots(page, 'C1').verdict, change_page.NoDelivery)
+                self.assertEqual(case.status.request_attempts, {})
+                self.assertEqual(case.fixture.review_list.read_bytes(), before)
+
+                answers.rmdir()
+                _ = answers.write_bytes(saved_answers)
+                status, body = self.post(review_page.PAGE_PATH, form)
+                self.assertEqual(status, 200, body)
+                self.assertTrue(case.fixture.delivery_done.wait(TEST_HANG_GUARD_SECS))
+                self.assertEqual(case.fixture.proposal(key)['status'], 'dropped')
 
     def test_review_can_return_a_change_after_its_verdict_replace_fails(self) -> None:
         case = self.review_fixture(changes=1, feature_project=True)
@@ -11764,33 +11535,210 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertNotIn("answer-question", cast(str, retried_ask.args[2]))
         self.assertIn(first_answer, delivered.call_args_list)
 
-    def test_studio_ask_recovery_uses_the_current_reply_command_after_a_second_ask(self) -> None:
+    def test_studio_ask_recovery_delivers_the_original_reply_command(self) -> None:
+        self.check_studio_ask_recovery("open")
+
+    def test_studio_ask_recovery_omits_the_command_after_the_question_closes(self) -> None:
+        self.check_studio_ask_recovery("new-alert")
+
+    def test_studio_alert_omits_the_command_after_the_question_closes(self) -> None:
+        self.check_studio_ask_recovery("pending-alert")
+
+    def test_pending_studio_alert_with_a_missing_question_does_not_block_the_next_alert(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
+        delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
+        with (patch.object(change_page, "send_to_staff", return_value="pending"),
+              patch.object(change_page, "studio_alert_targets", return_value=())):
+            self.assertIsInstance(change_page.deliver_with_outcome(delivery, case.status), change_page.DeliveryUnconfirmed)
+        fields = case.status.closeout_fields(delivery.page, delivery.row)
+        first, = fields.get("pending_alerts", [])
+        self.assertIn("answer-question", first["message"])
+        team = fixture_member("showrunner", name="alert-team")
+        second = change_page.PendingDeliveryAlert(recipient=team.id, message="Another delivery failed.")
+        fields["pending_alerts"] = [first, second]
+        path = case.status.closeout_path(delivery.page, delivery.row)
+        case.status.write_closeout(path, fields)
+        source = delivery.page.review_list
+        moved = source.with_suffix(".moved")
+        _ = source.rename(moved)
+        try:
+            with (patch.object(change_page, "studio_alert_targets", return_value=(team.id,)),
+                  patch.object(change_page, "send_to_staff", return_value=None) as sent,
+                  redirect_stderr(StringIO()) as errors):
+                case.status.send_pending_alerts(path)
+            sent.assert_called_once_with(team.id, change_page.SENDER, second["message"], key="", purpose="alert")
+            lines = errors.getvalue().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn(source.name, lines[0])
+            self.assertEqual(case.status.closeout_fields(delivery.page, delivery.row).get("pending_alerts"), [first])
+        finally:
+            _ = moved.rename(source)
+
+    def save_studio_question_for_recovery(self, case: test_review_page.ReviewPageTests, key: str,
+                                          row: list_page.ListRecord, action: Literal["question", "answer"],
+                                          words: str) -> change_page.MessageDelivery:
+        cache = self.server.review_cache
+        data = cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        body = case.body(key, action, words) + "&" + urlencode({"revision": shown[1].decode()})
+        delivery = cache.save(body, case.status).delivery
+        assert isinstance(delivery, change_page.MessageDelivery)
+        return delivery
+
+    def test_studio_reply_recovers_after_a_stop_before_the_next_ask_is_saved(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        words = "Does the wide layout fit on a laptop?"
+        first = self.save_studio_question_for_recovery(case, key, row, "question", words)
+        assert isinstance(first.page, change_page.UserQuestionPage)
+        first_id = first.page.saved.get("question_id", "")
+        self.assertTrue(first_id)
+        with patch.object(change_page, "send_to_staff", return_value=None):
+            change_page.deliver(first, case.status)
+        staged: dict[Path, bytes] = {}
+
+        def stop_before_write(_record: update_registration.QuestionRecord, *, assign_id: bool,
+                              before_write: Callable[[], None]) -> None:
+            self.assertTrue(assign_id)
+            before_write()
+            staged.update({path: path.read_bytes() for path in case.status.read_view().paths})
+            raise KeyboardInterrupt
+
+        with (patch.object(update_registration, "write_question_record", side_effect=stop_before_write),
+              self.assertRaises(KeyboardInterrupt)):
+            _ = self.save_studio_question_for_recovery(case, key, row, "question", "Does it fit on a phone?")
+        # Restore the files as they were before the exception handler could run.
+        self.assertTrue(staged)
+        for path, data in staged.items():
+            _ = path.write_bytes(data)
+        restarted = change_page.DeliveryStatus(case.status.root)
+        source = replace(first.page, rows=(first.page.review_list.stem,))
+        slot = restarted.slots(source, source.rows[0]).question
+        assert isinstance(slot, change_page.OpenQuestion)
+        self.assertNotEqual(slot.question_id, first_id)
+        pending = update_registration.read_question_record(first.page.review_list).item.get("followup")
+        assert pending is not None
+        self.assertEqual(pending["text"], words)
+
+        answer = "Yes, it fits."
+        self.assertTrue(change_page.answer_item(key, answer, first_id, restarted))
+        self.assertFalse(change_page.answer_item(key, answer, first_id, restarted))
+        record = update_registration.read_question_record(first.page.review_list)
+        self.assertNotIn("followup", record.item)
+        self.assertEqual(restarted.slots(source, source.rows[0]).question,
+                         change_page.AnsweredQuestion(first_id, words, answer))
+        with patch.object(change_page, "send_to_staff") as sent:
+            change_page.recover_question_answers(restarted)
+        sent.assert_not_called()
+
+    def test_studio_ask_input_error_releases_the_delivery_attempt(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
+        delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
+        with (patch.object(update_registration, "read_question_record",
+                           side_effect=update_registration.InputError("The Question could not be parsed.")),
+              patch.object(change_page, "studio_alert_targets", return_value=()),
+              patch.object(change_page, "send_to_staff") as sent):
+            outcome = change_page.deliver_with_outcome(delivery, case.status)
+        sent.assert_not_called()
+        self.assertIsInstance(outcome, change_page.DeliveryUnconfirmed)
+        self.assertNotIn(delivery.attempt, case.status.request_attempts)
+        failure = case.status.failed_delivery(delivery.page, delivery.row)
+        assert isinstance(failure, change_page.FailedDelivery)
+        self.assertEqual(failure.last_error, "The Question could not be parsed.")
+        self.assertTrue(case.status.has_deferred_questions())
+
+    def test_studio_ask_recovers_its_reference_from_the_save_receipt(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        write = case.status.write_slots
+
+        def fail_saved_mark(page: change_page.ReviewPage, row_id: str, slots: change_page.DeliverySlots) -> None:
+            if isinstance(page, change_page.UserQuestionPage) and page.saved["saved"]:
+                raise OSError("The saved delivery mark did not reach disk.")
+            write(page, row_id, slots)
+
+        with patch.object(case.status, "write_slots", side_effect=fail_saved_mark):
+            delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
+        assert isinstance(delivery.page, change_page.UserQuestionPage)
+        reference = delivery.page.saved.get("review_ask", "")
+        self.assertTrue(reference)
+        saved = case.status.metadata_page(delivery.page)
+        assert isinstance(saved, change_page.UserQuestionPage)
+        self.assertNotIn("review_ask", saved.saved)
+        self.assertFalse(saved.saved["saved"])
+        restarted = change_page.DeliveryStatus(case.status.root)
+        with patch.object(change_page, "send_to_staff", return_value=None) as sent:
+            change_page.recover_question_answers(restarted)
+            change_page.recover_question_answers(restarted)
+        sent.assert_called_once()
+        self.assertEqual(sent.call_args.kwargs["review_ask"], reference)
+
+    def check_studio_ask_recovery(self, mode: Literal["open", "new-alert", "pending-alert"]) -> None:
         case, key, row = self.filed_studio_team_question()
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         first_words = "Does the wide layout fit on a laptop?"
         current_words = "Does the compact layout fit on a phone?"
 
-        def ask(words: str) -> change_page.MessageDelivery:
-            cache = self.server.review_cache
-            snapshot = cache.get()
-            data = snapshot.body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
-            shown = re.search(rb'name="revision" value="([^"]+)"', data)
-            assert shown is not None
-            body = case.body(key, "question", words) + "&" + urlencode({"revision": shown[1].decode()})
-            delivery = cache.save(body, case.status).delivery
-            assert isinstance(delivery, change_page.MessageDelivery)
-            return delivery
-
-        first = ask(first_words)
+        first = self.save_studio_question_for_recovery(case, key, row, "question", first_words)
+        assert isinstance(first.page, change_page.UserQuestionPage)
+        first_id = first.page.saved.get("question_id", "")
+        self.assertTrue(first_id)
+        alert_error = OSError("The alert write failed.") if mode == "new-alert" else None
         with (patch.object(change_page, "send_to_staff", return_value="pending") as pending,
+              patch.object(case.status, "record_studio_failure_locked", wraps=case.status.record_studio_failure_locked,
+                           side_effect=alert_error),
               patch.object(change_page, "studio_alert_targets", return_value=())):
             self.assertIsInstance(change_page.deliver_with_outcome(first, case.status), change_page.DeliveryUnconfirmed)
-        current = ask(current_words)
+        pending.assert_called_once()
+        self.assertIn(first_id, cast(str, pending.call_args.args[2]).splitlines()[-1])
         with patch.object(change_page, "send_to_staff", return_value=None) as sent:
-            self.assertIsInstance(change_page.deliver_with_outcome(current, case.status), change_page.DeliveryConfirmed)
-            current_message = cast(str, sent.call_args.args[2])
+            current = first
+            if mode != "new-alert":
+                current = self.save_studio_question_for_recovery(case, key, row, "question", current_words)
+                self.assertIsInstance(change_page.deliver_with_outcome(current, case.status), change_page.DeliveryConfirmed)
+            if mode == "pending-alert":
+                final = self.save_studio_question_for_recovery(case, key, row, "answer", "Use the wide layout.")
+                self.assertIsInstance(change_page.deliver_with_outcome(final, case.status), change_page.DeliveryConfirmed)
+                self.assertEqual(update_registration.read_question_record(first.page.review_list).status, "closed")
+                self.assertEqual(case.status.slots(final.page, final.page.review_list.stem).earlier_questions[first_id],
+                                 first_words)
             sent.reset_mock()
             restarted = change_page.DeliveryStatus(case.status.root)
+            if mode == "new-alert":
+                def close_during_send(_recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
+                    self.assertIn(first_words, message)
+                    self.assertEqual(message.splitlines()[-1], change_page.reply_command(key, first_id))
+                    record = update_registration.read_question_record(first.page.review_list)
+                    self.assertEqual(record.status, "open")
+                    update_registration.write_question_record(replace(record, status="closed"))
+                    raise RuntimeError("The owner is offline.")
+
+                with patch.object(change_page, "studio_alert_targets", return_value=()):
+                    sent.side_effect = close_during_send
+                    change_page.recover_question_answers(restarted)
+                sent.assert_called_once()
+                alert, = restarted.closeout_fields(first.page, first.row).get("pending_alerts", [])
+                self.assertIn(first_words, alert["message"])
+                self.assertIn("This question no longer accepts a reply.", alert["message"])
+                self.assertNotIn("answer-question", alert["message"])
+                return
+            if mode == "pending-alert":
+                team = fixture_member("showrunner", name="alert-team")
+                with patch.object(change_page, "studio_alert_targets", return_value=(team.id,)):
+                    sent.side_effect = [None, RuntimeError("The owner is offline.")]
+                    change_page.recover_pending(restarted)
+                alert, retry = sent.call_args_list
+                self.assertEqual(alert.args[:2], (team.id, change_page.SENDER))
+                self.assertEqual(alert.kwargs["purpose"], "alert")
+                self.assertEqual(retry.args[:2], (row.item.owner, change_page.SENDER))
+                self.assertEqual(retry.kwargs, pending.call_args.kwargs)
+                for entry in (alert, retry):
+                    message = cast(str, entry.args[2])
+                    self.assertIn(first_words, message)
+                    self.assertIn("This question no longer accepts a reply.", message)
+                    self.assertNotIn("answer-question", message)
+                return
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
         sent.assert_called_once()
@@ -11799,13 +11747,26 @@ addEventListener('DOMContentLoaded', async () => {
         retry_message = cast(str, sent.call_args.args[2])
         self.assertIn(first_words, retry_message)
         self.assertIn("A newer question superseded this question.", retry_message)
-        self.assertIn(current_words, retry_message)
-        self.assertNotIn(first.message.splitlines()[-1], retry_message)
         command = retry_message.splitlines()[-1]
-        self.assertEqual(command, current_message.splitlines()[-1])
-        arguments = shlex.split(command)
-        self.assertTrue(change_page.answer_item(arguments[arguments.index("--item") + 1], "Yes, it fits.",
-                                               arguments[arguments.index("--question") + 1], restarted))
+        arguments = shlex.split(command)[2:]
+        answer = "Yes, it fits."
+        arguments[arguments.index("--text") + 1] = answer
+        source_row = current.page.review_list.stem
+        latest = restarted.slots(current.page, source_row).question
+        assert isinstance(latest, change_page.OpenQuestion)
+        self.assertEqual(latest.text, current_words)
+        with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(restarted.root)}):
+            self.assertEqual(change_page.main(arguments), 0)
+
+        self.assertEqual(restarted.slots(current.page, source_row).question, latest)
+        self.assertEqual(command, cast(str, pending.call_args.args[2]).splitlines()[-1])
+        first_id = arguments[arguments.index("--question") + 1]
+        record = update_registration.read_question_record(first.page.review_list)
+        self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
+                          for pair in record.item.get("followups", [])], [(first_id, first_words, answer)])
+        stored = the_list.load(row.keeper, row.item.id)
+        self.assertEqual([(exchange.question, exchange.answer.text) for exchange in stored.filed_exchanges
+                          if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [(first_words, answer)])
 
     def test_studio_undo_replay_confirms_the_save_while_delivery_is_blocked(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -11942,9 +11903,7 @@ addEventListener('DOMContentLoaded', async () => {
                                                   owner=morty.id, members=staff.snapshot())
         keeper = destination.keeper
         item = the_list.load(keeper, f"L{destination.number}")
-        prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper, item),
-                                                      list_page.form_secret(self.server.root))
-        address = {"keeper": keeper, "id": item.id, "request": prefix, "token": token}
+        address = self.studio_mark_read_fields(keeper, item)
         words = "I will use the wide layout."
         body = urlencode({**address, "action": "read", "words": words, "until": ""})
         attempt = uuid4().hex
@@ -11981,7 +11940,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(holds.stop_if_idle)
         holds.recover()
         replay.assert_not_called()
-        report = urlencode({**address, "row": f"{keeper}/{item.id}", "feedback": words,
+        report = urlencode({**{key: value for key, value in address.items() if key != "change_read"},
+                            "row": f"{keeper}/{item.id}", "feedback": words,
                             "failure_attempt": attempt, "reason": "The held reply was lost."})
         with (patch.object(self.server, "review_attempts", serve.ReviewSaveAttempts(attempts_folder)),
               patch.object(self.server, "send_holds", holds)):
@@ -12029,11 +11989,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIsInstance(answered.unread_since, datetime)
             self.assertEqual(answered.log[-1].what, the_list.FieldChange("Updated", {"state": answered.state}))
             self.assertEqual(sum(isinstance(entry.what, the_list.ReturnedAnswer) for entry in answered.log), 1)
-            prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, answered),
-                                                         list_page.form_secret(self.server.root))
+            address = self.studio_mark_read_fields(keeper.id, answered)
             words = "I will use that layout."
-            body = urlencode({"keeper": keeper.id, "id": answered.id, "request": prefix, "token": token,
-                              "action": "read", "words": words, "until": ""})
+            body = urlencode({**address, "action": "read", "words": words, "until": ""})
             send.reset_mock()
             old_request, old_token = list_page.signed_item_request(list_page.ListRecord(keeper.id, working),
                                                                   list_page.form_secret(self.server.root))
@@ -12059,7 +12017,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIs(result["words_saved"], True)
             self.assertEqual(result["item_state"], "Closed")
             report = urlencode({"row": f"{keeper.id}/{answered.id}", "keeper": keeper.id, "id": answered.id,
-                                "request": prefix, "token": token, "feedback": words, "failure_attempt": attempt,
+                                "request": address["request"], "token": address["token"],
+                                "feedback": words, "failure_attempt": attempt,
                                 "reason": "The reply was lost."})
             report_headers = {"Content-Type": "application/x-www-form-urlencoded"}
             status, _, receipt = self.held_http("POST", review_page.SAVE_FAILURE_PATH, report.encode(),
@@ -12082,6 +12041,34 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(the_list.unread_answer_ids(closed), frozenset())
             self.assertEqual(sum(isinstance(entry.what, the_list.FieldChange) and entry.what.action == "Closed"
                                  for entry in closed.log), 1)
+
+    def test_studio_mark_read_saves_at_once_when_undo_turns_off(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        keeper = self.configure_list_keeper()
+        owner = fixture_member("producer", name="layout-owner")
+        key = "submission/question/layout"
+        now = the_list.now()
+        exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which layout fits?", now, list_exchange.Nate.USER, owner.id,
+            list_exchange.ExchangeAnswer("Use the wide layout.", now, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            destination = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                                  linked=the_list.NextNumber.AVAILABLE,
+                                                  owner=owner.id, members=staff.snapshot())
+        answered = the_list.load(keeper.id, f"L{destination.number}")
+        self.assertTrue(the_list.unread_answer_ids(answered))
+        address = self.studio_mark_read_fields(keeper.id, answered)
+        body = urlencode({**address, "action": "read", "words": "", "until": ""}).encode()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              capture_sender("send_to_staff")):
+            status, hold, reply = self.held_http("POST", studio_page.PAGE_PATH, body, headers={
+                "Content-Type": "application/x-www-form-urlencoded", send_hold.HOLD_HEADER: "1",
+                send_hold.REQUEST_HEADER: send_hold.new_hold_id(), review_page.SAVE_ATTEMPT_HEADER: uuid4().hex})
+        self.assertEqual((status, hold, reply.get("state")), (200, "", "read"), reply)
+        self.assertIs(reply.get("words_saved"), True)
+        self.assertEqual(self.hold_states(), [])
+        self.assertFalse(the_list.unread_answer_ids(the_list.load(keeper.id, answered.id)))
 
     def test_studio_followup_on_a_unit_item_goes_to_the_producer(self) -> None:
         keeper = self.configure_list_keeper()
@@ -12134,6 +12121,11 @@ addEventListener('DOMContentLoaded', async () => {
         visible, chips = self.list_filter_markup("?show=answering")
         self.assertEqual(visible, [str(item.number)])
         self.assertEqual(chips["show", "answering"], ("true", "1"))
+        detail = self.studio_detail(keeper.id, pending)
+        replies = detail.body.split(b"data-unread-replies>", 1)[1].split(b"</div>", 1)[0]
+        self.assertIn(b"Use 800 pixels.", replies)
+        self.assertIn(b"Use 16 pixels.", replies)
+        self.assertIn(b'value="read">Mark read</button>', detail.body)
         read = the_list.mark_read(keeper.id, item.id, source=the_list.PAGE_SOURCE)
         self.assertEqual(the_list.unread_answer_ids(read), frozenset())
         self.assertTrue(the_list.has_open_followup(read))
@@ -12259,12 +12251,8 @@ addEventListener('DOMContentLoaded', async () => {
         assert summary is not None
         self.assertNotIn(b" hidden", summary[0])
         self.assertIn(b'<small data-new-answer>New answer</small>', page.body)
-        detail = self.studio_detail(keeper.id, current)
-        self.assertIn(b'value="read">Mark read</button>', detail.body)
-        prefix, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, current),
-                                                     list_page.form_secret(self.server.root))
-        body = urlencode({"keeper": keeper.id, "id": item.id, "request": prefix, "token": token,
-                          "action": "read", "words": "", "until": ""})
+        address = self.studio_mark_read_fields(keeper.id, current)
+        body = urlencode({**address, "action": "read", "words": "", "until": ""})
         status, response = self.post(studio_page.PAGE_PATH, body)
         self.assertEqual(status, 200, response)
         saved = the_list.load(keeper.id, item.id)
@@ -12276,7 +12264,7 @@ addEventListener('DOMContentLoaded', async () => {
     def test_question_state_rejects_ordinary_close_remove_and_update(self) -> None:
         keeper = self.configure_list_keeper()
         item = self.working_studio_question(keeper.id, keeper.id)
-        with self.assertRaisesRegex(the_list.ListError, "Only the asker can close this question"):
+        with self.assertRaisesRegex(the_list.ListError, r"A question from nate cannot be closed this way\."):
             _ = the_list.close(keeper.id, item.id, "Cancel the work.", source="fixture")
         with self.assertRaisesRegex(the_list.ListError, "You cannot set a question's state directly"):
             _ = the_list.update(keeper.id, item.id, {"state": the_list.ItemState.DELIVERED}, source="fixture")
@@ -13536,6 +13524,225 @@ addEventListener('DOMContentLoaded', async () => {
         finally:
             connection.close()
 
+    def test_studio_picture_delete_uses_the_item_token_and_keeps_the_file(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        keeper = self.configure_list_keeper()
+        shot = self.root / "layout.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(self.root)
+        picture = image_store.register_file(shot, directory, 'Layout')
+        other = image_store.register_file(shot, directory, 'Unlinked picture')
+        link = f'{images.PAGE_PATH}#image={picture["id"]}'
+        item = the_list.add(keeper.id, 'Check the layout', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={'evidence': link})
+        request = uuid4().hex
+        token = list_page.request_token(self.root, keeper.id, item.id, request)
+        fields = {'keeper': keeper.id, 'id': item.id, 'request': request, 'token': token,
+                  'action': 'delete-picture', 'words': picture['id'], 'until': ''}
+        with patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'):
+            status, body = self.post(studio_page.PAGE_PATH, urlencode({**fields, 'token': 'bad'}))
+            self.assertEqual(status, 400, body)
+            self.assertIn(b'the List token does not match this page', body)
+            status, body = self.post(studio_page.PAGE_PATH, urlencode({**fields, 'words': other['id']}))
+            self.assertEqual(status, 400, body)
+            self.assertFalse(image_store.is_removed(directory / other['id']))
+            self.assertFalse(image_store.is_removed(directory / picture['id']))
+            status, body = self.post(studio_page.PAGE_PATH, urlencode(fields))
+            self.assertEqual(status, 200, body)
+            self.assertIn(b'"state": "saved"', body)
+            self.assertTrue(image_store.is_removed(directory / picture['id']))
+            self.assertNotIn(f'data-image="{picture["id"]}"'.encode(), self.request(images.PAGE_PATH).body)
+            self.assertEqual(self.request(images.image_path(picture)).body, shot.read_bytes())
+            saved = self.request(images.PAGE_PATH + '?' + urlencode({'image': picture['id']}))
+            self.assertIn(f'id="image-{picture["id"]}"'.encode(), saved.body)
+            self.assertIn(b'data-linked-picture>', saved.body)
+        self.assertEqual(the_list.load(keeper.id, item.id), item)
+
+    def test_studio_refresh_changes_the_detail_version_after_picture_removal(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        keeper = self.configure_list_keeper()
+        shot = self.root / "layout.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        picture = image_store.register_file(shot, images.images_root(self.root), "Layout")
+        link = f'{images.PAGE_PATH}#image={picture["id"]}'
+        item = the_list.add(keeper.id, "Check the layout", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={"evidence": link})
+        route = studio_page.PAGE_PATH
+        detail_route = route + '?' + urlencode({"item": f"{keeper.id}/{item.id}", "detail": 1})
+        def version(body: bytes) -> bytes:
+            row = re.search(rb'<tbody data-list-item data-key="' + re.escape(f"{keeper.id}/{item.id}".encode())
+                            + rb'"[^>]* data-detail-revision="([^"]+)"', body)
+            assert row is not None, body[:500]
+            return row[1]
+
+        with patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'):
+            before = self.request(route)
+            self.assertEqual(before.status, 200)
+            picture_row = f'data-list-picture="{picture["id"]}"'.encode()
+            self.assertIn(picture_row, self.request(detail_route).body)
+            images.delete(self.root, picture["id"])
+            after = self.request(route, headers={"If-None-Match": before.headers["etag"]})
+            self.assertEqual(after.status, 200)
+            self.assertNotEqual(version(before.body), version(after.body))
+            self.assertNotIn(picture_row, self.request(detail_route).body)
+        self.assertEqual(the_list.load(keeper.id, item.id), item)
+
+    def test_studio_picture_delete_holds_join_and_share_undo(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        keeper = self.configure_list_keeper()
+        shot = self.root / "layout.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(self.root)
+        picture = image_store.register_file(shot, directory, "Layout")
+        link = f'{images.PAGE_PATH}#image={picture["id"]}'
+        item = the_list.add(keeper.id, "Check the layout", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={"evidence": link})
+        route = studio_page.PAGE_PATH
+        first_id, second_id = send_hold.new_hold_id(), send_hold.new_hold_id()
+
+        def hold(hold_id: str) -> tuple[int, str, dict[str, object]]:
+            request = uuid4().hex
+            token = list_page.request_token(self.root, keeper.id, item.id, request)
+            body = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                              "action": "delete-picture", "words": picture['id'], "until": ""}).encode()
+            return self.held_http("POST", route, body, headers={send_hold.HOLD_HEADER: list_page.PICTURE_DELETE_HOLD,
+                send_hold.REQUEST_HEADER: hold_id, "Content-Type": "application/x-www-form-urlencoded"})
+
+        with patch.object(self.server, "verified_tailscale_address", self.server.bound_address):
+            self.assertEqual(hold(first_id), (202, "held", {"hold": first_id, "seconds": 5}))
+            status, marker, duplicate = hold(second_id)
+            self.assertEqual((status, marker, duplicate["hold"]), (202, "held", first_id))
+            self.assertEqual(self.hold_states(), ["pending"])
+            page = self.request(route)
+            self.assertEqual(page.status, 200)
+            state = re.search(rb'<div data-list data-picture-deletes="([^"]+)"', page.body)
+            assert state is not None
+            deletes = cast(dict[str, send_hold.HeldFields], json.loads(html.unescape(state[1].decode())))
+            self.assertEqual(deletes[picture["id"]]["hold"], first_id)
+            self.assertGreater(deletes[picture["id"]]["seconds"], 0)
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{duplicate['hold']}/undo")[::2],
+                             (200, {"outcome": "undone"}))
+            self.assertNotIn(b'<div data-list data-picture-deletes=', self.request(route).body)
+            self.assertEqual(self.hold_states(), ["undone"])
+        self.assertFalse(image_store.is_removed(directory / picture['id']))
+
+    def test_studio_picture_delete_uses_the_remove_undo_setting(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        keeper = self.configure_list_keeper()
+        shot = self.root / "layout.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(self.root)
+        picture = image_store.register_file(shot, directory, "Layout")
+        link = f'{images.PAGE_PATH}#image={picture["id"]}'
+        item = the_list.add(keeper.id, "Check the layout", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={"evidence": link})
+        request = uuid4().hex
+        token = list_page.request_token(self.root, keeper.id, item.id, request)
+        body = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                          "action": "delete-picture", "words": picture['id'], "until": ""}).encode()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nundo_seconds.remove=7\n")
+        with patch.object(self.server, "verified_tailscale_address", self.server.bound_address):
+            status, marker, held = self.held_http("POST", studio_page.PAGE_PATH, body, headers={
+                send_hold.HOLD_HEADER: list_page.PICTURE_DELETE_HOLD,
+                "Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual((status, marker, held.get("seconds")), (202, "held", 7), held)
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{held['hold']}/undo")[::2],
+                             (200, {"outcome": "undone"}))
+        self.assertFalse(image_store.is_removed(directory / picture['id']))
+
+    def joined_picture_delete_forms(self) -> tuple[Path, dict[str, str], dict[str, str]]:
+        from scripts.review_links.test_review_submissions import PNG
+
+        keeper = self.configure_list_keeper()
+        shot = self.root / "layout.png"
+        _ = shot.write_bytes(base64.b64decode(PNG))
+        directory = images.images_root(self.root)
+        picture = image_store.register_file(shot, directory, "Layout")
+        link = f'{images.PAGE_PATH}#image={picture["id"]}'
+        first, second = (the_list.add(keeper.id, title, owner=the_list.UnassignedOwner.NATE, source="nate", changes={})
+                         for title in ("First item", "Second item"))
+        for item in (first, second):
+            _ = the_list.refresh_evidence(keeper.id, item.id, link)
+
+        def fields(item: the_list.ListItem) -> dict[str, str]:
+            request = uuid4().hex
+            return {"keeper": keeper.id, "id": item.id, "request": request,
+                    "token": list_page.request_token(self.root, keeper.id, item.id, request),
+                    "action": "delete-picture", "words": picture['id'], "until": ""}
+
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds.remove=60\n")
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        return directory / picture['id'], fields(first), fields(second)
+
+    def post_picture_delete_hold(self, fields: dict[str, str]) -> tuple[int, str, dict[str, object]]:
+        return self.held_http("POST", studio_page.PAGE_PATH, urlencode(fields).encode(), headers={
+            send_hold.HOLD_HEADER: list_page.PICTURE_DELETE_HOLD, "Content-Type": "application/x-www-form-urlencoded"})
+
+    def test_studio_held_picture_delete_uses_a_joined_items_link(self) -> None:
+        picture, first, second = self.joined_picture_delete_forms()
+        status, _, original = self.post_picture_delete_hold(first)
+        self.assertEqual(status, 202, original)
+        status, _, joined = self.post_picture_delete_hold(second)
+        self.assertEqual((status, joined.get("hold")), (202, original["hold"]))
+        self.assertEqual(self.hold_states(), ["pending"])
+        _ = the_list.refresh_evidence(staff.StaffId(first["keeper"]), first["id"], "No picture.")
+        route = studio_page.PAGE_PATH
+        status, reason = self.post(route, urlencode(first))
+        self.assertEqual(status, 400, reason)
+        self.assertIn(b"no longer in this item", reason)
+        supplied_source = {**first, list_page.PICTURE_DELETE_SOURCE: f'{second["keeper"]}/{second["id"]}'}
+        status, _ = self.post(route, urlencode(supplied_source))
+        self.assertEqual(status, 400)
+        held = f"{send_hold.HOLD_PATH}/{original['hold']}"
+        self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
+        status, _, result = self.held_http("GET", held)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result.get("state"), "saved")
+        self.assertTrue(image_store.is_removed(picture))
+
+    def test_studio_held_picture_delete_skips_an_unreadable_source(self) -> None:
+        picture, first, second = self.joined_picture_delete_forms()
+        status, _, original = self.post_picture_delete_hold(first)
+        self.assertEqual(status, 202, original)
+        status, _, joined = self.post_picture_delete_hold(second)
+        self.assertEqual((status, joined.get("hold")), (202, original["hold"]))
+
+        load = the_list.load
+
+        def load_source(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> the_list.ListItem:
+            if (keeper, identity) == (first["keeper"], first["id"]):
+                raise PermissionError("The first item cannot be read.")
+            return load(keeper, identity, sources=sources)
+
+        held = f"{send_hold.HOLD_PATH}/{original['hold']}"
+        with patch.object(the_list, "load", side_effect=load_source):
+            self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
+            status, _, result = self.held_http("GET", held)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result.get("state"), "saved")
+        self.assertTrue(image_store.is_removed(picture))
+
+    def test_studio_picture_delete_confirms_a_join_when_folder_sync_fails(self) -> None:
+        picture, first, second = self.joined_picture_delete_forms()
+        status, _, original = self.post_picture_delete_hold(first)
+        self.assertEqual(status, 202, original)
+        with patch.object(atomic_file, "sync_folder", side_effect=OSError("The hold folder sync failed.")) as sync:
+            status, marker, joined = self.post_picture_delete_hold(second)
+        sync.assert_called_once_with(self.root / send_hold.HOLD_FOLDER)
+        self.assertEqual((status, marker, joined.get("hold")), (202, "held", original["hold"]), joined)
+
+        _ = the_list.refresh_evidence(staff.StaffId(first["keeper"]), first["id"], "No picture.")
+        held = f"{send_hold.HOLD_PATH}/{original['hold']}"
+        self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
+        status, _, result = self.held_http("GET", held)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result.get("state"), "saved")
+        self.assertTrue(image_store.is_removed(picture))
+
     def test_the_disks_measure_returns_its_state_and_sessions(self) -> None:
         from scripts.disks import disks_page, sessions
 
@@ -13624,6 +13831,321 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((status, json.loads(body)),
                          (200, {"state": "current", "target": 7, "sessions": folders, "staff_names": None}))
 
+    def open_for_you_browser(self, *, from_navigation: bool = False) -> Callable[[str], None]:
+        """Open the For you frame and return a browser assertion runner."""
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
+        _ = self.enterContext(patch.object(alerts_page, "nav_alert", return_value={"level": "none", "name": ""}))
+        browser = shared_chrome(self)
+
+        def evaluate(expression: str) -> None:
+            reply = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, browser.session)
+            self.assertNotIn("exceptionDetails", reply, reply)
+
+        browser.navigate(f"http://127.0.0.1:{self.port}/console/?page={'settings' if from_navigation else 'for-you'}")
+        evaluate(r"""
+(async()=>{
+window.entry=document.querySelector('[data-page=for-you]');
+window.check=(ok,message)=>{if(!ok) throw new Error(message);};
+window.until=async predicate=>{
+ const end=performance.now()+5000;
+ while(!predicate()){
+  check(performance.now()<end,'The frame did not update.');
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+ }
+};
+if(!document.querySelector('[data-console-page=for-you]')){
+ await until(()=>!entry.hidden);
+ window.previousBadgeLabel=entry.getAttribute('aria-label');
+ entry.click();
+}
+window.actionFrame=document.querySelector('[data-console-page=for-you]');
+window.page=()=>actionFrame.contentDocument;
+await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readyState==='complete');
+})();
+""")
+        return evaluate
+
+    @staticmethod
+    def for_you_fixture_row(key: str = "action/fixture", reason: str = "The release is waiting.") -> for_you.ForYouRow:
+        return for_you.ForYouRow(key, "action", "Restore access", "github-warmup", "mac", "/fixture", "release",
+                                 reason, "The release", "", "open", "manual", "")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_open_frame_publishes_its_own_count(self) -> None:
+        snapshot = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
+        with (patch.object(for_you, "read_for_console", return_value=snapshot) as read,
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []}) as separate):
+            evaluate = self.open_for_you_browser()
+            evaluate(r"""
+check(page().querySelector('[data-copy-code]'),'The frame shows the open card.');
+check(!entry.hidden && entry.querySelector('b').textContent==='1','The frame publishes the count from its cards.');
+""")
+            separate.assert_not_called()
+            read.return_value = for_you.ForYouSnapshot((), ())
+            evaluate(r"""
+(async()=>{
+ actionFrame.contentWindow.dispatchEvent(new Event('focus'));
+ await until(()=>page().querySelector('[data-for-you-empty]:not([hidden])'));
+ check(entry.hidden && !page().querySelector('[data-copy-code]'),'One empty snapshot hides the entry and clears the card.');
+})();
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_retry_recovers_the_first_failed_frame(self) -> None:
+        with patch.object(for_you, "read_for_console", side_effect=OSError("Fixture read failed.")) as read:
+            evaluate = self.open_for_you_browser()
+            evaluate(r"""
+window.firstDocument=page();
+check(page().querySelector('[data-for-you-retry]')?.textContent==='Retry','The failed frame offers Retry.');
+check(!page().querySelector('[data-copy-code]'),'The failed frame has no Copy control.');
+""")
+            read.side_effect = None
+            read.return_value = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
+            evaluate(r"""
+(async()=>{
+ page().querySelector('[data-for-you-retry]').click();
+ await until(()=>page().querySelector('[data-copy-code]'));
+ check(page()===firstDocument && !entry.hidden,'Retry recovers the same frame and updates the count.');
+ await until(()=>page().querySelector('[data-page-status][data-state="Live"]'));
+})();
+""")
+            read.side_effect = OSError("Fixture read failed again.")
+            evaluate(r"""
+(async()=>{
+ actionFrame.contentWindow.dispatchEvent(new Event('focus'));
+ await until(()=>!page().querySelector('[data-for-you-unavailable]').hidden);
+ check(!page().querySelector('[data-copy-code]'),'A failed refresh removes the previous Copy control.');
+ check(!entry.hidden && entry.hasAttribute('data-stale'),'The badge marks the last count stale.');
+})();
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_refresh_recovers_after_invalid_request_timeout(self) -> None:
+        settings = conf.path("review_links")
+        valid = settings.read_text(encoding="utf-8")
+        _ = write_config_fixture(settings, "page_request_timeout_seconds=invalid\n")
+        snapshot = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
+        with patch.object(for_you, "read_for_console", return_value=snapshot):
+            evaluate = self.open_for_you_browser()
+            reply = self.request(for_you_page.PAGE_PATH)
+            self.assertEqual(reply.status, 503)
+            self.assertIn(b"data-for-you-retry", reply.body)
+            atomic_file.write_text_atomic(settings, valid)
+            evaluate(r"""
+(async()=>{
+ const original=page();
+ const retry=original.querySelector('[data-for-you-unavailable]:not([hidden]) [data-for-you-retry]');
+ check(retry,'The error page has a Retry button.');
+ actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
+ await until(()=>page().querySelector('[data-copy-code]'));
+ check(page()===original && retry.parentElement.hidden,'The same frame refreshes and hides Retry.');
+})();
+""")
+
+    def test_for_you_page_shows_readable_cards_when_one_record_is_bad(self) -> None:
+        store = ActionStore()
+        action = store.add(title="Restore GitHub access", command="github-warmup", machine="natedev",
+                           cwd="/fixture", requested_by="fixture", reason="The login needs your browser.",
+                           waits="The release check", concerns="admin-console", dedupe_key="github-access")
+        need.add_need("natedev", "a" * 40, "Apply the settings.", "devtools", "release")
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            for folder, source in ((store.folder, b"action bad.json"), (need.needs_folder(), b"rebuild needs")):
+                with self.subTest(folder=folder.name):
+                    damaged = folder / "bad.json"
+                    _ = damaged.write_text("{", encoding="utf-8")
+                    try:
+                        reply = self.request(for_you_page.PAGE_PATH)
+                    finally:
+                        damaged.unlink()
+                    self.assertEqual(reply.status, 200)
+                    self.assertTrue(f'data-action="{action.key}"'.encode() in reply.body,
+                                    "The page hides a readable action.")
+                    self.assertIn(b'data-action="rebuild/natedev"', reply.body)
+                    self.assertIn(b'data-count="2" data-count-partial', reply.body)
+                    self.assertIn(b'data-for-you-partial role="status">At least one record could not be read.', reply.body)
+                    self.assertIn(b"Unavailable sources", reply.body)
+                    self.assertIn(source, reply.body)
+            _ = (store.folder / "bad.json").write_text("{", encoding="utf-8")
+            with patch.object(need, "read_needs", side_effect=OSError("Fixture store read failed.")):
+                failed_store = self.request(for_you_page.PAGE_PATH)
+            self.assertIn(b'data-for-you-unavailable><p', failed_store.body)
+            self.assertNotIn(b'data-action="rebuild/natedev"', failed_store.body)
+            self.assertIn(b"rebuild needs", failed_store.body)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_applies_completion_while_selection_defers_script_reload(self) -> None:
+        first = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
+        with patch.object(for_you, "read_for_console", return_value=first) as read:
+            evaluate = self.open_for_you_browser()
+            evaluate(r"""
+window.original=page();
+original.getSelection().selectAllChildren(original.querySelector('h1'));
+check(original.getSelection().toString()==='For you','The title is selected.');
+check(original.querySelector('[data-copy-code]'),'The open card has a Copy button.');
+""")
+            read.return_value = for_you.ForYouSnapshot((), ())
+            with patch.object(for_you_page, "SCRIPT_VERSION", "fixture-next"):
+                evaluate(r"""
+(async()=>{
+ actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
+ await until(()=>page()!==original || original.defaultView.eval('Boolean(pageReloadHeld)'));
+ check(page()===original,'The selection defers the script reload.');
+ check(entry.hidden && !page().querySelector('[data-copy-code]'),'The completion removes the badge and Copy button.');
+ check(original.getSelection().toString()==='For you','The selection remains.');
+ original.getSelection().removeAllRanges();
+ await until(()=>page()!==original && page().querySelector('[data-script-version="fixture-next"]'));
+})();
+""")
+
+    def test_for_you_hides_a_saved_rebuild_when_the_request_store_fails(self) -> None:
+        revision = "a" * 40
+        need.add_need("natedev", revision, "Apply the settings.", "devtools", "release")
+        source = need.needs_folder() / f"natedev-{revision}.json"
+        completed = need.needs_folder() / "done"
+        completed.mkdir()
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            first = self.request("/console/for-you.html")
+            self.assertIn(b'data-action="rebuild/natedev"', first.body)
+            _ = source.rename(completed / source.name)
+            with patch.object(need, "read_needs", side_effect=OSError("Fixture store read failed.")):
+                failed = self.request("/console/for-you.html")
+            self.assertIn(b"Some actions could not be read.", failed.body)
+            self.assertNotIn(b'data-action="rebuild/natedev"', failed.body)
+            self.assertIn(b"data-for-you-retry", failed.body)
+            recovered = self.request("/console/for-you.html")
+            self.assertIn(b"Nothing needs you now.", recovered.body)
+            self.assertNotIn(b'data-action="rebuild/natedev"', recovered.body)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_refresh_keeps_selection_and_copy_feedback_on_an_unchanged_card(self) -> None:
+        first = self.for_you_fixture_row()
+        second = self.for_you_fixture_row("action/second")
+        with patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((first, second), ())) as read:
+            evaluate = self.open_for_you_browser()
+            evaluate(r"""
+(async()=>{
+ const doc=page();
+ window.original=doc.querySelector('article');
+ window.copy=original.querySelector('[data-copy-code]');
+ Object.defineProperty(doc.defaultView.navigator,'clipboard',{value:{writeText:async()=>{}}});
+ copy.click();
+ await until(()=>!copy.querySelector('[data-copied-icon]').hidden);
+ doc.getSelection().selectAllChildren(original.querySelector('code'));
+})();
+""")
+            read.return_value = for_you.ForYouSnapshot((first, replace(second, reason="Updated reason.")), ())
+            evaluate(r"""
+(async()=>{
+ actionFrame.contentWindow.dispatchEvent(new Event('focus'));
+ await until(()=>page().querySelector('[data-action="action/second"]').textContent.includes('Updated reason.'));
+ check(page().querySelector('article')===original,'Refresh keeps the unchanged card.');
+ check(!copy.querySelector('[data-copied-icon]').hidden,'The Copy confirmation survives the refresh.');
+ check(page().getSelection().toString()==='github-warmup','The command selection survives the refresh.');
+})();
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_page_and_navigation_follow_the_open_actions(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
+        _ = write_config_fixture(conf.path("statusline"), "rebuild.cwd.natedev=/etc/nixos\n")
+        store = ActionStore()
+
+        def add_action(title: str) -> str:
+            return store.add(title=title, command="github-warmup", machine="mac", cwd="/Users/natepiano",
+                             requested_by="release", reason="GitHub access expired on the Mac. The release is waiting.",
+                             waits="The release", concerns="devtools", dedupe_key=title).key
+
+        _ = store.mark_done(add_action("Completed action"), evidence="The fixture completed it.")
+        _ = store.withdraw(add_action("Withdrawn action"), requested_by="release", reason="The fixture withdrew it.")
+        revision = "a" * 40
+        paths = {"natedev": "/nix/store/fixture-natedev", "mac": "/nix/store/fixture-mac"}
+        expected = rebuild_row.ExpectedSystems(revision, (), paths["natedev"], paths["mac"])
+        comparison = rebuild_row.RebuildAnswer(
+            (), False, expected, probes=rebuild_row.RunningSystemProbes(True, True), running_paths=paths,
+            evaluated_system_paths={machine: rebuild_row.EvaluatedSystemPath(path, 1.0, revision)
+                                    for machine, path in paths.items()})
+        browser = shared_chrome(self)
+        session = browser.session
+        _ = browser.command("Emulation.setDeviceMetricsOverride",
+                            {"width": 1360, "height": 852, "deviceScaleFactor": 1, "mobile": False}, session)
+        _ = browser.command("Emulation.setEmulatedMedia", {"features": [
+            {"name": "prefers-color-scheme", "value": "dark"}]}, session)
+
+        def evaluate(expression: str) -> None:
+            reply = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, session)
+            self.assertNotIn("exceptionDetails", reply, reply)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(rebuild_row, "_read_cache", return_value=comparison),
+              patch.object(alerts_page, "nav_alert", return_value={"level": "none", "name": ""})):
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=for-you")
+            evaluate(r"""
+(async()=>{
+ window.check=(ok,message)=>{if(!ok) throw new Error(message);};
+ window.until=async predicate=>{
+  const end=performance.now()+14000;
+  while(!predicate()){
+   if(performance.now()>end) throw new Error('The For you page did not update.');
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
+ };
+ window.entry=document.querySelector('[data-page=for-you]');
+ window.actionFrame=()=>document.querySelector('[data-console-page=for-you]');
+ window.cards=()=>actionFrame()?.contentDocument.querySelector('[data-for-you-cards]');
+ await until(()=>cards()?.textContent.includes('Nothing needs you now.'));
+ check(entry.hidden && cards().querySelectorAll('article').length===0,'Zero actions give an empty page and no entry.');
+ check(document.querySelector('[data-page=review]'),'Review stays in navigation.');
+ document.querySelector('[data-page=settings]').click();
+ check(!actionFrame(),'Leaving the empty page releases its frame.');
+})();
+""")
+            action = add_action("Restore GitHub access")
+            need.add_need("natedev", revision, "The new backup settings are ready to apply.", "devtools", "release")
+            evaluate(r"""
+(async()=>{
+ await until(()=>!entry.hidden && entry.querySelector('b').textContent==='2');
+ entry.click();
+ check(!actionFrame().hidden && entry.getAttribute('aria-current')==='page','The entry opens the For you page.');
+ await until(()=>cards()?.querySelectorAll('article').length===2);
+ const page=actionFrame().contentDocument;
+ check(page.querySelector('h1').textContent==='For you','The page has its own heading.');
+ check(getComputedStyle(page.body).backgroundColor==='rgb(18, 18, 17)','The page uses the dark theme.');
+ check(!cards().textContent.includes('Completed action') && !cards().textContent.includes('Withdrawn action'),
+       'Completed and withdrawn actions are absent.');
+ const [access,rebuild]=cards().querySelectorAll('article');
+ check(access.querySelector('h2').textContent==='Restore GitHub access' &&
+       access.textContent.includes('The release is waiting.') && access.textContent.includes('Run on the Mac'),
+       'The action shows the cause and the machine.');
+ check(rebuild.querySelector('h2').textContent==='Rebuild natedev' &&
+       rebuild.textContent.includes('Run on natedev in /etc/nixos.'),'The rebuild shows the working directory.');
+})();
+""")
+            if proof := os.environ.get("FOR_YOU_PROOF"):
+                picture = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
+                _ = Path(proof).write_bytes(base64.b64decode(picture["data"]))
+            evaluate(r"""
+(() => {
+ const clipboard={writeText:text=>{window.copied=text;return Promise.resolve();}};
+ Object.defineProperty(actionFrame().contentWindow.navigator,'clipboard',{value:clipboard});
+ cards().querySelector('[data-copy-code]').click();
+ check(copied==='github-warmup' && entry.querySelector('b').textContent==='2','Copy preserves the open action.');
+})();
+""")
+            (need.needs_folder() / f"natedev-{revision}.json").unlink()
+            evaluate(r"""
+(async()=>{
+ await until(()=>entry.querySelector('b').textContent==='1' && cards()?.querySelectorAll('article').length===1);
+ check(cards().textContent.includes('Restore GitHub access'),'The finished rebuild leaves the page.');
+})();
+""")
+            _ = store.mark_done(action, evidence="GitHub access works.")
+            evaluate(r"""
+(async()=>{
+ await until(()=>entry.hidden && cards()?.querySelector('[data-for-you-empty]:not([hidden])'));
+ check(!actionFrame().hidden && cards().querySelectorAll('article').length===0,'The last completion clears the page.');
+})();
+""")
+
     def test_review_records_signed_for_you_completion_once(self) -> None:
         case = self.review_fixture()
         store = ActionStore()
@@ -13680,6 +14202,153 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(payload.get('unavailable'), ['action bad.json'])
         entry, = payload['entries']
         self.assertEqual((entry['key'], entry['title']), (action.key, action.title))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_open_for_you_keeps_the_badge_stale_until_a_complete_read(self) -> None:
+        store = ActionStore()
+        _ = store.add(title="Restore GitHub access", command="github-warmup", machine="natedev",
+                      cwd="/fixture", requested_by="fixture", reason="The login needs your browser.",
+                      waits="The release check", concerns="admin-console", dedupe_key="github-access")
+        damaged = store.folder / "bad.json"
+        _ = damaged.write_text("{", encoding="utf-8")
+        _ = write_config_fixture(conf.path("statusline"))
+        expected = rebuild_row.ExpectedSystems("a" * 40, (), "/nix/store/linux", "/nix/store/mac")
+        paths = {machine: expected.path_for(machine) for machine in rebuild_row.MACHINES}
+        current = rebuild_row.RebuildAnswer(
+            (), False, expected, needs=(), probes=rebuild_row.RunningSystemProbes(natedev=True, mac=True),
+            running_paths=paths, evaluated_system_paths={
+                machine: rebuild_row.EvaluatedSystemPath(path, 1.0, expected.commit) for machine, path in paths.items()
+            },
+        )
+        with patch.object(rebuild_row, "read", return_value=current):
+            evaluate = self.open_for_you_browser(from_navigation=True)
+            evaluate(r"""
+check(previousBadgeLabel==='For you: 1, stale','The shell marks the partial count stale.');
+check(page().querySelector('[data-for-you-partial]:not([hidden])'),'The frame reports the partial read.');
+check(entry.getAttribute('aria-label')==='For you: 1, stale','The frame keeps the partial count stale.');
+check(page().querySelector('[data-for-you-sources]')?.textContent.includes('action bad.json'),
+      'The warning names the damaged action record.');
+check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width>0,'A partial read offers Retry.');
+""")
+            damaged.unlink()
+            evaluate(r"""
+(async()=>{
+ actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
+ await until(()=>page().querySelector('[data-count-confirmed]'));
+ check(entry.getAttribute('aria-label')==='For you: 1','A complete read clears the stale marker.');
+ check(!page().querySelector('[data-for-you-sources]').textContent &&
+       !page().querySelector('[data-for-you-retry]').getBoundingClientRect().width,
+       'A complete read removes the source warning and Retry.');
+})();
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_clear_undo_and_refresh_use_the_card_id(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nundo_seconds_slider_min=1\n")
+        _ = settings_page.save(self.server.store_folder, conf.read("review_links"), "2")
+        store = ActionStore()
+
+        def add_action() -> str:
+            return store.add(title="Release waits for your Go", command="Go", machine="natedev",
+                             cwd="/fixture", requested_by="fixture", reason="Only you can give the Go.",
+                             waits="Release", concerns="console", dedupe_key="release-go").key
+
+        first = add_action()
+        evaluate = self.open_for_you_browser()
+        evaluate(r"""
+(async()=>{
+ window.visibleCard=()=>page().querySelector('[data-clear-id]:not([hidden])');
+ window.clearCard=()=>visibleCard().querySelector('[data-for-you-clear]').click();
+ window.undoClear=()=>document.querySelector('[data-send-undo] button');
+ window.badgeCount=()=>entry.querySelector('[data-for-you-count]').textContent;
+ check(visibleCard() && badgeCount()==='1','The page and badge show the open card.');
+ clearCard();
+ check(!visibleCard() && entry.hidden && badgeCount()==='0','Clear hides the card and updates the badge at once.');
+ await until(undoClear);
+ document.querySelector('[data-page=settings]').click();
+ check(actionFrame.isConnected && actionFrame.hidden,'A held Clear keeps the frame when Settings opens.');
+ check(undoClear(),'Undo stays available on Settings.');
+})();
+""")
+        self.assertEqual(store.get(first).status, "open")
+        evaluate(r"""
+(async()=>{
+ entry.click();
+ check(!actionFrame.hidden && undoClear(),'For you reopens the frame with its held Clear.');
+ undoClear().click();
+ await until(visibleCard);
+ check(!entry.hidden && badgeCount()==='1','Undo restores the card and badge.');
+ clearCard();
+ await until(()=>page().querySelector('[data-for-you-cards][data-count="0"]'));
+ check(!visibleCard() && entry.hidden,'The clear remains after a fresh read.');
+})();
+""")
+        self.assertEqual(store.get(first).evidence, "Cleared in For you.")
+        second = add_action()
+        self.assertNotEqual(first, second)
+        evaluate(r"""
+(async()=>{
+ actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
+ await until(visibleCard);
+ check(page().querySelectorAll('[data-clear-id]').length===1 && badgeCount()==='1','Only the new occurrence shows.');
+ const settings=document.querySelector('[data-page=settings]');
+ clearCard();
+ settings.click();
+ check(actionFrame.isConnected && actionFrame.hidden,'Navigation keeps the frame before the hold response.');
+ await until(undoClear);
+ undoClear().click();
+ await until(()=>!actionFrame.isConnected && !entry.hidden && badgeCount()==='1');
+ check(settings.getAttribute('aria-current')==='page','Undo restores the count while Settings stays open.');
+})();
+""")
+        self.assertEqual(store.get(second).status, "open")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
+    def test_for_you_clear_restores_the_card_when_the_save_fails(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        store = ActionStore()
+        action = store.add(title="Release waits for your Go", command="Go", machine="natedev",
+                           cwd="/fixture", requested_by="fixture", reason="Only you can give the Go.",
+                           waits="Release", concerns="console", dedupe_key="release-go")
+        with patch.object(ActionStore, "mark_done", side_effect=OSError("Fixture clear write failed.")):
+            evaluate = self.open_for_you_browser()
+            evaluate(r"""
+(async()=>{
+ const card=page().querySelector('[data-clear-id]');
+ card.querySelector('[data-for-you-clear]').click();
+ check(card.hidden && entry.hidden,'Clear hides the card during the hold.');
+ await until(()=>page().querySelector('[data-for-you-notice]:not([hidden])'));
+ check(!card.hidden && !entry.hidden,'A failed clear restores the card and badge.');
+ check(page().querySelector('[data-for-you-notice]').textContent.includes('Could not clear Release waits for your Go.'),
+       'The notice names the card.');
+})();
+""")
+        self.assertEqual(store.get(action.key).status, "open")
+
+    def test_for_you_clear_requires_the_console_token_and_origin(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        store = ActionStore()
+        action = store.add(title="Release waits for your Go", command="Go", machine="natedev",
+                           cwd="/fixture", requested_by="fixture", reason="Only you can give the Go.",
+                           waits="Release", concerns="console", dedupe_key="release-go")
+        origin = f"http://127.0.0.1:{self.port}"
+        form = urlencode({"token": self.server.new_item_token, "card": action.key})
+        with patch.object(self.server, "request_tailscale_address", return_value="127.0.0.2"):
+            for headers in ({}, {send_hold.HOLD_HEADER: "1"}):
+                with self.subTest(headers=headers):
+                    status, body = self.post(for_you_page.CLEAR_PATH, form, origin=origin, headers=headers)
+                    self.assertEqual(status, 403)
+                    self.assertEqual(json.loads(body), {"reason": "Open this page through this machine's Tailscale address."})
+                    self.assertEqual(store.get(action.key).status, "open")
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            self.assertEqual(self.post(for_you_page.CLEAR_PATH, form)[0], 403)
+            wrong_token = urlencode({"token": "invalid", "card": action.key})
+            self.assertEqual(self.post(for_you_page.CLEAR_PATH, wrong_token, origin=origin)[0], 403)
+            self.assertEqual(self.post(for_you_page.CLEAR_PATH, form, origin=origin,
+                                       headers={send_hold.REPLAY_HEADER: "1"})[0], 409)
+            self.assertEqual(store.get(action.key).status, "open")
+            self.assertEqual(self.post(for_you_page.CLEAR_PATH, form, origin=origin)[0], 200)
+        self.assertEqual(store.get(action.key).status, "done")
 
     def test_for_you_review_index_updates_after_a_list_handoff(self) -> None:
         case = self.review_fixture(changes=1)
@@ -14015,7 +14684,8 @@ addEventListener('DOMContentLoaded', async () => {
         report = self.server.news_items.report
 
         def report_together(pages: tuple[console.ConsolePage, ...], opened: str, *,
-                            read_items: Callable[[], console.NewsItemSets]) -> tuple[str, ...]:
+                            read_items: Callable[[tuple[console.ConsolePage, ...]], console.NewsItemSets]
+                            ) -> tuple[str, ...]:
             _ = tabs.wait(timeout=TEST_HANG_GUARD_SECS)
             return report(pages, opened, read_items=read_items)
 
@@ -14203,7 +14873,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertIn(leaf.title.encode(), page.body)
                 self.assertNotIn(b"The middle log is complete.", page.body)
                 self.assertNotIn(b"The leaf log is complete.", page.body)
-                query = urlencode({"item": f"{keeper.id}/{source.id}", "version-card": "1", "detail": "1"})
+                query = urlencode({"item": f"{keeper.id}/{source.id}", "detail": "1"})
                 source_detail = self.request(f"{studio_page.PAGE_PATH}?{query}")
                 self.assertEqual(source_detail.status, 200, source_detail.body)
                 rendered = [cast(list_page.ListRecord, call.args[0]).item.id for call in render_log.call_args_list]
@@ -14330,7 +15000,7 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertEqual(refreshed.status, 303)
                         refreshed = self.request(refreshed.headers["location"])
                     self.assertEqual(refreshed.status, 200)
-                    detail_query = urlencode({"item": f"{morty.id}/{item.id}", "version-card": "1", "detail": "1"})
+                    detail_query = urlencode({"item": f"{morty.id}/{item.id}", "detail": "1"})
                     detail = self.request(f"{path}?{detail_query}")
                     if redirected:
                         self.assertEqual(detail.status, 303)
@@ -15244,6 +15914,74 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(counts.encode(), response.body)
         self.assertIn(b"data-list-review-read-error", response.body)
         self.assertNotIn(b"data-list-review-key=", response.body)
+
+    def test_studio_keeps_good_links_beside_an_unreadable_native_record(self) -> None:
+        case = self.review_fixture(changes=2)
+        owner = fixture_member("producer", name="report-owner")
+        keeper = self.configure_list_keeper()
+        request = case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, owner.id)
+        legacy, bad, current = (
+            review_submissions.submit(replace(request, request_id="r2-" + uuid4().hex, words=words))
+            for words in ("Read a report from a former page.", "Read a damaged report.", "Read a current report.")
+        )
+
+        def with_field(text: str, name: str, value: str) -> str:
+            return re.sub(rf"^{name}: .*", lambda _: f"{name}: {value}", text, count=1, flags=re.MULTILINE)
+
+        def origin_fields(saved: review_submissions.SavedSubmission, **changes: object) -> str:
+            return json.dumps(json.dumps(new_item_dialog.stored_submission(saved.details) | changes))
+
+        keys: list[str] = []
+        for saved in (legacy, bad, current):
+            assert isinstance(saved.record, investigation.Investigation)
+            keys.append(review_items.investigation_record_key(saved.record))
+        row = the_list.add(keeper.id, "Read the linked reports", owner=the_list.UnassignedOwner.NATE,
+                           source="nate", changes={})
+        _ = the_list.link(keeper.id, row.id, (*keys, "page-owner/C1", "page-owner/C2"), source="nate")
+        path = f"{studio_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}"
+        native = bad.path.read_text()
+        table = case.fixture.review_list
+        note = table.read_text()
+        proof = reply_proofs.path_for(bad.details.proof_identity(bad.id))
+        probes = (
+            (bad.path, native, with_field(native, "review_submission", origin_fields(bad, request_digest=None)),
+             "Request digest must be text"),
+            (bad.path, native, with_field(native, "review_log", json.dumps("null")), "not iterable"),
+            (table, note, re.sub(r"^(\| C1 \|[^\n]+)$", r"\1 Extra |", note, count=1, flags=re.MULTILINE),
+             "wrong number of cells"),
+            (proof, proof.read_text(), "{", "Cannot read a record in the Review reply proof store"),
+        )
+        legacy_text = legacy.path.read_text()
+        with (patch.object(self.server, "root", case.root),
+              patch.object(self.server, "list_review_records", return_value=list_page.LinkedReviewRead.FROM_DISK),
+              patch.object(review_save_bug, "file_source_failure", wraps=review_save_bug.file_source_failure) as file_bug,
+              self.assertLogs(review_items.__name__, level="WARNING") as log):
+            for old_page in ("delivered", {"old value": True}):
+                _ = legacy.path.write_text(with_field(legacy_text, "review_submission", origin_fields(legacy, page=old_page)))
+                for source, original, broken, reason in probes:
+                    with self.subTest(page=old_page, reason=reason):
+                        self.assertNotEqual(original, broken)
+                        _ = source.write_text(broken)
+                        try:
+                            with patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read:
+                                response = self.request(path)
+                                read.assert_called_once()
+                            self.assertEqual(response.status, 200)
+                            for saved in (legacy, current):
+                                self.assertIn(f">{owner.name}/{saved.id}</a>".encode(), response.body)
+                            self.assertIn(b">page-owner/C2</a>", response.body)
+                            if source == table:
+                                self.assertNotIn(b">page-owner/C1</a>", response.body)
+                            else:
+                                self.assertNotIn(f">{owner.name}/{bad.id}</a>".encode(), response.body)
+                        finally:
+                            _ = source.write_text(original)
+            file_bug.assert_not_called()
+        self.assertEqual(len(log.output), len(probes))
+        for source, _, _, reason in probes:
+            logged_path = bad.path if source == proof else source
+            message, = (message for message in log.output if reason in message)
+            self.assertIn(str(logged_path), message)
 
     def test_list_serves_linked_items_with_a_producer_directory_document(self) -> None:
         case = self.review_fixture(changes=2)
@@ -16278,8 +17016,9 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertFalse(target.related_to)
             status, saved = action(request, "unlink-item", words)
             self.assertEqual(status, 200, saved)
-            self.assertIn("Linked items · 0 of 1 closed", str(saved["linked_items_html"]))
-            self.assertNotIn("not found", str(saved["linked_items_html"]))
+            self.assertIn("Reload this item to manage the Sequence", str(saved["linked_items_html"]))
+            self.assertIn(f'data-sequence-number="{target.number}"', str(saved["sequence_html"]))
+            self.assertNotIn("not found", str(saved["sequence_html"]))
             removed = the_list.load(keeper.id, item.id)
             self.assertEqual(removed.related_to, (target.number,))
             self.assertEqual(the_list.load(keeper.id, target.id), target)
@@ -16291,12 +17030,163 @@ addEventListener('DOMContentLoaded', async () => {
             undo = uuid4().hex
             status, saved = action(undo, "undo-unlink-item", request)
             self.assertEqual(status, 200, saved)
-            self.assertIn("Linked items · 0 of 2 closed", str(saved["linked_items_html"]))
-            self.assertIn(f"#{missing.number} not found", str(saved["linked_items_html"]))
+            self.assertIn("Reload this item to manage the Sequence", str(saved["linked_items_html"]))
+            self.assertIn(f"#{missing.number} not found", str(saved["sequence_html"]))
             restored = the_list.load(keeper.id, item.id)
             self.assertEqual(restored.related_to, before)
             self.assertEqual(action(undo, "undo-unlink-item", request)[0], 200)
             self.assertEqual(the_list.load(keeper.id, item.id), restored)
+
+    def post_sequence_hold(self, keeper: staff.StaffId, item: the_list.ListItem, number: int, *,
+                           token_override: str = "", hold_id: str = "") -> tuple[int, str, dict[str, object]]:
+        links, _ = the_list.folder_sequence_links(keeper)
+        hold_id = hold_id or send_hold.new_hold_id()
+        request = hold_id.ljust(32, "0")
+        token = list_page.request_token(self.root, keeper, item.id, request)
+        body = urlencode({"keeper": keeper, "id": item.id, "request": request, "token": token_override or token,
+                          "action": "sequence-unlink", "until": "",
+                          "words": json.dumps([number, [edge.fields() for edge in links.group(item.number)]])}).encode()
+        return self.held_http("POST", studio_page.PAGE_PATH, body, headers={send_hold.HOLD_HEADER: "1",
+            send_hold.REQUEST_HEADER: hold_id, "Content-Type": "application/x-www-form-urlencoded"})
+
+    def test_sequence_unlink_has_a_five_second_hold_when_general_undo_is_off(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nundo_seconds.remove=5\n")
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, hold, reply = self.post_sequence_hold(keeper.id, source, target.number)
+            self.assertEqual((status, hold, reply.get("seconds")), (202, "held", 5), reply)
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{reply['hold']}/undo")[0], 200)
+        self.assertEqual(the_list.load(keeper.id, source.id).related_to, (target.number,))
+
+    def test_sequence_unlink_joins_the_same_hold_from_each_member(self) -> None:
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            self.assertEqual(self.post_sequence_hold(keeper.id, target, target.number)[0], 400)
+            after = the_list.ItemDependency(target.number, the_list.AFTER_CONDITION)
+            _ = the_list.update(keeper.id, source.id, {"related_to": (), "blocked_by": (after,)}, source="morty")
+            status, state, first = self.post_sequence_hold(keeper.id, source, target.number)
+            self.assertEqual((status, state), (202, "held"), first)
+            self.assertEqual(self.post_sequence_hold(keeper.id, target, target.number, token_override="bad")[0], 400)
+            status, state, second = self.post_sequence_hold(keeper.id, target, target.number)
+            self.assertEqual((status, state, second.get("hold")), (202, "held", first.get("hold")), second)
+            endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/undo")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[2].get("hold_state"), "undone")
+            self.assertCountEqual(self.hold_states(), ["joined", "undone"])
+        self.assertEqual(the_list.after_numbers(the_list.load(keeper.id, source.id)), (target.number,))
+
+    def test_sequence_unlink_retry_returns_the_undone_join_after_restart(self) -> None:
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        after = the_list.ItemDependency(target.number, the_list.AFTER_CONDITION)
+        _ = the_list.update(keeper.id, source.id, {"blocked_by": (after,)}, source="morty")
+        joined_request = send_hold.new_hold_id()
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, hold, first = self.post_sequence_hold(keeper.id, source, target.number)
+            self.assertEqual((status, hold), (202, "held"), first)
+            status, hold, joined = self.post_sequence_hold(keeper.id, target, target.number, hold_id=joined_request)
+            self.assertEqual((status, hold, joined.get("hold")), (202, "held", first["hold"]), joined)
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{first['hold']}/undo")[0], 200)
+            reopened = serve.StudioSendHolds(self.server.root / send_hold.HOLD_FOLDER,
+                                             send_hold.replay_to(self.server.bound_address, self.port))
+            with patch.object(self.server, "send_holds", reopened):
+                reopened.recover()
+                status, hold, retried = self.post_sequence_hold(keeper.id, target, target.number, hold_id=joined_request)
+                self.assertEqual((status, hold, retried), (202, "held", {"hold": first["hold"], "seconds": 0}))
+                status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{joined_request}")
+                self.assertEqual((status, result.get("hold_state")), (404, "undone"))
+                self.assertEqual(reopened.sequence_unlinks(), {})
+        self.assertEqual(the_list.after_numbers(the_list.load(keeper.id, source.id)), (target.number,))
+
+    def test_sequence_unlink_joins_when_a_card_shows_an_extra_related_link(self) -> None:
+        keeper, before = self.list_keeper_item("Complete the first item")
+        _, after = self.list_keeper_item("Open the second item")
+        _, related = self.list_keeper_item("Keep the Related item")
+        dependency = the_list.ItemDependency(before.number, the_list.AFTER_CONDITION)
+        _ = the_list.update(keeper.id, after.id, {"blocked_by": (dependency,), "related_to": (related.number,)},
+                            source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, state, first = self.post_sequence_hold(keeper.id, after, before.number)
+            self.assertEqual((status, state), (202, "held"), first)
+            status, state, joined = self.post_sequence_hold(keeper.id, before, before.number)
+            self.assertEqual((status, state, joined.get("hold")), (202, "held", first.get("hold")), joined)
+            endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+        saved = the_list.load(keeper.id, after.id)
+        self.assertEqual(the_list.after_numbers(saved), ())
+        self.assertEqual(saved.related_to, (related.number,))
+
+    def test_sequence_unlink_refuses_to_join_when_replacement_links_differ(self) -> None:
+        keeper, first = self.list_keeper_item("Complete the first item")
+        _, middle = self.list_keeper_item("Unlink the middle item")
+        _, last = self.list_keeper_item("Keep the last item")
+        for before, after in ((first, middle), (middle, last)):
+            dependency = the_list.ItemDependency(before.number, the_list.AFTER_CONDITION)
+            _ = the_list.update(keeper.id, after.id, {"blocked_by": (dependency,)}, source="morty")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            status, state, held = self.post_sequence_hold(keeper.id, first, middle.number)
+            self.assertEqual((status, state), (202, "held"), held)
+            status, state, refused = self.post_sequence_hold(keeper.id, last, middle.number)
+            self.assertEqual((status, state), (400, "refused"), refused)
+            self.assertIn("replacement links", str(refused.get("reason")))
+            endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+        self.assertEqual(the_list.load(keeper.id, first.id).related_to, (last.number,))
+        self.assertEqual(the_list.load(keeper.id, last.id).related_to, ())
+
+    def test_sequence_unlink_projection_uses_server_state_through_replay(self) -> None:
+        keeper, source = self.list_keeper_item("Check the links")
+        _, target = self.list_keeper_item("Keep the other item")
+        _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
+        started, finish = threading.Event(), threading.Event()
+        unlink = the_list.save_sequence_unlink
+
+        def slow_unlink(owner: staff.StaffId, identity: str, request: the_list.PageRequest) -> the_list.ListItem:
+            saved = unlink(owner, identity, request)
+            started.set()
+            self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS))
+            return saved
+
+        def detail(item: the_list.ListItem) -> bytes:
+            query = urlencode({"item": f"{keeper.id}/{item.id}", "detail": "1"})
+            answer = self.request(f"{studio_page.PAGE_PATH}?{query}")
+            self.assertEqual(answer.status, 200)
+            return answer.body
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))),
+              patch.object(the_list, "save_sequence_unlink", side_effect=slow_unlink)):
+            initial = self.server.studio_inputs()
+            unrelated = self.server.send_holds.hold(images.PAGE_PATH, {}, b"{}", 60)
+            try:
+                self.assertTrue(initial.same(self.server.studio_inputs()))
+                _, _, reply = self.post_sequence_hold(keeper.id, source, target.number)
+                self.assertFalse(initial.same(self.server.studio_inputs()))
+                with studio_cache.recorded_reads() as stamps:
+                    _ = self.server.studio_build("")
+                self.assertFalse([path for path in stamps if send_hold.HOLD_FOLDER in path.parts])
+                endpoint = f"{send_hold.HOLD_PATH}/{reply['hold']}"
+                self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                self.assertIn(f'data-sequence-number="{target.number}" hidden="hidden"'.encode(), detail(source))
+                self.assertNotIn(str(unrelated["hold"]).encode(), detail(source))
+            finally:
+                finish.set()
+                _ = self.server.send_holds.undo(unrelated["hold"])
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertNotIn(f'data-sequence-number="{target.number}"'.encode(), detail(source))
+            self.assertTrue(initial.same(self.server.studio_inputs()))
 
     def test_signed_list_tag_actions_use_the_record_writers(self) -> None:
         morty, item = self.list_keeper_item("Tag this item")
@@ -17148,7 +18038,7 @@ addEventListener('DOMContentLoaded', async () => {
                 for _attempt in range(2):
                     status, content = self.post(accounts_page.PAGE_PATH, form, origin=origin)
                     self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
-            arguments = ["batch", "--target", "claude2", "--user-command", "--", str(row.id)]
+            arguments = ["batch", "--target", "claude2", "--user-command", "--why", "retry account move", "--", str(row.id)]
             self.assertEqual(detach.call_args_list, [call(arguments, "move", initiator=moves.MoveInitiator.CONSOLE)] * 2)
             up = stop_resume.ClaudeUp(row.current_session, "fixture-pane", "claude2",
                                      start_state=ClaudeStartState.ALREADY_RUNNING)
@@ -17183,6 +18073,221 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual((status, json.loads(content)), (200, {"state": "saved"}))
                     save.assert_called_once_with(label, "off")
                     save.reset_mock()
+
+    def test_accounts_post_saves_the_displayed_context_plus_reserve(self) -> None:
+        registry = self.root / "models.conf"
+        original = "[compact_windows]\nproducer=300000\nunit=283800\n"
+        _ = registry.write_text(original, encoding="utf-8")
+        origin = f"http://127.0.0.1:{self.port}"
+        form = "context_role=unit&context_tokens=251000"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}), redirect_stderr(StringIO())):
+            status, _ = self.post(accounts_page.PAGE_PATH, form)
+            self.assertEqual(status, 403)
+            for invalid in ("context_role=spare&context_tokens=251000", "context_role=unit&context_tokens=250800",
+                            "context_role=unit&context_tokens=975000", form + "&context_tokens=275000"):
+                with self.subTest(form=invalid):
+                    status, _ = self.post(accounts_page.PAGE_PATH, invalid, origin=origin)
+                    self.assertEqual(status, 400)
+            self.assertEqual(registry.read_text(encoding="utf-8"), original)
+
+            cache = self.server.accounts_cache
+            status, content = self.post(accounts_page.PAGE_PATH, form, origin=origin)
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 284000, "notice": ""}))
+            self.assertIs(self.server.accounts_cache, cache)
+            saved_text = registry.read_text(encoding="utf-8")
+            self.assertEqual(models_registry.parse_registry(saved_text)["compact_windows"],
+                             {"producer": "300000", "unit": "284000"})
+            self.assertEqual(models_registry.compact_window_arguments("unit"), ["--autocompact", "284000"])
+
+            with patch.object(models_registry, "write_text_atomic", side_effect=OSError("Fixture disk error.")):
+                status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000", origin=origin)
+            self.assertEqual((status, json.loads(content)), (503, {"reason": "Max context could not be saved. Fixture disk error."}))
+            self.assertEqual(registry.read_text(encoding="utf-8"), saved_text)
+            self.assertIs(self.server.accounts_cache, cache)
+
+    def test_accounts_post_rejects_an_invalid_context_section_before_writing(self) -> None:
+        registry = self.root / "models.conf"
+        original = "[compact_windows]\nunit=283800\nworker=broken\n"
+        _ = registry.write_text(original, encoding="utf-8")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}), redirect_stderr(StringIO())):
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000",
+                                        origin=f"http://127.0.0.1:{self.port}")
+        self.assertEqual(status, 503)
+        self.assertEqual(registry.read_text(encoding="utf-8"), original)
+        self.assertIn(b"worker", content)
+
+    def test_accounts_context_save_returns_and_caches_the_reconciled_window(self) -> None:
+        from scripts.accounts import accounts
+
+        _ = write_config_fixture(conf.path("accounts"))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[compact_windows]\nunit=308000\n", encoding="utf-8")
+        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        def reconcile(path: Path, before: str, after: str, description: str, *,
+                      edit_latest: Callable[[str], str] | None = None,
+                      read_after_failed_publish: bool = False) -> models_registry.SavedRegistry:
+            del description, edit_latest, read_after_failed_publish
+            self.assertEqual((path, before, after), (registry, "[compact_windows]\nunit=308000\n",
+                                                    "[compact_windows]\nunit=308000\n"))
+            text = "[compact_windows]\nunit=333k\n"
+            _ = path.write_text(text, encoding="utf-8")
+            return models_registry.SavedRegistry(text, False, models_registry.RegistryPublication.SHARED)
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts_page, "render_with_facts", side_effect=render),
+              patch.object(models_registry, "save_registry", side_effect=reconcile)):
+            cache = self.server.accounts_cache
+            self.assertIn(b'data-context-value="308000"', cache.get())
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000",
+                                        origin=f"http://127.0.0.1:{self.port}")
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 333000, "notice": ""}))
+            self.assertIn(b'data-context-value="333000"', cache.page)
+
+    def post_context_after_failed_publication(self, publish: Callable[..., bool]) -> tuple[int, bytes]:
+        from scripts.accounts import accounts
+        from scripts.lib import main_push_lock, waiting_rows
+
+        _ = write_config_fixture(conf.path("accounts"))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "1"}),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts_page, "render_with_facts", side_effect=render),
+              patch.object(models_registry, "DEFAULT_PATH", registry),
+              patch.object(models_registry, "_publish_repository", return_value=models_registry.SharedRegistry(self.root, self.root)),
+              patch.object(models_registry, "_on_main", return_value=False),
+              patch.object(main_push_lock, "merge_running", return_value=False),
+              patch.object(waiting_rows, "locked_journal"),
+              patch.object(models_registry, "_publish", side_effect=publish)):
+            self.assertIn(b'data-context-value="283800"', self.server.accounts_cache.get())
+            return self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000",
+                             origin=f"http://127.0.0.1:{self.port}")
+
+    def test_accounts_context_save_uses_the_registry_after_publication_fails(self) -> None:
+        def advance_then_fail(_repository: Path, path: Path, *_arguments: object) -> bool:
+            self.assertEqual(models_registry.checked_compact_windows(path.read_text(encoding="utf-8"))["unit"], "308000")
+            _ = path.write_text("[compact_windows]\nunit=333000\n", encoding="utf-8")
+            raise OSError("Fixture publication error.")
+
+        status, content = self.post_context_after_failed_publication(advance_then_fail)
+        self.assertEqual((status, json.loads(content)), (200, {
+            "state": "saved", "window": 333000,
+            "notice": "Max context is saved locally. Publication failed. Fixture publication error.",
+        }))
+        cache = self.server.accounts_cache
+        self.assertEqual(cache.context_saves, {"unit": 333000})
+        self.assertIn(b'data-context-value="333000"', cache.page)
+
+    def test_accounts_context_save_confirms_no_window_if_the_registry_read_fails(self) -> None:
+        def remove_then_fail(_repository: Path, path: Path, *_arguments: object) -> bool:
+            path.unlink()
+            raise OSError("Fixture publication error.")
+
+        status, content = self.post_context_after_failed_publication(remove_then_fail)
+        registry = self.root / "models.conf"
+        reason = "Max context could not be saved. Cannot read the registry after publication failed. "
+        self.assertEqual((status, json.loads(content)), (503, {
+            "reason": reason + f"[Errno 2] No such file or directory: '{registry}'",
+        }))
+        cache = self.server.accounts_cache
+        self.assertEqual(cache.context_saves, {})
+        self.assertIn(b'data-context-value="283800"', cache.page)
+
+    def test_accounts_keeps_a_confirmed_context_save_when_the_next_render_fails(self) -> None:
+        from scripts.accounts import accounts
+
+        _ = write_config_fixture(conf.path("accounts"))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts_page, "render_with_facts", side_effect=render), redirect_stderr(StringIO())):
+            cache = self.server.accounts_cache
+            self.assertIn(b'data-context-value="283800"', cache.get())
+            status, content = self.post(accounts_page.PAGE_PATH, "context_role=unit&context_tokens=275000",
+                                        origin=f"http://127.0.0.1:{self.port}")
+            self.assertEqual((status, json.loads(content)), (200, {"state": "saved", "window": 308000, "notice": ""}))
+            registry.unlink()
+            failed = cache.get()
+        self.assertIn(b'data-read-error="The Accounts render failed."', failed)
+        self.assertIn(b'data-context-value="308000"', failed)
+        self.assertNotIn(b'data-context-value="283800"', failed)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_accounts_second_tab_gets_the_confirmed_context_when_a_read_fails(self) -> None:
+        from scripts.accounts import accounts
+
+        _ = write_config_fixture(conf.path("accounts"))
+        registry = self.root / "models.conf"
+        _ = registry.write_text("[compact_windows]\nunit=283800\n", encoding="utf-8")
+        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
+        url = f"http://127.0.0.1:{self.port}{accounts_page.PAGE_PATH}"
+        window_value = "return document.querySelector('#context-value-units')?.dataset.contextValue;"
+
+        def render() -> accounts_page.AccountsRender:
+            return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts_page, "render_with_facts", side_effect=render), redirect_stderr(StringIO())):
+            browser = MarionetteFirefox(self.root.parent)
+            self.addCleanup(browser.close)
+            with browser.single_origin_page(url, 1366, 768):
+                browser.wait_for_load(url)
+                first = cast(dict[str, str], browser.command("WebDriver:GetWindowHandle"))["value"]
+                second = cast(dict[str, str], browser.command("WebDriver:NewWindow", {"type": "tab"}))["handle"]
+                try:
+                    _ = browser.command("WebDriver:SwitchToWindow", {"handle": second})
+                    _ = browser.command("WebDriver:Navigate", {"url": url})
+                    browser.wait_for_load(url)
+                    self.assertEqual(browser.script(window_value, []), "283800")
+                    _ = browser.command("WebDriver:SwitchToWindow", {"handle": first})
+                    self.assertEqual(browser.script(window_value, []), "283800")
+                    saved = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
+const done=arguments[0];
+fetch(location.pathname,{method:'POST',body:new URLSearchParams({context_role:'unit',context_tokens:'275000'})})
+ .then(response=>response.json()).then(done,error=>done(String(error)));
+"""}))
+                    self.assertEqual(saved["value"], {"state": "saved", "window": 308000, "notice": ""})
+                    registry.unlink()
+                    _ = browser.command("WebDriver:SwitchToWindow", {"handle": second})
+                    refreshed = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
+const done=arguments[0], view=document.querySelector('[data-accounts]');
+const observer=new MutationObserver(()=>{
+ if(view.isConnected) return;
+ observer.disconnect();clearTimeout(deadline);
+ done(document.querySelector('#context-value-units')?.dataset.contextValue);
+});
+const deadline=setTimeout(()=>{observer.disconnect();done('No Accounts refresh.');},5000);
+observer.observe(view.parentElement,{childList:true});
+dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+"""}))
+                    self.assertEqual(refreshed["value"], "308000")
+                finally:
+                    _ = browser.command("WebDriver:SwitchToWindow", {"handle": second})
+                    _ = browser.command("WebDriver:CloseWindow")
+                    _ = browser.command("WebDriver:SwitchToWindow", {"handle": first})
 
     def test_accounts_post_clears_moves_from_this_console_only(self) -> None:
         origin = f"http://127.0.0.1:{self.port}"
@@ -17634,6 +18739,55 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(json.loads(body), {"amounts": document["amounts"]})
             self.assertEqual(quota_amounts.read(folder), document["amounts"])
             publish.assert_called_once_with()
+
+    def test_builds_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
+        document = "build_targets"
+        config = conf.path(document)
+        key = "lanes.natedev.hana.gpu_tests"
+        cloud_key = "lanes.claude-aws.claude_commands"
+        initial = f"# whole: 1..\n{key}=4\n# whole: 1..\n{cloud_key}=8\n"
+        _ = config.write_text(initial, encoding="utf-8")
+        self.addCleanup(config.unlink, missing_ok=True)
+        origin = f"http://127.0.0.1:{self.port}"
+
+        def save(args: tuple[str, ...], **_options: object) -> subprocess.CompletedProcess[str]:
+            if args[5] == "5":
+                return subprocess.CompletedProcess(args, console_tune.BuildSaveExit.CONFLICT, stdout="3 123.0")
+            _ = config.write_text(initial.replace(f"{key}=4", f"{key}=3"), encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, stdout="")
+
+        form = {"page": "builds", "key": key, "value": "3", "shown_value": "4"}
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(user_zone, "user_zone", return_value=timezone.utc),
+              patch.object(subprocess, "run", side_effect=save) as publish):
+            reply = self.request(console_tune.PAGE_PATH)
+            self.assertEqual(reply.status, 200)
+            token = cast(dict[str, str], json.loads(reply.body))["token"]
+            for fields, expected in ((form, 403), ({**form, "token": token, "value": "0"}, 400),
+                    ({**form, "token": token, "key": "max_runs.natedev.bevy_brp"}, 400),
+                    ({**form, "token": token, "key": "lanes.natedev.bevy_brp"}, 400),
+                    ({**form, "token": token, "key": "gpu_test_slots"}, 400),
+                    ({**form, "token": token, "key": "gpu_test_repositories"}, 400)):
+                status, _ = self.post(console_tune.PAGE_PATH, urlencode(fields), origin=origin)
+                self.assertEqual(status, expected)
+            publish.assert_not_called()
+            status, body = self.post(console_tune.PAGE_PATH, urlencode({**form, "token": token}), origin=origin)
+            self.assertEqual(status, 200)
+            result = cast(dict[str, object], json.loads(body))
+            self.assertEqual((result["state"], result["live_value"]), ("saved", "3"))
+            self.assertIsInstance(result["live_read_at"], float)
+            publish.assert_called_once()
+            self.assertEqual(publish.call_args.args[0][:7],
+                             (*console_tune.CONSOLE_TUNE, "--build-limit", "--", key, "3", "4"))
+            stale = {**form, "token": token, "value": "5"}
+            status, body = self.post(console_tune.PAGE_PATH, urlencode(stale), origin=origin)
+            self.assertEqual(status, 409)
+            conflict = cast(dict[str, object], json.loads(body))
+            self.assertEqual(conflict["live_value"], "3")
+            self.assertIsInstance(conflict["live_read_at"], float)
+            self.assertEqual(publish.call_count, 2)
+            self.assertIn(f"{key}=3", config.read_text())
+            self.assertIn(f"{cloud_key}=8", config.read_text())
 
     def test_console_tune_reports_live_value_after_publish_failure_and_refusal(self) -> None:
         key = "faster_box_max_cost_ratio"
@@ -18250,6 +19404,26 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(reply.status, 200)
                 self.assertEqual(reply.body, b"<title>Review snapshot</title>")
 
+    def test_mockups_static_requests_serve_only_picture_files(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        picture = base64.b64decode(PNG)
+        shot = self.outside.with_suffix('.png')
+        _ = shot.write_bytes(picture)
+        directory = images.images_root(self.root)
+        record = image_store.register_file(shot, directory, 'Kept picture')
+        images.delete(self.root, record['id'])
+        folder = directory / record['id']
+        _ = (folder / 'notes.txt').write_text('Picture notes')
+        (self.root / 'marker.png').symlink_to(folder / image_store.REMOVED)
+        for path in (images.image_path(record, image_store.REMOVED),
+                     images.image_path(record, 'notes.txt'), '/marker.png'):
+            for method in ('GET', 'HEAD'):
+                with self.subTest(path=path, method=method):
+                    self.assertEqual(self.request(path, method=method).status, 404)
+        reply = self.request(images.image_path(record))
+        self.assertEqual((reply.status, reply.body), (200, picture))
+
     def test_an_atomic_index_temporary_is_not_served_before_publication(self) -> None:
         private = b"private index source paths and page tokens"
         publish = os.replace
@@ -18448,6 +19622,55 @@ class SnapshotSweepTests(unittest.TestCase):
         self.assertTrue((served / "abc123").is_symlink())
         self.assertTrue((legacy / "old-snapshot").is_symlink())
         self.assertTrue(plain.is_file())
+
+    def test_server_start_removes_old_delivered_state(self) -> None:
+        version = self.root / ".review-link-version.json"
+        lock = version.with_suffix(".json.lock")
+        _ = version.write_text("{}", encoding="utf-8")
+        lock.touch()
+        seen = change_page.console_folder(self.root) / console.SEEN_NAME
+        _ = seen.write_text(json.dumps({"delivered": ["old"], "studio": ["keep"]}), encoding="utf-8")
+        with started_review_server(("127.0.0.1", 0), self.root):
+            self.assertFalse(version.exists())
+            self.assertFalse(lock.exists())
+            self.assertEqual(json.loads(seen.read_text(encoding="utf-8")), {"studio": ["keep"]})
+
+    def test_server_start_skips_delivered_cleanup_when_the_seen_lock_is_busy(self) -> None:
+        version = self.root / ".review-link-version.json"
+        _ = version.write_text("{}", encoding="utf-8")
+        folder = change_page.console_folder(self.root)
+        seen = folder / console.SEEN_NAME
+        saved = {"delivered": ["old"], "studio": ["keep"]}
+        _ = seen.write_text(json.dumps(saved), encoding="utf-8")
+        with (file_lock.exclusive(folder / console.SEEN_LOCK), redirect_stderr(StringIO()) as errors,
+              started_review_server(("127.0.0.1", 0), self.root)):
+            self.assertTrue(version.exists())
+            self.assertEqual(json.loads(seen.read_text(encoding="utf-8")), saved)
+        self.assertEqual(errors.getvalue().splitlines().count(
+            "review-links Delivered cleanup: the console seen lock is busy"), 1)
+        with started_review_server(("127.0.0.1", 0), self.root):
+            self.assertFalse(version.exists())
+            self.assertEqual(json.loads(seen.read_text(encoding="utf-8")), {"studio": ["keep"]})
+
+    def test_server_start_removes_version_files_when_console_seen_is_invalid(self) -> None:
+        version = self.root / ".review-link-version.json"
+        lock = version.with_suffix(".json.lock")
+        seen = change_page.console_folder(self.root) / console.SEEN_NAME
+        depth = 10_000
+        nested = "[" * depth + "]" * depth
+        for label, saved in (("malformed", "{"), ("nested", nested)):
+            with self.subTest(seen=label):
+                _ = version.write_text("{}", encoding="utf-8")
+                lock.touch()
+                _ = seen.write_text(saved, encoding="utf-8")
+                with (redirect_stderr(StringIO()) as errors,
+                      started_review_server(("127.0.0.1", 0), self.root)):
+                    self.assertFalse(version.exists())
+                    self.assertFalse(lock.exists())
+                    self.assertEqual(seen.read_text(encoding="utf-8"), saved)
+                cleanup_errors = [line for line in errors.getvalue().splitlines()
+                                  if line.startswith("review-links Delivered cleanup:")]
+                self.assertEqual(len(cleanup_errors), 1)
 
     def test_server_sweeps_on_startup_and_again_after_an_hour(self) -> None:
         now = 1_800_000_000.0
@@ -18868,6 +20091,182 @@ with patch.object(record_store, "configured_review_vaults", return_value=()), re
 
 
 class ServerStartupTests(unittest.TestCase):
+    def test_list_fixture_remove_replay_waits_for_a_studio_read(self) -> None:
+        self.assert_list_fixture_hold_waits_for_a_studio_read("replay")
+
+    def test_list_fixture_remove_undo_waits_for_a_studio_read(self) -> None:
+        self.assert_list_fixture_hold_waits_for_a_studio_read("undo")
+
+    def test_list_fixture_remove_undo_wins_when_the_timer_expires_during_a_studio_read(self) -> None:
+        self.assert_list_fixture_hold_waits_for_a_studio_read("undo", expire_hold=True)
+
+    def test_list_fixture_remove_early_release_waits_for_a_studio_read(self) -> None:
+        self.assert_list_fixture_hold_waits_for_a_studio_read("send")
+
+    def test_list_fixture_remove_releases_at_once_after_a_failed_undo(self) -> None:
+        self.assert_list_fixture_hold_waits_for_a_studio_read("undo", undo_error="write")
+
+    def test_list_fixture_remove_stays_undone_when_the_directory_sync_fails(self) -> None:
+        with redirect_stderr(StringIO()) as errors:
+            self.assert_list_fixture_hold_waits_for_a_studio_read("undo", undo_error="sync")
+        self.assertIn("warning:", errors.getvalue())
+        self.assertIn("new content visible; durability unconfirmed", errors.getvalue())
+
+    def assert_list_fixture_hold_waits_for_a_studio_read(
+        self, action: Literal["replay", "undo", "send"], *, expire_hold: bool = False,
+        undo_error: Literal["none", "write", "sync"] = "none",
+    ) -> None:
+        temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-list-replay-"))).resolve()
+        store = temporary / "fixture"
+        store.mkdir()
+        config = temporary / "config"
+        config.mkdir()
+        environment = write_server_config(config)
+        _ = write_config_fixture(config / "review_links.conf", "undo_seconds=60\n")
+        staff_file = store / "staff.json"
+        keeper = staff.StaffId(str(uuid4()))
+        producer = staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper)
+        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [producer.to_json()]}))
+        _ = write_config_fixture(config / "console.conf", f"page.list.owner={keeper}\n")
+        self.enterContext(patch.dict(os.environ, {**environment, "REVIEW_LINKS_ROOT": str(store),
+                                                 "SHOWRUNNER_STATE_DIR": str(store / "records"),
+                                                 "STAFF_FILE": str(staff_file)}))
+        item = the_list.add(keeper, "Private List item", owner=the_list.UnassignedOwner.NATE,
+                            source="morty", changes={})
+        self.enterContext(contextlib.chdir(store))
+        server = self.enterContext(serve.ReviewLinksServer(("127.0.0.1", 0), store, mode=serve.ServerMode.LIST_FIXTURE))
+        server.verified_tailscale_address = "127.0.0.1"
+        port = server.server_port
+        studio_started = threading.Event()
+        replay_started = threading.Event()
+        hold_contended = threading.Barrier(2, timeout=TEST_HANG_GUARD_SECS)
+        finish_studio = threading.Event()
+        finish_undo = threading.Event()
+        check_hold_lock = threading.Event()
+        expiry_checked = threading.Event()
+        waits: list[bool] = []
+        store_access = server.list_store_access
+        send = server.send_holds._send  # pyright: ignore[reportPrivateUsage]
+        write = server.send_holds._write  # pyright: ignore[reportPrivateUsage]
+        schedule = server.send_holds._schedule  # pyright: ignore[reportPrivateUsage]
+
+        def studio(_query: str) -> bytes:
+            check_hold_lock.set()
+            studio_started.set()
+            self.assertTrue(finish_studio.wait(TEST_HANG_GUARD_SECS))
+            return b"Private Studio"
+
+        def observe_send(hold_id: str) -> None:
+            if action == "replay":
+                replay_started.set()
+                self.assertTrue(studio_started.wait(TEST_HANG_GUARD_SECS))
+            expiry_checked.set()
+            send(hold_id)
+
+        def expire(hold_id: str) -> None:
+            # Run the timer callback as if it already started when Undo canceled the timer.
+            server.send_holds._release(hold_id)  # pyright: ignore[reportPrivateUsage]
+            expiry_checked.set()
+
+        def write_hold(hold_id: str, saved: send_hold.HoldFile) -> None:
+            if saved["state"] != "undone" or undo_error == "none":
+                write(hold_id, saved)
+                return
+            if undo_error == "write":
+                raise OSError("The fixture refused the Undo write.")
+            with patch.object(atomic_file, "sync_folder", side_effect=OSError(errno.EIO, "Undo folder sync failed.")):
+                write(hold_id, saved)
+
+        @contextmanager
+        def observe_access(*, wait: bool = False) -> Generator[None]:
+            if check_hold_lock.is_set():
+                check_hold_lock.clear()
+                with scratch.directory_record_lock(store, wait=False) as available:
+                    self.assertFalse(available)
+                waits.append(wait)
+                _ = hold_contended.wait()
+                if undo_error != "none":
+                    self.assertTrue(finish_undo.wait(TEST_HANG_GUARD_SECS))
+            with store_access(wait=wait):
+                yield
+
+        def request(method: str, path: str, body: str | None = None, *, hold: bool = False) -> tuple[int, bytes]:
+            connection = HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)
+            headers = {"Origin": f"http://127.0.0.1:{port}"}
+            if hold:
+                headers.update({"Content-Type": "application/x-www-form-urlencoded", send_hold.HOLD_HEADER: "1"})
+            try:
+                connection.request(method, path, body, headers)
+                response = connection.getresponse()
+                return response.status, response.read()
+            finally:
+                connection.close()
+
+        request_id = uuid4().hex
+        remove = urlencode({"keeper": keeper, "id": item.id, "request": request_id, "action": "remove",
+                            "words": "", "until": "", "token": list_page.request_token(store, keeper, item.id, request_id)})
+        with (patch.object(server, "studio_document", side_effect=studio),
+              patch.object(server.send_holds, "_send", side_effect=observe_send) as sending,
+              patch.object(server.send_holds, "_schedule", wraps=schedule) as scheduling,
+              patch.object(server.send_holds, "_write", side_effect=write_hold),
+              patch.object(server, "list_store_access", observe_access),
+              ThreadPoolExecutor(max_workers=4) as workers):
+            serving = workers.submit(server.serve_forever)
+            try:
+                status, reply = request("POST", studio_page.PAGE_PATH, remove, hold=True)
+                self.assertEqual(status, 202, reply)
+                with LauncherHangGuard("Remove hold admission").protect(), store_access(wait=True):
+                    pass
+                held = cast(send_hold.HeldFields, json.loads(reply))
+                hold_id = held["hold"]
+                endpoint = f"{send_hold.HOLD_PATH}/{hold_id}"
+                if action == "replay":
+                    self.assertEqual(request("POST", endpoint + "/send")[0], 200)
+                    self.assertTrue(replay_started.wait(TEST_HANG_GUARD_SECS))
+                reading = workers.submit(request, "GET", studio_page.PAGE_PATH)
+                self.assertTrue(studio_started.wait(TEST_HANG_GUARD_SECS))
+                changing = workers.submit(request, "POST", endpoint + "/" + action) if action != "replay" else None
+                _ = hold_contended.wait()
+                self.assertEqual(waits, [True])
+                expiring = workers.submit(expire, hold_id) if expire_hold else None
+                if expiring is not None:
+                    self.assertTrue(expiry_checked.wait(TEST_HANG_GUARD_SECS))
+                    pending = (store / send_hold.HOLD_FOLDER / f"{hold_id}.json").read_text(encoding="utf-8")
+                    self.assertEqual(json.loads(pending)["state"], "pending")
+                self.assertEqual(the_list.load(keeper, item.id).state, item.state)
+                finish_studio.set()
+                self.assertEqual(reading.result(timeout=TEST_HANG_GUARD_SECS), (200, b"Private Studio"))
+                if expiring is not None:
+                    expiring.result(timeout=TEST_HANG_GUARD_SECS)
+                if undo_error != "none":
+                    status, reply = request("POST", endpoint + "/send")
+                    self.assertEqual(status, 200, reply)
+                    self.assertEqual(the_list.load(keeper, item.id).state, item.state)
+                    finish_undo.set()
+                if changing is not None:
+                    status, reply = changing.result(timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(status, 503 if undo_error == "write" else 200, reply)
+                    if action == "undo" and undo_error != "write":
+                        self.assertEqual(json.loads(reply), {"outcome": "undone"})
+                status, reply = request("GET", endpoint)
+                if action == "undo" and undo_error != "write":
+                    self.assertEqual(status, 404, reply)
+                    self.assertEqual(json.loads(reply)["hold_state"], "undone")
+                    self.assertEqual(the_list.load(keeper, item.id).state, item.state)
+                else:
+                    self.assertEqual(status, 200, reply)
+                    self.assertEqual(the_list.load(keeper, item.id).state, the_list.ItemState.CLOSED)
+                if undo_error == "sync":
+                    scheduling.assert_called_once()
+                    sending.assert_not_called()
+            finally:
+                finish_studio.set()
+                finish_undo.set()
+                studio_started.set()
+                hold_contended.abort()
+                server.shutdown()
+                serving.result(timeout=TEST_HANG_GUARD_SECS)
+
     def test_list_fixture_serves_private_records_and_exits_when_the_folder_is_removed(self) -> None:
         checkout = Path(__file__).resolve().parents[2]
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-list-fixture-"))).resolve()
@@ -18879,7 +20278,9 @@ class ServerStartupTests(unittest.TestCase):
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [producer.to_json()]}))
         configuration = temporary / "config"
         _ = copy_config_fixture(checkout / "config", configuration)
+        _ = shutil.copyfile(checkout / "config" / "console.conf", configuration / "console.conf")
         _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={keeper}\n")
+        _ = write_config_fixture(configuration / "review_links.conf", "undo_seconds=60\n")
         build_root = temporary / "build"
         build_root.mkdir()
         _ = write_config_fixture(configuration / "build_folders.conf",
@@ -18888,6 +20289,8 @@ class ServerStartupTests(unittest.TestCase):
                                      "STAFF_FILE": str(staff_file), "CONF_DIR": str(configuration)}):
             item = the_list.add(keeper, "Private List item", owner=the_list.UnassignedOwner.NATE,
                                 source="morty", changes={})
+            pending_item = the_list.add(keeper, "Another private item", owner=the_list.UnassignedOwner.NATE,
+                                        source="morty", changes={})
 
         tailscale = temporary / "tailscale"
         _ = tailscale.write_text("#!/bin/sh\necho 127.0.0.1\n")
@@ -18951,10 +20354,21 @@ class ServerStartupTests(unittest.TestCase):
                     response = connection.getresponse()
                     self.assertEqual(response.status, 400)
                     self.assertIn(b"Only Remove is available in this demo.", response.read())
-                    connection.request("POST", studio_page.PAGE_PATH, urlencode(fields | {"action": "remove"}), headers)
+                    remove = urlencode(fields | {"action": "remove"})
+                    connection.request("POST", studio_page.PAGE_PATH, remove, headers)
                     response = connection.getresponse()
                     self.assertEqual(response.status, 200)
                     self.assertIn(b'"item_state": "Closed"', response.read())
+                    pending_request = uuid4().hex
+                    pending_remove = urlencode(fields | {"action": "remove", "id": pending_item.id,
+                        "request": pending_request, "token": list_page.request_token(store, keeper, pending_item.id,
+                                                                                      pending_request)})
+                    origin = {"Origin": f"http://127.0.0.1:{port}"}
+                    hold_headers = headers | origin | {send_hold.HOLD_HEADER: "1"}
+                    connection.request("POST", studio_page.PAGE_PATH, pending_remove, hold_headers)
+                    response = connection.getresponse()
+                    pending = cast(dict[str, object], json.loads(response.read()))
+                    self.assertEqual((response.status, response.getheader("X-Send-Hold")), (202, "held"), pending)
                     with (patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
                           scratch.copy_record_lock(store)):
                         console_folder = store / change_page.CONSOLE_FOLDER
@@ -18965,13 +20379,29 @@ class ServerStartupTests(unittest.TestCase):
                         with self.subTest("a refresh during removal cannot recreate the console folder"):
                             self.assertFalse(console_folder.exists())
                             self.assertEqual(response.status, 503)
-                        connection.request("POST", studio_page.PAGE_PATH,
-                                           urlencode(fields | {"action": "remove"}), headers)
+                        connection.request("POST", studio_page.PAGE_PATH, remove, headers)
                         response = connection.getresponse()
                         _ = response.read()
                         with self.subTest("Remove during removal cannot recreate the console folder"):
                             self.assertFalse(console_folder.exists())
                             self.assertEqual(response.status, 503)
+                        connection.request("POST", studio_page.PAGE_PATH, pending_remove, hold_headers)
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 503, response.read())
+                        hold_folder = store / send_hold.HOLD_FOLDER
+                        shutil.rmtree(hold_folder)
+                        connection.request("POST", f"{send_hold.HOLD_PATH}/{pending['hold']}/undo", headers=origin)
+                        response = connection.getresponse()
+                        with self.subTest("Undo during removal cannot recreate the hold folder"):
+                            self.assertEqual(response.status, 503, response.read())
+                            self.assertFalse(hold_folder.exists())
+                        request = send_hold.new_hold_id()
+                        connection.request("POST", f"{send_hold.HOLD_PATH}/{request}/send",
+                                           headers=origin | {send_hold.REQUEST_HEADER: request})
+                        response = connection.getresponse()
+                        with self.subTest("Early release during removal cannot recreate the hold folder"):
+                            self.assertEqual(response.status, 503, response.read())
+                            self.assertFalse(hold_folder.exists())
                         shutil.rmtree(store)
                 finally:
                     connection.close()
@@ -19002,6 +20432,8 @@ class ServerStartupTests(unittest.TestCase):
             # The script start is tested in test_list_fixture_serves_private_records_and_exits_when_the_folder_is_removed.
             with (patch.dict(os.environ, {"PATH": str(root), "REVIEW_LINKS_ROOT": str(root / "snapshots"),
                                           "SHOWRUNNER_STATE_DIR": str(root / "state")}),
+                  patch.object(serve, "ReviewLinksServer",
+                               side_effect=AssertionError("The server must not start without a Tailscale address.")),
                   redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
                 result = serve.main(["--port", "0"])
             self.assertNotEqual(result, 0)
@@ -19016,7 +20448,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server.next_attachment_retry = 105.0
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         server.page_captures = serve.PageCaptures(root / "captures")
-        server.send_holds = send_hold.Holds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 1))
+        server.send_holds = serve.StudioSendHolds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 1))
         server.review_attempts = serve.ReviewSaveAttempts(root / "attempts")
         server.next_tailscale_check = 200.0
         server.next_sweep = 300.0

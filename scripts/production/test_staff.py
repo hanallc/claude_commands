@@ -30,15 +30,15 @@ from scripts.accounts import role_map
 from scripts.agents import producer_creation, remote, shutdown, status_entry, stop_resume, restart_support, worker_lifecycle
 from scripts.agents.remote import local_machine
 from scripts.agents.inventory import Inventory
+from scripts.agents.stop_results import ClaudeStartState
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
 from scripts.herdr import worker_panes
-from scripts.lib import atomic_file, models_registry, transcripts, unit_runs
+from scripts.lib import atomic_file, transcripts, unit_runs
 from scripts.message import review_hold, sessions, session_records
 from scripts.production.staff_test_support import CHECKOUT, STAFF_SCRIPT, StaffTestCase, foreign_hostname, isolated_staff_file
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.test_models_registry import write_registry
 from scripts.lib.transcript_test_support import compressed_copy
 
 
@@ -158,7 +158,7 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
                 self.assertNotIn("unit_type", decoded.unknown_fields)
                 self.assertEqual(staff.unit_command(decoded), f"/unit:{unit_type}")
 
-    def test_set_code_mode_marks_directors_and_round_trips(self) -> None:
+    def test_code_mode_mark_sets_clears_and_round_trips(self) -> None:
         runner, unit, worker = self.tree()
         producer = fixture_member("producer", name="code-mode-producer")
         for row in (unit, runner):
@@ -170,10 +170,17 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
                 self.assertEqual(staff.StaffRow.from_json(marked.to_json()), marked)
                 self.assertEqual(staff.authority_snapshot().by_id(row.id), marked)
                 self.assertEqual(staff.set_code_mode(row.id), marked)
+                cleared = staff.clear_code_mode(row.id)
+                self.assertEqual(cleared.code_mode, staff.NoCodeMode())
+                self.assertNotIn("code_mode", cleared.to_json())
+                self.assertEqual(staff.authority_snapshot().by_id(row.id), cleared)
+                self.assertEqual(staff.clear_code_mode(row.id), cleared)
         for row in (producer, worker):
             with self.subTest(kind=row.kind):
                 with self.assertRaises(staff.StaffRefused):
                     _ = staff.set_code_mode(row.id)
+                with self.assertRaisesRegex(staff.StaffRefused, "clear-code-mode requires a unit or showrunner"):
+                    _ = staff.clear_code_mode(row.id)
                 with self.assertRaisesRegex(staff.StaffRefused, "cannot hold code_mode"):
                     _ = replace(row, code_mode=staff.CodeMode()).to_json()
         for row, value in ((unit, False), (unit, "yes"), (runner, False), (producer, True), (worker, True)):
@@ -850,6 +857,38 @@ class DocumentLookupTests(StaffCommandTestCase):
 
 
 class StaffTests(StaffCommandTestCase):
+    def test_guard_classifies_every_staff_record_field(self) -> None:
+        relevant = staff.GUARD_ENROLLMENT_FIELDS
+        unrelated = staff.GUARD_UNRELATED_FIELDS
+        self.assertFalse(relevant & unrelated)
+        self.assertEqual(relevant | unrelated, frozenset(staff.StaffRecord.__annotations__))
+
+    def test_guard_skips_priority_proofs_and_design_workers(self) -> None:
+        runner, _, worker = self.tree()
+        record = staff.snapshot()
+        claim = f"{runner.id}/designer"
+        rows = [row.to_json() for row in record.rows]
+        for row in rows:
+            if row["id"] == worker.id:
+                row["design_claim"] = claim
+        saved = {
+            **cast(dict[str, object], json.loads(record.encode())),
+            "rows": rows,
+            "priority_request_proofs": {"review:" + "0" * 64: "saved"},
+            "design_workers": {claim: worker.id},
+        }
+        _ = self.write_document(saved)
+        with mock.patch.object(staff.StaffRow, "from_json", side_effect=AssertionError("parsed a staff row")):
+            self.assertIs(staff.local_guard_member(worker.current_session), staff.GuardMembership.UNENROLLED)
+        with mock.patch.object(staff.StaffRow, "from_json", wraps=staff.StaffRow.from_json) as parse:
+            self.assertEqual(staff.local_guard_member(runner.current_session), runner)
+            parse.assert_called_once()
+
+    def test_guard_checks_the_owner_host_on_linux(self) -> None:
+        with self.machine("mac"), mock.patch.object(sys, "platform", "linux"):
+            self.assertFalse(staff.is_owner())
+            self.assertIs(staff.local_guard_member("session"), staff.GuardMembership.NEEDS_AUTHORITY)
+
     def retirement_document(self, runner: staff.StaffRow, filename: str) -> staff.StaffRow:
         repository = ImmutableGitSeed.create(self.root / "retirement", "main", "Staff Test",
                                              "staff@example.invalid", {
@@ -863,6 +902,27 @@ class StaffTests(StaffCommandTestCase):
         path = production_lifecycle.wrap_branch_path(unit)
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({**production_lifecycle.wrap_branch_facts(unit), "branch": branch}))
+
+    def test_record_start_clears_only_the_exit_for_the_matching_session_and_generation(self) -> None:
+        runner = fixture_member("showrunner", name="runner")
+        unit = fixture_member("unit", name="started", parent=runner.id)
+        older_exit = staff.Exited("2000-01-01T00:00:00+00:00", "operator", "fixture")
+        later_exit = staff.Exited("2099-01-01T00:00:00+00:00", "operator", "fixture")
+        pid = os.getpid()
+        started = session_records.process_start(pid)
+        assert started
+        generation = staff.SessionProcessGeneration(pid, started)
+        proof = staff.ProvedSessionStart(unit.id, unit.current_session, generation)
+        held = staff.set_hold(unit.id, older_exit)
+        for stale in (replace(proof, native_id=staff.native_id(fixture_runtime_id("other session"))),
+                      replace(proof, process_generation=replace(generation, start="another generation"))):
+            staff.record_start(stale)
+            self.assertEqual(staff.by_id(unit.id), held)
+        staff.record_start(proof)
+        self.assertEqual(staff.by_id(unit.id), replace(held, exited=staff.Active()))
+        newer_hold = staff.set_hold(unit.id, later_exit)
+        staff.record_start(proof)
+        self.assertEqual(staff.by_id(unit.id), newer_hold)
 
     def test_local_producer_pause_writes_under_the_receiving_pause_lock(self) -> None:
         producer = fixture_member("producer", name="planner", worktree=staff.PresentWorktree("natedev", self.root))
@@ -1088,6 +1148,17 @@ class StaffTests(StaffCommandTestCase):
             del os.environ["CLAUDE_CODE_SESSION_ID"]
             self.assertEqual(staff.caller_identity(), "")
 
+    def resume_live_units(self, *arguments: str, units: tuple[staff.StaffRow, ...]) -> subprocess.CompletedProcess[str]:
+        live = {row.current_session for row in units}
+
+        def observed_account(identity: str, pane: str, *, kind: str) -> stop_resume.ClaudeUp | sessions.SessionNotLive:
+            if kind != "claude" or identity not in live:
+                return sessions.SessionNotLive()
+            return stop_resume.ClaudeUp(identity, pane or "w1:p1", "claude2", start_state=ClaudeStartState.ALREADY_RUNNING)
+
+        with mock.patch.object(stop_resume, "running_on_account", side_effect=observed_account):
+            return self.agents("resume", *arguments)
+
     def test_pause_and_resume_one_unit_preserve_membership_and_allow_reruns(self) -> None:
         from scripts.production.fake_showrunner import write_session
 
@@ -1115,7 +1186,7 @@ class StaffTests(StaffCommandTestCase):
                 self.assertEqual(staff.by_id(worker.id), worker)
         for attempt in range(2):
             with self.subTest(resume=attempt):
-                result = self.agents("resume", f"{owner.name}/{unit.name}")
+                result = self.resume_live_units(f"{owner.name}/{unit.name}", units=(unit,))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(staff.by_id(unit.id), unit)
 
@@ -1142,7 +1213,7 @@ class StaffTests(StaffCommandTestCase):
             self.assertEqual(cast(dict[str, object], current.to_json()["paused"])["why"], "review the production")
         self.assertEqual(staff.by_id(other.id), other)
         self.assertEqual(staff.by_id(worker.id), worker)
-        _ = self.agents("resume", "--production", owner.name)
+        _ = self.resume_live_units("--production", owner.name, units=(first, second))
         self.assertEqual(staff.by_id(first.id), first)
         self.assertEqual(staff.by_id(second.id), second)
 
@@ -1157,7 +1228,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(cast(dict[str, object], current.to_json()["paused"])["why"], "review the selected unit")
         for original in (first, second, worker):
             self.assertEqual(staff.by_id(original.id), original)
-        _ = self.agents("resume", "--production", owner.name)
+        _ = self.resume_live_units("--production", owner.name, units=(selected,))
         self.assertEqual(staff.by_id(selected.id), selected)
 
     def test_production_pause_except_accepts_the_unit_suffix(self) -> None:
@@ -2177,15 +2248,9 @@ class StaffTests(StaffCommandTestCase):
         home = staff.SessionHome(self.root / "mac/.claude4")
         folder = staff.PresentWorktree("mac", self.root / "mac/launch")
         clone_of = staff.ProducerClone(source.id)
-        registry = self.root / "models.conf"
-        _ = write_registry(registry, {"producers": {"morty": "claude:sonnet:medium"}})
-        profile = models_registry.ProducerProfile("claude", "sonnet", "medium")
-        with (self.machine("mac"),
-              mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
-                                          "MODELS_CONFIG_TIER_ONLY": "1"})):
-            clone = producer_creation.admit_clone("morty-copy", identity, clone_of, folder, home, profile=profile)
+        with self.machine("mac"):
+            clone = producer_creation.admit_clone("morty-copy", identity, clone_of, folder, home)
         self.assertEqual([command[0] for command in self.ssh_commands()], ["create-producer-clone"])
-        self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"][clone.name], profile.value())
         expected = staff.StaffRow(identity, "producer", "morty-copy", staff.StaffRoot(),
                                   worktree=folder, current_session=identity, home=home, clone_of=clone_of)
         self.assertEqual(clone, expected)
@@ -2202,88 +2267,25 @@ class StaffTests(StaffCommandTestCase):
         folder = staff.PresentWorktree("natedev", self.root / "launch")
         home = staff.SessionHome(self.root / ".claude4")
         before = self.staff_state()
-        registry = self.root / "models.conf"
-        _ = write_registry(registry, {"producers": {"morty": "claude:sonnet:medium"}})
-        profiles_before = registry.read_bytes()
-        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
-                                          "MODELS_CONFIG_TIER_ONLY": "1"}),
-              self.assertRaisesRegex(staff.StaffRefused, "another staff row has this name")):
+        with self.assertRaisesRegex(staff.StaffRefused, "another staff row has this name"):
             _ = producer_creation.admit_clone("morty-copy", fixture_runtime_id("fork"), staff.ProducerClone(source.id),
-                                           folder, home, profile=models_registry.ProducerProfile("claude", "sonnet", "medium"))
+                                           folder, home)
         self.assertEqual(self.staff_state(), before)
-        self.assertEqual(registry.read_bytes(), profiles_before)
 
-    def test_producer_clone_preserves_an_occupied_profile_key(self) -> None:
-        source = fixture_member("producer", name="morty")
-        registry = self.root / "models.conf"
-        _ = write_registry(registry, {"producers": {"morty": "claude:sonnet:medium", "MORTY-COPY": "claude:sonnet:low"}})
-        profiles_before = registry.read_bytes()
-        staff_before = self.staff_state()
-        folder = staff.PresentWorktree("natedev", self.root / "launch")
-        home = staff.SessionHome(self.root / ".claude4")
-        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
-                                          "MODELS_CONFIG_TIER_ONLY": "1"}),
-              self.assertRaisesRegex(staff.StaffRefused, "registry already has a producer key")):
-            _ = producer_creation.admit_clone("morty-copy", fixture_runtime_id("fork"), staff.ProducerClone(source.id),
-                                           folder, home, profile=models_registry.ProducerProfile("claude", "sonnet", "medium"))
-        self.assertEqual(registry.read_bytes(), profiles_before)
-        self.assertEqual(self.staff_state(), staff_before)
-
-    def producer_clone_admission(self) -> tuple[Callable[[], staff.StaffRow], Path, staff.StaffId]:
+    def test_producer_clone_retries_after_a_staff_write_failure(self) -> None:
         source = fixture_member("producer", name="morty")
         identity = staff.native_id(fixture_runtime_id("fork"))
-        registry = write_registry(self.root / "models.conf", {"producers": {"morty": "claude:sonnet:medium"}})
-        _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
-            "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1",
-        })))
 
         def admit() -> staff.StaffRow:
             return producer_creation.admit_clone("morty-copy", identity, staff.ProducerClone(source.id),
-                staff.PresentWorktree("natedev", self.root / "launch"), staff.SessionHome(self.root / ".claude4"),
-                profile=models_registry.ProducerProfile("claude", "sonnet", "medium"))
+                staff.PresentWorktree("natedev", self.root / "launch"), staff.SessionHome(self.root / ".claude4"))
 
-        return admit, registry, identity
-
-    def assert_producer_clone_retry(self, admit: Callable[[], staff.StaffRow], registry: Path, identity: staff.StaffId) -> None:
-        self.assertIsNone(staff.by_id(identity))
-        self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"], {"morty": "claude:sonnet:medium"})
-        clone = admit()
-        self.assertEqual(staff.by_id(identity), clone)
-        self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"]["morty-copy"], "claude:sonnet:medium")
-
-    def test_producer_clone_retries_after_a_staff_write_failure(self) -> None:
-        admit, registry, identity = self.producer_clone_admission()
         with (mock.patch("scripts.production.staff._store", side_effect=OSError("staff write failed")),
               self.assertRaisesRegex((staff.StaffUnreadable, staff.StaffRefused), "staff write failed")):
             _ = admit()
-        self.assert_producer_clone_retry(admit, registry, identity)
-
-    def test_producer_clone_retries_after_a_registry_publish_failure(self) -> None:
-        save = models_registry.save_registry
-
-        def fail_publication(path: Path, before: str, after: str, description: str, *, additive_catalog: bool = False,
-                             preserve_producer_rows: bool = False) -> models_registry.SavedRegistry:
-            saved = save(path, before, after, description, additive_catalog=additive_catalog,
-                         preserve_producer_rows=preserve_producer_rows)
-            if description.startswith("morty-copy producer uses "):
-                return saved._replace(publication=models_registry.RegistryPublication.UNCONFIRMED,
-                                      detail="registry publish failed")
-            return saved
-
-        admit, registry, identity = self.producer_clone_admission()
-        with (mock.patch.object(models_registry, "save_registry", side_effect=fail_publication),
-              self.assertRaisesRegex((staff.StaffUnreadable, staff.StaffRefused), "registry publish failed")):
-            _ = admit()
-        self.assert_producer_clone_retry(admit, registry, identity)
-
-    def test_producer_clone_reports_unconfirmed_profile_removal(self) -> None:
-        admit, registry, identity = self.producer_clone_admission()
-        with (mock.patch("scripts.production.staff._store", side_effect=OSError("staff write failed")),
-              mock.patch.object(models_registry, "remove_failed_clone_profile", side_effect=OSError("remote unavailable")),
-              self.assertRaisesRegex(staff.StaffUnreadable, "Cannot confirm removal of the clone profile: remote unavailable")):
-            _ = admit()
         self.assertIsNone(staff.by_id(identity))
-        self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"]["morty-copy"], "claude:sonnet:medium")
+        clone = admit()
+        self.assertEqual(staff.by_id(identity), clone)
 
     def test_a_remote_producer_transfer_uses_one_owner_write(self) -> None:
         morty = fixture_member("producer", name="morty")
@@ -2297,15 +2299,14 @@ class StaffTests(StaffCommandTestCase):
 
         with self.subTest(operation="producer creation"):
             registry = Path(os.environ["CONF_DIR"]) / "models.conf"
-            _ = registry.write_text("[producers]\n")
             marker = f"mac:{'1' * 32}"
             with (self.machine("mac"),
                   mock.patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"})):
-                _ = staff.producer_creation_registry("claim", "dwight", marker, "claude:sonnet:high")
+                _ = staff.producer_creation_registry("claim", "dwight", marker)
                 self.assertEqual(staff.producer_creation_registry("read", "Dwight"),
                                  staff.RecordedProducerCreation("dwight", marker))
                 with self.assertRaisesRegex(staff.StaffRefused, "the creation record is on mac"):
-                    _ = staff.producer_creation_registry("claim", "Dwight", f"natedev:{'1' * 32}", "claude:sonnet:high")
+                    _ = staff.producer_creation_registry("claim", "Dwight", f"natedev:{'1' * 32}")
                 with self.assertRaisesRegex(staff.StaffRefused, "the creation record is on mac"):
                     _ = staff.producer_creation_registry("finish", "dwight", f"natedev:{'1' * 32}")
                 self.assertEqual(staff.producer_creation_registry("read", "dwight"),
@@ -2313,7 +2314,7 @@ class StaffTests(StaffCommandTestCase):
                 _ = staff.producer_creation_registry("finish", "Dwight", marker)
                 self.assertEqual(staff.producer_creation_registry("read", "dwight"),
                                  staff.ProducerCreationRegistryStatus.ABSENT)
-            self.assertIn("dwight=claude:sonnet:high", registry.read_text())
+            self.assertNotIn("dwight", registry.read_text())
             self.assertEqual([command[:2] for command in self.ssh_commands()[1:]],
                              [["producer-creation", action] for action in
                               ("claim", "read-named", "claim", "finish", "read-named", "finish", "read-named")])
@@ -2326,7 +2327,7 @@ class StaffTests(StaffCommandTestCase):
               mock.patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"})):
             result = subprocess.run(["ssh", "-o", "BatchMode=yes", "natedev",
                 "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py "
-                + "producer-creation read --name=Dwight --marker= --profile= --json"],
+                + "producer-creation read --name=Dwight --marker= --json"],
                 # The old caller also gave ssh no input. An open stdin keeps the fake ssh read from its end.
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout, json.dumps(marker) + "\n")
@@ -2556,6 +2557,8 @@ class StaffTests(StaffCommandTestCase):
                               "--runtime-id", fixture_runtime_id("cli-sdlc"))
         showrunner = staff.by_path("sdlc")
         assert showrunner is not None
+        _ = staff.set_code_mode(showrunner.id)
+        self.assertEqual(self.assert_rerun("clear-code-mode", showrunner.id), showrunner.to_json())
         _ = self.assert_rerun("ensure", "unit", "--name", "models", "--parent", showrunner.id,
                               "--runtime-id", fixture_runtime_id("cli-models"))
         unit = staff.by_path("sdlc/models")

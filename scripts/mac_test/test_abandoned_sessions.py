@@ -1,8 +1,10 @@
 """Check the build-log record for abandoned compiler sessions."""
 
+from contextlib import suppress
 import fcntl
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import socket
@@ -12,7 +14,9 @@ import tempfile
 import time
 import unittest
 from typing import override
+from unittest import mock
 
+from scripts.build_queue.program_start_test_support import FixtureChildPidPipe
 from scripts.buildlog import store
 from scripts.mac_test.abandoned_sessions import removal_script
 from scripts.mac_test.floor_claims import MIRROR_LEASE_FDS
@@ -193,6 +197,7 @@ class AbandonedSessionTests(unittest.TestCase):
     def assert_shim_paths(self, pid: int) -> None:
         lsof = shutil.which("lsof")
         proc = Path(f"/proc/{pid}")
+        open_paths: list[Path]
         if lsof is not None:
             result = subprocess.run(
                 [lsof, "-n", "-P", "-p", str(pid), "-Ffn"],
@@ -204,12 +209,40 @@ class AbandonedSessionTests(unittest.TestCase):
             open_paths = [Path(field[1:]) for field in fields if field.startswith("n/")]
         elif Path("/proc/self/cwd").is_symlink():
             self.assertEqual((proc / "cwd").readlink(), Path("/"))
-            open_paths = [fd.readlink() for fd in (proc / "fd").iterdir()]
+            open_paths = []
+            for fd in (proc / "fd").iterdir():
+                with suppress(FileNotFoundError):
+                    open_paths.append(fd.readlink())
         else:
             return
 
         mirror = self.mirror.resolve()
         self.assertEqual([path for path in open_paths if path.is_absolute() and path.resolve().is_relative_to(mirror)], [])
+
+    @unittest.skipUnless(Path("/proc/self/cwd").is_symlink(), "The test needs proc descriptor links.")
+    def test_shim_path_check_skips_a_closed_descriptor_and_rejects_an_open_mirror_file(self) -> None:
+        proc = Path(f"/proc/{os.getpid()}")
+        readlink = Path.readlink
+        with Path(os.devnull).open("rb") as transient:
+            descriptor = proc / "fd" / str(transient.fileno())
+
+            def close_after_listing(path: Path) -> Path:
+                if path == proc / "cwd":
+                    return Path("/")
+                if path == descriptor and not transient.closed:
+                    transient.close()
+                return readlink(path)
+
+            with (mock.patch.object(shutil, "which", return_value=None),
+                  mock.patch.object(Path, "readlink", autospec=True, side_effect=close_after_listing)):
+                self.assert_shim_paths(os.getpid())
+                self.assertTrue(transient.closed)
+
+                retained = self.target / "open-file"
+                retained.touch()
+                with retained.open("rb"), self.assertRaises(AssertionError) as refusal:
+                    self.assert_shim_paths(os.getpid())
+                self.assertIn(str(retained), str(refusal.exception))
 
     def test_recorder_releases_listed_lease_before_python_starts(self) -> None:
         session, _lock = self.create_session("old")
@@ -217,22 +250,26 @@ class AbandonedSessionTests(unittest.TestCase):
         lease = self.target / "mirror.lease"
         recorder = self.home_directory / ".claude/scripts/lib/py"
         shim_body = recorder.read_text().removeprefix("#!/bin/sh\n")
+        ready = FixtureChildPidPipe()
         test_socket, shim_socket = socket.socketpair()
-        with test_socket, shim_socket:
+        with (test_socket, shim_socket, os.fdopen(ready.reader, "rb"), os.fdopen(ready.writer, "wb") as ready_writer):
             shim_fd = shim_socket.fileno()
             _ = recorder.write_text(
                 "#!/bin/sh\n"
-                + f"printf '%s\\n' \"$$\" >&{shim_fd}\n"
+                + f"printf '%s\\n' \"$$\" >&{ready.writer} || exit 98\n"
+                + f"exec {ready.writer}>&-\n"
                 + f"IFS= read -r resume <&{shim_fd} || exit 99\n"
                 + shim_body
             )
             with lease.open("wb") as owner:
                 fcntl.flock(owner.fileno(), fcntl.LOCK_EX)
-                self.run_removal(pass_fds=(owner.fileno(), shim_fd), lease_fds=f"invalid,,{owner.fileno()},*")
+                self.run_removal(pass_fds=(owner.fileno(), shim_fd, ready.writer),
+                                 lease_fds=f"invalid,,{owner.fileno()},*")
             shim_socket.close()
+            ready_writer.close()
             test_socket.settimeout(FIXTURE_WAIT_SECONDS)
-            with test_socket.makefile("rb") as ready:
-                pid = int(ready.readline())
+            self.assertTrue(select.select([ready.reader], [], [], FIXTURE_WAIT_SECONDS)[0], "the shim did not report its PID")
+            pid = ready.receive()
             with lease.open("r+b") as contender:
                 try:
                     fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
