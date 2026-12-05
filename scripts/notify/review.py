@@ -1495,9 +1495,10 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             if not isinstance(answer, StructuredAnswer):
                 result = model_failure(answer, draft, metadata(), console=True)
                 if isinstance(result, Unreviewed) and (reused or carried):
-                    unavailable = replace(result.metadata, model_unavailable=True)
+                    # Only filing uses the outage status to decide if it can rewrite.
+                    fallback = replace(result.metadata, model_unavailable=key.console_filing)
                     cached, _, _ = combine_question_verdicts(
-                        draft, [QuestionPartVerdict(failures=carried), *reused.values()], unavailable, line_review)
+                        draft, [QuestionPartVerdict(failures=carried), *reused.values()], fallback, line_review)
                     if not isinstance(cached, Approved):
                         return cached
                 return result
@@ -1894,7 +1895,8 @@ def review_question(key: QuestionKey, question: str, revision: bool = False, *,
                                        model_unavailable=outcome.metadata.model_unavailable)
     elif isinstance(outcome, Unreviewed):
         if console_kind and outcome.failures:
-            result = QuestionReviewFailed(question, (outcome.why,), outcome.failures, model_unavailable=True)
+            result = QuestionReviewFailed(question, (outcome.why,), outcome.failures,
+                                          model_unavailable=key.console_filing)
         else:
             result = QuestionReviewUnavailable(question, outcome.why)
     else:
