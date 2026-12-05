@@ -1022,6 +1022,7 @@ Use `cargo-berth sequence` for merge order.
    13 hours overnight on one refused command). The user may be asleep or away,
    and units must keep working without them. On the first status check that shows a
    unit blocked on the user, do all of this in that turn:
+   File a For you question at once when a refused action stops work.
    1. **Find the real cause** in the unit director's transcript, not in its
       one-line `blocked:`. Name the exact action that was refused and the
       reason given. Check if the safety check refused only the command form,

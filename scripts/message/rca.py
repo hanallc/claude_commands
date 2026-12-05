@@ -77,6 +77,7 @@ OWNER_LOG = "owner.log"
 FILE_WORDS = frozenset({"write", "edit", "multiedit", "notebookedit"})
 # Any other Claude Code tool name stall_watch.py records: "WebFetch", "mcp__brp__brp_launch".
 TOOL_NAME = re.compile(r"[A-Z][A-Za-z]+|mcp__\S+")
+CLASSIFIER_REFUSAL = "Permission for this action was denied by the Claude Code auto mode classifier."
 
 Kind = Literal["prompt", "auto_mode"]
 Status = Literal["open", "started", "fixed"]
@@ -85,6 +86,59 @@ Status = Literal["open", "started", "fixed"]
 def send_seconds() -> float:
     """Owner delivery budget in seconds."""
     return conf.read("rca").number("send_seconds")
+
+
+class ContentBlock(TypedDict, total=False):
+    type: str
+    text: str
+    id: str
+    name: str
+    input: dict[str, object]
+    tool_use_id: str
+    content: object
+    is_error: bool
+
+
+class TranscriptMessage(TypedDict, total=False):
+    content: list[ContentBlock] | str
+
+
+class TranscriptEntry(TypedDict, total=False):
+    type: str
+    timestamp: str
+    message: TranscriptMessage
+    isApiErrorMessage: bool
+    cwd: str
+    gitBranch: str
+    toolDenialKind: str
+
+
+def transcript_entry(line: bytes) -> TranscriptEntry:
+    """Read one Claude transcript record."""
+    try:
+        value = cast(object, json.loads(line))
+    except ValueError:
+        return {}
+    return cast(TranscriptEntry, cast(object, value)) if isinstance(value, dict) else {}
+
+
+def blocks_of(entry: TranscriptEntry) -> list[ContentBlock]:
+    message = entry.get("message")
+    content: object = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return []
+    return [cast(ContentBlock, cast(object, block)) for block in cast(list[object], content) if isinstance(block, dict)]
+
+
+def classifier_reason(entry: TranscriptEntry, block: ContentBlock) -> str:
+    """Read the reason for a classifier refusal from its tool result."""
+    if entry.get("toolDenialKind") != "automode-blocked" or block.get("is_error") is not True:
+        return ""
+    body = block.get("content")
+    if not isinstance(body, str) or not body.startswith(CLASSIFIER_REFUSAL):
+        return ""
+    reason = body.removeprefix(CLASSIFIER_REFUSAL).strip().removeprefix("Reason: ")
+    return one_line(reason.partition(" If you")[0]) or "The permission check refused the action."
 
 
 class Case(TypedDict):

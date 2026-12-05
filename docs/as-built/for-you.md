@@ -35,6 +35,17 @@ A requester alias can match a stored requester.
 The filer updates a changed card and keeps its key, requester, and creation time.
 An identical request keeps the existing record.
 
+Staff file a For you question at once when a refused action stops work.
+The stall watcher also reads local Claude transcripts for units, showrunners, and producers.
+`refusal_question_minutes` in `config/stall_watch.conf` sets the delay for the automatic question.
+A successful retry or later work in the same folder and branch ends the wait.
+The watcher treats a file edit, a Git publication step, or a `done` or `gate` status as progress.
+An existing question or action about the refused action also ends the wait.
+The watcher groups the remaining refusals into one For you action per staff member.
+It alerts the showrunner after the action exists.
+The card shows the refused action as context and asks for a decision.
+The watcher saves its transcript position and the refusals it already covered.
+
 Read all retained records with `scripts/lib/py -m scripts.for_you.action list --json`.
 Withdraw an action with the following command:
 

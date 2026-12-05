@@ -55,6 +55,7 @@ from scripts.whoami import account, usage_store
 from scripts.hooks import context_usage  # noqa: E402
 from scripts.notify import push_texts  # noqa: E402
 from scripts.message import rca  # noqa: E402
+from scripts.message.rca import TranscriptEntry as TranscriptEntry, blocks_of  # noqa: E402
 from scripts.message import sessions  # noqa: E402
 
 from scripts.herdr import herdr, worker_panes  # noqa: E402
@@ -227,26 +228,6 @@ def prompt_warning(path: Path, reason: str) -> None:
     if path not in PROMPT_WARNINGS:
         PROMPT_WARNINGS.add(path)
         print(f"stall-watch: prompt {path}: {reason}", file=sys.stderr)
-
-
-class ContentBlock(TypedDict, total=False):
-    type: str
-    text: str
-    id: str
-    name: str
-    input: dict[str, object]
-    tool_use_id: str
-
-
-class TranscriptMessage(TypedDict, total=False):
-    content: list[ContentBlock] | str
-
-
-class TranscriptEntry(TypedDict, total=False):
-    type: str
-    timestamp: str
-    message: TranscriptMessage
-    isApiErrorMessage: bool
 
 
 class SessionLoginLifetime(TypedDict):
@@ -437,10 +418,7 @@ def login_limited(pid: int, session_id: str, pattern: re.Pattern[str]) -> LoginV
         for line in lines_from_end(transcript):
             if b'"assistant"' not in line:
                 continue
-            try:
-                entry = cast(TranscriptEntry, json.loads(line))
-            except ValueError:
-                continue
+            entry = rca.transcript_entry(line)
             if entry.get("type") != "assistant":
                 continue
             text = "\n".join(block.get("text", "") for block in blocks_of(entry) if block.get("type") == "text")
@@ -524,12 +502,8 @@ def transcript_turn_end(session_id: str) -> re.Match[str] | None:
         for line in lines_from_end(transcript):
             if b'"assistant"' not in line and (not skipping_peer_turn or b'"user"' not in line):
                 continue
-            try:
-                entry = cast(TranscriptEntry, json.loads(line))
-            except ValueError:
-                continue
-            content = entry.get("message", {}).get("content")
-            blocks = content if isinstance(content, list) else []
+            entry = rca.transcript_entry(line)
+            blocks = blocks_of(entry)
             if entry.get("type") == "user":
                 if not any(block.get("type") == "tool_result" for block in blocks):
                     skipping_peer_turn = False
@@ -548,11 +522,6 @@ def transcript_turn_end(session_id: str) -> re.Match[str] | None:
     except OSError:
         return None
     return None
-
-
-def blocks_of(entry: TranscriptEntry) -> list[ContentBlock]:
-    content = entry.get("message", {}).get("content")
-    return content if isinstance(content, list) else []
 
 
 def pending_tool(session_id: str) -> PendingTool | None:
@@ -594,10 +563,7 @@ def transcript_pending(transcript: Path) -> PendingTool | None:
         for line in lines_from_end(transcript):
             if b'"tool_result"' not in line and b'"assistant"' not in line:
                 continue
-            try:
-                entry = cast(TranscriptEntry, json.loads(line))
-            except ValueError:
-                continue
+            entry = rca.transcript_entry(line)
             if entry.get("type") == "user":
                 answered.update(block.get("tool_use_id", "") for block in blocks_of(entry)
                                 if block.get("type") == "tool_result")
@@ -1680,7 +1646,13 @@ def migrate_staff_ids() -> int:
     return result
 
 
+def refusal_progress(text: str) -> bool:
+    return any(match["kind"] in ("done", "gate") for match in TURN_END.finditer(text))
+
+
 def main() -> int:
+    from scripts.production import refused_actions
+
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with (STATE_DIR / "lock").open("a+", encoding="utf-8") as lock:
         try:
@@ -1691,6 +1663,12 @@ def main() -> int:
             return migrate_staff_ids()
         began = time.monotonic()
         now = float(os.environ.get("STALL_WATCH_NOW_EPOCH") or time.time())
+        try:
+            refused_actions.scan(now, projects=PROJECTS_DIR, folder=STATE_DIR / "refused-actions", send=SEND,
+                                 machine=machine_name(), deadline=began + delivery_reserve_seconds(),
+                                 shows_progress=refusal_progress)
+        except (OSError, ValueError) as error:
+            print(f"stall-watch: refusal scan: {error}", file=sys.stderr)
         exit_code = tick(now, deadline=began + 110)
         # The pass also reminds the owner of each permission case still open after 30 minutes.
         rca.remind(datetime.fromtimestamp(now, ZoneInfo("UTC")), deadline=began + 110)
