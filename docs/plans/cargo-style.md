@@ -325,11 +325,12 @@ Source: nate, 2026-12-02 18:49 EST (Studio page, item 113): split the item into 
 | 1695 | R7: proposals in Rust | 1703, 1692 | Dec 29 |
 | 1696 | R8: rule catalog and setup in Rust | 1693 | Jan 1 |
 | 1697 | R9: lint records and bulk runs in Rust | 1693 (R5d) | Dec 28 |
-| 113 | The goal: style management runs in `cargo style` | 1688, 1690, 1694, 1695, 1696, 1697, 1703 | Jan 1 |
+| 2432 | Style migration: the python or rust settings are removed when all parts run in Rust. Done when `reader`, `selection`, `membership`, `finding` and `ticket` are gone from `config/style_reader.conf`, no code reads them, and no Python path that a setting selected is left | 1688, 1690, 1694, 1695, 1696, 1697, 1703 | Jan 1 |
+| 113 | The goal: style management runs in `cargo style` | 2432 | Jan 1 |
 
 Parallel sets: 1683 with 1684; 1689 with 1683 to 1687; 1688, 1690 and 1703; 1694 with 1692 and 1693; 1695 with 1693; 1696 with 1697.
 
-Early build (proposed to the showrunner, 2026-12-02): R3 and R5a can be built before R1 behind a setting, the `membership=rust` way (nate, 2026-12-01: a setting moves only a part that Rust does completely, and each moved part is measured and compared). R3 uses `cargo style finding`, which already gives all four proofs. R5a follows R3, because ticket withdrawal uses the finding checks. R4 cannot: its files serve only the Python selection. With the early build, 113 ends about Dec 23. A Python check is removed only with nate's go. The `finding` and `ticket` setting names are new config keys: they reach main only after nate's yes (dwight, 2026-12-02 19:18 EST). The Rust selection runs live for at least 3 days before R1 merges.
+Early build (proposed to the showrunner, 2026-12-02): R3 and R5a can be built before R1 behind a setting, the `membership=rust` way (nate, 2026-12-01: a setting moves only a part that Rust does completely, and each moved part is measured and compared). R3 uses `cargo style finding`, which already gives all four proofs. R5a follows R3, because ticket withdrawal uses the finding checks. R4 cannot: its files serve only the Python selection. With the early build, 113 ends about Dec 23. A Python check is removed only with nate's go. The `finding` and `ticket` settings are new keys in `config/style_reader.conf`, each `python` or `rust`, default `python`. nate approved both on 2026-12-05 14:39 EST (via dwight). That is not a go to set either one to `rust`. Item 2432 removes every python or rust setting when all parts run in Rust (nate, 2026-12-05 14:39 EST). The Rust selection runs live for at least 3 days before R1 merges.
 
 ## Milestones (messages to dwight)
 
