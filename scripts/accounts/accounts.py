@@ -1626,7 +1626,7 @@ def launch_shell_environment(directory: Path) -> dict[str, str]:
     return base_env
 
 
-def _update_codex(arguments: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> int:
+def _update_codex(options: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> int:
     """Update both shared installs and report one result for each machine."""
     account_config = read_account_settings(account_config)
     environment = launch_shell_environment(Path.cwd())
@@ -1635,7 +1635,7 @@ def _update_codex(arguments: list[str], *, account_config: conf.ConfigRead | Rea
     local_ok = False
     try:
         program = resolve_program("codex", environment=environment)
-        updated = subprocess.run([program, *arguments], env=environment, check=False)
+        updated = subprocess.run([program, "update", *options], env=environment, check=False)
         if updated.returncode:
             print(f"{machine}: update failed (exit {updated.returncode})", flush=True)
         else:
@@ -1674,7 +1674,7 @@ def _exec_codex_account(label: str, arguments: list[str], *, account_config: con
     """Launch Codex on a checked account, including the stored workers selection."""
     account_config = read_account_settings(account_config)
     if arguments[:1] == ["update"]:
-        return _update_codex(arguments, account_config=account_config)
+        return _update_codex(arguments[1:], account_config=account_config)
     override = os.environ.get("CODEX_BIN", "")
     program = _launch_program("codex", os.environ, override=override) if override else ""
     environment = launch_shell_environment(Path.cwd())

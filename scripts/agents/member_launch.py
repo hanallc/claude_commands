@@ -103,7 +103,7 @@ def codex_command(arguments: Sequence[str] = (), *,
     return CodexCommand(program, options, env)
 
 
-def _shell_launch(arguments: list[str]) -> int:
+def main(arguments: list[str]) -> int:
     """Run a Codex launch requested by a shell script."""
     from scripts.lib import nix_env
     from scripts.lib.agent_program import resolve_program
@@ -140,7 +140,6 @@ def _shell_launch(arguments: list[str]) -> int:
             return 0
         if directory:
             caller = os.environ.get("PWD") or os.getcwd()
-            directory = os.path.normpath(directory)
             os.chdir(directory)
             os.environ.update(PWD=directory, OLDPWD=caller)
         return nix_env.main(launch)
@@ -305,4 +304,4 @@ def _launch_settings(settings: models_registry.LaunchSettings, routes: role_map.
 
 
 if __name__ == "__main__":
-    raise SystemExit(_shell_launch(sys.argv[1:]))
+    raise SystemExit(main(sys.argv[1:]))
