@@ -95,6 +95,12 @@ A director group waits while nate types in a showrunner's session.
 A group for a paused director moves to the pause hold.
 An offline director receives the group in the staff mailbox. A later clear keeps the same mailbox.
 A retired director can receive the group while the original process still owns the conversation.
+Retirement tries the director's supervisors in reporting order after a confirmed miss at the original conversation.
+Retirement also sends unread groups from the retired director's staff mailbox to a supervisor.
+A confirmed socket miss permits retirement to try the next supervisor.
+An uncertain send stays with its recorded recipient until a receipt confirms acceptance.
+Retirement removes an unread mailbox entry after the supervisor accepts its group.
+Retirement keeps its cleanup journal and the saved group while delivery is incomplete.
 The system archives an undeliverable group and sends one notice per saved sender staff ID.
 If staff admission reuses a sender's ID, the notice can reach the replacement (List 2315).
 If an older group lacks proof of a sender's staff ID, that notice stays pending.
@@ -104,8 +110,9 @@ A failed release keeps the saved messages and lets the lifecycle operation conti
 The recipient still receives the message.
 If the deadline passes after the final socket write starts, the group waits for the owner process to exit (List 2315).
 After exit, a receipt can confirm one delivery.
-A final socket write can finish after a clear changes the conversation owner (List 2315).
-A director can retire after queue acceptance and leave an unread group in the mailbox (List 2315).
+The relay checks the director and conversation before it completes the socket frame.
+If a clear changes the conversation before that check, the relay leaves the frame incomplete.
+A retry checks the current conversation and sends the saved group after a confirmed miss.
 
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID. Director batches use the conversation ID and save the staff ID for delivery.
@@ -119,7 +126,11 @@ If the wait expires without a receipt, the release sends the group with the line
 The warning stays with the group until delivery succeeds.
 An early timer schedules the current release time when necessary.
 If a director group timer cannot start, the new message uses normal delivery.
-Typed input and session start update batches by staff ID. Director groups use separate keys.
+Typed input updates producer and showrunner batches by staff ID.
+Session start restores director timers that a reboot removed.
+It checks the current conversation and older groups for the same staff ID in sent order.
+The release checks current staff ownership and the live process before it sends.
+An earlier pending group delays a later group.
 A normal send checks for a due group before it saves the new message.
 
 An active producer receives a message marked `--urgent` or prefixed with `URGENT:` at once.

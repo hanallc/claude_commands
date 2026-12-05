@@ -3071,9 +3071,12 @@ def run_retirement_cleanup(unit: RetiringUnit, record: staff.StaffSnapshot, save
     row = unit.staff_member
     try:
         require_retirement_receipt(row, token)
+        groups_delivered = release_retirement_groups(row)
         with staff.supplied_snapshot(record), worker_panes.defer_worker_anomalies():
             result = clean_retired_unit(unit, record, saved, token, settings=settings)
         if result is RetirementResult.COMPLETE:
+            if not groups_delivered:
+                return RetirementResult.PENDING
             save_retirement_completion(unit, {**saved, "cleanup_complete": True})
         return result
     except RetirementDeferred as error:
@@ -3082,6 +3085,17 @@ def run_retirement_cleanup(unit: RetiringUnit, record: staff.StaffSnapshot, save
     except RETIREMENT_IO_ERRORS as error:
         report_retirement_cleanup(row, "Cleanup is incomplete", str(error))
         return RetirementResult.PENDING
+
+
+def release_retirement_groups(row: staff.StaffRow) -> bool:
+    from scripts.message import send
+
+    try:
+        send.release_retired_director_groups(row)
+    except RETIREMENT_IO_ERRORS as error:
+        report_retirement_cleanup(row, "Saved group delivery is incomplete", str(error))
+        return False
+    return True
 
 
 def clean_retired_unit(unit: RetiringUnit, record: staff.StaffSnapshot, saved: dict[str, object],
@@ -3572,6 +3586,7 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     if authority.by_id(row.id) is not None or (
             receipt != expected and not (isinstance(saved, CompletedShowrunnerCleanup) and receipt is None)):
         raise ValueError("the staff record does not confirm showrunner retirement")
+    groups_delivered = receipt is None or release_retirement_groups(row)
     if isinstance(saved, PendingShowrunnerCleanup):
         with staff.supplied_snapshot(record), worker_panes.defer_worker_anomalies():
             pending, reasons = stop_showrunner_members(saved, record)
@@ -3581,6 +3596,8 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
             if not close_showrunner_terminals(row, pending.terminals):
                 return False
         save_showrunner_retirement(CompletedShowrunnerCleanup(members))
+    if not groups_delivered:
+        return False
     restart_members = [row.id, *(worker.id for worker in members.workers)]
     if not staff.is_owner():
         shutdown_record.forget([str(member) for member in restart_members])

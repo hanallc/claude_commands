@@ -102,7 +102,11 @@ The sender moves queued reports and due producer batches into the hold under the
 It seals the batch before delivery and names the sealed file in the continuation.
 The director stays held until the continuation has an acceptance receipt, including after a crash before transport.
 After acceptance, the sender uses a second key to send one notice for reports that arrived after the seal.
-A retry checks each receipt and sends only the notice that still needs delivery.
+The sender also seals the follow-up before delivery.
+Each snapshot carries the IDs of the groups it contains.
+A retry checks each receipt against its own snapshot and settles the groups in that snapshot.
+A read error keeps the transfer for a retry.
+An older snapshot can prove a group with the saved markers for all its messages.
 A retry recovers the pending continuation even when the director is active.
 When the required messages have acceptance receipts, resume clears its pending record.
 A remote send saves its destination before delivery.
@@ -121,6 +125,7 @@ Codex checks pending messages with `send.py pending "codex:$CODEX_THREAD_ID"`.
 Messages held for the pause stay held.
 Resume creates no pending continuation. You can start the director from its own pane.
 An account move also keeps a director's pause and sends the pause notice.
+An account move keeps the pending groups and both sealed snapshots.
 Resume the live director to clear the pause and send the continuation.
 For a pause with `--keep-workers`, the continuation requires a live staff recipient.
 If the socket is unavailable, the send fails.
@@ -143,6 +148,14 @@ If Claude Code cannot confirm a keyed input write, the sender keeps the continua
 2. A director can move after the sender saves a remote destination and before it runs SSH. The resume stays pending at the saved destination.
 
 A pending resume exits non-zero and keeps its record.
+
+### Saved groups during retirement
+
+Retirement recovers saved groups after the staff authority confirms removal.
+It tries the original conversation for a group with no receipt.
+It tries supervisors in reporting order after a confirmed miss.
+For an unread group in the staff mailbox, it tries the supervisors directly.
+An uncertain delivery leaves the group at its attempted destination and keeps the cleanup journal.
 Resume starts an exited director through the shared role-account path and removes its exit record after success.
 The Claude prompt hook adds the hold instruction to prompts that reach a paused director, including the pause notice.
 An own-pane resume resolves the agent executable before it removes the exit record.

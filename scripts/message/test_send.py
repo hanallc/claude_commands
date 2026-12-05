@@ -3586,6 +3586,232 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn(report, self.relayed[-1].text)
         self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
 
+    def test_director_pause_recovers_each_accepted_snapshot_after_a_read_error(self) -> None:
+        at = self.director_batch()
+        row = self.staff_rows["recipient"]
+        first, late = "Group before the seal.", "Group after the seal."
+        self.assertEqual(self.send_director(first).outcome, "kept")
+        paused = replace(row, paused=staff.Paused(at.isoformat(), "operator", "maintenance"))
+        self.staff_rows["recipient"] = paused
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
+        resume = self.resume_recipient(paused)
+        assert resume.key is not None
+        files = review_hold.PauseFiles(row.id, resume.key)
+        key = review_hold.BatchRecipientKey.director("recipient")
+        self.outcome = send.UncertainRelayDelivery("failed", "fixture lost the continuation reply")
+        self.assertIsInstance(send.send(resume), send.UncertainRelayDelivery)
+        generation = review_hold.director_batch_generation(key)
+        _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", at.timestamp(), late),
+                                              urgent=False, wait=review_hold.BatchWait.DIRECTOR,
+                                              generation=generation, director_owner=row.id)
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
+        # The late group reached the hold, but its source still names the first snapshot.
+        saved = cast(dict[str, list[dict[str, object]]], json.loads(key.state_path.read_text()))
+        saved["paused"][-1]["resume_key"] = resume.key
+        _ = key.state_path.write_text(json.dumps(saved))
+        send.record_once(resume.key)
+        moved = "after-pause-move"
+        self.session(moved, "Director after the account move", listen=True)
+        del self.staff_rows[moved]
+        self.staff_rows["recipient"] = replace(self.staff_rows["recipient"],
+                                               current_session=staff.StaffId(moved))
+        (self.root / "sessions/recipient.json").unlink()
+        resume = resume._replace(selection=send.RosterLookup(f"session:{moved}"))
+        self.outcome = send.Result("sent", "accepted the follow-up")
+        save = review_hold._write_state  # pyright: ignore[reportPrivateUsage]
+
+        def lose_source_update(path: Path, state: review_hold.RecipientBatchState) -> None:
+            if path == key.state_path:
+                raise OSError("fixture lost the group source update")
+            save(path, state)
+
+        with mock.patch.object(review_hold, "_write_state", side_effect=lose_source_update):
+            self.assertEqual(send.send(resume).outcome, "pending")
+        self.assertEqual(files.sealed_path.read_text().count(first), 1)
+        self.assertNotIn(late, files.sealed_path.read_text())
+        self.assertEqual(files.followup_path.read_text().count(late), 1)
+        self.assertNotIn(first, files.followup_path.read_text())
+        files.discard_accepted()
+        path = send.STATE / "keys.json"
+        receipts = path.read_bytes()
+        state = key.state_path.read_bytes()
+        _ = path.write_bytes(b"{truncated")
+        try:
+            result = send.release_director_batch("recipient", force=True)
+            self.assertIn(result.outcome, ("failed", "retry"))
+            self.assertEqual(key.state_path.read_bytes(), state)
+            self.assertEqual(path.read_bytes(), b"{truncated")
+        finally:
+            _ = path.write_bytes(receipts)
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertEqual([message.key for message in self.relayed], [resume.key, files.followup_key])
+        self.assertEqual(self.relayed[-1].to, f"uds:{self.root / (moved + '.sock')}")
+
+    def test_retirement_recovers_the_accepted_mailbox_without_replaying_an_uncertain_send(self) -> None:
+        from zoneinfo import ZoneInfo
+
+        from scripts.agents import shutdown
+        from scripts.production.production_doc import Production
+
+        _ = self.director_batch()
+        self.session("parent", "Parent", listen=True)
+        self.session("supervisor", "Supervisor", listen=True)
+        self.staff_rows["supervisor"] = replace(self.staff_rows["supervisor"], kind="showrunner", unit_type=staff.NotUnit())
+        parent = replace(self.staff_rows["parent"], kind="showrunner", unit_type=staff.NotUnit(),
+                         parent=staff.ReportsTo(self.staff_rows["supervisor"].id))
+        self.staff_rows["parent"] = parent
+        row = replace(self.staff_rows["recipient"], parent=staff.ReportsTo(parent.id),
+                      worktree=staff.PresentWorktree(send.machine(), self.root / "retired"))
+        self.staff_rows["recipient"] = row
+        for body in ("First queued report.", "Second queued report."):
+            self.assertEqual(self.send_director(body).outcome, "kept")
+        self.assertEqual(send.release_director_batch("recipient", stopped=True).outcome, "queued")
+        queue = send.queue_path(send.staff_queue_key(row.id))
+        original, = send.read_queue(queue)
+        del self.staff_rows["recipient"]
+        token = "fixture-retirement"
+        retired = self.root / "retired"
+        claim = staff.RetirementCheckoutClaim(token, send.machine(), retired, retired)
+        production = Production(self.root / "plan.md", "fixture", "main", self.root, self.root / "log.md",
+                                ZoneInfo("UTC"), parent)
+        unit = shutdown.RetiringUnit(production, row.name, self.root / "retired", "retired", row)
+        attempts: list[send.Message] = []
+
+        def deliver(message: send.Message, _timeout: float) -> send.Result:
+            attempts.append(message)
+            if message.to.endswith("/parent.sock"):
+                return send.ConfirmedSocketMiss("queued", "the supervisor socket is stale")
+            return send.UncertainRelayDelivery("failed", "the supervisor reply was lost")
+
+        authority = staff.StaffSnapshot(tuple(self.staff_rows.values()), retirement_cleanup={row.id: claim})
+        saved = queue.read_bytes()
+        with (mock.patch.object(staff, "authority_snapshot", return_value=authority),
+              mock.patch.object(send, "relay", side_effect=deliver),
+              mock.patch.object(shutdown, "clean_retired_unit", return_value=shutdown.RetirementResult.COMPLETE),
+              mock.patch.object(shutdown, "save_retirement_completion"),
+              redirect_stdout(io.StringIO())):
+            def cleanup() -> shutdown.RetirementResult:
+                return shutdown.run_retirement_cleanup(unit, authority, {}, token, settings=conf.read("shutdown"))
+
+            self.assertEqual(cleanup(), shutdown.RetirementResult.PENDING)
+            self.assertEqual(queue.read_bytes(), saved)
+            self.assertEqual(cleanup(), shutdown.RetirementResult.PENDING)
+            self.assertEqual([message.to for message in attempts],
+                             [f"uds:{self.root / socket_name}" for socket_name in ("parent.sock", "supervisor.sock")])
+            _, uncertain = attempts
+            assert uncertain.key is not None
+            self.assertEqual(uncertain.text, original["text"])
+            send.record_once(uncertain.key)
+            self.assertEqual(cleanup(), shutdown.RetirementResult.COMPLETE)
+            self.assertEqual(cleanup(), shutdown.RetirementResult.COMPLETE)
+        self.assertEqual(send.read_queue(queue), [])
+        self.assertEqual(len(attempts), 2)
+
+    def test_director_group_checks_the_recipient_before_the_final_write_after_clear(self) -> None:
+        at = self.director_batch()
+        bodies = ("First report during clear.", "Second report during clear.")
+        for body in bodies:
+            self.assertEqual(self.send_director(body).outcome, "kept")
+        path = self.root / "recipient.sock"
+        path.unlink()
+        row = self.staff_rows["recipient"]
+        current = "after-final-clear"
+        mark = send.mark_direct_relay_write
+        finished = Event()
+
+        def clear_before_final(claim: send.DirectRelayClaim,
+                               receipt: send.RelayTranscriptReceipt | send.NoRelayTranscriptReceipt,
+                               start_write: Callable[[], unit_lookup.SocketUnavailable | None], *,
+                               finish_write: Callable[[], unit_lookup.SocketUnavailable | None] | None
+                               ) -> unit_lookup.SocketUnavailable | None:
+            assert finish_write is not None
+
+            def finish() -> unit_lookup.SocketUnavailable | None:
+                self.staff_rows["recipient"] = replace(row, current_session=staff.StaffId(current))
+                (self.root / "sessions/recipient.json").unlink()
+                try:
+                    return finish_write()
+                finally:
+                    finished.set()
+
+            return mark(claim, receipt, start_write, finish_write=finish)
+
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(path))
+            listener.listen()
+            listener.settimeout(3)
+
+            def launch(command: list[str], prompt: str, *_args: object) -> tuple[int, str, str]:
+                destination = cast(str, json.loads(next(line[6:] for line in prompt.splitlines()
+                                                       if line.startswith("- to: "))))
+                summary = "Grouped messages"
+                self.assertEqual(approve_relay_call(command, destination, STAND_IN, summary), 0)
+                wire = relay_wire(expected_relay_text(command))
+                with socket.socket(socket.AF_UNIX) as client, listener.accept()[0] as peer:
+                    client.settimeout(3)
+                    client.connect(destination[4:])
+                    client.sendall(wire)
+                    client.shutdown(socket.SHUT_WR)
+                    self.assertTrue(finished.wait(3))
+                    peer.setblocking(False)
+                    self.assertEqual(peer.recv(len(wire)), wire[:-2])
+                return 1, "", ""
+
+            with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)),
+                  mock.patch.object(send, "relay", REAL_RELAY),
+                  mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+                  mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+                  mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+                  mock.patch.object(send, "mark_direct_relay_write", new=clear_before_final),
+                  mock.patch.object(send, "run", side_effect=launch)):
+                self.assertEqual(send.release_director_batch("recipient").outcome, "failed")
+        self.session(current, "Director after clear", listen=True)
+        del self.staff_rows[current]
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+        delivered, = self.relayed
+        self.assertEqual(delivered.to, f"uds:{self.root / (current + '.sock')}")
+        self.assertTrue(all(delivered.text.count(body) == 1 for body in bodies))
+
+    def test_director_start_releases_expired_groups_in_order_after_a_reboot(self) -> None:
+        at = self.director_batch()
+        row = self.staff_rows["recipient"]
+        current = "after-reboot"
+        old_reports = ("First old report.", "Second old report.")
+        for report in old_reports:
+            self.assertEqual(self.send_director(report).outcome, "kept")
+        self.session(current, "Current director", listen=True)
+        self.staff_rows["recipient"] = replace(row, current_session=staff.StaffId(current))
+        del self.staff_rows[current]
+        (self.root / "sessions" / "recipient.json").unlink()
+        _ = review_hold.keep_producer_message(
+            review_hold.BatchRecipientKey.director(current),
+            review_hold.ReviewMessage("fixture", (at + timedelta(seconds=5)).timestamp(), "New report."),
+            urgent=False, wait=review_hold.BatchWait.DIRECTOR, director_owner=row.id)
+        timers = FakeProducerTimers(self.root)
+        for callback in timers.active_callbacks():
+            timers.stop(callback)
+        hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
+        main = cast(Callable[[], None], runpy.run_path(str(hook))["main"])
+        for session in ("recipient", current):
+            payload = json.dumps({"session_id": session, "source": "startup"})
+            with (mock.patch("sys.stdin", io.StringIO(payload)),
+                  mock.patch.object(review_hold, "_start_release") as launch,
+                  mock.patch.object(send, "now", return_value=at + timedelta(minutes=16))):
+                main()
+                if session == "recipient":
+                    launch.assert_not_called()
+                    continue
+                launch.assert_called_once()
+                command = cast(list[str], launch.call_args.args[0])
+                self.assertEqual(send.main(command[2:]), 0)
+                self.assertEqual(send.main(command[2:]), 0)
+        old, new = self.relayed
+        self.assertEqual([message.to for message in (old, new)], [f"uds:{self.root / (current + '.sock')}"] * 2)
+        self.assertLess(old.text.index(old_reports[0]), old.text.index(old_reports[1]))
+        self.assertIn("New report.", new.text)
+
     def test_director_group_release_uses_the_original_conversation_after_retirement(self) -> None:
         _ = self.director_batch()
         self.assertEqual(self.send_director("Report before retirement.").outcome, "kept")

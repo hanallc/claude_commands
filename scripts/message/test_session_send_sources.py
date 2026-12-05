@@ -47,12 +47,17 @@ def path_text(node: ast.expr, bindings: dict[str, ast.expr], imports: dict[str, 
         left = path_text(node.left, bindings, imports, depth + 1)
         right = path_text(node.right, bindings, imports, depth + 1)
         return f"{left}/{right}" if isinstance(node.op, ast.Div) else left + right
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and not node.args and not node.keywords:
+        if node.func.attr == "resolve":
+            return path_text(node.func.value, bindings, imports, depth + 1)
     if isinstance(node, ast.Call) and len(node.args) == 1:
         if isinstance(node.func, ast.Name) and node.func.id in {"str", "Path"}:
             return path_text(node.args[0], bindings, imports, depth + 1)
         if isinstance(node.func, ast.Attribute) and node.func.attr == "with_name":
+            original = path_text(node.func.value, bindings, imports, depth + 1)
             filename = path_text(node.args[0], bindings, imports, depth + 1)
-            return SENDER_PATH if filename == "send.py" else filename
+            if original and filename and Path(filename).name == filename and Path(original).name:
+                return str(Path(original).with_name(filename))
     return literal(node)
 
 
@@ -144,8 +149,10 @@ def checked_options(argument: ast.expr, bindings: dict[str, ast.expr], imports: 
     return False
 
 
-def python_sender_bypasses(source: str, *, batch_release: bool = False) -> list[int]:
-    return sorted(set(scan_scope(ast.parse(source), {"session_send": WRAPPER_MODULE}, {}, batch_release=batch_release)))
+def python_sender_bypasses(source: str, *, batch_release: bool = False, path: Path | None = None) -> list[int]:
+    bindings: dict[str, ast.expr] = {"__file__": ast.Constant(value=str(path))} if path is not None else {}
+    return sorted(set(scan_scope(ast.parse(source), {"session_send": WRAPPER_MODULE}, bindings,
+                                 batch_release=batch_release)))
 
 
 def scan_scope(scope: ast.AST, imports: dict[str, str], bindings: dict[str, ast.expr],
@@ -218,7 +225,7 @@ class SessionSendTests(unittest.TestCase):
             source = path.read_text()
             if not any(word in source for word in ("send.py", "scripts.message", "session_send")):
                 continue
-            lines = (python_sender_bypasses(source, batch_release=relative == "message/review_hold.py")
+            lines = (python_sender_bypasses(source, batch_release=relative == "message/review_hold.py", path=path)
                      if path.suffix == ".py" else shell_sender_bypasses(source, notifier=relative == "message/notifier.sh"))
             bypasses.extend(f"{relative}:{line}" for line in lines)
         self.assertEqual(bypasses, [], "Use the shared sender in scripts")
@@ -255,8 +262,8 @@ class SessionSendTests(unittest.TestCase):
             'root = Path("/example/scripts")',
             'sender: Path = root / "message" / "send.py"',
         )
-        expressions = (
-            '"scripts/message/send.py"', 'root / "message" / "send.py"', 'root.with_name("send.py")',
+        sender_paths = (
+            '"scripts/message/send.py"', 'root / "message" / "send.py"', 'sender.with_name("send.py")',
             'Path("scripts/message/send.py")', 'str(sender)', 'sender', 'f"{root}/message/send.py"',
             'session_send.SEND_SCRIPT', 'wrapper.SEND_SCRIPT', 'sender_script',
         )
@@ -276,7 +283,9 @@ class SessionSendTests(unittest.TestCase):
             *(f"subprocess.{op}({{command}}, shell=True)" for op in process_ops),
             "os.system({command})",
         )
-        for expression in expressions:
+        paths = [(path, True) for path in sender_paths]
+        paths.append(('root.with_name("send.py")', False))
+        for expression, uses_sender in paths:
             for path in (expression, f"f'{{{expression}}}'"):
                 statements = (
                     *(launch.format(path=path) for launch in launches),
@@ -290,7 +299,8 @@ class SessionSendTests(unittest.TestCase):
                 source = "\n".join((*setup, f"command = [sys.executable, {path}]", *statements, *reads))
                 first_line = len(setup) + 2
                 with self.subTest(path=path):
-                    self.assertEqual(python_sender_bypasses(source), list(range(first_line, first_line + len(statements))))
+                    expected = list(range(first_line, first_line + len(statements))) if uses_sender else []
+                    self.assertEqual(python_sender_bypasses(source), expected)
 
     def test_sender_callers_install_the_guard_in_set_up_module(self) -> None:
         scripts = Path(__file__).resolve().parents[1]
