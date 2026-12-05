@@ -23,10 +23,10 @@ if TYPE_CHECKING:
     from scripts.production import staff
 
 Role = Literal["showrunner", "director", "impl", "test", "fix", "review", "worker", "interactive", "subagent"]
-Lens = Literal["adversary", "contract", "craft", "ux", "rerun", "simplify"]
+Lens = Literal["adversary", "contract", "craft", "ux", "rerun"]
 ROLES: tuple[Role, ...] = ("showrunner", "director", "impl", "test", "fix", "review", "worker", "interactive", "subagent")
 LENSES = cast(tuple[Lens, ...], get_args(Lens))
-PHASE_REVIEW_LENSES = tuple(lens for lens in LENSES if lens != "simplify")
+PHASE_REVIEW_LENSES = LENSES
 
 
 @dataclass(frozen=True)
@@ -146,8 +146,8 @@ def _read_assignments(lines: Iterable[bytes], path: Path) -> RoleLog:
             approximate = row.get("approximate", False)
             if not isinstance(approximate, bool):
                 raise ValueError("approximate must be a boolean")
-            assignment = Assignment(_utc(at), _role(row.get("role")),
-                                    _lens(row["lens"]) if "lens" in row else None, approximate)
+            lens = None if "lens" not in row or row["lens"] == "simplify" else _lens(row["lens"])
+            assignment = Assignment(_utc(at), _role(row.get("role")), lens, approximate)
             grouped.setdefault(agent_id, []).append(assignment)
         except Exception as exc:
             problems.append(f"{path}:{number}: {exc}")

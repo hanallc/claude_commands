@@ -472,20 +472,28 @@ class AgentsLogTests(unittest.TestCase):
     def test_role_at_selects_before_between_exactly_and_after_assignments(self) -> None:
         agents_log.append("thread-1", "review", "adversary", AT + timedelta(hours=1), approximate=True)
         agents_log.append("thread-1", "impl", None, AT)
+        retired_at = AT + timedelta(minutes=45)
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            _ = handle.write(json.dumps({"id": "thread-1", "role": "review", "lens": "simplify",
+                                         "at": retired_at.isoformat()}) + "\n")
         log = agents_log.assignments(self.log_path)
 
+        self.assertEqual(log.problems, ())
         self.assertEqual(agents_log.role_at(log, "thread-1", AT - timedelta(seconds=1)),
                          agents_log.Unassigned())
         self.assertEqual(agents_log.role_at(log, "absent", AT + timedelta(days=1)),
                          agents_log.Unassigned())
-        for query in (AT, AT + timedelta(minutes=30)):
+        implement = agents_log.Assignment(AT, "impl", None, False)
+        review = agents_log.Assignment(AT + timedelta(hours=1), "review", "adversary", True)
+        for query, expected in (
+            (AT, implement),
+            (AT + timedelta(minutes=30), implement),
+            (retired_at, agents_log.Assignment(retired_at, "review", None)),
+            (review.at, review),
+            (AT + timedelta(days=1), review),
+        ):
             with self.subTest(query=query):
-                self.assertEqual(agents_log.role_at(log, "thread-1", query),
-                                 agents_log.Assignment(AT, "impl", None, False))
-        for query in (AT + timedelta(hours=1), AT + timedelta(days=1)):
-            with self.subTest(query=query):
-                self.assertEqual(agents_log.role_at(log, "thread-1", query),
-                                 agents_log.Assignment(AT + timedelta(hours=1), "review", "adversary", True))
+                self.assertEqual(agents_log.role_at(log, "thread-1", query), expected)
 
     def test_role_at_merges_full_and_prefix_histories_by_time_and_keeps_prefix_lookup(self) -> None:
         prefix = "a1b2c3d4"

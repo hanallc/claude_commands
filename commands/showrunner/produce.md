@@ -333,12 +333,6 @@ Your text to nate while he is away follows this import:
   Run `the_list.py close --id L<n> --words "<reason>" --source <name>` to close it.
   User, 2026-10-28: "i asked it to add it to your question list not to bring
   it directly to my attention".
-  A held item goes to the user only when it touches money, safety, product behavior the user sees, or an act that cannot be undone.
-  File only those with `/showrunner:question`, led by the owning unit.
-  Include its finding id, phase, files, proposed change, and ledger location.
-  The director settles every other held item under DecisionEconomy and states the call in one line (user, 2026-11-02).
-  After approval, send the owning unit a `next` item or a phase.
-  After either answer, require the unit to record `findings.py decision` with the user's words.
   A change waiting for the user's check is never an open question: it goes on
   the change review list through `/change_review` add, never into
   `open_for_user` or the count, and the user asks for "change review" when
@@ -577,7 +571,6 @@ Routing arrivals and ordering that queue are the showrunner's calls.
 
 <MergeCheckpoint>
 Input: the unit, phase, hash, shots, and `review trial:` line from its notice.
-File each `Held simplify:` item under <Throughout/> → Open questions before processing the checkpoint.
 Read the phase start time from the unit's `phase_started` record in `progress_history`.
 
 The showrunner first judges the following points. A held judgment returns the

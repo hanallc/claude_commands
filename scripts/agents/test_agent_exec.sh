@@ -69,9 +69,6 @@ touch "$CODEX_CATALOG_SYNC_STATE_FILE"
 
 write_test_registry "$CONF_DIR/models.conf" \
     assignments/codex_case=codex \
-    assignments/direct.simplify=claude \
-    direct.claude/simplify=opus:max \
-    direct.options/claude_account.simplify=caller \
     assignments/claude_case=claude \
     assignments/account_case=claude \
     account_case.claude/task=opus:max \
@@ -158,9 +155,9 @@ assert_equal "claude readonly command is wrong" \
     "cd $WORKING_DIR && env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 $claude_command --print --permission-mode plan --disallowedTools Edit\\,Write\\,NotebookEdit --settings \\{\\\"sandbox\\\":\\{\\\"enabled\\\":false\\}\\} --verbose --output-format stream-json --model opus --effort max < $PROMPT_FILE > $LOG_FILE 2>&1" \
     "$claude_readonly"
 
-# The simplify run also carries a session id as an extra argument.
-simplify_readonly="$(AGENT_EXEC_EXTRA_ARGS='--session-id abcdef12-0000-4000-8000-000000000001' run_dry direct.simplify readonly)"
-"${BASH_SOURCE[0]%/*}/../lib/py" - "$simplify_readonly" <<'PYTHON'
+# A caller account run can pass a session ID.
+caller_readonly="$(AGENT_EXEC_EXTRA_ARGS='--session-id abcdef12-0000-4000-8000-000000000001' run_dry account_case.task readonly)"
+"${BASH_SOURCE[0]%/*}/../lib/py" - "$caller_readonly" <<'PYTHON'
 import shlex
 import sys
 arguments = shlex.split(sys.argv[1])
@@ -176,7 +173,7 @@ assert "--tools" not in arguments, arguments
 assert "--allowedTools" not in arguments, arguments
 assert "--dangerously-skip-permissions" not in arguments, arguments
 PYTHON
-[[ ! -e "$LOG_FILE" ]] || fail "simplify dry run wrote a log"
+[[ ! -e "$LOG_FILE" ]] || fail "the caller account dry run wrote a log"
 [[ ! -e "${LOG_FILE}.session" ]] || fail "the agent launcher wrote a private session file"
 
 tier_claude_command="$(run_dry tier_case.claude_task readonly)"
@@ -274,7 +271,7 @@ test_extraction_failure_preserves_the_task_exit_policy() {
         assert_equal "$task changed exit $claude_exit after extraction failed" "$expected" "$actual"
     done <<'CASES'
 claude_case.task 0 0
-direct.simplify 7 7
+account_case.task 7 7
 CASES
 }
 
@@ -296,18 +293,16 @@ test_every_claude_print_launch_keeps_agents_and_reports_errors() {
             || fail "$task printed the output error on stderr"
     done <<'CASES'
 claude_case.task	{"type":"result","is_error":true,"result":"weekly limit"}	ERROR: weekly limit
-direct.simplify	{"type":"result","errors":["credentials expired"],"result":"Pass"}	ERROR: credentials expired
+account_case.task	{"type":"result","errors":["credentials expired"],"result":"Pass"}	ERROR: credentials expired
 CASES
 }
 
 test_every_claude_print_launch_keeps_agents_and_reports_errors
 
 export CLAUDE_CONFIG_DIR="$HOME/.claude2"
-run_exec_fixture direct.simplify readonly "$WORKING_DIR" "$PROMPT_FILE" "$OUTPUT_FILE" "$LOG_FILE"
-assert_equal "simplify replaced the caller account with the workers account" "$HOME/.claude2" "$(cat "$TEST_CLAUDE_HOME_FILE")"
-assert_equal "simplify used the worker catalog" "claude-opus-claude2-fixture" "$(recorded_claude_model)"
 run_exec_fixture account_case.task readonly "$WORKING_DIR" "$PROMPT_FILE" "$OUTPUT_FILE" "$LOG_FILE"
 assert_equal "a claude_account=caller row did not keep the caller account" "$HOME/.claude2" "$(cat "$TEST_CLAUDE_HOME_FILE")"
+assert_equal "the caller account used the wrong catalog" "claude-opus-claude2-fixture" "$(recorded_claude_model)"
 
 # The worker's registry-selected Claude path uses the same account.
 export STAFF_FILE="$TEST_DIR/staff.json"
