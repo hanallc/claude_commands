@@ -3818,7 +3818,7 @@ sys.exit(status)
 
                 with (self.darwin_without_pidfds(),
                       patch.object(detached_runs, "_scope_stop_graces", return_value=(grace, 2.0)),
-                      patch.object(detached_runs, "_scan_and_deliver_orphan_results", return_value=[]) as reap,
+                      patch.object(detached_runs, "reap_orphans", return_value=[]) as reap,
                       patch.object(os, "getpgrp", side_effect=[leader, os.getpgrp()]),
                       patch.object(os, "setsid"),
                       patch.object(os, "killpg", side_effect=send_term),
@@ -3830,7 +3830,7 @@ sys.exit(status)
                 self.assertEqual(reads, expected)
                 self.assertEqual(now, began + grace)
                 sleep.assert_not_called()
-                reap.assert_called_once_with(path.resolve().parent)
+                reap.assert_called_once_with(str(self.session.resolve()), retry_slice_for=path.resolve())
 
     def test_watcher_limits_the_unscoped_group_scan_to_the_stop_grace(self) -> None:
         leader = DEAD_PID
@@ -3856,7 +3856,7 @@ sys.exit(status)
               patch.object(process_stop, "supported", return_value=True),
               patch.object(detached_runs, "stop_command", return_value=False),
               patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 2.0)),
-              patch.object(detached_runs, "_scan_and_deliver_orphan_results", return_value=[]) as reap,
+              patch.object(detached_runs, "reap_orphans", return_value=[]) as reap,
               patch.object(os, "setsid"),
               patch.object(process_start, "proc_table_start", side_effect=read_start) as read,
               patch.object(subprocess, "run", side_effect=scan) as ps,
@@ -3867,7 +3867,7 @@ sys.exit(status)
         read.assert_called_once()
         ps.assert_called_once()
         sleep.assert_not_called()
-        reap.assert_called_once_with(path.resolve().parent)
+        reap.assert_called_once_with(str(self.session.resolve()), retry_slice_for=path.resolve())
 
     def test_stop_finds_the_record_of_a_bare_run_id_supervised_from_a_scripts_copy(self) -> None:
         # List 1194: widget passed the bare run id of a run that verify.sh supervised from a session copy.

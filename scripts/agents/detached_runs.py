@@ -1266,11 +1266,19 @@ def reap_orphan(path: Path) -> None:
     result.complete()
 
 
-def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
+class RetryAllOrphanSlices(Enum):
+    IN_SESSION = auto()
+
+
+def reap_orphans(
+    session_dir: str, worker: str = "", *,
+    retry_slice_for: Path | RetryAllOrphanSlices = RetryAllOrphanSlices.IN_SESSION,
+) -> list[str]:
     """Retry slice reads for the selected runs before the admission scan."""
     runs = _runs_dir(session_dir)
     if runs.is_dir():
-        _retry_orphan_slice_reads(sorted(runs.glob("*.json")), worker)
+        paths = sorted(runs.glob("*.json")) if isinstance(retry_slice_for, RetryAllOrphanSlices) else (retry_slice_for,)
+        _retry_orphan_slice_reads(paths, worker)
     return _scan_and_deliver_orphan_results(runs, worker)
 
 
@@ -4757,8 +4765,7 @@ def command_supervisor_gone(args: argparse.Namespace) -> int:
                 break
             time.sleep(min(0.05, remaining))
     path = path.resolve()
-    _retry_orphan_slice_reads((path,))
-    _ = _scan_and_deliver_orphan_results(path.parent)
+    _ = reap_orphans(str(path.parent.parent), retry_slice_for=path)
     return 0
 
 
