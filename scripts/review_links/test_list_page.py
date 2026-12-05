@@ -5154,6 +5154,209 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn('value="read">Mark read</button>', detail)
         self.assertNotIn('data-waiting-actions', detail)
 
+    def test_l2397_reopens_and_sends_followups_to_its_owner(self) -> None:
+        item = self.add("Inbox repair", number=2397, item_type=the_list.NoItemType.ABSENT)
+        key = f"question/{OWNER.id}/inbox-repair.md"
+        kind = the_list.QuestionItemKind.TO_NATE
+        source = list_exchange.Source.STAFF_QUESTION
+        nate = list_exchange.Nate.USER
+        initial = list_exchange.Exchange(source, key, "initial", list_exchange.Direction.QUESTION_TO_NATE,
+            "May the inbox repair go ahead?", NOW - timedelta(days=1), OWNER.id, nate,
+            list_exchange.QuestionWithoutAnswer.CLOSED)
+        questions = ("Why does the log matter?", "Can we remove the log?", "Why did the item return?")
+        answers = ("The log only serves the inbox.", "The removal has a separate item.", "The old reply arrived first.")
+        replies = tuple(list_exchange.Exchange(source, key, f"followup:{index + 1}",
+            list_exchange.Direction.ANSWER_TO_NATE, question,
+            list_exchange.TimeNotRecorded.ABSENT if index == 1 else NOW - timedelta(minutes=12 - index),
+            nate, OWNER.id, list_exchange.ExchangeAnswer(answer, NOW - timedelta(minutes=6 - index),
+                                                         list_exchange.AnswerRead.READ))
+            for index, (question, answer) in enumerate(zip(questions, answers, strict=True)))
+        exchanges = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in (initial, *replies))
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(item.id)
+        closed_at = (NOW - timedelta(minutes=3)).isoformat()
+        fields.update(producer=DWIGHT.id, state=the_list.ItemState.CLOSED.value, closed=closed_at,
+                      closing_words="Question closed.", question_kind=kind.value, question_source_key=key,
+                      filed_exchanges=list_exchange.encode(exchanges))
+        entries: list[dict[str, object]] = [
+            {"time": (NOW - timedelta(minutes=6 - index)).isoformat(), "source": OWNER.id,
+             "action": "Returned answer", "source_key": key, "exchange_id": exchange.exchange_id, "words": answer}
+            for index, (exchange, answer) in enumerate(zip(replies, answers, strict=True))]
+        entries.append({"time": closed_at, "source": the_list.PAGE_SOURCE, "action": "Closed",
+                        "fields": {"closing_words": "Question closed."}})
+        store.write(item.id, body=body.rstrip("\n") + "".join(f"\n- {json.dumps(entry)}" for entry in entries), fields=fields)
+
+        with (patch.object(staff, "caller_identity", return_value=MORTY.current_session),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(the_list.main(["reopen", "--id", item.id, "--source", "nate"]), 0)
+        restored = the_list.load(MORTY.id, item.id)
+        self.assertIs(restored.state, the_list.ItemState.ANSWERED)
+        self.assertEqual((restored.closed, restored.closing_words), (the_list.NoTimestamp.UNSET, ""))
+        self.assertEqual((restored.filed_exchanges, restored.log[-1].source), (exchanges, MORTY.name))
+        review = self.root / "reviews"
+        status = change_page.DeliveryStatus(review)
+
+        def detail(saved: the_list.ListItem) -> str:
+            return list_page.render_item_detail(review, list_page.ListRecord(MORTY.id, saved),
+                status=status, review_records={}).decode()
+
+        def ask(markup: str, words: str) -> None:
+            self.assertIn("Ask a follow-up", markup)
+            self.assertIn('value="read">Mark read</button>', markup)
+            form = markup.split("data-feedback-form", 1)[1].split("</form>", 1)[0]
+            fields = dict(re.findall(r'name="(keeper|id|request|token)" value="([^"]*)"', form))
+            body = urlencode({**fields, "action": "question", "words": words, "until": ""})
+            with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
+                list_page.deliver(list_page.submit(review, body, status))
+            self.assertEqual(send.call_args.args[0], OWNER.id)
+
+        markup = detail(restored)
+        for words in (initial.question, *questions, *answers):
+            self.assertEqual(markup.count(html.escape(words)), 1, words)
+        ask(markup, "Does the inbox need the log?")
+        working = the_list.load(MORTY.id, item.id)
+        self.assertIs(working.state, the_list.ItemState.WORKING)
+        self.assertTrue(the_list.has_open_followup(working))
+        ask(detail(working), "What replaces the log?")
+        with (patch.object(staff, "caller_identity", return_value=MORTY.current_session),
+              redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(the_list.main(["close", "--id", item.id, "--source", "nate", "--words", "Close it."]), 1)
+        self.assertEqual(error.getvalue(), f"the_list: {the_list.OPEN_FOLLOWUP_CLOSE_REFUSAL}\n")
+
+        with (patch.object(staff, "caller_identity", return_value=OWNER.current_session),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id,
+                                           "--question", "Q1", "--text", "The log is optional."]), 0)
+            self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.WORKING)
+            self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id,
+                                           "--question", "Q2", "--text", "No replacement is needed."]), 0)
+        answered = the_list.load(MORTY.id, item.id)
+        self.assertIs(answered.state, the_list.ItemState.ANSWERED)
+        markup = detail(answered)
+        for words in ("Does the inbox need the log?", "What replaces the log?", "The log is optional.",
+                      "No replacement is needed."):
+            self.assertEqual(markup.count(words), 1, words)
+
+    def test_working_question_read_names_the_owner_when_ask_names_the_producer(self) -> None:
+        item = self.studio_question_with_followup()
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(item.id)
+        store.write(item.id, {**fields, "state": the_list.ItemState.WORKING.value, "producer": DWIGHT.id}, body)
+        with patch.object(the_list.ListQuestionRouting, "_available", return_value=True):
+            detail = list_page.saved_action_state(MORTY.id, item.id, include_detail=True).get("detail_html", "")
+        self.assertIn(f'data-studio-question data-read-receiver="{OWNER.name}"', detail)
+        self.assertRegex(detail, rf'data-send-receiver="{DWIGHT.name}"[^>]*value="question"')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_followup_updates_the_open_sequence_state(self) -> None:
+        _ = self.answered_team_question()
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const item=row(1);
+ const detail=await openRow(item);
+ const badge=()=>detail.querySelector('[data-sequence-number][aria-current="true"] .sequence-state');
+ check(badge()?.textContent==='Answered','The Sequence starts at Answered.');
+ const form=detail.querySelector('[data-question-read]');
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=(url,options)=>{
+  if((options?.method ?? 'GET')==='GET' && String(url).split('?')[0]===location.pathname)
+   return Promise.reject(new Error('Use the action response.'));
+  return fetchPage(url,options);
+ };
+ const words=form.elements.words;
+ words.value='Do the controls fit on a phone?';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="question"]').click();
+ await until(()=>item.dataset.openFollowup==='true');
+ await paint();
+ check(item.dataset.state==='Working' && badge()?.textContent==='Working',
+  'The save displays Working on the open Sequence card.');
+""")
+
+    def test_question_to_nate_names_the_saved_followup_recipient(self) -> None:
+        item = self.answered_team_question()
+        review = self.root / "reviews"
+        status = change_page.DeliveryStatus(review)
+        fields = self.fields(item, "question", words="Do the controls fit on a phone?")
+        with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
+            list_page.deliver(list_page.submit(review, urlencode(fields), status))
+        self.assertEqual(send.call_args.args[0], OWNER.id)
+        saved = list_page.saved_action_state(MORTY.id, item.id, status=status)
+        note = saved.get("question_note_html", "")
+        self.assertIn(f">{OWNER.name}</span> answering", note)
+        self.assertNotIn("Producer", note)
+        markup = without_scripts(self.render_card_fixture(review, include_counts=False, status=status).decode())
+        self.assertIn(note, markup)
+
+    def test_pending_followup_is_the_next_question_card(self) -> None:
+        item = self.answered_team_question()
+        review = self.root / "reviews"
+        status = change_page.DeliveryStatus(review)
+        question = "Do the controls fit on a phone?"
+        fields = self.fields(item, "question", words=question)
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            list_page.deliver(list_page.submit(review, urlencode(fields), status))
+        current = the_list.load(MORTY.id, item.id)
+        detail = list_page.render_item_detail(review, list_page.ListRecord(MORTY.id, current), status=status,
+                                            review_records={}).decode()
+        self.assertRegex(detail, r'(?s)class="list-lead-cards".*Yes, with the new spacing\.'
+                         + r'.*data-question="Q1".*Do the controls fit on a phone\?.*waiting for an answer.*data-sequence')
+        self.assertEqual(detail.count(question), 1)
+        self.assertNotIn("Question Q1 — waiting for an answer", detail)
+
+    def test_pending_followup_card_names_nate_and_shows_the_question_time(self) -> None:
+        item = self.answered_team_question()
+        review = self.root / "reviews"
+        status = change_page.DeliveryStatus(review)
+        fields = self.fields(item, "question", words="Do the controls fit on a phone?")
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            list_page.deliver(list_page.submit(review, urlencode(fields), status))
+        current = the_list.load(MORTY.id, item.id)
+        question, = current.questions
+        detail = list_page.render_item_detail(review, list_page.ListRecord(MORTY.id, current), status=status,
+                                            review_records={}).decode()
+        heading = re.search(r'data-question="Q1"><h3>(.*?)</h3>', detail)
+        assert heading is not None
+        self.assertIn("Question from ", heading[1])
+        self.assertRegex(heading[1], r'nate(?:</span>)? · <time ')
+        self.assertIn(f'datetime="{question.asked_at}"', heading[1])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_working_question_to_nate_keeps_its_unread_answer_filter(self) -> None:
+        _ = self.answered_team_question()
+        with (patch.object(change_page, "send_question", return_value=question_outcome()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const item=row(1);
+ const detail=await openRow(item);
+ const form=detail.querySelector('[data-question-read]');
+ const show=name=>document.querySelector('#filter-show-'+name);
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=(url,options)=>{
+  if((options?.method ?? 'GET')==='GET' && String(url).split('?')[0]===location.pathname)
+   return Promise.reject(new Error('Use the action response.'));
+  return fetchPage(url,options);
+ };
+ const words=form.elements.words;
+ words.value='Do the controls fit on a phone?';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="question"]').click();
+ await until(()=>item.dataset.openFollowup==='true');
+ await paint();
+ check(item.dataset.state==='Working' && item.querySelector('.list-state').textContent==='Answering',
+  'The row shows Answering while its follow-up waits.');
+ for(const name of ['answering','answered']){
+  const chip=show(name);
+  check(chip.dataset.filterCount==='1','The '+name+' filter counts the row.');
+  chip.click();
+  await paint();
+  check(!item.hidden && item.querySelector('[data-new-answer]'),'The '+name+' filter keeps the row and unread mark.');
+ }
+""")
+
     def test_mark_read_of_a_question_to_nate_returns_to_working_without_a_tooltip(self) -> None:
         item = self.studio_team_question()
         prompt, = the_list.question_item_exchanges(item)

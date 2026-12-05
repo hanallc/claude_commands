@@ -6,8 +6,8 @@ import hashlib
 import json
 import sys
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack, nullcontext
+from collections.abc import Callable, Generator, Iterable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -201,6 +201,46 @@ def _request_boundary(event: ReviewLog) -> bool:
     return _terminal_boundary(event) or (
         event.who == Nate.USER and event.words.partition(": ")[0].lower() in (
             "question", "followup", "feedback", "feedback sent"))
+
+
+def _pending_native_followup(record: update_registration.QuestionRecord, log: tuple[ReviewLog, ...]
+                             ) -> update_registration.PendingFollowup | None:
+    pending = record.item.get("followup")
+    if pending is None:
+        return None
+    if "review_submission" in record.item:
+        return pending if record.status != "closed" else None
+    latest = next((event for event in reversed(log) if _request_boundary(event)), None)
+    if latest is not None:
+        label, _, words = latest.words.partition(": ")
+        if label.lower() in ("question", "followup") and _same_prompt(words, pending["text"]):
+            return pending
+    return None
+
+
+def has_saved_staff_followup(record: update_registration.QuestionRecord) -> bool:
+    """Check the open source even if the follow-up log write has not run."""
+    if "followup" not in record.item:
+        return False
+    if record.status == "open":
+        return True
+    log = review_items.dated_review_log(record.item.get("review_log", ""), user_zone())
+    return _pending_native_followup(record, log) is not None
+
+
+@contextmanager
+def guard_staff_question_close(records: tuple[update_registration.QuestionRecord, ...],
+                               action: update_registration.QuestionAction,
+                               include_source_followups: bool = True) -> Generator[None]:
+    """Keep a source open while nate waits for a reply in Review or the List."""
+    if include_source_followups and any(has_saved_staff_followup(record) for record in records):
+        raise update_registration.RegistrationFailure(action, the_list.OPEN_FOLLOWUP_CLOSE_REFUSAL)
+    try:
+        with the_list.lock_staff_question_write(*(review_items.question_record_key(record) for record in records),
+                                                include_source_followups=include_source_followups):
+            yield
+    except the_list.ListError as error:
+        raise update_registration.RegistrationFailure(action, str(error)) from error
 
 
 def _terminal_boundary(event: ReviewLog) -> bool:
@@ -882,13 +922,21 @@ class ExchangeVerifier:
             self.verified_handoff_ids.add(identity)
             yield Exchange(source, key, identity, Direction.ANSWER_TO_NATE, reply["followup"],
                            asked_at, Nate.USER, author, answer, links, binding=binding)
-        if source is Source.SCOPED_REPLY and not closed and (pending := fields.get("followup")) is not None:
-            identity = f"followup:{len(replies) + 1}"
+        identity = f"followup:{len(replies) + 1}"
+        if (pending := _pending_native_followup(record, log)) is not None:
             self.verified_handoff_ids.add(identity)
             yield Exchange(source, key, identity, Direction.ANSWER_TO_NATE, pending["text"],
-                           review_items.moment(pending["sent"], zone), Nate.USER, record.owner,
+                           review_items.moment(pending["sent"], zone), Nate.USER, pending.get("recipient", record.owner),
                            QuestionWithoutAnswer.OPEN, links,
                            binding=ExchangeBinding(QuestionRecord(identity), ReplyWithoutEvent.NO_ANSWER))
+        elif (source is Source.STAFF_QUESTION and (saved := self.filed.get(identity)) is not None
+              and saved.direction is Direction.ANSWER_TO_NATE and saved.answer is QuestionWithoutAnswer.OPEN
+              and isinstance(asked_at := saved.asked_at, datetime)
+              and any(event.who == Nate.USER and event.time >= asked_at
+                      and event.words.startswith("Superseded followup: ")
+                      and _same_prompt(event.words.removeprefix("Superseded followup: "), saved.question)
+                      for event in log)):
+            yield replace(_saved_scoped_exchange(saved, links, read_times, closed), answer=QuestionWithoutAnswer.CLOSED)
 
     def _native_positions(self) -> dict[int, VerifiedReply]:
         record = self.source
@@ -1284,10 +1332,10 @@ class ExchangeVerifier:
             words = {value.exchange_id: (value.question, value.answer.text)
                      for value in saved if isinstance(value.answer, ExchangeAnswer)}
             replies = record.item.get("followups", [])
-            pending = record.item.get("followup")
+            pending = _pending_native_followup(record, self.log)
             return (all(words.get(f"followup:{index}") == (pair["followup"], pair["reply"])
                         for index, pair in enumerate(replies, 1))
-                    and ("review_submission" not in record.item or pending is None or any(
+                    and (pending is None or any(
                         row.exchange_id == f"followup:{len(replies) + 1}" and row.question == pending["text"]
                         and row.answer is QuestionWithoutAnswer.OPEN for row in saved)))
         return False

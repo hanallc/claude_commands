@@ -969,6 +969,7 @@ They have no answer control until an owner becomes available.
 
 The Type row has All, For you, Changes, Investigations, Proposals and Efficiencies.
 The Studio shows filed questions and answers. Review retains unresolved legacy replies under All.
+On a question to nate, the Studio shows each question and answer once across the card and the log.
 An old Question or Response filter link still selects that filter for legacy records.
 Legacy Bug records remain visible under All and in searches by ID.
 Review opens old Bug filter links with All types selected.
@@ -3449,14 +3450,23 @@ Before Nate answers, the asker, the asking unit's parent showrunner, or the item
 After Nate answers, only the asker or the asking unit's parent showrunner can close the question.
 Clear the **Needs me** mark before you close a question outside **New**.
 An unread reply stays unread when the question closes.
+The List close and the legacy withdraw command refuse while nate waits for a follow-up answer.
+The close checks the saved source even when its Review log has no follow-up entry.
+Production cleanup refuses to close the batch if a source or List item holds a pending follow-up.
+Review checks the List for a separate follow-up before Answer or Feedback closes the source.
+Review can supersede a follow-up saved in its own source.
+Studio checks the owner and pending follow-ups under one List lock scope.
+It takes the List destination lock before the keeper lock.
 To close a filed question that no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 Use one nonempty line for `--source`. Omit the clock time and the log separator ` — `.
 The command checks permission under the source and List locks.
-For an open source, one write withdraws the question and saves the closing words, List destination, caller, and `--source`.
+For an open source, one write withdraws the question and saves the closing words, List destination, and caller.
 If that write fails, the List row stays open and Nate can still answer.
 If the source is already closed, the command saves the same details before filing.
 After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
-The **Closed** log entry credits `--source` for the closing words.
+The **Closed** log entry credits the agent who supplied the closing words.
+An old receipt can name nate, nate via Studio, or nate via List.
+A retry uses the saved caller for the log and notice.
 The **Closed** log entry records the name of a non-producer who closes the item. Studio omits this field.
 If filing leaves the row open after withdrawal, any caller with close permission can finish it with the saved words.
 The log names the caller who closes the row after another caller saves the withdrawal.
@@ -3483,7 +3493,13 @@ For older withdrawals, the command checks the List log for the prior state.
 Studio and producer edits preserve the question type until filing confirms the saved close.
 If the initial exchange closed without an answer, a type edit verifies the exchange receipt and syncs its directory.
 The edit clears the exchange journal if every entry matches the saved row and receipt.
-A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
+A filing can close a **Working** question with a closed original question when no follow-up or reopen keeps it active.
+An automatic close records the List as its source.
+`the_list.py reopen` restores a closed question to nate with a saved answer to **Answered**.
+It accepts answers from the native question and from the List.
+It clears the closing fields, preserves the exchanges, and records the caller.
+Later filing ignores a saved withdrawal that predates the reopen.
+A new List close can save new words and replace that withdrawal.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
 They keep the original keeper and number for a reserved row.
@@ -3527,16 +3543,24 @@ An answer does not set **Answered**, and **Mark read** does not close it. A reop
 An open follow-up puts an unparked question item under **Answering** even when it has an unread reply.
 A question item that waits for its first reply also shows under **Answering**.
 A closed staff question with an open follow-up files in **Working**.
-An unread reply puts a question item under **Answered**, including while it waits for a follow-up.
+An unread reply puts a question item under **Answered**.
+A question to nate with an open follow-up stays under **Answering** while it is unparked.
+The Sequence shows **Working** after the follow-up saves.
+The row names the saved recipient of the follow-up.
+The open follow-up card names nate and shows the question time and “waiting for an answer.”
+A supersession in the source log closes the matching filed follow-up.
+The last saved follow-up answer clears **Needs me** and moves the item to **Answered**, even without a recorded reply time.
+While the follow-up waits, an unread reply keeps the item in the **Answered** filter and keeps the **New answer** mark.
 This includes **Closed** questions and questions with the **Needs me** mark.
 Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or when the asker or producer closes a question to Nate.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 An **Answered** Question offers **Mark read** after its unread mark clears.
-**Ask a follow-up** names the item producer when available and the record keeper otherwise.
-The follow-up uses the recipient on the button.
-**Mark read** saves any words beside the button for delivery to the question owner.
+**Ask a follow-up** appears beside **Mark read** on **Answered** questions and **Working** questions with an unread reply.
+The button names the owner on a question to nate.
+On other question items, it names the available producer or the record keeper.
+**Mark read** names the question owner and saves any words beside the button for delivery to that owner.
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
 When the action closes the question, its tooltip says “Mark read closes this question.”
 Studio refuses **Mark read** with words if the owner changed after the form opened.

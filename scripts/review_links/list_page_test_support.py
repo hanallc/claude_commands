@@ -2100,6 +2100,24 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         item, = the_list.records(MORTY.id)
         return item
 
+    def answered_team_question(self) -> the_list.ListItem:
+        item = self.studio_team_question()
+        prompt, = the_list.question_item_exchanges(item)
+        prompt = replace(prompt, answer=list_exchange.ExchangeAnswer(
+            "Use the wide layout.", NOW - timedelta(minutes=10), list_exchange.AnswerRead.NOT_TRACKED))
+        reply = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, prompt.source_key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Will the controls fit?", NOW - timedelta(minutes=9),
+            list_exchange.Nate.USER, OWNER.id, list_exchange.ExchangeAnswer(
+                "Yes, with the new spacing.", NOW - timedelta(minutes=5), list_exchange.AnswerRead.UNREAD))
+        destination = investigation.ListDestination(MORTY.id, item.number)
+        members = staff.snapshot()
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            _ = the_list.file_exchanges(source, (prompt,), item.title, linked=destination, owner=OWNER.id, members=members)
+            _ = the_list.file_exchanges(source, (prompt, reply), item.title, linked=destination, owner=OWNER.id, members=members)
+        answered = the_list.update(MORTY.id, item.id, {"owner": OWNER.id, "producer": DWIGHT.id}, source=MORTY.name)
+        self.assertIs(answered.state, the_list.ItemState.ANSWERED)
+        return answered
+
     def render_item_links_panel(self, entry: list_page.ListRecord, sections: str, today: datetime,
                                 names: staff_names.StaffNames, unread_answers: frozenset[str], *,
                                 schedule: list_page.DisplayedSchedule = the_list.NoSchedule.UNSET) -> str:

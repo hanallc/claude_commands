@@ -1317,10 +1317,12 @@ def close_questions(document: Path, identities: QuestionStaff) -> None:
     """Close the production's questions and retain their records for history."""
     owner = identities.owner(document).id
     with outstanding_lock(outstanding_file(owner, identities=identities)), _question_number_lock(owner):
-        closing = [replace(record, status="closed") for record in question_records_for_document(document, identities, strict=True)
-                   if record.status == "open" and not pending_review_reply(record)]
-        texts = [_question_text(record) for record in closing]
-        with _committed_question_writes() as closed, question_numbers() as numbers, ExitStack() as rollback:
+        open_records = tuple(record for record in question_records_for_document(document, identities, strict=True)
+                             if record.status == "open" and not pending_review_reply(record))
+        with (guard_staff_question_close(open_records, "withdraw"),
+              _committed_question_writes() as closed, question_numbers() as numbers, ExitStack() as rollback):
+            closing = [replace(record, status="closed") for record in open_records]
+            texts = [_question_text(record) for record in closing]
             for record, text in zip(closing, texts, strict=True):
                 _ = rollback.enter_context(record_store.keep_file_on_error(record.path))
                 _write_question_text(record, text, numbers, closed=closed)
@@ -2439,6 +2441,17 @@ def write_selected_item(selected: OpenItemRecord, production: QuestionScope, act
     return _write_selected_item(selected, production.zone, action, change, close=close, history=history)
 
 
+def guard_staff_question_close(records: tuple[QuestionRecord, ...], action: QuestionAction, *,
+                               include_source_followups: bool = True) -> AbstractContextManager[None]:
+    """Protect a source close while an answer to nate is pending."""
+    native = tuple(record for record in records if "review_submission" not in record.item)
+    if not native:
+        return nullcontext()
+    guard = cast(Callable[[tuple[QuestionRecord, ...], QuestionAction, bool], AbstractContextManager[None]],
+                 import_module("scripts.review_links.answer_sources").guard_staff_question_close)
+    return guard(native, action, include_source_followups)
+
+
 def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: QuestionAction,
                          change: Callable[[OutstandingItem, datetime], None], *, close: bool,
                          history: Callable[[Path, OutstandingItem, datetime], None] | None) -> OutstandingItem:
@@ -2451,10 +2464,11 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
         if isinstance(selected, QuestionRecord):
             with _question_number_lock(selected.owner):
                 current = current_open_question(selected, action)
-                change(current.item, now)
-                save_history = None if history is None else lambda: history(path, current.item, now)
-                saved = replace(current, status="closed") if close else current
-                _ = _publish_question(saved, record_history=save_history)
+                with (guard_staff_question_close((current,), action) if close else nullcontext()):
+                    change(current.item, now)
+                    save_history = None if history is None else lambda: history(path, current.item, now)
+                    saved = replace(current, status="closed") if close else current
+                    _ = _publish_question(saved, record_history=save_history)
             if action in ("answer", "withdraw"):
                 _file_list_exchange(saved, staff.snapshot())
             return current.item
@@ -2669,12 +2683,14 @@ def list_question_withdrawal(record: QuestionRecord) -> ListQuestionWithdrawal |
     raise ValueError(f"{record.path}: invalid List withdrawal")
 
 
-def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuestionWithdrawal) -> QuestionRecord:
+def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuestionWithdrawal, *,
+                                  replaces: ListQuestionWithdrawal | None = None) -> QuestionRecord:
     """Publish the withdrawal before filing. The caller holds the owner's lock."""
     with _question_number_lock(record.owner):
         if record.status == "closed":
             current = _current_question(record, "withdraw")
-            if current.status != "closed" or "list_withdrawal" in current.item:
+            expected = NoListQuestionWithdrawal.ABSENT if replaces is None else replaces
+            if current.status != "closed" or list_question_withdrawal(current) != expected:
                 raise RegistrationFailure("withdraw", "The source question changed. Try the close again.")
         else:
             current = current_open_question(record, "withdraw")
