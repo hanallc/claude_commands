@@ -907,11 +907,15 @@ def _timer_prefix(key: BatchRecipientKey) -> str:
     return f"producer-batch-{digest}-"
 
 
+BATCH_TIMER_RETRY_SECONDS = 30
+
+
 def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: ProducerReleaseTime, *,
               replace_active: bool = False, require_timer: bool = False) -> RecipientBatchState:
     timer = state.timer
+    # An active director timer can have a retry delay.
     if (not replace_active and isinstance(timer, ScheduledProducerTimer)
-            and (timer.release == release or timer.release.epoch <= time()
+            and (key.value.startswith(DIRECTOR_BATCH_PREFIX) or timer.release == release or timer.release.epoch <= time()
                  or (state.ready or isinstance(state.releasing, ReservedMessageBatch)) and timer.release.epoch <= release.epoch)
             and _timer_active(timer.unit)):
         return state
@@ -926,7 +930,7 @@ def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: Produ
         environment = [f"--setenv={name}={os.environ[name]}" for name in ("XDG_STATE_HOME", "CONF_DIR") if name in os.environ]
     delay = max(0.001, release.epoch - time())
     if not _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
-                       f"--on-active={delay:.6f}s", "--on-unit-inactive=30s",
+                       f"--on-active={delay:.6f}s", f"--on-unit-inactive={BATCH_TIMER_RETRY_SECONDS}s",
                        "--timer-property=AccuracySec=1ms", *environment, *command]):
         if require_timer:
             raise DirectorTimerUnavailable()
@@ -991,12 +995,13 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
     if not schedule:
         return state
     if isinstance(state.releasing, ReservedMessageBatch):
-        return _schedule(key, state, ProducerReleaseTime(at + 30))
+        return _schedule(key, state, ProducerReleaseTime(at + BATCH_TIMER_RETRY_SECONDS))
     if state.ready or _pause_transfer_needs_recovery(key, state):
         return _schedule(key, state, ProducerReleaseTime(at))
     release = _release_time(state)
     if isinstance(release, ProducerReleaseTime):
-        replace_elapsed = isinstance(state.timer, ScheduledProducerTimer) and state.timer.release.epoch < release.epoch
+        replace_elapsed = (not key.value.startswith(DIRECTOR_BATCH_PREFIX)
+                           and isinstance(state.timer, ScheduledProducerTimer) and state.timer.release.epoch < release.epoch)
         return _schedule(key, state, release, replace_active=replace_elapsed)
     return state
 
@@ -1065,7 +1070,7 @@ def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
             release = _release_time(state)
             if isinstance(release, ProducerReleaseTime) and release.epoch > at and not state.ready:
                 _ = _schedule(key, state, release, replace_active=True)
-                return True
+                return not key.value.startswith(DIRECTOR_BATCH_PREFIX)
         if not isinstance(timer, ScheduledProducerTimer) or timer.unit != unit:
             _write_state(path, replace(state, timer=ScheduledProducerTimer(unit, ProducerReleaseTime(at))))
         return True
@@ -1127,10 +1132,8 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
                           generation=generation, director_owner=director_owner)
         release = _release_time(updated)
         assert isinstance(release, ProducerReleaseTime)
-        if urgent:
-            retry = ProducerReleaseTime(message.sent + 30)
-        elif isinstance(state.releasing, ReservedMessageBatch):
-            retry = ProducerReleaseTime(message.sent + 30)
+        if urgent or isinstance(state.releasing, ReservedMessageBatch):
+            retry = ProducerReleaseTime(message.sent + BATCH_TIMER_RETRY_SECONDS)
         elif updated.ready:
             retry = ProducerReleaseTime(message.sent)
         else:
@@ -1186,7 +1189,7 @@ def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
         urgent_id = urgent_id or next((item.message_id for item in reversed(state.messages)
                                        if item.text.startswith(URGENT_PREFIX)), "")
         if schedule and not state.release_legacy:
-            state = _schedule(key, state, ProducerReleaseTime(at + 30))
+            state = _schedule(key, state, ProducerReleaseTime(at + BATCH_TIMER_RETRY_SECONDS))
         batch = ReservedMessageBatch(uuid4().hex, state.messages, urgent_id)
         _write_state(path, replace(state, messages=(), releasing=batch, ready=False))
         return batch

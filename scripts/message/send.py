@@ -5310,6 +5310,8 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
                         cancel.close()
                     try:
                         forwarded = forwarding.result()
+                    except review_hold.DirectorReleaseLockBusy as error:
+                        return DirectorBatchLockBusy("failed", str(error))
                     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
                         if isinstance(message.acceptance, OrdinarySendAcceptance) and not isinstance(error, (OSError, ValueError)):
                             raise
@@ -6611,7 +6613,8 @@ def send(options: Options) -> Result:
         identity = Message("once", "", "", "", once, sent_header="")
         with delivery_turn(identity, once=True) as acquired:
             if not acquired:
-                return Result("retry", f"key {once!r} has a delivery in progress")
+                reason = f"key {once!r} has a delivery in progress"
+                return DirectorBatchLockBusy("retry", reason) if options.director_release else Result("retry", reason)
             result = send_once(options, once)
             files = review_hold.PauseFiles.for_key(once)
             if (options.message_kind is not review_hold.SessionMessageKind.USER_ANNOUNCEMENT
@@ -7257,17 +7260,20 @@ def release_batch_from_timer(key: review_hold.BatchRecipientKey, unit: str) -> R
     try:
         with review_hold.try_director_release_locks():
             if not review_hold.producer_timer_fired(key, unit):
-                return Result("skipped", "the timer has no director group to release")
+                return Result("skipped", "the timer has no director group ready to release")
     except review_hold.DirectorReleaseLockBusy as error:
         result = DirectorBatchLockBusy("failed", str(error))
     else:
         result = release_producer_batch(key)
     if isinstance(result, DirectorBatchLockBusy):
-        delay = conf.read("send").number("director_batch_lock_backoff_seconds") * (1 + random.random())
-        print(f"director group timer: {result.detail}. Add {delay:.1f} seconds before the next retry.",
+        base = conf.read("send").number("director_batch_lock_backoff_seconds")
+        delay = base * (1 + random.random())
+        print(f"director group timer: {result.detail}. Retry after {delay:.1f} seconds.",
               file=sys.stderr, flush=True)
-        # The timer measures inactivity from service exit. Release Python's memory during the delay.
-        os.execvp("sleep", ["sleep", str(delay)])
+        # The timer starts its interval when the service exits.
+        extra = delay - review_hold.BATCH_TIMER_RETRY_SECONDS
+        if extra > 0:
+            os.execvp("sleep", ["sleep", str(extra)])
     return result
 
 
@@ -7320,7 +7326,7 @@ def queue_director_batch(mailbox: StaffClaudeRecipient, batch: review_hold.Reser
                       batch.receipt, sent_header=sent_line(started), once_per_key=True, review_batch=True)
     with delivery_turn(message, once=True) as acquired:
         if not acquired:
-            return Result("retry", "the group has a delivery in progress")
+            return DirectorBatchLockBusy("retry", "the group has a delivery in progress")
         prior = director_batch_receipt(batch, session, row.id)
         if isinstance(prior, RepeatAccepted):
             return Result("skipped", ONCE_ACCEPTED)

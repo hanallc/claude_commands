@@ -2990,20 +2990,27 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         timers = FakeProducerTimers(self.root)
         callback, = timers.active_callbacks()
         pause_lock = key.state_path.parents[1] / ".pause-holds" / (hashlib.sha256(key.value.encode()).hexdigest() + ".lock")
-        paths = {"message": send.STATE / ".lock", "conversation": pause_lock, "batch": key.state_path.with_suffix(".lock")}
         due = at + timedelta(minutes=15)
+        batch = review_hold.reserve_producer_batch(key, due.timestamp())
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        delivery = hashlib.sha256(json.dumps([batch.receipt]).encode()).hexdigest()
+        (send.STATE / "delivery-locks").mkdir(exist_ok=True)
+        paths = {
+            "message": send.STATE / ".lock",
+            "conversation": pause_lock,
+            "batch": key.state_path.with_suffix(".lock"),
+            "delivery": send.STATE / "delivery-locks" / f"{delivery}.lock",
+        }
         with mock.patch.object(send, "now", return_value=due):
             for lock, path in paths.items():
                 with (self.subTest(lock=lock), file_lock.exclusive(path),
                       mock.patch("random.random", return_value=0.5),
                       mock.patch.object(os, "execvp", side_effect=OSError("fixture exec")) as delay):
                     self.assertEqual(send.main(callback.callback), send.EXIT["failed"])
-                    delay.assert_called_once_with("sleep", ["sleep", "64.5"])
+                    delay.assert_called_once_with("sleep", ["sleep", "34.5"])
                     self.assertEqual(timers.active_callbacks(), [callback])
                     self.assertEqual(self.relayed, [])
 
-            batch = review_hold.reserve_producer_batch(key, due.timestamp())
-            assert isinstance(batch, review_hold.ReservedMessageBatch)
             with send.key_states() as states:
                 states[batch.receipt] = {"last": {}, "once_delivery_interrupted": True}
             with mock.patch.object(os, "execvp") as delay:
@@ -3016,6 +3023,72 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(send.main(callback.callback), send.EXIT["sent"])
         self.assertEqual(timers.active_callbacks(), [])
         self.assertEqual(len(self.relayed), 1)
+
+    def test_director_timer_counts_the_recurring_interval_in_the_backoff(self) -> None:
+        at = self.director_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "director_batch_lock_backoff_seconds=43")
+        self.assertEqual(self.send_director("Report for the delayed timer.").outcome, "kept")
+        callback, = FakeProducerTimers(self.root).active_callbacks()
+        interval = next(float(arg.removeprefix("--on-unit-inactive=").removesuffix("s"))
+                        for arg in callback.arguments if arg.startswith("--on-unit-inactive="))
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)):
+            for jitter in (0.0, 0.5, 0.999):
+                with (self.subTest(jitter=jitter), file_lock.exclusive(send.STATE / ".lock"),
+                      mock.patch("random.random", return_value=jitter),
+                      mock.patch.object(os, "execvp", side_effect=OSError("fixture exec")) as delay):
+                    self.assertEqual(send.main(callback.callback), send.EXIT["failed"])
+                    delay.assert_called_once()
+                    command = cast(list[str], delay.call_args.args[1])
+                    self.assertAlmostEqual(float(command[1]) + interval, 43 * (1 + jitter))
+
+    def test_early_director_timer_rearms_without_starting_a_release(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report for the next second.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        timers = FakeProducerTimers(self.root)
+        callback, = timers.active_callbacks()
+        lock = key.state_path.parents[1] / ".pause-holds" / (hashlib.sha256(key.value.encode()).hexdigest() + ".lock")
+        due = at + timedelta(minutes=15)
+        with (file_lock.exclusive(lock), mock.patch.object(send, "now", return_value=due - timedelta(seconds=1)),
+              mock.patch.object(os, "execvp", side_effect=OSError("fixture exec")) as delay):
+            self.assertEqual(send.main(callback.callback), send.EXIT["skipped"])
+        delay.assert_not_called()
+        retry, = timers.active_callbacks()
+        self.assertNotEqual(retry.unit, callback.unit)
+        self.assertIn("--on-active=1.000000s", retry.arguments)
+        self.assertEqual(self.relayed, [])
+        with mock.patch.object(send, "now", return_value=due):
+            self.assertEqual(send.main(retry.callback), send.EXIT["sent"])
+        self.assertEqual(timers.active_callbacks(), [])
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_director_timer_backs_off_when_the_relay_cannot_take_the_message_lock(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report for a director relay.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        timers = FakeProducerTimers(self.root)
+        callback, = timers.active_callbacks()
+
+        def forward(*args: object, **_kwargs: object) -> None:
+            claim = args[7]
+            assert isinstance(claim, send.DirectRelayClaim)
+            with file_lock.exclusive(send.STATE / ".lock"):
+                _ = send.mark_direct_relay_write(claim)
+            self.fail("The relay took a busy message lock.")
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)),
+              mock.patch.object(send, "relay", new=REAL_RELAY),
+              mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+              mock.patch.object(send, "_relay_account", return_value=accounts.LegacyHomeLaunch()),
+              mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+              mock.patch.object(send, "run", return_value=(1, "", "")),
+              mock.patch.object(send, "_forward_relay_socket", side_effect=forward) as relay,
+              mock.patch.object(os, "execvp", side_effect=OSError("fixture exec")) as delay):
+            self.assertEqual(send.main(callback.callback), send.EXIT["failed"])
+        relay.assert_called_once()
+        delay.assert_called_once()
+        self.assertIsInstance(review_hold.reserved_batch(key), review_hold.ReservedMessageBatch)
+        self.assertEqual(timers.active_callbacks(), [callback])
 
     def test_director_timer_reconciles_a_relay_receipt_after_its_owner_exits(self) -> None:
         at = self.director_batch()
