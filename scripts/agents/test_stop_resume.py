@@ -716,12 +716,22 @@ class StopResumeTests(unittest.TestCase):
             _ = copy_staff_to_fixture_mac(root, reachable=False)
             self.assertTrue(queue.exists())
             self.assertFalse(mac_copy.exists())
-            _ = copy_staff_to_fixture_mac(root)
-            self.assertFalse(queue.exists())
-            self.assertEqual(receipt.read_text(encoding="utf-8"), row.id)
-            with (patch.dict(os.environ, {"STAFF_FILE": str(mac_copy)}),
-                  patch.object(review_hold, "_run_timer", return_value=False)):
+            spawn = subprocess.Popen
+
+            def retry_copy(command: list[str], **_options: object) -> None:
+                self.assertEqual(command[-2], staff.OWNER_MACHINE)
+                self.assertIn("_copy_to_mac(review_only=True)", command[-1])
+                with (patch.dict(os.environ, {"STAFF_FILE": str(authority)}),
+                      patch.object(subprocess, "Popen", spawn)):
+                    _ = copy_staff_to_fixture_mac(root)
+
+            with (patch.dict(os.environ), patch.object(sys, "platform", "darwin"),
+                  patch.object(subprocess, "Popen", side_effect=retry_copy) as retry):
+                _ = os.environ.pop("STAFF_FILE")
+                self.assertEqual(adhoc_items.row(world.identity), "")
                 self.assertEqual(adhoc_items.row(world.identity), "67 adhoc items")
+            retry.assert_called_once()
+            self.assertFalse(queue.exists())
             self.assertFalse(count.exists())
             self.assertFalse(receipt.exists())
             key = review_hold.BatchRecipientKey(row.id)

@@ -9,18 +9,22 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import unittest
 from collections.abc import Callable
-from contextlib import AbstractContextManager, redirect_stderr
+from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
 from scripts.lib.process_group import signal_descendant
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.agents import remote
+from scripts.message import review_hold
+from scripts.message.test_review_hold import write_legacy_hold
 from scripts.production import staff
-from scripts.production.staff_test_support import StaffTestCase, fixture_member
+from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 
 copy_to_mac = cast(Callable[..., None], getattr(staff, "_copy_to_mac"))
 COPY_TEST_DEADLINE = 10
@@ -85,14 +89,37 @@ def use_default() -> Path:
 
 
 def copy_staff_to_fixture_mac(home: Path, *, reachable: bool = True) -> Path:
-    tools = home / "copy-bin"
-    tools.mkdir(parents=True, exist_ok=True)
-    ssh = tools / "ssh"
-    _ = ssh.write_text('#!/bin/sh\nHOME="$FIXTURE_MAC_HOME" exec sh -c "$4"\n' if reachable else '#!/bin/sh\nexit 255\n')
-    ssh.chmod(0o700)
-    with (mock.patch.dict(os.environ, {"PATH": f"{tools}:{os.environ['PATH']}", "FIXTURE_MAC_HOME": str(home)}),
-          mock.patch.object(staff, "_copies_staff_to_mac", return_value=True)):
-        copy_to_mac(detached=False)
+    with tempfile.TemporaryDirectory(dir=home) as directory:
+        tools = Path(directory)
+        packet, reply = tools / "packet", tools / "reply"
+        ssh = '''#!/bin/sh
+set -e
+case "$4" in
+    *staff.receive_mac_review_copy*)
+        if [ -f "$FIXTURE_MAC_REPLY" ]; then
+            cmp - "$FIXTURE_MAC_PACKET"
+            cat "$FIXTURE_MAC_REPLY"
+        else
+            cat > "$FIXTURE_MAC_PACKET"
+        fi ;;
+    *) HOME="$FIXTURE_MAC_HOME" exec sh -c "$4" ;;
+esac
+'''
+        write_text_atomic(tools / "ssh", ssh if reachable else '#!/bin/sh\nexit 255\n', new_file_mode=0o700)
+        errors = io.StringIO()
+        with (mock.patch.dict(os.environ, {"PATH": f"{tools}:{os.environ['PATH']}", "FIXTURE_MAC_HOME": str(home),
+                                          "FIXTURE_MAC_PACKET": str(packet), "FIXTURE_MAC_REPLY": str(reply)}),
+              mock.patch.object(staff, "_copies_staff_to_mac", return_value=True), redirect_stderr(errors)):
+            copy_to_mac(detached=False)
+            if packet.exists():
+                # Run the receiver in the test's checkout. Return its reply through the SSH fixture.
+                with (packet.open(encoding="utf-8") as payload, reply.open("w", encoding="utf-8") as confirmed,
+                      mock.patch.dict(os.environ, {"HOME": str(home)}), redirect_stdout(confirmed),
+                      mock.patch.object(review_hold, "_run_timer", return_value=False), redirect_stderr(io.StringIO())):
+                    staff.receive_mac_review_copy(payload)
+                copy_to_mac(detached=False)
+        if reachable and errors.getvalue():
+            raise AssertionError(errors.getvalue().strip())
     return home / ".local/state/staff/staff.json"
 
 
@@ -184,6 +211,22 @@ class MacCopyTests(StaffTestCase):
         self.assertIn(row.id, path.read_text())
         self.assertEqual(errors.getvalue(), "staff: Mac copy failed: link failed more detail\n")
 
+    def test_review_queue_write_failure_does_not_stop_the_staff_write(self) -> None:
+        path = use_default()
+        row = staff.ensure("showrunner", name="copy", runtime_id="019b3a40-4250-7000-8000-000000000003")
+        saved = path.with_name("mac-review-copies")
+        _ = saved.write_text("the queue path is unavailable")
+        current = staff.native_id("019b3a40-4250-7000-8000-000000000004")
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            written = staff.update_current_session(row.current_session, current)
+        self.assertEqual(written.current_session, current)
+        self.assertEqual(staff.local_snapshot().by_id(row.id), written)
+        self.assertEqual(len(self.runner.launches), 2)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("staff: Mac copy failed:", errors.getvalue())
+        self.assertIn("mac-review-copies", errors.getvalue())
+
     def test_remote_command_uses_a_same_folder_temporary_and_atomic_rename(self) -> None:
         path = use_default()
         _ = staff.ensure("showrunner", name="atomic", runtime_id="019b3a40-4250-7000-8000-000000000003")
@@ -191,13 +234,45 @@ class MacCopyTests(StaffTestCase):
         arguments, = self.runner.sends
         self.assertEqual(arguments[:4], ["flock", str(path.with_name("mac-copy.lock")), "sh", "-c"])
         self.assertEqual(arguments[5:8], ["sh", str(remote.STANDARD_TIME_LIMIT["seconds"]), "mac"])
-        self.assertEqual(arguments[-1], str(path))
-        command = arguments[-2]
+        self.assertEqual(arguments[-2], str(path))
+        command = arguments[-3]
         self.assertIn('directory="$HOME/.local/state/staff"', command)
         self.assertIn('mktemp "$directory/staff.json.mac-copy.XXXXXXXX"', command)
-        self.assertLess(command.index('} > "$temporary"'), command.index('mv -f'))
+        self.assertLess(command.index('cat > "$temporary"'), command.index('mv -f'))
         self.assertIn('mv -f "$temporary" "$directory/staff.json"', command)
         self.assertIn('trap \'rm -f "$temporary"', command)
+
+
+class MacReviewCopyTests(StaffTestCase):
+    def test_copy_keeps_an_unreadable_hold_until_it_can_confirm_the_move(self) -> None:
+        row = fixture_member("showrunner", name="review-owner")
+        old = staff.native_id(fixture_runtime_id("mac-unreadable-review"))
+        _ = staff.update_current_session(row.current_session, old)
+        current = staff.native_id(fixture_runtime_id("mac-recovered-review"))
+        with (mock.patch.object(staff, "_copies_staff_to_mac", return_value=True), mock.patch.object(staff, "_copy_to_mac")):
+            _ = staff.update_current_session(old, current)
+        queue = staff.record_path().with_name("mac-review-copies") / old
+        mac = self.root / "mac-home"
+        _ = write_legacy_hold(mac, old, 10.0)
+        root = mac / ".local/state/adhoc_review"
+        hold_directory = root / ".holds"
+        saved = root / "saved"
+        _ = hold_directory.rename(saved)
+        _ = hold_directory.write_text("this path cannot be read as a directory")
+        receipt = root / ".legacy-clears" / old
+
+        copy = copy_staff_to_fixture_mac(mac)
+        self.assertEqual(staff.StaffSnapshot.decode(copy.read_text()).by_current_session(current),
+                         staff.local_snapshot().by_current_session(current))
+        self.assertEqual(receipt.read_text(), row.id)
+        self.assertEqual(queue.read_text(), row.id)
+
+        hold_directory.unlink()
+        _ = saved.rename(hold_directory)
+        _ = copy_staff_to_fixture_mac(mac)
+        self.assertFalse((hold_directory / f"{old}.json").exists())
+        self.assertFalse(receipt.exists())
+        self.assertFalse(queue.exists())
 
 
 class MacCopyOrderTests(StaffTestCase):

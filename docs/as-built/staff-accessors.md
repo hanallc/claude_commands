@@ -495,8 +495,9 @@ The table has 282 accessor rows (46 write, 235 read, and 1 owner).
 
 The `flock` process holds `mac-copy.lock` while SSH sends the staff record.
 The shell opens the record after `flock` acquires the lock.
-The Mac copy installs pending review retry records before it replaces `staff.json`.
-The staff authority keeps the pending retry records until SSH reports success.
+The Mac copy moves legacy review files or saves a retry record before it replaces `staff.json`.
+The staff authority keeps each retry record until the Mac confirms that no source files remain.
+Mac readers can request another copy when local review state is missing.
 If the copier exits first, `flock` keeps the lock until its command ends.
 At the standard remote time limit, `timeout` sends SIGKILL to SSH so `flock` releases the lock.
 

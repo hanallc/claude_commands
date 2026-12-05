@@ -33,8 +33,9 @@ def row(session_id: str) -> str:
     from scripts.message import review_hold
 
     try:
-        _ = review_hold.sweep_legacy_reviews(staff.local_snapshot)
-        return read_count(*_session_count_paths(session_id))
+        path, legacy = _session_count_paths(session_id)
+        _ = review_hold.sweep_legacy_reviews(staff.local_snapshot, count_path=path)
+        return read_count(path, legacy)
     except (OSError, ValueError, staff.StaffRefused):
         return ""
 

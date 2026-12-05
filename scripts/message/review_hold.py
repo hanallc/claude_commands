@@ -472,9 +472,9 @@ def _deferred_clears() -> Path:
     return _review_root() / ".legacy-clears"
 
 
-def _has_legacy_review(row: StaffRow, session: str) -> bool:
+def _has_legacy_review(owner: str, session: str) -> bool:
     paths = [_legacy_hold_directory() / (session + ".json")]
-    if session != row.id:
+    if session != owner:
         paths.append(count_file(session))
     for path in paths:
         with suppress(FileNotFoundError):
@@ -492,34 +492,40 @@ def _move_legacy_review(row: StaffRow, session: str, *, schedule: bool = True) -
         print(f"saved review messages: {error}", file=sys.stderr)
 
 
-def _record_deferred_clear(row: StaffRow, session: str) -> None:
+def _record_deferred_clear(owner: str, session: str) -> None:
     receipt = _deferred_clears() / session
     if not receipt.exists():
-        _ = create_text_atomic(receipt, row.id)
+        _ = create_text_atomic(receipt, owner)
 
 
-def _update_deferred_clear(row: StaffRow, session: str) -> None:
+def _update_deferred_clear(owner: str, session: str) -> bool:
     receipt = _deferred_clears() / session
-    if _has_legacy_review(row, session):
-        _record_deferred_clear(row, session)
-    else:
-        receipt.unlink(missing_ok=True)
+    if _has_legacy_review(owner, session):
+        _record_deferred_clear(owner, session)
+        return False
+    receipt.unlink(missing_ok=True)
+    return True
+
+
+def migrate_legacy_handoff(owner: str, session: str, row: StaffRow | None, *, schedule: bool = False) -> bool:
+    """Move legacy files and confirm when no source files remain."""
+    with suppress(*READ_ERRORS):
+        if not _has_legacy_review(owner, session):
+            return _update_deferred_clear(owner, session)
+    with suppress(*READ_ERRORS):
+        _record_deferred_clear(owner, session)
+    if row is not None:
+        with suppress(*READ_ERRORS):
+            _move_legacy_review(row, session, schedule=schedule)
+    with suppress(*READ_ERRORS):
+        return _update_deferred_clear(owner, session)
+    return False
 
 
 def migrate_legacy_before_session_change(row: StaffRow, new_session: str) -> None:
     """Move the old files without waiting for a lock or starting a timer."""
-    session = row.current_session
-    if session == new_session:
-        return
-    with suppress(*READ_ERRORS):
-        if not _has_legacy_review(row, session):
-            return
-    with suppress(*READ_ERRORS):
-        _record_deferred_clear(row, session)
-    with suppress(*READ_ERRORS):
-        _move_legacy_review(row, session, schedule=False)
-    with suppress(*READ_ERRORS):
-        _update_deferred_clear(row, session)
+    if row.current_session != new_session:
+        _ = migrate_legacy_handoff(row.id, row.current_session, row)
 
 
 def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot], *,
@@ -533,16 +539,24 @@ def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot], *,
     sessions = set(deferred)
     sessions.update(path.name for path in root.glob("[!.]*") if path.is_file())
     sessions.update(path.stem for path in _legacy_hold_directory().glob("[!.]*.json"))
-    if not sessions:
-        return True
     from scripts.production import staff
 
+    if not sessions:
+        with suppress(OSError):
+            if count_path is not None and not count_path.exists():
+                _ = staff.request_mac_review_copy()
+        return True
+
+    unresolved = False
+    confirmed = False
     try:
         record = read_staff()
     except staff.StaffAbsent:
+        _ = staff.request_mac_review_copy()
         return False
     except READ_ERRORS as error:
         print(f"saved review messages: {error}", file=sys.stderr)
+        _ = staff.request_mac_review_copy()
         return False
     complete = True
     for session in sorted(sessions):
@@ -552,14 +566,24 @@ def sweep_legacy_reviews(read_staff: Callable[[], StaffSnapshot], *,
             if row is None and receipt is not None:
                 with suppress(FileNotFoundError):
                     row = record.rows_by_id.get(staff.StaffId(receipt.read_text(encoding="utf-8")))
-            if row is None or (receipt is None and not _has_legacy_review(row, session)):
+            if row is None:
+                unresolved = True
+                continue
+            if receipt is None and not _has_legacy_review(row.id, session):
                 continue
             _move_legacy_review(row, session)
-            _update_deferred_clear(row, session)
+            moved = _update_deferred_clear(row.id, session)
+            confirmed |= moved and receipt is not None
             if session != row.id and (count_path is None or count_path == count_file(row.id)):
                 complete &= not count_file(session).exists()
         except READ_ERRORS as error:
             print(f"saved review messages: {error}", file=sys.stderr)
+    missing_count = count_path is not None
+    if count_path is not None:
+        with suppress(OSError):
+            missing_count = not count_path.exists()
+    if (unresolved or missing_count or confirmed) and staff.request_mac_review_copy(confirmed=confirmed) and missing_count:
+        complete = False
     return complete
 
 
