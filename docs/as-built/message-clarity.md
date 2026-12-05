@@ -100,7 +100,9 @@ If staff admission reuses a sender's ID, the notice can reach the replacement (L
 If an older group lacks proof of a sender's staff ID, the release logs the missed report.
 A failed release keeps the saved messages and lets the lifecycle operation continue.
 
-After an uncertain socket write, the group waits for the relay owner process to exit.
+Recovery can check an uncertain socket write while the relay owner runs.
+The release holds the pause locks for admission and releases them during the socket write.
+The release checks the saved attempt and durable acceptance again after it scans the transcript.
 The release checks the exact receipt in the original conversation's transcripts across Claude accounts.
 The check reads both plain and compressed copies.
 It checks Claude user records with a peer origin, including `isMeta` records.
@@ -110,6 +112,8 @@ Each scan starts at the beginning of the transcript because record timestamps ca
 The group waits until the saved relay limit if the scan finds no receipt or the claim has no receipt to check.
 At the limit, the release archives the group and reports "receipt not confirmed".
 The release also archives the group if the receipt is unconfirmed and the saved relay timing is missing or invalid.
+An interrupted attempt keeps its original start time and relay limit.
+A partial write or a rejection after a complete write leaves delivery uncertain.
 The release resends a group once after a definite transport refusal.
 A second refusal archives the group and reports that the transport refused it twice.
 The release closes the reservation before it attempts to report the group ID and archive path to each sender.
@@ -118,6 +122,7 @@ The release logs report failures and continues to schedule later groups.
 **Known limits.** If direct delivery succeeds and its receipt write fails, a later release can send a second copy (List 2315).
 The recipient still receives the message.
 A final socket write can finish after a clear changes the conversation owner (List 2315).
+An in-progress socket write can also finish after the release archives an unconfirmed group.
 A director can retire after queue acceptance and leave an unread group in the mailbox (List 2315).
 
 A transient systemd user timer runs `send.py release-producer-batch`.
