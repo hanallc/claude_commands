@@ -768,7 +768,8 @@ def _hook_present(path: Path, event: str, matcher: str, command: str) -> bool:
     events = _fields(_json_fields(path)["hooks"])
     for value in _rows(events[event]):
         group = _fields(value)
-        if group.get("matcher") != matcher:
+        # The recorder reads a group with no matcher as "*"; Claude runs it for every tool.
+        if group.get("matcher", "*") != matcher:
             continue
         for row in _rows(group["hooks"]):
             hook = _fields(row)
