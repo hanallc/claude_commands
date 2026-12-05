@@ -2318,6 +2318,36 @@ class HeldForTicketTests(unittest.TestCase):
         phase_reservation._write_state(phase_dir, {**state, phase_reservation.PENDING_FIELD: {  # pyright: ignore[reportPrivateUsage]
             **pending, "checkpoint_commit": commit}})
 
+    def test_committed_accepts_a_fix_after_refused_release(self) -> None:
+        repo = ("--repo", str(self.repo))
+        pending = (0, f"phase 34h: {phase_reservation.PENDING}\n", "")
+        self.assertEqual(self.run_verb("committed", "--commit", self.checkpoint, *repo), pending)
+        self.board({"refuse": True})
+        release = ["cargo-berth", "release", "r1", "--json"]
+        refused = subprocess.run(release, cwd=self.repo, capture_output=True, check=False)
+        self.assertEqual(refused.returncode, 6)
+
+        fix = self.commit("Fix the release failure")
+        self.assertEqual(self.run_verb("committed", "--commit", fix, *repo), pending)
+        self.assertEqual(self.state()[phase_reservation.PENDING_FIELD], {
+            **cast(dict[str, object], ACTIVE["active_phase_reservation"]), "checkpoint_commit": fix})
+        self.board({})
+        _ = subprocess.run(release, cwd=self.repo, capture_output=True, check=True)
+        self.assertEqual(self.run_verb("clear", "--released", fix, *repo), (0, "phase 34h: cleared\n", ""))
+        phase_dir = phase_reservation.phase_directory(self.session, "34h")
+        self.assertEqual((phase_dir / phase_reservation.RELEASED_FILE).read_text(), fix + "\n")
+        self.assertEqual(self.state(), {})
+
+    def test_committed_refuses_a_fix_without_the_pending_checkpoint(self) -> None:
+        repo = ("--repo", str(self.repo))
+        self.assertEqual(self.run_verb("committed", "--commit", self.checkpoint, *repo)[0], 0)
+        pending = self.state()
+        unrelated = self.commit_tree("Another branch")
+        code, _, errors = self.run_verb("committed", "--commit", unrelated, *repo)
+        self.assertEqual(code, 2)
+        self.assertIn(f"the phase is {phase_reservation.PENDING}, not active", errors)
+        self.assertEqual(self.state(), pending)
+
     def test_committed_records_the_full_id_of_any_commit_name(self) -> None:
         for ticket in ("names-1", ""):
             with self.subTest(ticket=ticket):
