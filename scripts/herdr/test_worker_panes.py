@@ -1779,6 +1779,20 @@ class WorkerPaneTests(StaffTestCase):
             self.assertEqual(len(self.world.launches), 2)
             self.assertEqual(self.world.stops, [str(row.current_session)])
 
+    def test_new_codex_worker_trusts_its_launch_folder(self) -> None:
+        opened = self.start("trusted-folder")
+        self.assertIsInstance(opened, worker_panes.OpenWorker)
+        assert isinstance(opened, worker_panes.OpenWorker)
+        family, arguments, _ = self.world.requests[-1]
+        self.assertEqual(family, "codex")
+        folder = str(self.root.resolve())
+        trust = f'projects={{{json.dumps(folder)}={{trust_level="trusted"}}}}'
+        self.assertEqual(arguments[:4], ["-C", folder, "-c", trust])
+        saved = pane_launch.read_strict(pane_launch.record_directory() / f"{self.world.session}.json")[opened.pane]
+        saved_policy = saved.get("codex_policy", [])
+        self.assertIn("--sandbox", saved_policy)
+        self.assertNotIn(trust, saved_policy)
+
     def test_codex_launch_and_resume_keep_the_native_compaction_limit(self) -> None:
         first = self.start("reviewer", "review")
         self.assertIsInstance(first, worker_panes.OpenWorker)
@@ -1813,7 +1827,6 @@ class WorkerPaneTests(StaffTestCase):
                 first = self.start("folder-" + family)
                 self.assertIsInstance(first, worker_panes.OpenWorker)
                 assert isinstance(first, worker_panes.OpenWorker)
-                self.assertNotIn("--cd", self.world.requests[-1][1])
                 first_arguments = self.world.requests[-1][1]
                 self.world.end_agent(first.pane)
                 resumed = self.start(first.row.name)
@@ -1824,13 +1837,16 @@ class WorkerPaneTests(StaffTestCase):
                 arguments = self.world.requests[-1][1]
                 if family == "codex":
                     self.assertEqual(arguments[:2], ["resume", str(first.row.current_session)])
-                    self.assertEqual(arguments[arguments.index("--cd") + 1], str(self.root))
+                    self.assertNotIn("--cd", arguments)
+                    self.assertEqual(arguments.count("-C"), 1)
+                    self.assertEqual(arguments[arguments.index("-C") + 1], str(self.root.resolve()))
                     self.assertNotIn("--autocompact", first_arguments)
                     self.assertNotIn("--autocompact", arguments)
                 else:
                     self.assertEqual(arguments[:2], ["--resume", str(first.row.current_session)])
-                    self.assertNotIn("--cd", arguments)
                     for launch in (first_arguments, arguments):
+                        self.assertNotIn("--cd", launch)
+                        self.assertNotIn("-C", launch)
                         self.assertEqual(launch.count("--autocompact"), 1)
                         self.assertEqual(launch[launch.index("--autocompact") + 1], "200k")
 
@@ -2189,7 +2205,9 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(staff.by_id(row.id), opened.row)
         self.assertEqual(self.world.launches, [herdr.SplitPane("w1:p0", "right", 0.667, "unit-reviewer")])
         self.assertEqual(self.prompts(), [])
-        self.assertEqual(self.world.requests[0][1][:3], ["resume", row.current_session, "--no-daemon"])
+        arguments = self.world.requests[0][1]
+        self.assertEqual(arguments[:2], ["resume", row.current_session])
+        self.assertIn("--no-daemon", arguments)
 
     def test_fresh_codex_not_ready_closes_the_pane_without_a_first_turn(self) -> None:
         self.world.outcome = herdr.PromptNotSubmitted("agent_not_ready")
@@ -3343,6 +3361,10 @@ class WorkerPaneTests(StaffTestCase):
                         unsafe = arguments.copy()
                         unsafe[unsafe.index("--sandbox") + 1] = "danger-full-access"
                         self.world.foreground[opened.pane] = (pid, backend, unsafe)
+                        result = worker_panes.start_or_resume(self.parent.id, name, role, policy=selected)
+                        self.assertIsInstance(result, worker_panes.AdmissionRefused)
+                        other_trust = f'projects={{{json.dumps(str(integration))}={{trust_level="trusted"}}}}'
+                        self.world.foreground[opened.pane] = (pid, backend, [*arguments, "-c", other_trust])
                         result = worker_panes.start_or_resume(self.parent.id, name, role, policy=selected)
                         self.assertIsInstance(result, worker_panes.AdmissionRefused)
             self.assertEqual(len(self.world.launches), 3)

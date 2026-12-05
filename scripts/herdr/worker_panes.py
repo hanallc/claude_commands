@@ -41,7 +41,7 @@ from scripts.whoami import note_file, quota_state
 from scripts.production import hold_registry, session_staff, staff, worker_admission
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
-from scripts.agents import detached_run_process, member_launch, pane_record, shutdown_record, worker_lifecycle
+from scripts.agents import codex_trust, detached_run_process, member_launch, pane_record, shutdown_record, worker_lifecycle
 from scripts.direct import phase_reservation, progress_history, recorder_state
 from scripts.usage import rollouts
 
@@ -1595,11 +1595,9 @@ def kept_settings(settings: models_registry.LaunchSettings, arguments: Sequence[
 
 def launch_arguments(policy: LaunchPolicy, identity: str, directory: Path | str) -> list[str]:
     if policy.settings.kind == "codex":
-        launch = (["resume", identity] if identity else []) + ["--no-daemon"]
-        if identity:
-            launch += ["--cd", str(directory)]
-    else:
-        launch = ["--resume", identity] if identity else []
+        launch = ["resume", identity] if identity else []
+        return launch + codex_trust.trust_arguments("codex", str(directory), ["--no-daemon", *_policy_arguments(policy)])
+    launch = ["--resume", identity] if identity else []
     return launch + _policy_arguments(policy)
 
 
@@ -1716,7 +1714,7 @@ def _argument_values(arguments: Sequence[str], flags: frozenset[str]) -> list[st
     return values
 
 
-def _codex_read_only(arguments: Sequence[str]) -> bool:
+def _codex_read_only(arguments: Sequence[str], *, directory: Path | None = None) -> bool:
     if any(arg.partition("=")[0] in ("--yolo", "--dangerously-bypass-approvals-and-sandbox", "--full-auto")
            for arg in arguments):
         return False
@@ -1724,9 +1722,10 @@ def _codex_read_only(arguments: Sequence[str]) -> bool:
         return False
     if _argument_values(arguments, frozenset({"--ask-for-approval", "-a"})) != ["never"]:
         return False
-    return all(setting.partition("=")[0].strip() in
-               ("model_reasoning_effort", "notice.hide_rate_limit_model_nudge", "service_tier")
-               for setting in _argument_values(arguments, frozenset({"-c", "--config"})))
+    other_settings = [setting for setting in _argument_values(arguments, frozenset({"-c", "--config"}))
+                      if setting.partition("=")[0].strip() not in
+                      ("model_reasoning_effort", "notice.hide_rate_limit_model_nudge", "service_tier")]
+    return not other_settings or (directory is not None and other_settings == [codex_trust.trust_config(directory)])
 
 
 def require_review_process(client: herdr.Herdr, pane: str, paths: EnrolledPaths) -> None:
@@ -1739,7 +1738,7 @@ def require_review_process(client: herdr.Herdr, pane: str, paths: EnrolledPaths)
         raise ValueError("the retained showrunner worker does not run in main")
     actual = owner.arguments
     if isinstance(owner, herdr.ProvedCodexForeground):
-        if _codex_read_only(actual):
+        if _codex_read_only(actual, directory=paths.main):
             return
     elif (not any(arg.partition("=")[0] in ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
                                            "--allowedTools", "--allowed-tools", "--plugin-dir", "--add-dir") for arg in actual)
