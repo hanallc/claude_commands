@@ -125,6 +125,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import selectors
 import shlex
@@ -973,6 +974,10 @@ class DirectorGenerationUnavailable(Result):
 
 class DirectorBatchUndeliverable(Result):
     """The group has no safe recipient."""
+
+
+class DirectorBatchLockBusy(Result):
+    """The director group could not take a lock."""
 
 
 class DirectorBatchQueueUnreadable(OSError):
@@ -7229,6 +7234,27 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
                                    review_hold.director_pause(row, directory=STATE), urgent_id=urgent_id)
 
 
+def release_batch_from_timer(key: review_hold.BatchRecipientKey, unit: str) -> Result:
+    if not key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
+        _ = review_hold.producer_timer_fired(key, unit)
+        return release_producer_batch(key)
+    try:
+        with review_hold.try_director_release_locks():
+            if not review_hold.producer_timer_fired(key, unit):
+                return Result("skipped", "the timer has no director group to release")
+    except review_hold.DirectorReleaseLockBusy as error:
+        result = DirectorBatchLockBusy("failed", str(error))
+    else:
+        result = release_producer_batch(key)
+    if isinstance(result, DirectorBatchLockBusy):
+        delay = conf.read("send").number("director_batch_lock_backoff_seconds") * (1 + random.random())
+        print(f"director group timer: {result.detail}. Add {delay:.1f} seconds before the next retry.",
+              file=sys.stderr, flush=True)
+        # The timer measures inactivity from service exit. Release Python's memory during the delay.
+        os.execvp("sleep", ["sleep", str(delay)])
+    return result
+
+
 def is_director_queue_entry(row: QueueRow, receipt: str) -> bool:
     return isinstance(row, ReadableQueueRow) and row.message["key"] == receipt and queued_once(row.message)
 
@@ -7525,6 +7551,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     released = result
     except (staff.StaffUnreadable, DirectorBatchQueueUnreadable) as error:
         return Result("retry", str(error))
+    except review_hold.DirectorReleaseLockBusy as error:
+        return DirectorBatchLockBusy("failed", str(error))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, staff.StaffRefused) as error:
         return Result("failed", str(error))
 
@@ -8501,9 +8529,7 @@ def main(argv: list[str]) -> int:
         case ["release-producer-batch", identity] | ["release-producer-batch", identity, _]:
             try:
                 key = review_hold.BatchRecipientKey(identity)
-                if len(argv) == 3:
-                    review_hold.producer_timer_fired(key, argv[2])
-                result = release_producer_batch(key)
+                result = release_batch_from_timer(key, argv[2]) if len(argv) == 3 else release_producer_batch(key)
             except (OSError, ValueError, staff.StaffRefused) as error:
                 result = Result("failed", f"producer batch: {error}")
             print(f"{result.outcome.upper()}: {result.detail}")

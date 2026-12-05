@@ -2951,6 +2951,72 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(delivered.text.count("First report."), 1)
         self.assertEqual(delivered.text.count("Second report."), 1)
 
+    def test_director_stop_ends_the_timer_after_the_last_group_settles(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("Report before the director stops.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        timers = FakeProducerTimers(self.root)
+        callback, = timers.active_callbacks()
+
+        send.release_director_batch_for_lifecycle("recipient", stopped=True)
+
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertEqual(timers.active_callbacks(), [])
+        self.assertEqual(send.main(callback.callback), send.EXIT["skipped"])
+
+    def test_pending_director_group_keeps_its_timer_with_a_later_group_waiting(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report with uncertain delivery.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        with send.key_states() as states:
+            states[batch.receipt] = {"last": {}, "once_delivery_interrupted": True}
+        timers = FakeProducerTimers(self.root)
+        callback, = timers.active_callbacks()
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)):
+            self.assertEqual(self.send_director("Report for a later group.").outcome, "kept")
+            self.assertEqual(send.main(callback.callback), send.EXIT["pending"])
+
+        self.assertEqual(timers.active_callbacks(), [callback])
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        self.assertEqual(self.relayed, [])
+
+    def test_director_timer_delays_the_next_run_only_after_lock_contention(self) -> None:
+        at = self.director_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "director_batch_lock_backoff_seconds=43")
+        self.assertEqual(self.send_director("Report that needs the message lock.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        timers = FakeProducerTimers(self.root)
+        callback, = timers.active_callbacks()
+        pause_lock = key.state_path.parents[1] / ".pause-holds" / (hashlib.sha256(key.value.encode()).hexdigest() + ".lock")
+        paths = {"message": send.STATE / ".lock", "conversation": pause_lock, "batch": key.state_path.with_suffix(".lock")}
+        due = at + timedelta(minutes=15)
+        with mock.patch.object(send, "now", return_value=due):
+            for lock, path in paths.items():
+                with (self.subTest(lock=lock), file_lock.exclusive(path),
+                      mock.patch("random.random", return_value=0.5),
+                      mock.patch.object(os, "execvp", side_effect=OSError("fixture exec")) as delay):
+                    self.assertEqual(send.main(callback.callback), send.EXIT["failed"])
+                    delay.assert_called_once_with("sleep", ["sleep", "64.5"])
+                    self.assertEqual(timers.active_callbacks(), [callback])
+                    self.assertEqual(self.relayed, [])
+
+            batch = review_hold.reserve_producer_batch(key, due.timestamp())
+            assert isinstance(batch, review_hold.ReservedMessageBatch)
+            with send.key_states() as states:
+                states[batch.receipt] = {"last": {}, "once_delivery_interrupted": True}
+            with mock.patch.object(os, "execvp") as delay:
+                self.assertEqual(send.main(callback.callback), send.EXIT["pending"])
+                delay.assert_not_called()
+            self.assertEqual(timers.active_callbacks(), [callback])
+            self.assertIn("--on-unit-inactive=30s", callback.arguments)
+            with send.key_states() as states:
+                del states[batch.receipt]
+            self.assertEqual(send.main(callback.callback), send.EXIT["sent"])
+        self.assertEqual(timers.active_callbacks(), [])
+        self.assertEqual(len(self.relayed), 1)
+
     def test_director_timer_reconciles_a_relay_receipt_after_its_owner_exits(self) -> None:
         at = self.director_batch()
         read_start = process_start.process_start
