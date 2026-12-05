@@ -3383,7 +3383,8 @@ document.getElementById("result").textContent =
         # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
         self.assertIn('<use href="#machine-apple"></use></svg>'
                       + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
-                      + '</span></td><td class="machine-label"><span class="machine" data-machine="mac-linux">mac-linux</span> starting</td>', table)
+                      + '</span></td><td class="machine-region">', table)
+        self.assertIn('<td class="machine-label"><span class="machine" data-machine="mac-linux">mac-linux</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)
         self.assertIn("Testing  2 of 5 modules · 40.0%", text)
@@ -3497,7 +3498,7 @@ process.stdout.write(JSON.stringify({
                         self.assertTrue(machine)
                         self.assertEqual([name for _, name in machine_icons(cell)], [machine])
                     if kind == "wait":
-                        self.assertIn('<td class="machine" colspan="5">', cell)
+                        self.assertIn('<td class="machine" colspan="6">', cell)
                         self.assertNotIn('class="vcpus"', cell)
                         self.assertNotIn('class="cpu"', cell)
                     else:

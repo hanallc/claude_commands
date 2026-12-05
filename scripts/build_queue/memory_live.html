@@ -499,12 +499,14 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk-table .step { width: var(--step); min-width: var(--step); }
 /* List 1060: a running row shows one machine icon, so vCPU sits close to Machine. */
 .walk-table .machine:is(th, td) { min-width: calc(var(--machine-icon-width) + var(--machine-badge-outset)); }
-/* The Waiting icon cell spans the Running icon, Machine, Cost, vCPU and CPU columns. */
+/* The Waiting icon cell spans the Running icon, Region, Machine, Cost, vCPU and CPU columns. */
 .walk-table .machine[colspan] {
   min-width: calc(var(--machine-icon-count) * (var(--machine-icon-width) + var(--machine-icon-gap))
     - var(--machine-icon-gap) + max(var(--column-gap), var(--machine-badge-outset)));
 }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
+.walk-table td.machine-region { color: var(--ink-2); }
+.walk-table td.machine-region .machine { opacity: .82; }
 .walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost) { font-variant-numeric: tabular-nums; }
 .walk-table :is(.duration, .done, .vcpus, .cpu, .run-cost, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
 .walk-table .run-cost { min-width: 4ch; }
@@ -2154,7 +2156,7 @@ const STEP_TABLE_HEADERS = {machine: "Machine", duration: "Dur", waiting: "Waiti
 // nate, 12-01 (List 1080): the Machine header is a server icon; its title and label keep the word.
 const SERVER_ICON = '<svg aria-hidden="true" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/>' +
   '<rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>';
-const WAITING_MACHINE_SPAN = 5;
+const WAITING_MACHINE_SPAN = 6;
 function ownerText(text) {
   const shown = publicText(text || '');
   return /not recorded/.test(shown) || /^(?:session:)?[a-f0-9]{8}(?:-?[a-f0-9]{4}){3}-?[a-f0-9]{12}$/i.test(shown)
@@ -2295,7 +2297,8 @@ function stepTooltip(key, data, machineWaits = []) {
   const folderFields = waiting ? [] : runFolderFields(row.run_folder);
   const machine = row.kind === 'cloud' ? 'AWS' : row.machine || (macRow(row) ? 'mac' : 'natedev');
   // A run on an AWS machine names its region below Runs on.
-  const regionFields = row.aws_region ? [field('AWS region', row.aws_region)] : [];
+  const regionFields = row.aws_region && !(row.kind === 'cloud' && row.location)
+    ? [field('AWS region', row.aws_region)] : [];
   const runningLocation = [machineField('Runs on', machine), ...regionFields, ...folderFields];
   const placedFields = placed ? [...runningLocation, ...progressRows(row, data)] : [];
   const unavailableLocation = placed ? placedFields : folderFields;
@@ -4447,6 +4450,10 @@ function runningMachineHtml(machine) {
     (machine.destination ? ` <span>→ ${machineName(machine.destination)}</span>` : "") +
     (machine.state ? ` ${esc(machine.state)}` : "");
 }
+function runningRegionHtml(row) {
+  const region = row.aws_region || row.machine_place;
+  return region ? `<span class="machine" data-machine="${esc(row.machine ?? "")}">${esc(region)}</span>` : "—";
+}
 function runningCostText(display) {
   return display?.shownCost == null ? "—" : RUN_COST_FORMAT.format(display.shownCost);
 }
@@ -4502,7 +4509,8 @@ function renderWalk(d) {
   };
   const columns = (place, duration, running = false) => `<th scope="col" class="place">${place}</th><th scope="col" class="done">Done</th><th scope="col" class="duration">${duration}</th>` +
     `<th scope="col" class="step">Step</th><th scope="col" class="machine" title="${STEP_TABLE_HEADERS.machine}" aria-label="${STEP_TABLE_HEADERS.machine}"${running ? "" : ` colspan="${WAITING_MACHINE_SPAN}"`}>${SERVER_ICON}</th>` +
-    (running ? '<th scope="col" class="machine-label">Machine</th><th scope="col" class="run-cost">Cost</th>' +
+    (running ? '<th scope="col" class="machine-region">Region</th><th scope="col" class="machine-label">Machine</th>' +
+      '<th scope="col" class="run-cost">Cost</th>' +
       '<th scope="col" class="vcpus">vCPU</th><th scope="col" class="cpu">CPU</th>' : "") + '<th scope="col" class="row-action"></th><th scope="col" class="kill"></th>';
   // A step that runs shows the bright icon of its machine; the row tooltip names the other targets.
   // A step that waits shows a dim icon for each machine that can take it.
@@ -4534,6 +4542,7 @@ function renderWalk(d) {
     const labels = queueRowLabels(r);
     const display = runningRows.displays.get(r.key);
     const target = targetCell(r.machine ? machineIcon(r.machine, "run", "", r.machine_kind) : "") +
+      `<td class="machine-region">${runningRegionHtml(r)}</td>` +
       `<td class="machine-label">${runningMachineHtml(display?.machine)}</td>` + runCostCell(r.key, display);
     const stage = r.between_steps && Number.isInteger(r.next_step) && Number.isInteger(r.step_count)
       ? `step ${r.next_step} of ${r.step_count}` : stageText(r);

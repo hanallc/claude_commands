@@ -128,7 +128,7 @@ const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
 // nate, 12-01 (List 1076): the Pid column is removed; the Kill tip names the pid.
-const runningHeaders = ['Stage','Done','Dur','Step','Machine','Machine','Cost','vCPU','CPU'];
+const runningHeaders = ['Stage','Done','Dur','Step','Machine','Region','Machine','Cost','vCPU','CPU'];
 const queuedHeaders = ['#','Done','Waiting','Step','Machine'];
 // The Machine header shows an icon; its name is the aria-label.
 const headerName = "cell => cell.getAttribute('aria-label') || cell.textContent";
@@ -725,9 +725,13 @@ function capProofTools() {
   };
   const equalParts = (first, second) => first.length === second.length &&
     first.every(([top, bottom], index) => near(top, second[index][0]) && near(bottom, second[index][1]));
-  const a = {...latest, waiters:latest.waiters.map((waiter, index) =>
-    index ? waiter : {...waiter, order_note:'', reason:''})};
+  const gib = 1024**3;
+  // Start with room for the cap to move beside the wider table.
+  const a = {...latest, cap:latest.cap - 4, room:latest.room - 4,
+    ram:{...latest.ram, cap_bytes:latest.ram.cap_bytes - 4*gib, room_bytes:latest.ram.room_bytes - 4*gib},
+    waiters:latest.waiters.map((waiter, index) => index ? waiter : {...waiter, order_note:'', reason:''})};
   render(a);
+  stopCapMotion();
   const style = document.createElement('style');
   const headingLeft = cap().getBoundingClientRect().left - cap().parentElement.getBoundingClientRect().left;
   const waitTip = 'wait:' + a.waiters[0].key;
@@ -737,7 +741,6 @@ function capProofTools() {
     + ' width: 24px; max-width: none; line-height: 8px; left: ' + (headingLeft - 12) + 'px; }';
   document.head.append(style);
   fitLabels();
-  const gib = 1024**3;
   const b = {...a, cap:a.cap + 8, read_at:a.read_at + 1, room:a.room + 8,
     ram:{...a.ram, cap_bytes:a.ram.cap_bytes + 8*gib, room_bytes:a.ram.room_bytes + 8*gib},
     waiters:[{...a.waiters[0], order_note:'Waiting for the next step'}, ...a.waiters.slice(1)]};
@@ -5192,7 +5195,7 @@ try {
                 const costLabels=[...document.querySelectorAll('#tip dt')].map(cell=>cell.textContent);
                 const columns={tokens,hourly,costLabels,reportResult,
                   headers:[iconHeader.querySelector('svg')!==null,
-                    iconHeader.nextElementSibling.textContent,iconHeader.nextElementSibling.nextElementSibling.textContent],
+                    ...[...iconHeader.parentElement.children].slice(5,8).map(cell=>cell.textContent)],
                   tokenColumns:table.querySelectorAll('th.tokens,td.tokens').length,
                   machine:rows[0].querySelector('.machine-label').textContent,
                   localCost:costCell('cost-local').textContent,
@@ -5360,7 +5363,7 @@ try {
                 queueAccess=accessBefore;
               }
             })()`);
-            assert.deepEqual(runColumns.headers,[true,'Machine','Cost']);
+            assert.deepEqual(runColumns.headers,[true,'Region','Machine','Cost']);
             assert.equal(runColumns.tokenColumns,0);
             assert.deepEqual(runColumns.tokens,['6','—']);
             assert.equal(runColumns.hourly,'$0.60 / hr');

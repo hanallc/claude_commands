@@ -714,6 +714,7 @@ def hana_command_machine_kind(constraints: placement.PlacementConstraints) -> Aw
 
 class RunningMachineFields(TypedDict):
     machine_name: NotRequired[str]
+    machine_place: NotRequired[str]
     machine_kind: NotRequired[AwsMachineKind]
     launch: NotRequired[RunningLaunch]
     spot_price: NotRequired[RunningSpotPrice]
@@ -768,6 +769,20 @@ MAC_TARGET = "mac"
 HANA_CPU_MACHINES = {"hana-aws", "aws-hana"}
 AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu", *HANA_CPU_MACHINES}
 EC2_INSTANCE_TYPE = re.compile(r"[a-z0-9-]+\.(?:nano|micro|small|medium|large|[0-9]*xlarge|metal(?:-[0-9]+xl)?)")
+
+
+def local_machine_places() -> dict[str, str]:
+    """Read the places to show for local machines in the Running table."""
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    places: dict[str, str] = {}
+    for target in (LOCAL_TARGET, MAC_TARGET):
+        try:
+            place = registry.value(f"place.{target}", str, default="", allow_blank=True)
+        except conf.Unusable:
+            continue
+        if place:
+            places[target] = place
+    return places
 
 
 @dataclass(frozen=True)
@@ -5439,6 +5454,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     "runs_on": CLOUD_RUNS_ON, "because": gate_reasons or "natedev when AWS cannot start",
                     "targets": ["aws"], "machine_waits": []}
             else:
+                if isinstance(cloud.progress, cloud_progress.CloudProgress) and cloud.progress.region:
+                    values["aws_region"] = cloud.progress.region
                 work_rows.append({**values, "started_at": cloud.started_at or cloud.since,
                                   "run_folder": RunFolderNotReported(),
                                   **aws_prices.legacy(cloud, owner_arguments if isinstance(owner_arguments, list) else ())})
@@ -5511,11 +5528,15 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         break
     for wait_row in waiting_rows:
         wait_row["key"] = step_key(wait_row)
+    places = local_machine_places()
     for running_row in work_rows:
         if "key" not in running_row:
             running_row["key"] = step_key(running_row)
         if shown_in_running_table(running_row):
             host_label = running_row.get("machine") or LOCAL_TARGET
+            place_target = MAC_TARGET if host_label == MAC_LINUX_TARGET else host_label
+            if place := places.get(place_target):
+                running_row["machine_place"] = place
             if (running_row.get("kind") == "cloud" or running_row.get("scaler_run")
                     or host_label in AWS_MACHINE_TARGETS or running_row.get("assignment_target") in AWS_MACHINE_TARGETS):
                 name = running_row.get("machine_name", "")

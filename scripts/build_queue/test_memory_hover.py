@@ -23,7 +23,7 @@ from typing import TypedDict, cast
 from scripts.accounts import accounts
 from scripts.lint import memory_admit as gate
 from scripts.build_queue import limits_view, memory_feed, program_memory_feed, progress_profile as progress, queue_view, snapshot_codec
-from scripts.build_queue import test_memory_feed
+from scripts.build_queue import queue_snapshot, test_memory_feed
 from scripts.build_queue.memory_files import PAGE_NAME
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.lint import test_memory_admit as memory_tests
@@ -657,6 +657,31 @@ class MemoryHoverTests(unittest.TestCase):
         cells = table.findall(".//td[@class='machine-label']/span")
         self.assertEqual([cell.text for cell in cells], ["g6.2xlarge", "—", "Feed value", "mac", "mac-linux"])
 
+    def test_running_regions_show_the_reported_region_or_configured_place(self) -> None:
+        fixture = test_memory_feed.MemoryFeedTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        registry = fixture.root / "build_targets.conf"
+        _ = write_config_fixture(registry, "place.natedev=Richmond\nplace.mac=Portland\n")
+        published = test_memory_feed.fixture_published_view(test_memory_feed.reservation_reading())
+        with (mock.patch.object(memory_feed, "host_name", return_value="natedev"),
+              mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=published)):
+            local = next(row for row in memory_feed.reading()["walk"] if row.get("machine") == "natedev")
+            _ = registry.write_text(registry.read_text().replace("place.natedev=Richmond\n", ""))
+            unconfigured = next(row for row in memory_feed.reading()["walk"] if row.get("machine") == "natedev")
+        native = next(row for row in fixture.handler_mac_page()["walk"] if row.get("kind") == "mac-build")
+        guest = next(row for row in fixture.guest_gate_page()["walk"] if row.get("guest_run"))
+        aws_page, _with_job = fixture.unitless_gpu_and_scaler_pages()
+        scaler = next(row for row in aws_page["walk"] if row.get("machine") == "claude-aws")
+        gpu = next(row for row in aws_page["walk"] if row.get("machine") == "hana-gpu")
+        reading = {"total": 64, "read_at": 200, "walk": snapshot_codec.snapshot_value(
+            [scaler, gpu, local, native, guest, {**unconfigured, "key": "unconfigured-local"}])}
+        rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
+        table = ElementTree.fromstring(f"<root>{rendered}</root>")
+        cells = table.findall(".//td[@class='machine-region']")
+        self.assertEqual(["".join(cell.itertext()) for cell in cells],
+                         ["eu-south-2", "—", "Richmond", "Portland", "Portland", "—"])
+
     def test_older_same_name_rows_omit_a_filtered_showrunner(self) -> None:
         cases: tuple[tuple[str, dict[str, object]], ...] = (
             ("native Mac", {"kind": "mac-build", "machine": "mac"}),
@@ -750,7 +775,7 @@ class MemoryHoverTests(unittest.TestCase):
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
         root = ElementTree.fromstring(f"<root>{rendered[0]}</root>")
         for selector, labels in (
-            (".//thead/tr/th", ["Stage", "Done", "Dur", "Step", "Machine", "Machine", "Cost", "vCPU", "CPU"]),
+            (".//thead/tr/th", ["Stage", "Done", "Dur", "Step", "Machine", "Region", "Machine", "Cost", "vCPU", "CPU"]),
             (".//tr[@class='queue-head']/th", ["#", "Done", "Waiting", "Step", "Machine"]),
         ):
             headers = root.findall(selector)
@@ -2118,7 +2143,7 @@ document.querySelector('#result').textContent = JSON.stringify({
                 assert table is not None
                 headers = [cell for cell in table.findall("./thead/tr/th") if cell.get("class") not in ("row-action", "kill")]
                 self.assertEqual([header_name(cell) for cell in headers],
-                                 ["Stage", "Done", "Dur", "Step", "Machine", "Machine", "Cost", "vCPU", "CPU"])
+                                 ["Stage", "Done", "Dur", "Step", "Machine", "Region", "Machine", "Cost", "vCPU", "CPU"])
                 self.assertEqual(table.findall(".//*[@class='stage']"), [])
                 for index, expected in enumerate(("building", "testing", "—", "testing", "—", "testing", "—", "building")):
                     row = table.find(f"./tbody/tr[@data-tip='row:fixture-run-{index}']")
