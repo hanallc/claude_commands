@@ -88,6 +88,11 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
     return len(text)
 
 
+def write_main_checkout_fixture(directory: Path, word: str, checkout: Path) -> None:
+    """Add a main checkout to a private configuration folder."""
+    _ = write_config_fixture(directory / "build_folders.conf", conf_fixture.main_checkout_setting(word, checkout))
+
+
 def copy_config_file_fixture(source: Path, destination: Path) -> Path:
     """Copy one config with shifted numbers and pinned words."""
     text = _copied_config_text(source.name, _template_text(source), source == ADMISSION_CONFIG_FIXTURE)

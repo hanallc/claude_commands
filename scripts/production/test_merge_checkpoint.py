@@ -36,7 +36,7 @@ from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import production_doc
 
-from scripts.lib import build_folders, finished_output, main_publish, scratch
+from scripts.lib import build_folders, conf_fixture, finished_output, main_publish, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -334,6 +334,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 build = self.root / "build"
                 _ = write_config_fixture(self.root / "build_folders.conf",
                                          f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n"
+                                         + conf_fixture.main_checkout_setting("origin", self.checkout)
                                          + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
                 trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty", "absent")}
                 for unit in ("landed", "dirty", "absent"):

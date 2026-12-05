@@ -28,7 +28,7 @@ from unittest import mock
 
 from scripts.direct import phase_reservation, plan_history  # noqa: E402
 from scripts.agents import worker_lifecycle
-from scripts.lib import atomic_file
+from scripts.lib import atomic_file, conf_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
@@ -90,6 +90,8 @@ def make_fixture_worktree(source: Path, unit: str, short_name: str) -> Path:
     main = worktree_records.main_checkout(source)
     _ = subprocess.run(["git", "-C", str(main), "config", "remote.origin.url", str(main.with_suffix(".git"))],
                        check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+    config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+    _ = write_config_fixture(config, conf_fixture.main_checkout_setting(main.name, main))
     return worktrees.make(main.name, unit, short_name,
                           worktrees.FrozenWorktreeSource(source, phase_reservation.commit_id(source, "HEAD")))
 
@@ -444,10 +446,13 @@ class WorktreeAttributionTests(unittest.TestCase):
 
     def test_claim_uses_the_unit_word_from_completed_records(self) -> None:
         main = self.session.parent / ".claude"
+        config = self.case / "config/build_folders.conf"
+        _ = config.write_text("\n".join(line for line in config.read_text().splitlines()
+                                        if not line.startswith("repo_word.claude_commands=")) + "\n")
         _ = subprocess.run(["git", "clone", "-q", str(self.first), str(main)], check=True, capture_output=True,
                            timeout=TEST_HANG_GUARD_SECS)
         _ = subprocess.run(["git", "-C", str(main), "remote", "set-url", "origin",
-                            str(main.parent / "claude_commands.git")], check=True, capture_output=True,
+                            str(main.parent / "claude.git")], check=True, capture_output=True,
                            timeout=TEST_HANG_GUARD_SECS)
         source = worktrees.FrozenWorktreeSource(main, phase_reservation.commit_id(main, "HEAD"))
         _ = (worktree_records.state_folder() / "invalid.json").write_text("{")

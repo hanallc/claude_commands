@@ -37,7 +37,7 @@ from scripts.production.staff_test_support import (
 from scripts.whoami import note_file
 from scripts.agents import pane_record, restart, shutdown_record
 from scripts.lib import build_folders, limit_stops
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture, write_main_checkout_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr import herdr
 from scripts.herdr.test_worker_panes import PaneWorld
@@ -51,6 +51,11 @@ def setUpModule() -> None:
 
 
 class AddUnitResumeFolderTests(AddUnitTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
+
     def test_resuming_a_stopped_unit_tab_retires_the_old_record_before_a_folder_move(self) -> None:
         from scripts.production import add_unit
         from scripts.production import unit_lookup
@@ -257,10 +262,12 @@ print(finished_output.staff_home_output_use(path, root))
         from scripts.direct import phase_reservation
 
         destination = self.managed_destination()
-        main = self.home / "rust" / build_folders.repo_word(self.source)
+        word = build_folders.repo_word(self.source)
+        main = self.home / "rust" / word
         _ = self.checkout.rename(main)
         self.checkout: Path = main
         _ = self.git("worktree", "repair", str(self.source))
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), word, main)
         owner = self.owner
         backend = FolderSessionFixture(owner, live=False)
         with mock.patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktree-state")}), backend.installed():

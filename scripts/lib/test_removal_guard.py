@@ -17,11 +17,12 @@ import unittest
 from typing import cast, override
 from unittest import mock
 
-from scripts.buildlog import repository
+from scripts.build_targets.target_config import SshTarget
 from scripts.disks import cleanup_old_folders
-from scripts.lib import build_folders, cargo_output, removal_guard, scratch, session_move
+from scripts.lib import build_folders, cargo_output, conf, conf_fixture, removal_guard, scratch, session_move
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.mac_test import eligibility, offload
 from scripts.production import staff
 
 
@@ -43,9 +44,9 @@ class RemovalGuardTests(unittest.TestCase):
         self.config = self.fixture / "build_folders.conf"
         self.home.mkdir()
         self.target.mkdir(parents=True)
-        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home), "CONF_DIR": str(self.fixture)}))
-        _ = self.config.write_text("removal.path_templates=" + " ".join(
-            str(self.root.joinpath(*form.value)) for form in removal_guard.Form) + "\n")
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home), "CONF_DIR": str(self.fixture),
+                                                     "XDG_CONFIG_HOME": str(self.home / ".config")}))
+        _ = self.config.write_text(conf_fixture.worktree_build_root_settings(self.root))
 
     def guard(self, *mounts: Path) -> removal_guard.RemovalGuard:
         return removal_guard.read(mount_reader=lambda: (Path("/"), self.root, *mounts),
@@ -58,82 +59,118 @@ class RemovalGuardTests(unittest.TestCase):
                 self.fail("the guard approved the folder")
         self.assertEqual(result.exception.reason, reason)
 
-    def test_guard_checks_build_forms_for_the_repository_alias(self) -> None:
-        source = self.home / ".claude"
-        source.mkdir()
+    def git(self, checkout: Path, *arguments: str) -> None:
+        _ = subprocess.run(["git", "-C", str(checkout), *arguments], check=True, capture_output=True, timeout=5,
+                           env=fixture_git_environment(self.fixture))
+
+    def checkout_with_origin(self, path: Path, origin: str) -> Path:
+        path.mkdir(parents=True)
+        self.git(path, "init", "-q")
+        self.git(path, "remote", "add", "origin", f"https://example.invalid/tools/{origin}.git")
+        return path
+
+    def staff_unit(self, unit: str, checkout: Path, *, former_names: tuple[str, ...] = ()) -> None:
         staff_file = self.fixture / "staff.json"
-        self.enterContext(mock.patch.dict(os.environ, {
-            **fixture_git_environment(self.fixture), "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home),
-            "STAFF_FILE": str(staff_file),
-        }, clear=True))
-        git_environment = repository.checkout_git_environment
-        _ = self.enterContext(mock.patch.object(repository, "checkout_git_environment",
-                                               side_effect=lambda: {**git_environment(), "GIT_CONFIG_NOSYSTEM": "1"}))
-        with self.config.open("a", encoding="utf-8") as settings:
-            _ = settings.write("repo_word.claude_commands=claude\n")
-        _ = write_config_fixture(self.fixture / "copies.conf", "git_timeout_seconds=5\n")
-
-        def git(path: Path, *args: str) -> None:
-            _ = subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True, timeout=5)
-
-        origin = "https://example.invalid/tools/claude_commands.git"
-        git(source, "init", "-q")
-        git(source, "remote", "add", "origin", origin)
-        git(source, "config", "extensions.worktreeConfig", "true")
-        git(source, "commit", "-q", "--allow-empty", "-m", "Create the fixture")
-        showrunner = "33333333-3333-4333-8333-333333333333"
-        rows: list[dict[str, object]] = [
-            {"id": showrunner, "parent": None, "kind": "showrunner", "name": "claude"},
+        self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(staff_file)}))
+        runner = "33333333-3333-4333-8333-333333333333"
+        rows = [
+            {"id": runner, "parent": None, "kind": "showrunner", "name": "tools"},
+            {"id": "22222222-2222-4222-8222-222222222222", "parent": runner, "kind": "unit", "name": unit,
+             "unit_type": "direct", "former_names": list(former_names),
+             "worktree": {"machine": conf.local_host_key_name(), "path": str(checkout), "state": "present"}},
         ]
-        for index, unit in enumerate(("resources", "other"), start=1):
-            worktree = self.home / "worktrees" / "claude" / unit / "home"
-            git(source, "worktree", "add", "-q", "--detach", str(worktree))
-            if unit == "resources":
-                git(worktree, "config", "--worktree", "url.https://example.invalid/tools/rewritten.git.insteadOf", origin)
-                self.assertEqual(build_folders.repo_word(worktree), "rewritten")
-            rows.append({
-                "id": f"22222222-2222-4222-8222-{index:012d}", "parent": showrunner,
-                "kind": "unit", "name": unit, "unit_type": "direct",
-                "worktree": {"machine": "natedev", "path": str(worktree), "state": "present"},
-            })
         _ = staff_file.write_text(json.dumps({"schema": 2, "rows": rows}), encoding="utf-8")
-        other = self.fixture / "other-repository"
-        other.mkdir()
-        git(other, "init", "-q")
-        git(other, "remote", "add", "origin", "https://example.invalid/tools/other.git")
-        with (mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git")}),
-              mock.patch.object(removal_guard, "word_from_git_directory",
-                                wraps=repository.word_from_git_directory) as repo_word):
-            names = removal_guard.known_names()
-        self.assertEqual(names.repositories, frozenset({"claude"}))
-        repo_word.assert_called_once_with(source / ".git")
-        guard = removal_guard.read(mount_reader=lambda: (Path("/"), self.root), build_top=self.root, names=names)
+
+    def test_guard_checks_build_forms_for_the_repository_alias(self) -> None:
+        _ = write_config_fixture(self.config, "repo_word.claude_commands=claude\n")
+        source = self.checkout_with_origin(self.home / ".claude", "claude_commands")
+        self.git(source, "config", "extensions.worktreeConfig", "true")
+        self.git(source, "commit", "-q", "--allow-empty", "-m", "Create the fixture")
+        worktree = self.home / "worktrees/claude/resources/home"
+        self.git(source, "worktree", "add", "-q", "--detach", str(worktree))
+        self.git(worktree, "config", "--worktree", "url.https://example.invalid/tools/rewritten.git.insteadOf",
+                 "https://example.invalid/tools/claude_commands.git")
+        self.assertEqual(build_folders.repo_word(worktree), "rewritten")
+        other = self.checkout_with_origin(self.home / "other", "other")
+        self.staff_unit("resources", worktree)
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git")}):
+            self.assertEqual(build_folders.verified_main_checkouts(), {"claude": source})
+            guard = removal_guard.read(mount_reader=lambda: (Path("/"), self.root), build_top=self.root)
+        self.assertEqual(guard.names.repositories, frozenset({"claude"}))
         for name, form in (("goneunit", removal_guard.Form.SHORT), ("1", removal_guard.Form.NUMBER)):
             output = self.root / "claude/resources" / name
             output.mkdir(parents=True)
             with self.subTest(path=output), guard.check(output) as checked:
                 self.assertIs(checked.form, form)
 
+        _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/.local/state/mac-test/mirror\n")
+        mirror = self.home / ".local/state/mac-test/mirror/.claude"
+        mirror.parent.mkdir(parents=True)
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(removal_guard, "mount_id", return_value="fixture")):
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.MAC)
+            self.assertFalse(mirror.exists())
+
     def test_guard_matches_a_former_unit_name(self) -> None:
-        staff_file = self.fixture / "staff.json"
-        self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(staff_file)}))
-        showrunner = "33333333-3333-4333-8333-333333333333"
-        rows: list[dict[str, object]] = [
-            {"id": showrunner, "parent": None, "kind": "showrunner", "name": "tools"},
-            {"id": "22222222-2222-4222-8222-222222222222", "parent": showrunner,
-             "kind": "unit", "name": "aws", "former_names": ["aws-unit"],
-             "worktree": {"machine": "natedev", "path": str(self.home / "aws"), "state": "present"}},
-        ]
-        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": rows}), encoding="utf-8")
-        with (mock.patch.object(removal_guard, "git_common_dir", return_value=str(self.home / ".git")),
-              mock.patch.object(removal_guard, "word_from_git_directory", return_value="sample")):
-            names = removal_guard.known_names()
-        self.assertIn("aws-unit", names.units)
+        source = self.checkout_with_origin(self.home / "sample", "sample")
+        _ = write_config_fixture(self.config, f"main_checkout.sample={source}\n")
+        self.staff_unit("aws", source, former_names=("aws-unit",))
+        guard = removal_guard.read(mount_reader=lambda: (Path("/"), self.root), build_top=self.root)
+        self.assertIn("aws-unit", guard.names.units)
         output = self.root / "sample/aws-unit/l1192abd"
         output.mkdir(parents=True)
-        guard = removal_guard.read(mount_reader=lambda: (Path("/"), self.root), build_top=self.root, names=names)
         with guard.check(output) as checked:
             self.assertIs(checked.form, removal_guard.Form.SHORT)
+
+    def test_repository_names_require_configured_registered_main_checkouts(self) -> None:
+        configured = self.checkout_with_origin(self.home / "configured", "nixos")
+        wrong = self.checkout_with_origin(self.home / "wrong", "another")
+        staff_only = self.checkout_with_origin(self.home / "rust/staff-only", "staff-only")
+        self.staff_unit("unit", staff_only)
+        unregistered = self.checkout_with_origin(self.home / "unregistered", "unregistered")
+        self.git(unregistered, "config", "core.bare", "true")
+        host = conf.local_host_key_name()
+        _ = write_config_fixture(self.config,
+                                 f"main_checkout.nixos.{host}={configured}\n"
+                                 + f"main_checkout.wrong={wrong}\n"
+                                 + f"main_checkout.unregistered={unregistered}\n"
+                                 + f"main_checkout.staff-only.foreign-host={staff_only}\n")
+        self.assertEqual(build_folders.verified_main_checkouts(), {"nixos": configured})
+        guard = removal_guard.read(mount_reader=lambda: (Path("/"), self.root), build_top=self.root)
+        self.assertEqual(guard.names.repositories, frozenset({"nixos"}))
+        for word in ("nixos", "wrong", "unregistered", "staff-only"):
+            output = self.root / word / "unit/short"
+            output.mkdir(parents=True)
+            with self.subTest(word=word):
+                if word == "nixos":
+                    with guard.check(output) as checked:
+                        self.assertIs(checked.form, removal_guard.Form.SHORT)
+                else:
+                    with self.assertRaises(removal_guard.Refused) as refusal, guard.check(output):
+                        self.fail("the guard approved the folder")
+                    self.assertIs(refusal.exception.reason, removal_guard.RefusalReason.UNAPPROVED_REPO)
+
+    def test_malformed_main_checkout_key_does_not_hide_valid_names(self) -> None:
+        valid = self.checkout_with_origin(self.home / "sample", "sample")
+        invalid = self.checkout_with_origin(self.home / "invalid", "invalid")
+        self.staff_unit("unit", valid)
+        _ = write_config_fixture(self.config, f"main_checkout.sample={valid}\n")
+        key = "main_checkout.Invalid"
+        with self.config.open("a", encoding="utf-8") as config:
+            _ = config.write(f"\n{key}={invalid}\n")
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            guard = removal_guard.read(mount_reader=lambda: (Path("/"), self.root), build_top=self.root)
+        self.assertEqual(errors.getvalue().splitlines(),
+                         [f"warning: {self.config}: invalid main checkout key {key!r}"])
+        self.assertEqual(guard.names.repositories, frozenset({"sample"}))
+        with guard.check(self.target) as checked:
+            self.assertIs(checked.form, removal_guard.Form.SHORT)
+        blocked = self.root / "invalid/unit/short"
+        blocked.mkdir(parents=True)
+        with self.assertRaises(removal_guard.Refused) as refusal, guard.check(blocked):
+            self.fail("the guard approved the folder")
+        self.assertIs(refusal.exception.reason, removal_guard.RefusalReason.UNAPPROVED_REPO)
 
     def test_whole_folder_removal_keeps_symlink_targets(self) -> None:
         keep = self.home / "keep"
@@ -167,7 +204,8 @@ class RemovalGuardTests(unittest.TestCase):
 
     def test_parent_must_be_empty(self) -> None:
         parent = self.root / "sample" / "unit"
-        self.assert_refused(parent, removal_guard.RefusalReason.OUTSIDE_ROOT)
+        self.assertIs(self.guard().match_planned_path(parent), removal_guard.Form.EMPTY_UNIT)
+        self.assert_refused(parent, removal_guard.RefusalReason.PARENT_NOT_EMPTY)
         self.target.rmdir()
         with self.guard().check(parent) as checked:
             removal_guard.remove(checked)
@@ -214,9 +252,9 @@ class RemovalGuardTests(unittest.TestCase):
         legacy = self.root / "claude/scratch"
         child = legacy / "old"
         child.mkdir(parents=True)
-        self.assert_refused(child, removal_guard.RefusalReason.OUTSIDE_ROOT)
+        self.assert_refused(child, removal_guard.RefusalReason.UNAPPROVED_UNIT)
         child.rmdir()
-        self.assert_refused(legacy, removal_guard.RefusalReason.OUTSIDE_ROOT)
+        self.assert_refused(legacy, removal_guard.RefusalReason.UNAPPROVED_UNIT)
 
     def test_user_removal_root_is_refused_before_resolution(self) -> None:
         guard = self.guard()
@@ -227,11 +265,167 @@ class RemovalGuardTests(unittest.TestCase):
         self.assertEqual(result.exception.reason, removal_guard.RefusalReason.OUTSIDE_ROOT)
         resolve.assert_not_called()
 
-    def test_unknown_repo_unit_and_extra_depth_refuse(self) -> None:
-        for path in (self.root / "unknown" / "unit" / "short",
-                     self.root / "sample" / "unknown" / "short", self.target / "debug"):
-            path.mkdir(parents=True)
-            self.assert_refused(path, removal_guard.RefusalReason.OUTSIDE_ROOT)
+    def test_make_and_removal_agree_on_repo_unit_and_form(self) -> None:
+        source = self.checkout_with_origin(self.home / "sample", "sample")
+        _ = write_config_fixture(self.config, f"main_checkout.sample={source}\n")
+        self.staff_unit("unit", source)
+        guard = removal_guard.read(mount_reader=lambda: (Path("/"), self.root), build_top=self.root)
+        self.assertIs(guard.match_planned_path(self.target), removal_guard.Form.SHORT)
+        with guard.check(self.target) as checked:
+            self.assertIs(checked.form, removal_guard.Form.SHORT)
+        for path, reason, message in (
+            (self.root / "nixos/unit/short", removal_guard.RefusalReason.UNAPPROVED_REPO,
+             "repo name is not approved: nixos"),
+            (self.root / "sample/unknown/short", removal_guard.RefusalReason.UNAPPROVED_UNIT,
+             "unit name is not approved: unknown"),
+            (self.target / "debug", removal_guard.RefusalReason.UNMATCHED_FORM,
+             "path does not match a configured form"),
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(removal_guard.Refused) as planned:
+                    _ = guard.match_planned_path(path)
+                self.assertEqual((planned.exception.reason, str(planned.exception)), (reason, message))
+                self.assertFalse(path.exists())
+                path.mkdir(parents=True)
+                with self.assertRaises(removal_guard.Refused) as removal, guard.check(path):
+                    self.fail("the guard approved the folder")
+                self.assertEqual((removal.exception.reason, str(removal.exception)), (reason, message))
+
+    def test_planned_form_accepts_missing_paths_and_refuses_parent_links(self) -> None:
+        guard = self.guard()
+        missing_leaf = self.target.with_name("42")
+        missing_repo = self.root / "empty"
+        planned = missing_repo / "spare" / "short"
+        self.assertIs(guard.match_planned_path(missing_leaf), removal_guard.Form.NUMBER)
+        self.assertIs(guard.match_planned_path(planned), removal_guard.Form.SHORT)
+        self.assertFalse(missing_leaf.exists())
+        self.assertFalse(missing_repo.exists())
+        self.assert_refused(missing_leaf, removal_guard.RefusalReason.UNVERIFIED_PATH)
+        missing_repo.symlink_to(self.root / "sample", target_is_directory=True)
+        with self.assertRaises(removal_guard.Refused) as refused:
+            _ = guard.match_planned_path(planned)
+        self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNVERIFIED_PATH)
+
+    def test_planned_form_accepts_missing_root_and_refuses_a_link_above_it(self) -> None:
+        parent = self.fixture / "missing"
+        root = parent / "build"
+        target = root / "sample/unit/short"
+        _ = self.config.write_text(f"removal.path_templates={root}/<repo>/<unit>/<short>\n")
+        guard = removal_guard.read(mount_reader=lambda: (Path("/"),), build_top=root,
+                                   names=self.names, allow_missing_root=True)
+        self.assertIs(guard.match_planned_path(target), removal_guard.Form.SHORT)
+        self.assertFalse(parent.exists())
+        parent.symlink_to(self.home, target_is_directory=True)
+        with self.assertRaises(removal_guard.Refused) as refused:
+            _ = guard.match_planned_path(target)
+        self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNVERIFIED_PATH)
+        self.assertFalse((self.home / "build").exists())
+
+    def test_planning_requires_live_removal_templates(self) -> None:
+        root = self.fixture / "missing-build"
+        _ = self.config.write_text(f"roots.build={root}\n")
+        with self.assertRaises(removal_guard.Refused) as refused:
+            _ = removal_guard.read(mount_reader=lambda: (Path("/"),), build_top=root,
+                                   names=self.names, allow_missing_root=True)
+        self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNAVAILABLE_ROOTS)
+        self.assertFalse(root.exists())
+
+    def test_planned_mac_mirror_uses_the_configured_root(self) -> None:
+        root = self.home / "configured/mirror"
+        _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/configured/mirror\n")
+        guard = self.guard()
+        mirror = root / "sample"
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(removal_guard, "mount_id", return_value="fixture")):
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.MAC)
+            self.assertFalse(root.parent.exists())
+            root.parent.symlink_to(self.fixture, target_is_directory=True)
+            with self.assertRaises(removal_guard.Refused) as refused:
+                _ = guard.match_planned_path(mirror)
+            self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNVERIFIED_PATH)
+            root.parent.unlink()
+            root.mkdir(parents=True)
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.MAC)
+            self.assertFalse(mirror.exists())
+            mirror.mkdir()
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.MAC)
+            with self.assertRaises(removal_guard.Refused) as refused:
+                _ = guard.match_planned_path(self.home / ".local/state/mac-test/mirror/sample")
+            self.assertIs(refused.exception.reason, removal_guard.RefusalReason.OUTSIDE_ROOT)
+            alias = root / "empty"
+            alias.symlink_to(mirror, target_is_directory=True)
+            with self.assertRaises(removal_guard.Refused) as refused:
+                _ = guard.match_planned_path(alias)
+            self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNVERIFIED_PATH)
+        self.assert_refused(mirror, removal_guard.RefusalReason.OUTSIDE_ROOT)
+        moved = root.rename(root.with_name("moved"))
+        root.symlink_to(moved, target_is_directory=True)
+        with (mock.patch.object(sys, "platform", "darwin"),
+              self.assertRaises(removal_guard.Refused) as refused):
+            _ = guard.match_planned_path(mirror)
+        self.assertIs(refused.exception.reason, removal_guard.RefusalReason.UNVERIFIED_PATH)
+
+    def test_planned_mac_mirror_inside_build_uses_the_mirror_form(self) -> None:
+        build = self.home / "build"
+        build.mkdir()
+        _ = self.config.write_text("removal.path_templates=" + " ".join(
+            str(build.joinpath(*form.value)) for form in removal_guard.Form) + "\n")
+        _ = (self.fixture / "mac_test.conf").write_text("mirror_root=~/build/mirrors\n")
+        names = removal_guard.KnownNames(frozenset(("mirrors", "sample")), frozenset(("sample", "unit")))
+        guard = removal_guard.read(mount_reader=lambda: (Path("/"), build), build_top=build, names=names)
+        root = build / "mirrors"
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(removal_guard, "mount_id", return_value="fixture")):
+            self.assertIs(guard.matching_form(("mirrors", "sample")), removal_guard.Form.EMPTY_UNIT)
+            self.assertIs(guard.match_planned_path(root / "sample"), removal_guard.MirrorForm.MAC)
+            self.assertFalse(root.exists())
+            root.mkdir()
+            self.assertIs(guard.match_planned_path(root / "sample"), removal_guard.MirrorForm.MAC)
+            self.assertIs(guard.match_planned_path(build / "sample/unit/short"), removal_guard.Form.SHORT)
+            with self.assertRaises(removal_guard.Refused) as refused:
+                _ = guard.match_planned_path(root)
+            self.assertIs(refused.exception.reason, removal_guard.RefusalReason.PROTECTED_PATH)
+
+    def test_planned_linux_mirror_checks_the_repository_key_and_slot(self) -> None:
+        with self.config.open("a", encoding="utf-8") as settings:
+            _ = settings.write("# whole: 1..64\nnames.repository_key_length=12\n")
+            _ = settings.write("repo_word.claude_commands=claude\n")
+        guard = self.guard()
+        repo = eligibility.KnownRepository(".claude", "https://example.invalid/tools/claude_commands")
+        target = SshTarget("mac-linux", "linux", self.fixture / "mac-linux.conf")
+        with mock.patch.object(eligibility, "configured_ssh_target", return_value=target):
+            mirror = self.home / offload.remote_mirror(repo, target="mac-linux", slot=2)
+        root = self.home / offload.linux_mirror_root()
+        self.assertEqual(mirror.parent.parent, root)
+        self.assertRegex(mirror.parent.name, r"^claude_commands-[a-f0-9]{12}$")
+        with (mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(removal_guard, "mount_id", return_value="fixture")):
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.LINUX)
+            self.assertFalse(root.exists())
+            root.mkdir(parents=True)
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.LINUX)
+            self.assertFalse(mirror.parent.exists())
+            mirror.mkdir(parents=True)
+            self.assertIs(guard.match_planned_path(mirror), removal_guard.MirrorForm.LINUX)
+            for path, reason in (
+                (root / "unknown-0123456789ab" / mirror.name, removal_guard.RefusalReason.UNAPPROVED_REPO),
+                (root / "claude_commands-01234567" / mirror.name, removal_guard.RefusalReason.UNMATCHED_FORM),
+                (mirror.with_name("mac-linux-s0"), removal_guard.RefusalReason.UNMATCHED_FORM),
+                (root, removal_guard.RefusalReason.PROTECTED_PATH),
+            ):
+                with self.subTest(path=path):
+                    with self.assertRaises(removal_guard.Refused) as refused:
+                        _ = guard.match_planned_path(path)
+                    self.assertIs(refused.exception.reason, reason)
+        self.assert_refused(mirror, removal_guard.RefusalReason.OUTSIDE_ROOT)
+
+    def test_outside_path_below_a_file_is_outside_root(self) -> None:
+        outside = self.fixture / "file"
+        outside.touch()
+        self.assert_refused(outside / "sample", removal_guard.RefusalReason.OUTSIDE_ROOT)
+        inside = self.root / "sample" / "spare"
+        inside.touch()
+        self.assert_refused(inside / "short", removal_guard.RefusalReason.UNVERIFIED_PATH)
 
     def test_path_with_parent_step_refuses_before_resolution(self) -> None:
         path = self.target / ".." / self.target.name
@@ -604,16 +798,17 @@ class RemovalGuardTests(unittest.TestCase):
         for path, form in cases:
             with self.subTest(path=path):
                 path.mkdir(parents=True, exist_ok=True)
+                self.assertEqual(guard.match_planned_path(path), form)
                 with guard.check(path) as checked:
                     self.assertEqual(checked.form, form)
         ci = self.root / "sample" / "CI"
         for path in (ci / "short", self.root / "sample" / "Main" / "42"):
             path.mkdir()
-            self.assert_refused(path, removal_guard.RefusalReason.OUTSIDE_ROOT)
+            self.assert_refused(path, removal_guard.RefusalReason.UNMATCHED_FORM)
         (ci / "short").rmdir()
         (ci / "42").rmdir()
-        self.assert_refused(ci, removal_guard.RefusalReason.OUTSIDE_ROOT)
-        self.assert_refused(self.root / "sample", removal_guard.RefusalReason.OUTSIDE_ROOT)
+        self.assert_refused(ci, removal_guard.RefusalReason.UNMATCHED_FORM)
+        self.assert_refused(self.root / "sample", removal_guard.RefusalReason.PARENT_NOT_EMPTY)
         empty_repo = self.root / "empty"
         empty_repo.mkdir()
         with guard.check(empty_repo) as checked:

@@ -35,6 +35,7 @@ from scripts.production import change_review, production_doc, staff
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.add_showrunner_test_support import write_guard_proof
 from scripts.production.production_names import GUARD_READY_FILE, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
+from scripts.lib import conf_fixture
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file, recorded_showrunner
@@ -216,6 +217,7 @@ class AddStyleTests(unittest.TestCase):
         build = self.root / "build"
         _ = write_config_fixture(config / "build_folders.conf",
             f"roots.workspace={home / 'worktrees'}\nroots.build={build}\nroots.build.natedev={build}\n"
+            + conf_fixture.main_checkout_setting("sample", self.repo)
             + "# one of: report, enforce\nfolders.check=report\n"
             + "# range: 0.001..1\nlocks.probe_wait_seconds=0.01\n"
             + "# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")
@@ -725,6 +727,22 @@ class AddStyleTests(unittest.TestCase):
         self.assertEqual(self.sync(), original_sync)
         self.assertEqual({path: path.read_text() for path in original_plans}, original_plans)
 
+    def test_unapproved_repo_reattaches_an_unassigned_integration_checkout(self) -> None:
+        record = worktrees.new_record(self.checkout, self.style_branch, self.repo,
+                                      self.initial_tip, "sample-style", "")
+        worktrees.write_record(record)
+        _ = self.run_bootstrap()
+        config = self.root / "home/.claude/config/build_folders.conf"
+        _ = write_config_fixture(config, "main_checkout.sample=\n")
+        caller = self.parent_doc("next")
+
+        _ = self.run_bootstrap(parent=caller)
+
+        self.assertEqual(self.parent_document(), caller)
+        self.assertEqual(self.calls()[-1], self.resume_call())
+        self.assertEqual(worktree_records.checkout_record(self.checkout), record)
+        self.assertFalse((self.checkout / "target").is_symlink())
+
     def test_change_review_credits_the_parent_after_creation_and_reattach(self) -> None:
         _ = self.run_bootstrap()
         with self.subTest(destination="new production"):
@@ -895,6 +913,20 @@ class AddStyleTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("sample-style on branch point main", result.stderr)
                 self.assertEqual((self.doc.read_bytes(), self.git("show-ref"), self.calls()), before)
+
+    def test_unapproved_repo_refuses_before_saving_the_branch_point(self) -> None:
+        config = Path(self.env["CONF_DIR"]) / "build_folders.conf"
+        _ = write_config_fixture(config, "main_checkout.sample=\n")
+        git_config = self.repo / ".git/config"
+        before = git_config.read_bytes()
+
+        result = self.run_bootstrap(success=False)
+
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("repo name is not approved: sample", result.stderr)
+        self.assertEqual(git_config.read_bytes(), before)
+        self.assertFalse(self.doc.exists())
+        self.assertEqual(self.calls(), [])
 
     def test_slash_branch_point_uses_main_checkout_location_even_when_parent_runs_in_a_worktree(self) -> None:
         _ = self.git("branch", "init/catalyst")

@@ -38,7 +38,7 @@ from scripts.hooks.test_showrunner_guard import (
 )
 from scripts.lib import build_folders, models_registry, unit_runs
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture, write_main_checkout_fixture
 from scripts.message import sessions
 from scripts.notify import review
 from scripts.production import (
@@ -763,6 +763,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         try:
             StandbyWriterFixture.setUpClass()
             fixture.setUp()
+            write_main_checkout_fixture(Path(fixture.env["CONF_DIR"]), "origin", fixture.checkout)
             _ = fixture.git("switch", "-c", "main")
             integration = fixture.root / "integration"
             _ = fixture.git("worktree", "add", str(integration), "build-followups")

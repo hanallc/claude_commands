@@ -1584,6 +1584,46 @@ def repo_word(repository: Path) -> str:
     return word_from_checkout(repository)
 
 
+def verified_main_checkouts() -> dict[str, Path]:
+    """Read the repo words and registered main checkouts on this host."""
+    prefix = "main_checkout."
+    settings = _settings()
+    keys: set[str] = set()
+    for key in settings.keys():
+        if not key.startswith(prefix):
+            continue
+        word = key.removeprefix(prefix).partition(".")[0]
+        if not word or key != key.lower():
+            print(f"warning: {settings.source}: invalid main checkout key {key!r}", file=sys.stderr)
+            continue
+        keys.add(prefix + word)
+    configured = settings.values(*sorted(keys)) if keys else {}
+    sources = {"claude": str(Path.home() / ".claude")}
+    sources.update((key.removeprefix(prefix), value)
+                   for key, value in configured.items() if value)
+    verified: dict[str, Path] = {}
+    for word, value in sources.items():
+        try:
+            source = Path(value).expanduser()
+            if not source.is_absolute() or source.is_symlink() or not (source / ".git").is_dir():
+                continue
+            checkout = git_files.at(source)
+            if checkout.git_dir != checkout.common_dir:
+                continue
+            registration = subprocess.run(
+                ["git", "-C", str(checkout.toplevel), "worktree", "list", "--porcelain", "-z"],
+                check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                env=checkout_git_environment(), timeout=repository_git_timeout(),
+            )
+            first, _, fields = registration.stdout.partition("\0")
+            if (first == f"worktree {checkout.toplevel}" and fields.startswith("HEAD ")
+                    and repo_word(checkout.toplevel) == word):
+                verified[word] = checkout.toplevel
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            continue
+    return verified
+
+
 def worktree_path(repo: str, unit: str, short_name: str) -> Path:
     """Return the source path for a named worktree."""
     root = Path(_settings().text("roots.workspace")).expanduser()

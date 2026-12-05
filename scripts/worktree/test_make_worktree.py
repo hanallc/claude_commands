@@ -16,6 +16,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.agents.remote import local_machine
+from scripts.lib import conf_fixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 
@@ -27,12 +28,16 @@ class MakeWorktreeTests(unittest.TestCase):
     def test_only_finished_worktrees_for_the_unit_prevent_creation(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="finished-worktrees-"))).resolve()
         home = root / "fixture home"
-        source = home / "rust/origin"
-        origin = root / "origin.git"
+        source = home / ".claude"
+        origin = root / "claude.git"
         workspace = root / "work trees"
         config = root / "config"
         config.mkdir()
-        _ = write_config_fixture(config / "build_folders.conf", f"roots.workspace={workspace}\n")
+        settings = config / "build_folders.conf"
+        _ = write_config_fixture(settings, f"roots.workspace={workspace}\n"
+                                 + conf_fixture.worktree_build_root_settings(root / "build"))
+        _ = settings.write_text("\n".join(line for line in settings.read_text().splitlines()
+                                          if not line.startswith("repo_word.claude_commands=")) + "\n")
         _ = (config / "copies.conf").write_text("# range: 0.001..\ngit_timeout_seconds=5\n")
         staff_path = root / "staff.json"
         environment = {
@@ -64,7 +69,7 @@ class MakeWorktreeTests(unittest.TestCase):
         def add_tree(path: Path) -> None:
             _ = git(source, "worktree", "add", "--detach", str(path), base)
 
-        home_checkout = workspace / "origin/home/held"
+        home_checkout = workspace / "claude/home/held"
         runner_id, unit_id = str(uuid4()), str(uuid4())
         _ = staff_path.write_text(json.dumps({"schema": 2, "rows": [
             {"id": runner_id, "current_session": runner_id, "kind": "showrunner", "name": "fixture",
@@ -80,10 +85,10 @@ class MakeWorktreeTests(unittest.TestCase):
                          "linux-thread", "linux-foreign-process", "linux-permission-denied", "mac-omitted-pid",
                          "other-unit", "other-record", "other-unreadable-record", "home", "retry"):
                 with self.subTest(unit=unit):
-                    unit_folder = workspace / "origin" / unit
+                    unit_folder = workspace / "claude" / unit
                     held = unit_folder / "held"
                     if unit in ("other-unit", "other-unreadable-record"):
-                        held = workspace / "origin/another" / unit
+                        held = workspace / "claude/another" / unit
                     add_tree(held)
                     recorded = root / "legacy checkout"
                     directories = finished_worktrees.ProcessDirectoriesRead((root,))
@@ -195,7 +200,7 @@ class MakeWorktreeTests(unittest.TestCase):
 
     def check_refusal(self, source: Path, unit: str, environment: dict[str, str],
                       paths: tuple[Path, ...]) -> None:
-        command = ["bash", str(MAKE_WORKTREE), "origin", unit, "new"]
+        command = ["bash", str(MAKE_WORKTREE), "claude", unit, "new"]
         if platform.system() == "Linux":
             # Use a process table that the fixture user can read.
             bubblewrap = shutil.which("bwrap")
