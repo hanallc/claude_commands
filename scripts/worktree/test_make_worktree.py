@@ -16,6 +16,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.agents.remote import local_machine
+from scripts.lib import conf_fixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 
@@ -32,7 +33,8 @@ class MakeWorktreeTests(unittest.TestCase):
         workspace = root / "work trees"
         config = root / "config"
         config.mkdir()
-        _ = write_config_fixture(config / "build_folders.conf", f"roots.workspace={workspace}\n")
+        _ = write_config_fixture(config / "build_folders.conf", f"roots.workspace={workspace}\n"
+                                 + conf_fixture.worktree_build_root_settings(root / "build"))
         _ = (config / "copies.conf").write_text("# range: 0.001..\ngit_timeout_seconds=5\n")
         staff_path = root / "staff.json"
         environment = {
