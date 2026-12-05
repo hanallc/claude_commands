@@ -910,15 +910,34 @@ def _timer_prefix(key: BatchRecipientKey) -> str:
 BATCH_TIMER_RETRY_SECONDS = 30
 
 
+def record_director_timer_backoff(key: BatchRecipientKey, unit: str, delay: float) -> None:
+    path = key.state_path.with_suffix(".timer-backoff")
+    # The callback can report contention on the batch lock itself.
+    with _file_lock(path.with_suffix(".timer-backoff.lock"), fcntl.LOCK_EX):
+        timer = cast(dict[str, object], _read_batch_record(key.state_path).get("timer") or {})
+        if timer.get("unit") == unit:
+            record = {"unit": unit, "until": time() + delay}
+            write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
+
+
+def _director_timer_is_backing_off(key: BatchRecipientKey, unit: str, at: float) -> bool:
+    record = _read_batch_record(key.state_path.with_suffix(".timer-backoff"))
+    until = record.get("until")
+    return record.get("unit") == unit and isinstance(until, (int, float)) and at < until
+
+
 def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: ProducerReleaseTime, *,
               replace_active: bool = False, require_timer: bool = False) -> RecipientBatchState:
     timer = state.timer
-    # An active director timer can have a retry delay.
-    if (not replace_active and isinstance(timer, ScheduledProducerTimer)
-            and (key.value.startswith(DIRECTOR_BATCH_PREFIX) or timer.release == release or timer.release.epoch <= time()
-                 or (state.ready or isinstance(state.releasing, ReservedMessageBatch)) and timer.release.epoch <= release.epoch)
-            and _timer_active(timer.unit)):
-        return state
+    if isinstance(timer, ScheduledProducerTimer):
+        at = time()
+        director = key.value.startswith(DIRECTOR_BATCH_PREFIX)
+        keep_schedule = not replace_active and (
+            timer.release == release or timer.release.epoch <= at
+            or (director or state.ready or isinstance(state.releasing, ReservedMessageBatch))
+            and timer.release.epoch <= release.epoch)
+        if (keep_schedule or director and _director_timer_is_backing_off(key, timer.unit, at)) and _timer_active(timer.unit):
+            return state
     unit = _timer_prefix(key) + uuid4().hex
     if sys.platform == "darwin":
         invocation = ["env", *(f"{name}={os.environ[name]}" for name in ("XDG_STATE_HOME", "CONF_DIR") if name in os.environ),

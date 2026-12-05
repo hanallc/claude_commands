@@ -7268,6 +7268,10 @@ def release_batch_from_timer(key: review_hold.BatchRecipientKey, unit: str) -> R
     if isinstance(result, DirectorBatchLockBusy):
         base = conf.read("send").number("director_batch_lock_backoff_seconds")
         delay = base * (1 + random.random())
+        try:
+            review_hold.record_director_timer_backoff(key, unit, delay)
+        except OSError as error:
+            print(f"director group timer: could not save the back-off time: {error}", file=sys.stderr)
         print(f"director group timer: {result.detail}. Retry after {delay:.1f} seconds.",
               file=sys.stderr, flush=True)
         # The timer starts its interval when the service exits.

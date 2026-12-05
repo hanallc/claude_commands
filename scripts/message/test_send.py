@@ -2964,6 +2964,68 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(timers.active_callbacks(), [])
         self.assertEqual(send.main(callback.callback), send.EXIT["skipped"])
 
+    def test_new_director_report_moves_the_timer_to_an_earlier_release(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        timers = FakeProducerTimers(self.root)
+        original, = timers.active_callbacks()
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1")
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=10)):
+            self.assertEqual(self.send_director("Second report.").outcome, "kept")
+
+        earlier, = timers.active_callbacks()
+        self.assertNotEqual(earlier.unit, original.unit)
+        self.assertIn("--on-active=50.000000s", earlier.arguments)
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=1)):
+            self.assertEqual(send.main(earlier.callback), send.EXIT["sent"])
+        delivered, = self.relayed
+        self.assertIn("First report.", delivered.text)
+        self.assertIn("Second report.", delivered.text)
+
+    def test_forced_director_release_with_an_uncertain_reply_retries_in_30_seconds(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report with a lost reply.").outcome, "kept")
+        timers = FakeProducerTimers(self.root)
+        original, = timers.active_callbacks()
+        self.outcome = send.UncertainRelayDelivery("failed", "fixture lost reply")
+        forced = at + timedelta(seconds=10)
+        with mock.patch.object(send, "now", return_value=forced):
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "failed")
+
+        retry, = timers.active_callbacks()
+        self.assertNotEqual(retry.unit, original.unit)
+        self.assertIn("--on-active=30.000000s", retry.arguments)
+        with mock.patch.object(send, "now", return_value=forced + timedelta(seconds=30)):
+            self.assertEqual(send.main(retry.callback), send.EXIT["pending"])
+        self.assertEqual(timers.active_callbacks(), [retry])
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_new_director_report_keeps_the_timer_during_lock_backoff(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        timers = FakeProducerTimers(self.root)
+        callback, = timers.active_callbacks()
+        _ = write_config_fixture(self.root / "config/send.conf",
+                                 "session_batch_minutes=2\ndirector_batch_lock_backoff_seconds=43")
+        # The batch lock can prevent even the first check of an early callback.
+        with (file_lock.exclusive(key.state_path.with_suffix(".lock")),
+              mock.patch("random.random", return_value=0.5),
+              mock.patch.object(os, "execvp", side_effect=OSError("fixture exec")) as delay):
+            self.assertEqual(send.main(callback.callback), send.EXIT["failed"])
+        delay.assert_called_once_with("sleep", ["sleep", "34.5"])
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=64)):
+            self.assertEqual(self.send_director("Report during back-off.").outcome, "kept")
+        self.assertEqual(timers.active_callbacks(), [callback])
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=65)):
+            self.assertEqual(self.send_director("Report after back-off.").outcome, "kept")
+        earlier, = timers.active_callbacks()
+        self.assertNotEqual(earlier.unit, callback.unit)
+        self.assertIn("--on-active=55.000000s", earlier.arguments)
+
     def test_pending_director_group_keeps_its_timer_with_a_later_group_waiting(self) -> None:
         at = self.director_batch()
         self.assertEqual(self.send_director("Report with uncertain delivery.").outcome, "kept")
