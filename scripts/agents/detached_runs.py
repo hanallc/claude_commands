@@ -1268,15 +1268,21 @@ def reap_orphan(path: Path) -> None:
 
 
 def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
+    """Retry slice reads for the selected runs before the admission scan."""
+    runs = _runs_dir(session_dir)
+    if runs.is_dir():
+        _retry_orphan_slice_reads(sorted(runs.glob("*.json")), worker)
+    return _reap_orphans(runs, worker)
+
+
+def _reap_orphans(runs: Path, worker: str = "") -> list[str]:
     """Recover results after the command and owned group processes end.
 
     Deliver the saved command status when available.
     The start lock serializes orphan scans.
     """
-    runs = _runs_dir(session_dir)
     result = OrphanReapResult()
     if runs.is_dir():
-        _retry_orphan_slice_reads(sorted(runs.glob("*.json")), worker)
         with (runs / ".start.lock").open("a") as admission:
             fcntl.flock(admission, fcntl.LOCK_EX)
             result = _reap_orphans_locked(runs, worker)
@@ -4752,7 +4758,9 @@ def command_supervisor_gone(args: argparse.Namespace) -> int:
             if remaining <= 0:
                 break
             time.sleep(min(0.05, remaining))
-    _ = reap_orphans(str(path.resolve().parent.parent))
+    path = path.resolve()
+    _retry_orphan_slice_reads((path,))
+    _ = _reap_orphans(path.parent)
     return 0
 
 

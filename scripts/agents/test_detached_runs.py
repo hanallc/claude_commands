@@ -2979,6 +2979,42 @@ sys.exit(1)
         self.assertIn("Result: FAIL (exit 7)", self.sent[0])
 
     @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_unreadable_orphan_slices_do_not_delay_a_watcher_result(self) -> None:
+        path, cgroups, events = self.record_populated_slice()
+        _ = events.write_text("populated 0\n")
+        self.update_record(path, pid=DEAD_PID, exit_code=7, slice_cleanup_pending=True)
+        other_runs: list[Path] = []
+        for index in range(3):
+            other_path, _, other_events = self.record_populated_slice(run_id=f"other-{index}")
+            self.update_record(other_path, pid=DEAD_PID, exit_code=3, slice_cleanup_pending=True)
+            other_events.unlink()
+            other_runs.append(other_path)
+        began = now = 10.0
+
+        def advance(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        with (patch.object(os, "setsid"),
+              patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "slice_has_ended", wraps=process_stop.slice_has_ended) as read_end,
+              patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 3.0)),
+              patch.object(send, "send", return_value=send.Result("queued", "private fixture")),
+              patch.object(time, "monotonic", side_effect=lambda: now),
+              patch.object(time, "sleep", side_effect=advance),
+              contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(detached_runs.main(["supervisor-gone", str(path)]), 0)
+        self.assertEqual(now, began)
+        (result,) = self.sent
+        self.assertIn("Result: FAIL (exit 7)", result)
+        for other_path in other_runs:
+            saved = detached_run_record.read_detached_record(other_path)
+            self.assertEqual(saved["status"], "running")
+            scope = saved.get("command_slice")
+            assert scope is not None
+            self.assertEqual(read_end.call_args_list.count(call(scope)), 1)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
     def test_missing_controller_receipt_appears_in_the_finished_result(self) -> None:
         path, events, link = self.record_slice_with_broken_controller()
         unit = "cloud-gate-" + "a" * 32
@@ -3133,10 +3169,10 @@ sys.exit(1)
             self.start(["next command"])[0].assert_called_once()
         self.assertEqual(cast(object, json.loads(index.read_text())), [new_entry])
 
-    def record_populated_slice(self) -> tuple[Path, Path, Path]:
-        path = self.record(["fixture command"])
+    def record_populated_slice(self, *, run_id: str = "r1") -> tuple[Path, Path, Path]:
+        path = self.record(["fixture command"], run_id=run_id)
         cgroups = self.root / "cgroups"
-        scope = cgroups / "builds.slice/builds-detached.slice/builds-detached-r1.slice"
+        scope = cgroups / "builds.slice/builds-detached.slice" / f"builds-detached-{run_id}.slice"
         scope.mkdir(parents=True)
         identity: process_stop.RunSliceIdentity = {
             "unit": scope.name, "path": "/" + str(scope.relative_to(cgroups)),
@@ -3782,7 +3818,7 @@ sys.exit(status)
 
                 with (self.darwin_without_pidfds(),
                       patch.object(detached_runs, "_scope_stop_graces", return_value=(grace, 2.0)),
-                      patch.object(detached_runs, "reap_orphans", return_value=[]) as reap,
+                      patch.object(detached_runs, "_reap_orphans", return_value=[]) as reap,
                       patch.object(os, "getpgrp", side_effect=[leader, os.getpgrp()]),
                       patch.object(os, "setsid"),
                       patch.object(os, "killpg", side_effect=send_term),
@@ -3794,7 +3830,7 @@ sys.exit(status)
                 self.assertEqual(reads, expected)
                 self.assertEqual(now, began + grace)
                 sleep.assert_not_called()
-                reap.assert_called_once_with(str(self.session.resolve()))
+                reap.assert_called_once_with(path.resolve().parent)
 
     def test_watcher_limits_the_unscoped_group_scan_to_the_stop_grace(self) -> None:
         leader = DEAD_PID
@@ -3820,7 +3856,7 @@ sys.exit(status)
               patch.object(process_stop, "supported", return_value=True),
               patch.object(detached_runs, "stop_command", return_value=False),
               patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 2.0)),
-              patch.object(detached_runs, "reap_orphans", return_value=[]) as reap,
+              patch.object(detached_runs, "_reap_orphans", return_value=[]) as reap,
               patch.object(os, "setsid"),
               patch.object(process_start, "proc_table_start", side_effect=read_start) as read,
               patch.object(subprocess, "run", side_effect=scan) as ps,
@@ -3831,7 +3867,7 @@ sys.exit(status)
         read.assert_called_once()
         ps.assert_called_once()
         sleep.assert_not_called()
-        reap.assert_called_once_with(str(self.session.resolve()))
+        reap.assert_called_once_with(path.resolve().parent)
 
     def test_stop_finds_the_record_of_a_bare_run_id_supervised_from_a_scripts_copy(self) -> None:
         # List 1194: widget passed the bare run id of a run that verify.sh supervised from a session copy.
