@@ -95,15 +95,20 @@ A director group waits while nate types in a showrunner's session.
 A group for a paused director moves to the pause hold.
 An offline director receives the group in the staff mailbox. A later clear keeps the same mailbox.
 A retired director can receive the group while the original process still owns the conversation.
-The system archives an undeliverable group and sends one notice per saved sender staff ID.
+If the group has no verified recipient, the system archives it and sends one notice per saved sender staff ID.
 If staff admission reuses a sender's ID, the notice can reach the replacement (List 2315).
 If an older group lacks proof of a sender's staff ID, that notice stays pending.
 A failed release keeps the saved messages and lets the lifecycle operation continue.
 
+When a relay owner exits with a pending delivery, the next release scans the director's transcripts in all Claude accounts.
+The scan reads plain and compressed files and checks user records and queued prompts from peers.
+A matching receipt confirms delivery and settles the group.
+At the saved limit, the release archives a group without a receipt and reports its ID.
+The next group can proceed without another send of the archived group.
+
 **Known limits.** If direct delivery succeeds and its receipt write fails, a later release can send a second copy (List 2315).
 The recipient still receives the message.
 If the deadline passes after the final socket write starts, the group waits for the owner process to exit (List 2315).
-After exit, a receipt can confirm one delivery.
 A final socket write can finish after a clear changes the conversation owner (List 2315).
 A director can retire after queue acceptance and leave an unread group in the mailbox (List 2315).
 

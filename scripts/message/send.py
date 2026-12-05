@@ -135,7 +135,7 @@ import sys
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -150,7 +150,7 @@ from scripts.herdr.place import HerdrPlace
 from scripts.agents import remote as machine_routes
 from scripts.agents import worker_lifecycle
 from scripts.herdr import herdr_types, message_proof as _message_proof
-from scripts.lib import process_group
+from scripts.lib import process_group, transcripts
 from scripts.message.address import CODEX_PREFIX, SESSION_PREFIX, SOCKET_PREFIX, STAFF_PREFIX, USER as USER, WORKER_PREFIX
 from scripts.production import session_staff, staff, unit_lookup, unit_names
 from scripts.lib import agent_program, conf, file_lock, machines, operation_deadline, process_start, session_folder
@@ -2262,6 +2262,10 @@ class BatchSubmissionUnconfirmed(RepeatUnconfirmed):
     """The batch owner stopped after submission started."""
 
 
+class DirectorRelayLimitReached(BatchSubmissionUnconfirmed):
+    """The director group reached its saved limit without a receipt."""
+
+
 def start_batch_submission(state: KeyState, pid: int, started: str) -> None:
     attempt = state.get("batch_submission")
     if attempt is None or attempt["stage"] != "prepared":
@@ -2315,6 +2319,48 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
     return False
 
 
+def _director_receipt_in_record(record: dict[str, object], text: str) -> bool:
+    match record:
+        case {"type": "attachment", "attachment": {
+            "type": "queued_command", "commandMode": "prompt", "isMeta": True,
+            "origin": {"kind": "peer", "body": str(body)},
+        }}:
+            return text in body.splitlines()
+        case {"type": "user", "message": {"role": "user"}, "origin": {"kind": "peer"}}:
+            from scripts.production import worker_admission
+
+            entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
+            return entry.startswith("user:\n") and text in entry.splitlines()
+        case _:
+            return False
+
+
+def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
+    """Find a peer receipt in the plain or compressed Claude transcripts."""
+    from scripts.production import worker_admission
+
+    for config in sessions.config_dirs():
+        try:
+            candidates = list(transcripts.claude_transcript_candidates(config, receipt["session"]))
+        except (OSError, ValueError):
+            continue
+        for candidate in candidates:
+            for source in (candidate, candidate.with_suffix(".jsonl.zst")):
+                try:
+                    if not source.is_file():
+                        continue
+                    with closing(worker_admission.transcript_records(source)) as records:
+                        for record in records:
+                            operation_deadline.check()
+                            if isinstance(record, dict) and _director_receipt_in_record(record, receipt["text"]):
+                                return True
+                except TimeoutError:
+                    raise
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    continue
+    return False
+
+
 def relay_refusal_path(entry_id: str) -> Path:
     return STATE / ".relay-refusals" / entry_id
 
@@ -2341,7 +2387,8 @@ def recover_relay_refusal(states: KeyStates, key: str, recipient: str,
 
 def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
                      review_delivery: bool = False,
-                     director_batch: bool = False) -> ClaimGranted | RepeatAccepted | RepeatPending:
+                     director_batch: bool = False,
+                     director_receipt_found: bool | None = None) -> ClaimGranted | RepeatAccepted | RepeatPending:
     """Advance only from the saved stage or a definite receipt."""
     state = states.get(key, {"last": {}})
     pending = pending_deliveries(state).get(recipient)
@@ -2372,11 +2419,17 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         batch = state.get("batch_submission")
         if reservation["stage"] == "relay-unconfirmed" and (
                 (batch is not None and batch["stage"] == "submitting") or "transcript_receipt" in reservation):
-            if "transcript_receipt" in reservation and relay_transcript_received(reservation["transcript_receipt"]):
+            present = (director_receipt_found if director_batch else
+                       "transcript_receipt" in reservation and relay_transcript_received(reservation["transcript_receipt"]))
+            if present:
                 _ = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
                 state["last"][recipient] = pending["started"]
                 state["once_accepted"] = True
                 return RepeatAccepted("the transcript contains the relay receipt")
+            if director_receipt_found is False:
+                elapsed = (now() - datetime.fromisoformat(pending["started"])).total_seconds()
+                if elapsed >= pending["limit_seconds"]:
+                    return DirectorRelayLimitReached("The transcript did not confirm delivery within the saved limit.")
             return BatchSubmissionUnconfirmed(POSTMASTER_UNCONFIRMED)
         if reservation["stage"] == "relay-unconfirmed" and batch is not None and batch["stage"] == "prepared":
             release_postmaster_claim(state, recipient, pending)
@@ -6516,10 +6569,20 @@ def finish_pause_delivery(options: Options, files: review_hold.PauseFiles, resul
 
 
 def once_relay_status(key: str, *, require_readable: bool = False,
-                      director_batch: bool = False) -> ClaimGranted | RepeatAccepted | RepeatPending:
+                      director_state: KeyState | None = None) -> ClaimGranted | RepeatAccepted | RepeatPending:
     status: ClaimGranted | RepeatPending = ClaimGranted()
+    scanned: dict[str, tuple[PendingDelivery, bool]] = {}
+    if director_state is not None:
+        for address, attempt in pending_deliveries(director_state).items():
+            claim = attempt.get("postmaster")
+            if (attempt.get("once_per_key") and claim is not None and claim["stage"] == "relay-unconfirmed"
+                    and _owner_released(claim)):
+                receipt = claim.get("transcript_receipt")
+                scanned[address] = (attempt, receipt is not None and director_relay_transcript_received(receipt))
     with key_states(require_readable=require_readable) as states:
         state = states.get(key, {"last": {}})
+        if director_state is not None and (state.get("once_accepted") or state.get("once_confirmed")):
+            return RepeatAccepted(ONCE_ACCEPTED)
         for address, attempt in pending_deliveries(state).items():
             if not attempt.get("once_per_key"):
                 continue
@@ -6527,7 +6590,10 @@ def once_relay_status(key: str, *, require_readable: bool = False,
                 if key.startswith("producer-batch:"):
                     return BatchSubmissionUnconfirmed(CODEX_PANE_UNCONFIRMED)
                 return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
-            prior = postmaster_claim(states, key, address, director_batch=director_batch)
+            scan = scanned.get(address)
+            receipt_found = scan[1] if scan is not None and scan[0] == attempt else None
+            prior = postmaster_claim(states, key, address, director_batch=director_state is not None,
+                                     director_receipt_found=receipt_found)
             if isinstance(prior, (RepeatAccepted, BatchSubmissionUnconfirmed)):
                 return prior
             if isinstance(prior, RepeatPending):
@@ -7151,7 +7217,7 @@ def director_batch_receipt(batch: review_hold.ReservedMessageBatch, session: str
             return RepeatAccepted(ONCE_ACCEPTED)
         if state.get("once_remote") or state.get("once_delivery_interrupted"):
             return RepeatPending("the earlier group delivery is unconfirmed")
-    return once_relay_status(batch.receipt, require_readable=True, director_batch=True)
+    return once_relay_status(batch.receipt, require_readable=True, director_state=state)
 
 
 def queue_director_batch(mailbox: StaffClaudeRecipient, batch: review_hold.ReservedMessageBatch,
@@ -7352,9 +7418,13 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     if not reason or saved.get("id") != batch.id or not as_list(saved.get("messages")):
                         return Result("retry", f"the undeliverable group record is unreadable at {archive}")
                     remaining = replace(batch, messages=review_hold.read_review_messages(saved["messages"]))
+                    relay_limit_reached = saved.get("relay_limit_reached") is True
                     prior = DirectorBatchUndeliverable("failed", reason)
                 else:
                     prior = director_batch_receipt(batch, session, owner)
+                    relay_limit_reached = isinstance(prior, DirectorRelayLimitReached)
+                    if isinstance(prior, DirectorRelayLimitReached):
+                        prior = DirectorBatchUndeliverable("failed", f"Group {batch.id} is undeliverable. {prior.reason}")
                     remaining = replace(batch, messages=undelivered_director_messages(batch))
                 if isinstance(prior, RepeatPending):
                     return Result("pending", prior.reason)
@@ -7387,10 +7457,14 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         result = route_director_batch(session, remaining, generation, owner, row, membership, stopped=stopped)
                 if isinstance(result, DirectorBatchUndeliverable):
                     if not archive.exists():
-                        write_atomic(archive, json.dumps({"reason": result.detail, **asdict(remaining)}), new_file_mode=0o600)
+                        saved = {"reason": result.detail, **asdict(remaining)}
+                        if relay_limit_reached:
+                            saved["relay_limit_reached"] = True
+                        write_atomic(archive, json.dumps(saved), new_file_mode=0o600)
                     sync_folder(archive.parent)
-                    remove_undeliverable_director_queue(session, owner, batch.receipt)
-                    if report_undeliverable_director_batch(remaining, archive, result.detail):
+                    if not relay_limit_reached:
+                        remove_undeliverable_director_queue(session, owner, batch.receipt)
+                    if relay_limit_reached or report_undeliverable_director_batch(remaining, archive, result.detail):
                         review_hold.settle_producer_batch(key, batch, now().timestamp(),
                             review_hold.BatchSettlement.UNDELIVERABLE, schedule=not stopped)
                     return Result("failed", f"{result.detail} The undeliverable group is saved in {archive}.")
