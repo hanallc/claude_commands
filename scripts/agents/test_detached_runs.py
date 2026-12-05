@@ -2307,8 +2307,7 @@ sys.exit(1)
                           (path.parent / ".start.lock").open("a") as admission,
                           contextlib.redirect_stderr(io.StringIO())):
                         fcntl.flock(admission, fcntl.LOCK_EX)
-                        reaped = detached_runs._reap_orphans_locked(  # pyright: ignore[reportPrivateUsage]
-                            path.parent, retry_slice_read=True)
+                        reaped = detached_runs._reap_orphans_locked(path.parent)  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(reaped.run_ids, [path.stem])
                     self.assertEqual(reaped.pending_completions, [path])
                     saved = worker_lifecycle.read_json_object(path)
@@ -2871,6 +2870,39 @@ sys.exit(1)
               contextlib.redirect_stderr(io.StringIO())):
             self.start(["next command"])[0].assert_called_once()
         self.assertEqual(now, began)
+
+    @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
+    def test_start_does_not_wait_for_reap_to_retry_a_slice_read(self) -> None:
+        path, cgroups, events = self.record_populated_slice()
+        self.update_record(path, pid=DEAD_PID, exit_code=7, slice_cleanup_pending=True)
+        events.unlink()
+        now = 10.0
+
+        def start_during_retry(seconds: float) -> None:
+            nonlocal now
+            try:
+                with (path.parent / ".start.lock").open("a") as admission:
+                    fcntl.flock(admission, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.fail("Reap holds the admission lock during a slice read retry.")
+            began = now
+            self.start(["next command"])[0].assert_called_once()
+            self.assertEqual(now, began)
+            _ = events.write_text("populated 0\n")
+            now += seconds
+
+        with (patch.object(detached_runs, "caller_from_environment", return_value=detached_runs.NotDetachedWorker()),
+              patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 3.0)),
+              patch.object(detached_runs, "_start_deferred_delivery"),
+              patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(time, "monotonic", side_effect=lambda: now),
+              patch.object(time, "sleep", side_effect=start_during_retry) as retry_delay,
+              contextlib.redirect_stdout(io.StringIO()),
+              contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.session)]), 0)
+            retry_delay.assert_called_once()
+        saved = detached_run_record.read_detached_record(path)
+        self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 7))
 
     @unittest.skipUnless(process_stop.supported(), "run slices need Linux")
     def test_reap_saves_a_controller_cleanup_error_after_the_supervisor_exits(self) -> None:

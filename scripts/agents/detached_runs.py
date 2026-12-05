@@ -784,20 +784,17 @@ def _finish_command_cleanup(path: Path, run_slice: process_stop.RunSliceIdentity
         _confirm_slice_end(path, run_slice, cleanup=_retain_controller_cleanup_failure(run_slice, error))
 
 
-def _resume_slice_stop(
-    path: Path, run_slice: process_stop.RunSliceIdentity, *, allow_cleanup: bool, retry_slice_read: bool,
-) -> None:
+def _resume_slice_stop(path: Path, run_slice: process_stop.RunSliceIdentity, *, allow_cleanup: bool) -> None:
     with _scope_stop_lock(path, blocking=False) as acquired:
         if not acquired:
             return
         record = _read_record(path)
         if record.get("command_slice") != run_slice or record["status"] != "running":
             return
-        cleanup_pending = allow_cleanup and bool(record.get("slice_cleanup_pending"))
-        cleanup = cleanup_pending and not record.get("stop_pass_requested")
-        retry_seconds = _scope_stop_graces()[0] if cleanup_pending and retry_slice_read else 0.0
+        cleanup = (allow_cleanup and bool(record.get("slice_cleanup_pending"))
+                   and not record.get("stop_pass_requested"))
         try:
-            ended = _read_slice_end(run_slice, retry_seconds=retry_seconds)
+            ended = process_stop.slice_has_ended(run_slice)
         except process_stop.ControllerCleanupFailedAfterSliceEnd as error:
             if not cleanup or _is_builds_stop(record):
                 raise
@@ -1240,6 +1237,20 @@ class OrphanReapResult:
                 print(" ".join(str(read_error).splitlines()), file=sys.stderr)
 
 
+def _retry_orphan_slice_reads(paths: Sequence[Path], worker: str = "") -> None:
+    """Retry reads before admission. The admission scan reads the current state once."""
+    for path in paths:
+        with contextlib.suppress(SystemExit, worker_lifecycle.WorkerStateUnreadable, OSError, ValueError):
+            record = _read_record_if_present(path)
+            if (record is None or record["status"] != "running" or (worker and record.get("worker") != worker)
+                    or not record.get("slice_cleanup_pending") or not (run_slice := record.get("command_slice"))
+                    or _supervisor_alive(path, record)):
+                continue
+            with _scope_stop_lock(path, blocking=False) as acquired:
+                if acquired:
+                    _ = _read_slice_end(run_slice, retry_seconds=_scope_stop_graces()[0])
+
+
 def reap_orphan(path: Path) -> None:
     """Recover one run while keeping other records available for comparison."""
     record = worker_lifecycle.read_json_object(path)
@@ -1249,9 +1260,10 @@ def reap_orphan(path: Path) -> None:
         return
     if _supervisor_alive(path, record):
         return
+    _retry_orphan_slice_reads((path,))
     with (path.parent / ".start.lock").open("a") as admission:
         fcntl.flock(admission, fcntl.LOCK_EX)
-        result = _reap_orphans_locked(path.parent, only=path, retry_slice_read=True)
+        result = _reap_orphans_locked(path.parent, only=path)
     result.complete()
 
 
@@ -1264,9 +1276,10 @@ def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
     runs = _runs_dir(session_dir)
     result = OrphanReapResult()
     if runs.is_dir():
+        _retry_orphan_slice_reads(sorted(runs.glob("*.json")), worker)
         with (runs / ".start.lock").open("a") as admission:
             fcntl.flock(admission, fcntl.LOCK_EX)
-            result = _reap_orphans_locked(runs, worker, retry_slice_read=True)
+            result = _reap_orphans_locked(runs, worker)
         result.complete()
     run = runs.parent
     if next(run.glob(".*.pending-done.json"), None) is not None:
@@ -1278,9 +1291,7 @@ def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
     return result.run_ids
 
 
-def _reap_orphans_locked(
-    runs: Path, worker: str = "", *, only: Path | None = None, retry_slice_read: bool,
-) -> OrphanReapResult:
+def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = None) -> OrphanReapResult:
     """Reap orphan records while the caller holds the runs-folder admission lock."""
     now = time.time()
     records: list[tuple[Path, RunRecord]] = []
@@ -1305,8 +1316,7 @@ def _reap_orphans_locked(
                 or raw.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
                 or (raw.get("slice_cleanup_pending") and not supervisor_alive)):
             try:
-                _resume_slice_stop(path, run_slice, allow_cleanup=not supervisor_alive,
-                                   retry_slice_read=retry_slice_read)
+                _resume_slice_stop(path, run_slice, allow_cleanup=not supervisor_alive)
             except (OSError, ValueError) as error:
                 print(f"detached_runs: {path.stem}: stop recovery failed: {error}", file=sys.stderr)
                 if not supervisor_alive and "exit_code" in raw:
@@ -2971,7 +2981,7 @@ def command_start(args: argparse.Namespace) -> int:
             if refusal := _start_refusal(Path(session_dir)):
                 print(f"detached_runs: {session_dir}: {refusal}", file=sys.stderr)
                 return 2
-            reaped = _reap_orphans_locked(runs, retry_slice_read=False)
+            reaped = _reap_orphans_locked(runs)
             if twin := live_twin(runs, identity, command, tree_key):
                 started = time.strftime("%H:%M:%S", time.localtime(twin["started_at"]))
                 print(f"run {twin['run_id']} is already running for {name} on these files (started {started}, "
