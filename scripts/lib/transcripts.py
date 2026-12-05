@@ -10,6 +10,7 @@ import pwd
 import re
 import subprocess
 import tempfile
+import time
 from typing import BinaryIO, TypedDict, cast
 
 
@@ -141,13 +142,42 @@ def transcript_source(path: Path) -> Path:
     return path
 
 
+def _decoder_command(source: Path) -> list[str]:
+    return ["zstd", "-q", "-d", "-c", "--", str(source)]
+
+
 def decompress_transcript(source: Path, output: BinaryIO, *, timeout: float | None = None) -> None:
     """Decode a compressed transcript to the caller's stream."""
-    command = ["zstd", "-q", "-d", "-c", "--", str(source)]
+    command = _decoder_command(source)
     if timeout is None:
         _ = subprocess.run(command, stdout=output, stderr=subprocess.PIPE, check=True)
     else:
         _ = subprocess.run(command, stdout=output, stderr=subprocess.PIPE, check=True, timeout=timeout)
+
+
+def decompress_transcript_with_progress(source: Path, output: BinaryIO, stall_seconds: float) -> None:
+    """Stop the decoder if the output does not grow within the limit."""
+    command = _decoder_command(source)
+    size = os.fstat(output.fileno()).st_size
+    last_progress = time.monotonic()
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(command, stdout=output, stderr=errors) as decoder:
+        while True:
+            try:
+                status = decoder.wait(timeout=min(1, stall_seconds))
+            except subprocess.TimeoutExpired:
+                current = os.fstat(output.fileno()).st_size
+                now = time.monotonic()
+                if current > size:
+                    size = current
+                    last_progress = now
+                elif now - last_progress >= stall_seconds:
+                    decoder.kill()
+                    raise TimeoutError(f"The decoder produced no bytes in {stall_seconds:g} seconds.") from None
+                continue
+            if status:
+                _ = errors.seek(0)
+                raise subprocess.CalledProcessError(status, command, stderr=errors.read())
+            return
 
 
 @contextmanager

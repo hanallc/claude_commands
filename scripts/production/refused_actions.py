@@ -13,7 +13,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from functools import cached_property
 from pathlib import Path
 from typing import BinaryIO, NotRequired, TypedDict, cast
 
@@ -22,10 +21,12 @@ from scripts.lib import conf, file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.message import rca, session_send
-from scripts.production import record_store, staff, update_registration
+from scripts.production import staff, update_registration
 
 _RECORD_MARKERS = (b'"tool_use"', b'"tool_result"')
 _MISSING_TRANSCRIPT_GRACE = 86400
+_NOTIFIER_TICK_DELAY = 16
+_DECODE_STALL_SECONDS = 120
 
 
 class PendingRefusal(TypedDict):
@@ -62,16 +63,6 @@ class RefusalScan:
     now: float
     deadline: float
     delay: float
-
-    @cached_property
-    def question_owners(self) -> dict[str, tuple[staff.StaffId, ...]]:
-        owners: dict[str, set[staff.StaffId]] = {}
-        for folder in record_store.owner_state_paths(record_store.state_root(), "questions", strict=True):
-            for path in folder.glob("question-*-refusal-*.md"):
-                unit = path.name.removeprefix("question-").rsplit("-refusal-", 1)[0]
-                owners.setdefault(unit, set()).add(staff.StaffId(folder.parent.name))
-        return {unit: tuple(sorted(rows)) for unit, rows in owners.items()}
-
 
 def _read_state(path: Path) -> UnitRefusals:
     try:
@@ -179,14 +170,13 @@ def _decode_archive(path: Path, source: str, folder: Path) -> None:
     partial = target.with_suffix(".partial")
     try:
         with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as output:
-            transcripts.decompress_transcript(path, output)
+            transcripts.decompress_transcript_with_progress(path, output, _DECODE_STALL_SECONDS)
         if _source_key(path, path.stat()) == source:
             _ = partial.replace(target)
         else:
             partial.unlink(missing_ok=True)
-    except subprocess.CalledProcessError as error:
+    except (OSError, subprocess.CalledProcessError) as error:
         write_text_atomic(failed, f"{error}\n", new_file_mode=0o600)
-        partial.unlink(missing_ok=True)
         print(f"refused-actions: {path}: {error}", file=sys.stderr)
 
 
@@ -196,10 +186,14 @@ def _queue_decode(path: Path, source: str, folder: Path, deadline: float) -> Non
         return
     launcher = Path(__file__).resolve().parents[1] / "lib/py"
     # The service keeps the decoder open across scans. systemd allows one decoder at a time.
-    _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--no-block",
-                        "--unit=refused-actions-decode", "--setenv=PATH=" + os.environ.get("PATH", os.defpath),
-                        str(launcher), "-m", "scripts.production.refused_actions", "decode", str(path), source, str(folder)],
-                       capture_output=True, check=False, timeout=budget)
+    result = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--no-block",
+                             "--unit=refused-actions-decode", "--setenv=PATH=" + os.environ.get("PATH", os.defpath),
+                             str(launcher), "-m", "scripts.production.refused_actions", "decode", str(path), source, str(folder)],
+                            capture_output=True, check=False, timeout=min(budget, 1), env={**os.environ, "LC_ALL": "C"})
+    if result.returncode:
+        reason = result.stderr.decode(errors="replace").strip()
+        if "Unit refused-actions-decode.service was already loaded" not in reason:
+            raise OSError(f"Cannot launch the archive decoder (exit {result.returncode}). {reason}")
 
 
 class ArchiveReadState(Enum):
@@ -212,9 +206,8 @@ class ArchiveReadState(Enum):
 def _open_archive(path: Path, source: str, folder: Path, deadline: float
                   ) -> Generator[tuple[BinaryIO, ArchiveReadState] | ArchiveReadState]:
     target = _archive_cache(folder, source)
-    if target.with_suffix(".failed").exists():
-        raise ValueError("Archive decompression failed.")
-    if not target.is_file():
+    failed = target.with_suffix(".failed").exists()
+    if not target.is_file() and not failed:
         _queue_decode(path, source, folder, deadline)
     for candidate, progress in ((target, ArchiveReadState.COMPLETE),
                                 (target.with_suffix(".partial"), ArchiveReadState.DECODING)):
@@ -225,6 +218,8 @@ def _open_archive(path: Path, source: str, folder: Path, deadline: float
         with stream:
             yield stream, progress
         return
+    if failed:
+        raise ValueError("Archive decompression failed.")
     yield ArchiveReadState.WAITING
 
 
@@ -331,16 +326,6 @@ def _prune_decoded(scan: RefusalScan) -> None:
             print(f"refused-actions: {path}: {error}", file=sys.stderr)
 
 
-def _showrunner(member: staff.StaffRow, members: staff.StaffSnapshot) -> staff.StaffRow | None:
-    row = member
-    while row.kind != "showrunner":
-        parent = members.parent_of(row)
-        if parent is None:
-            return None
-        row = parent
-    return row
-
-
 def _discard(state: UnitRefusals, identities: frozenset[str]) -> None:
     for key in identities:
         _ = state["refusals"].pop(key, None)
@@ -349,56 +334,69 @@ def _discard(state: UnitRefusals, identities: frozenset[str]) -> None:
         state["announced"] = ""
 
 
-def _notify(state: UnitRefusals, scan: RefusalScan, key: str, args: list[str]) -> None:
-    if state["announced"] == key:
+@dataclass(frozen=True)
+class OwnerNotice:
+    member: staff.StaffRow
+    session: str
+    question: str
+    key: str
+
+
+def _send_notices(job: RefusalScan, notices: dict[staff.StaffId, OwnerNotice]) -> None:
+    if not notices:
         return
-    budget = min(rca.send_seconds(), scan.deadline - time.monotonic())
-    if budget <= 0:
-        return
-    command = session_send.send_argv(*args, "--key", key, send_script=scan.send)
-    result = subprocess.run(command, capture_output=True, check=False, timeout=budget)
-    if result.returncode == 0:
-        state["announced"] = key
-    elif result.stderr:
-        print(f"refused-actions: {result.stderr.decode(errors='replace').strip()}", file=sys.stderr)
+    deadline = time.monotonic() + rca.send_seconds()
+    for notice in notices.values():
+        member = notice.member
+        try:
+            with file_lock.exclusive(job.folder / f"{member.id}.notice.lock", wait=False) as lock:
+                if lock is file_lock.LockResult.BUSY:
+                    continue
+                with _locked_state(job.folder, member.id) as state:
+                    if not state["refusals"] or state["announced"] == notice.key:
+                        continue
+                budget = deadline - time.monotonic()
+                if budget <= 0:
+                    return
+                command = session_send.send_argv(
+                    "--to", f"session:{notice.session}", "--from", "refused-actions", "--once-per-key",
+                    "--text", f"For you has question {notice.question} about a permission refusal in {member.name}.",
+                    "--key", notice.key, send_script=job.send)
+                result = subprocess.run(command, capture_output=True, check=False, timeout=budget)
+                if result.returncode:
+                    reason = (result.stderr or b"").decode(errors="replace").strip()
+                    raise OSError(f"The owner notice failed (exit {result.returncode}). {reason}")
+                with _locked_state(job.folder, member.id) as state:
+                    if state["refusals"]:
+                        state["announced"] = notice.key
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            _log_member_error(member, error)
 
 
-def _question_owner(member: staff.StaffRow, members: staff.StaffSnapshot) -> staff.StaffRow:
-    owner = _showrunner(member, members)
-    if owner is not None:
-        return owner
-    settings = conf.read_or_repository("console", missing_keys_from_repository=True)
-    identity = staff.StaffId(settings.values("owner.default").get("owner.default", ""))
-    owner = members.by_id(identity)
-    if owner is None or owner.kind != "showrunner":
-        raise ValueError("The configured default Review owner is unavailable.")
-    return owner
-
-
-def _settle(state: UnitRefusals, member: staff.StaffRow, members: staff.StaffSnapshot, scan: RefusalScan,
+def _settle(state: UnitRefusals, member: staff.StaffRow, scan: RefusalScan,
+            notices: dict[staff.StaffId, OwnerNotice],
             *, manual: bool = False) -> bool:
     if not state["refusals"]:
         return False
     ready = manual or state["first_at"] + scan.delay <= scan.now
     now = datetime.fromtimestamp(scan.now, user_zone())
     reasons = {key: f"- {refusal['label']}. {refusal['reason']}" for key, refusal in state["refusals"].items()}
-    owner = _question_owner(member, members)
-    saved = update_registration.file_refusal_question(owner, member, now, reasons, ready=ready,
-                                                      prior_owners=scan.question_owners.get(member.id, ()))
+    saved = update_registration.file_refusal_question(update_registration.RefusalOwnerFromStaff.CURRENT,
+                                                      member, now, reasons, ready=ready)
     state["resumed"].update(dict.fromkeys(saved.closed_refusals & state["refusals"].keys(), scan.now))
     _discard(state, saved.closed_refusals)
     question = saved.open_question
     if isinstance(question, update_registration.NoOpenRefusalQuestion):
         return False
-    if owner.current_session:
+    owner = staff.snapshot().by_id(question.owner)
+    if owner is not None and owner.current_session:
         number = question.item.get("review_id", "")
         reopened_by = question.item.get("permission_refusal_reopened_by", "")
         key = f"permission-refusal:{question.owner}/{number}"
         if reopened_by:
             key += "/" + hashlib.sha256(reopened_by.encode()).hexdigest()
-        _notify(state, scan, key,
-                ["--to", f"session:{owner.current_session}", "--from", "refused-actions", "--once-per-key", "--text",
-                 f"For you has question {number} about a permission refusal in {member.name}."])
+        if state["announced"] != key:
+            notices[member.id] = OwnerNotice(member, owner.current_session, number, key)
     return True
 
 
@@ -411,13 +409,15 @@ def scan(job: RefusalScan, members: staff.StaffSnapshot) -> None:
     if job.machine != "natedev":
         return
     job.folder.mkdir(parents=True, exist_ok=True)
+    notices: dict[staff.StaffId, OwnerNotice] = {}
     with file_lock.exclusive(job.folder / ".scan.lock", wait=False) as lock:
         if lock is file_lock.LockResult.BUSY:
             return
-        _scan_members(job, members)
+        _scan_members(job, members, notices)
+    _send_notices(job, notices)
 
 
-def _scan_members(job: RefusalScan, members: staff.StaffSnapshot) -> None:
+def _scan_members(job: RefusalScan, members: staff.StaffSnapshot, notices: dict[staff.StaffId, OwnerNotice]) -> None:
     eligible = [member for member in members.rows if member.kind in ("unit", "showrunner", "producer")]
     cursor = job.folder / ".next-member"
     try:
@@ -434,9 +434,9 @@ def _scan_members(job: RefusalScan, members: staff.StaffSnapshot) -> None:
             continue
         try:
             with _locked_state(job.folder, member.id) as state:
-                _ = _settle(state, member, members, job)
+                _ = _settle(state, member, job, notices)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,
-                update_registration.RegistrationFailure) as error:
+                staff.StaffRefused, update_registration.RegistrationFailure) as error:
             _log_member_error(member, error)
 
     _prune_decoded(job)
@@ -451,9 +451,9 @@ def _scan_members(job: RefusalScan, members: staff.StaffSnapshot) -> None:
                 before = set(state["refusals"])
                 _ = _discover(state, member, job)
                 if set(state["refusals"]) != before and time.monotonic() < job.deadline:
-                    _ = _settle(state, member, members, job)
+                    _ = _settle(state, member, job, notices)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,
-                update_registration.RegistrationFailure) as error:
+                staff.StaffRefused, update_registration.RegistrationFailure) as error:
             _log_member_error(member, error)
         if time.monotonic() >= job.deadline:
             next_member = eligible[(index + offset + 1) % len(eligible)].id
@@ -466,7 +466,7 @@ def _job() -> RefusalScan:
     settings = conf.read_or_repository("stall_watch", missing_keys_from_repository=True)
     seconds = settings.number("refusal_scan_seconds")
     interval = update_registration.REFUSAL_SCAN_INTERVAL_MINUTES * 60
-    delay = max(0, settings.whole("refusal_question_minutes") * 60 - 2 * interval - seconds)
+    delay = max(0, settings.whole("refusal_question_minutes") * 60 - 2 * interval - _NOTIFIER_TICK_DELAY - seconds)
     projects = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / ".claude" / "projects")
     folder = Path(os.environ.get("STALL_WATCH_STATE_DIR") or Path.home() / ".local/state/stall-watch") / "refused-actions"
     send = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
@@ -512,6 +512,7 @@ def main(argv: list[str] | None = None) -> int:
         member = members.by_current_session(staff.caller_identity())
         if member is None or member.kind not in ("unit", "showrunner", "producer"):
             raise ValueError("Run this command in the staff session that owns the refusal.")
+        notices: dict[staff.StaffId, OwnerNotice] = {}
         with _locked_state(job.folder, member.id) as state:
             if command == "resumed" and options.all:
                 cutoff = max(job.now, state.get("resumed_through", 0))
@@ -523,7 +524,7 @@ def main(argv: list[str] | None = None) -> int:
                 for identity, refusal in state["refusals"].items():
                     print(f"{identity} {refusal['label']}")
             elif command == "file":
-                filed = _settle(state, member, members, job, manual=True)
+                filed = _settle(state, member, job, notices, manual=True)
                 if not filed and discovery is Discovery.INCOMPLETE:
                     raise ValueError("The scan is incomplete. Retry file after the scan reads more transcripts.")
             else:
@@ -532,8 +533,9 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("Use pending to find a refusal ID for this session.")
                 state["resumed"].update(dict.fromkeys(targets, job.now))
                 _discard(state, targets)
+        _send_notices(job, notices)
         return 0
-    except (OSError, ValueError, update_registration.RegistrationFailure, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, staff.StaffRefused, update_registration.RegistrationFailure, subprocess.SubprocessError) as error:
         print(f"refused-actions: {error}", file=sys.stderr)
         return 1
 

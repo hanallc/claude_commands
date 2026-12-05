@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from collections.abc import Callable
 from dataclasses import replace
 from contextlib import redirect_stderr
 from datetime import datetime, timezone
@@ -17,7 +18,7 @@ from types import SimpleNamespace
 from typing import BinaryIO, override
 from unittest.mock import patch
 
-from scripts.lib import transcripts
+from scripts.lib import file_lock, transcripts
 from scripts.message import rca
 from scripts.production import investigation, refused_actions, staff, stall_watch, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -42,6 +43,8 @@ class RefusedActionTests(unittest.TestCase):
     alerts: list[list[str]] = []
     alert_status: int = 0
     members: staff.StaffSnapshot = staff.StaffSnapshot(())
+    queue_decode: Callable[[Path, str, Path, float], None] = staticmethod(
+        refused_actions._queue_decode)  # pyright: ignore[reportPrivateUsage]
 
     @override
     def setUp(self) -> None:
@@ -312,7 +315,92 @@ class RefusedActionTests(unittest.TestCase):
             second, = self.questions()
             self.assertEqual(second.path, first.path)
             self.assertEqual(len(second.item.get("permission_refusals", [])), 2)
-            self.assertTrue(partial.is_file())
+        self.assertTrue(partial.is_file())
+
+    def test_archive_decoder_keeps_progress_and_releases_a_stalled_slot(self) -> None:
+        first = self.root / "first.jsonl.zst"
+        second = self.root / "second.jsonl.zst"
+        _ = first.touch()
+        _ = second.touch()
+        source_key = refused_actions._source_key  # pyright: ignore[reportPrivateUsage]
+        keys = {path: source_key(path, path.stat()) for path in (first, second)}
+        progress = refused_actions.ArchiveReadState
+        open_archive = refused_actions._open_archive  # pyright: ignore[reportPrivateUsage]
+        decode = refused_actions._decode_archive  # pyright: ignore[reportPrivateUsage]
+        clock = 100.0
+        active = False
+        started: list[Path] = []
+        stopped: list[Path] = []
+
+        def start(path: Path, source: str, folder: Path, _deadline: float) -> None:
+            nonlocal active
+            if active:
+                return
+            active = True
+            started.append(path)
+            try:
+                decode(path, source, folder)
+            finally:
+                active = False
+
+        class Decoder:
+            def __init__(self, command: list[str], *, stdout: BinaryIO, stderr: BinaryIO) -> None:
+                self.path: Path = Path(command[-1])
+                self.output: BinaryIO = stdout
+                self.waits: int = 0
+
+            def __enter__(self) -> Decoder:
+                return self
+
+            def __exit__(self, *_errors: object) -> None:
+                return
+
+            def wait(self, *, timeout: float) -> int:
+                nonlocal clock
+                if self.path == second:
+                    _ = self.output.write(b"Finished.\n")
+                    self.output.flush()
+                    return 0
+                self.waits += 1
+                clock += timeout
+                if self.waits <= 3:
+                    _ = self.output.write(b"New bytes.\n")
+                    self.output.flush()
+                    with open_archive(second, keys[second], cache, 150) as queued:
+                        test.assertIs(queued, progress.WAITING)
+                raise subprocess.TimeoutExpired(["zstd"], timeout)
+
+            def kill(self) -> None:
+                stopped.append(self.path)
+
+        test = self
+        cache = self.folder / "decoded"
+        with (patch.object(refused_actions, "_queue_decode", side_effect=start),
+              patch.object(refused_actions, "_DECODE_STALL_SECONDS", 2),
+              patch.object(subprocess, "Popen", Decoder),
+              patch.object(time, "monotonic", side_effect=lambda: clock),
+              redirect_stderr(io.StringIO()) as output):
+            with open_archive(first, keys[first], cache, 150) as stalled:
+                assert isinstance(stalled, tuple)
+                self.assertEqual(stalled[0].read().count(b"New bytes."), 3)
+            with open_archive(first, keys[first], cache, 150):
+                pass
+            with open_archive(second, keys[second], cache, 150) as complete:
+                assert isinstance(complete, tuple)
+                self.assertIs(complete[1], progress.COMPLETE)
+                self.assertEqual(complete[0].read(), b"Finished.\n")
+        self.assertIn("produced no bytes", output.getvalue())
+        self.assertEqual(stopped, [first])
+        self.assertEqual(started, [first, second])
+
+    def test_archive_launcher_distinguishes_a_busy_service_from_a_failure(self) -> None:
+        with patch("scripts.production.refused_actions.subprocess.run", side_effect=[
+            subprocess.CompletedProcess([], 1, stderr=b"Unit refused-actions-decode.service was already loaded"),
+            subprocess.CompletedProcess([], 1, stderr=b"Failed to connect to the bus"),
+        ]):
+            self.queue_decode(self.path, "source", self.folder, time.monotonic() + 10)
+            with self.assertRaisesRegex(OSError, "Failed to connect to the bus"):
+                self.queue_decode(self.path, "source", self.folder, time.monotonic() + 10)
 
     def test_next_source_runs_after_a_slow_transcript(self) -> None:
         self.call("first", "mv old new", NOW - 59 * MINUTE)
@@ -361,6 +449,104 @@ class RefusedActionTests(unittest.TestCase):
             self.assertEqual(self.questions(), [])
         self.scan(NOW - MINUTE)
         self.assertEqual(len(self.questions()), 1)
+
+    def test_retry_saves_by_the_hour_across_minute_boundaries(self) -> None:
+        refusal = NOW - 60 * MINUTE + 11
+        self.call("reset", "git reset --hard", refusal)
+        self.scan(NOW - 3 * MINUTE)
+        publish = update_registration._publish_question  # pyright: ignore[reportPrivateUsage]
+        attempts: list[float] = []
+
+        def busy_once(record: update_registration.QuestionRecord, *, wait: bool) -> str:
+            attempts.append(time.time())
+            if len(attempts) == 1:
+                raise BlockingIOError("The Question publication lock is busy.")
+            return publish(record, wait=wait)
+
+        with patch.object(update_registration, "_publish_question", side_effect=busy_once):
+            self.scan(NOW - 2 * MINUTE)
+            self.assertEqual(self.questions(), [])
+            self.scan(NOW - MINUTE + 16)
+        question, = self.questions()
+        self.assertEqual(question.item["since"], "2026-12-05T13:59")
+        self.assertEqual(attempts, [NOW - 2 * MINUTE, NOW - MINUTE + 16])
+        self.assertLessEqual(attempts[-1] + 10, refusal + 60 * MINUTE)
+
+    def test_slow_notice_does_not_hold_the_scan_or_unit_lock(self) -> None:
+        other = replace(UNIT, id=staff.StaffId(fixture_runtime_id("other-unit")), name="other",
+                        current_session=staff.StaffId(fixture_runtime_id("other-session")))
+        self.members = staff.StaffSnapshot((OWNER, UNIT, other))
+        self.call("first", "mv old new", NOW - 59 * MINUTE)
+        self.scan(NOW - 3 * MINUTE)
+        self.path = self.path.with_name(f"{other.current_session}.jsonl")
+        self.call("second", "mv next archive", NOW - 59 * MINUTE)
+        clock = 100.0
+        discover = refused_actions._discover  # pyright: ignore[reportPrivateUsage]
+
+        def discover_to_deadline(state: refused_actions.UnitRefusals, member: staff.StaffRow,
+                                 job: refused_actions.RefusalScan) -> refused_actions.Discovery:
+            nonlocal clock
+            result = discover(state, member, job)
+            if member.id == other.id and job.now == NOW:
+                clock = job.deadline
+            return result
+
+        def send(command: list[str], *, capture_output: bool, check: bool,
+                 timeout: float) -> subprocess.CompletedProcess[bytes]:
+            if any(f"in {UNIT.name}." in word for word in command):
+                self.assertEqual(timeout, 10)
+                with file_lock.exclusive(self.folder / f"{UNIT.id}.lock", wait=False) as lock:
+                    self.assertIs(lock, file_lock.LockResult.ACQUIRED)
+                self.scan(NOW + MINUTE)
+                raise subprocess.TimeoutExpired(command, timeout)
+            return self.send(command, capture_output=capture_output, check=check, timeout=timeout)
+
+        with (patch.object(refused_actions, "_discover", side_effect=discover_to_deadline),
+              patch("scripts.production.refused_actions.subprocess.run", side_effect=send),
+              patch.object(time, "monotonic", side_effect=lambda: clock)):
+            self.scan()
+        self.assertEqual({question.asker for question in self.questions()}, {UNIT.id, other.id})
+        sent, = self.alerts
+        self.assertTrue(any(f"in {other.name}." in word for word in sent))
+
+    def test_transfer_before_manual_filing_uses_the_current_question_store(self) -> None:
+        other = replace(OWNER, id=staff.StaffId(fixture_runtime_id("other-owner")), name="destination",
+                        current_session=staff.StaffId(fixture_runtime_id("other-owner-session")))
+        _ = staff.record_path().write_text(json.dumps({"schema": 2, "rows": [row.to_json() for row in (OWNER, UNIT, other)]}))
+        self.call("first", "mv old new", NOW - 59 * MINUTE)
+        self.scan(NOW - 3 * MINUTE)
+        stale = staff.snapshot()
+        scan_members = refused_actions._scan_members  # pyright: ignore[reportPrivateUsage]
+        filed: list[update_registration.QuestionRecord] = []
+
+        def transfer(job: refused_actions.RefusalScan, members: staff.StaffSnapshot,
+                     notices: dict[staff.StaffId, refused_actions.OwnerNotice]) -> None:
+            with staff.row_operation(UNIT.id):
+                _ = staff.move(UNIT.id, staff.ReportsTo(other.id))
+            self.members = staff.snapshot()
+            self.run_command("file")
+            filed.extend(update_registration.question_records_for_owner(other.id, strict=True))
+            scan_members(job, members, notices)
+
+        with (patch.object(refused_actions, "_scan_members", side_effect=transfer),
+              patch.object(time, "time", return_value=NOW)):
+            job = refused_actions._job()  # pyright: ignore[reportPrivateUsage]
+            refused_actions.scan(job, stale)
+        self.scan(NOW + MINUTE)
+        self.assertEqual(len(filed), 1)
+        self.assertEqual(update_registration.question_records_for_owner(other.id, strict=True), filed)
+        self.assertEqual(self.questions(), [])
+
+    def test_open_question_moves_when_its_previous_owner_retires(self) -> None:
+        self.call("first", "mv old new", NOW - 59 * MINUTE)
+        self.scan()
+        first, = self.questions()
+        other = replace(OWNER, id=staff.StaffId(fixture_runtime_id("other-owner")), name="destination")
+        self.members = staff.StaffSnapshot((other, replace(UNIT, parent=staff.ReportsTo(other.id))))
+        self.scan(NOW + MINUTE)
+        moved, = update_registration.question_records_for_owner(other.id, strict=True)
+        self.assertEqual(moved.item, first.item)
+        self.assertEqual(self.questions(), [])
 
     def test_transfer_keeps_the_existing_question(self) -> None:
         self.call("first", "mv old new", NOW - 59 * MINUTE)

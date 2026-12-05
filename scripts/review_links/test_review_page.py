@@ -382,6 +382,89 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(send.call_args.args[0], unit.id)
         self.assertIn(words, cast(str, send.call_args.args[2]))
 
+    def test_reopened_refusal_moves_after_transfer_and_keeps_both_answers(self) -> None:
+        unit = self.fixture.unit
+        moments = datetime.now(user_zone())
+        words = 'Keep both files.'
+        owner = update_registration.RefusalOwnerFromStaff.CURRENT
+        first = update_registration.file_refusal_question(
+            owner, unit, moments, {f'{unit.id}/{unit.current_session}/first': '- The first tool failed.'},
+            ready=True).open_question
+        assert isinstance(first, update_registration.QuestionRecord)
+
+        def answer(question: update_registration.QuestionRecord) -> None:
+            key = review_items.question_record_key(question)
+            snapshot = review_page.build_snapshot(self.root)
+            self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
+            delivery, _ = review_page.submit(self.root, self.card_body(snapshot, key, 'answer', words),
+                                             self.status, snapshot=snapshot)
+            assert isinstance(delivery, change_page.MessageDelivery)
+            self.assertEqual(delivery.recipients, (unit.id,))
+            with patch.object(change_page, 'send_to_staff') as send:
+                change_page.deliver(delivery, self.status)
+            self.assertEqual(send.call_args.args[0], unit.id)
+
+        answer(first)
+        closed = update_registration.read_question_record(first.path, first.owner)
+        destination = self.fixture.production.with_name('destination.md')
+        _ = destination.write_text(self.fixture.production.read_text())
+        runner = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), destination))
+        with staff.row_operation(unit.id):
+            _ = staff.move(unit.id, staff.ReportsTo(runner.id))
+        before_transfer = staff.snapshot()
+        current = replace(before_transfer, pending_retire=(first.owner,))
+        second_id = f'{unit.id}/{unit.current_session}/second'
+        with staff.supplied_snapshot(current):
+            reasons = {second_id: '- The second tool failed.'}
+            reopened = update_registration.file_refusal_question(owner, unit, moments, reasons, ready=True).open_question
+            assert isinstance(reopened, update_registration.QuestionRecord)
+            retry = update_registration.file_refusal_question(owner, unit, moments, reasons, ready=True).open_question
+            self.assertEqual(retry, reopened)
+            self.assertEqual(reopened.owner, runner.id)
+            self.assertEqual(reopened.item.get('review_id'), first.item.get('review_id'))
+            self.assertEqual(reopened.item.get('review_log'), closed.item.get('review_log'))
+            self.assertFalse(first.path.exists())
+            rows = for_you.read(members=current).open_rows
+            link, = [row.question_href for row in rows if row.question_href]
+            self.assertIn(runner.id, link)
+            self.assertIn(reopened.path.name, link)
+            answer(reopened)
+            update_registration.record_review_log(reopened.path, 'answer: ' + words, owner=reopened.owner)
+
+        saved = update_registration.read_question_record(reopened.path, reopened.owner)
+        events = review_events.decode(saved.item.get('review_log', ''))
+        answers = [event for event in events if event.words == 'answer: ' + words]
+        self.assertEqual([event.feedback_request_id for event in answers], ['', second_id])
+
+    def test_refusal_answers_in_the_question_queue_keep_the_reopening_id(self) -> None:
+        unit = self.fixture.unit
+        moments = datetime.now(user_zone())
+        words = 'Keep both files.'
+        owner = update_registration.RefusalOwnerFromStaff.CURRENT
+        second_id = f'{unit.id}/{unit.current_session}/second'
+        def answer(identity: str) -> change_browser.WaitingQuestion:
+            record = update_registration.file_refusal_question(
+                owner, unit, moments, {identity: '- The permission check refused the tool.'}, ready=True).open_question
+            assert isinstance(record, update_registration.QuestionRecord)
+            row = staff.snapshot().by_id(record.owner)
+            assert row is not None
+            question = change_browser.WaitingQuestion(change_browser.question_key(record), row.name, record, row,
+                                                      record.owner, unit.id)
+            delivery, _ = change_browser.submit_question(question, 'answer', words, self.status)
+            self.assertEqual(delivery.recipients, (unit.id,))
+            with patch.object(change_page, 'send_to_staff'):
+                change_page.deliver(delivery, self.status)
+            return question
+
+        _ = answer(f'{unit.id}/{unit.current_session}/first')
+        question = answer(second_id)
+        with self.assertRaises(change_page.QuestionAnswerRefused):
+            _ = change_browser.submit_question(question, 'answer', words, self.status)
+        saved = update_registration.read_question_record(question.record.path, question.owner)
+        events = review_events.decode(saved.item.get('review_log', ''))
+        answers = [event for event in events if event.words == 'answer: ' + words]
+        self.assertEqual([event.feedback_request_id for event in answers], ['', second_id])
+
     def test_staff_owners_sources_and_log_names_have_role_colors(self) -> None:
         _ = self.question()
         _ = self.investigation(False)

@@ -116,6 +116,7 @@ class KnownOpenCount:
 
 class ForYouCountPart(StrEnum):
     ACTIONS = "actions"
+    REFUSAL_QUESTIONS = "refusal questions"
     REBUILD_REQUESTS = "rebuild requests"
     REBUILD_COMPARISON = "rebuild comparison"
 
@@ -372,7 +373,7 @@ def action_source_paths() -> tuple[Path, Path, Path]:
     return ActionStore().folder, needs, needs / "done"
 
 
-def _refusal_question_paths(sources: list[Path]) -> list[Path]:
+def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSource]) -> list[Path]:
     paths: list[Path] = []
     root = record_store.state_root()
     sources.append(root)
@@ -380,15 +381,20 @@ def _refusal_question_paths(sources: list[Path]) -> list[Path]:
         owners = list(root.iterdir())
     except FileNotFoundError:
         return paths
+    except OSError as error:
+        unavailable.append(UnavailableSource("refusal questions", str(error), partial=True))
+        return paths
     for owner in owners:
         try:
             if not stat.S_ISDIR(owner.stat().st_mode):
                 continue
+            folder = owner / "questions"
+            sources.append(folder)
+            paths.extend(sorted(path for path in folder.iterdir() if path.match("question-*-refusal-*.md")))
         except FileNotFoundError:
             continue
-        folder = owner / "questions"
-        sources.append(folder)
-        paths.extend(sorted(folder.glob("question-*-refusal-*.md")))
+        except OSError as error:
+            unavailable.append(UnavailableSource(f"refusal questions for {owner.name}", str(error), partial=True))
     sources.extend(paths)
     return paths
 
@@ -396,7 +402,7 @@ def _refusal_question_paths(sources: list[Path]) -> list[Path]:
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                            unavailable: list[UnavailableSource]) -> list[ForYouRow]:
     rows: list[ForYouRow] = []
-    for path in _refusal_question_paths(sources):
+    for path in _refusal_question_paths(sources, unavailable):
         try:
             question = update_registration.read_question_record(path, path.parent.parent.name)
         except (OSError, ValueError, update_registration.RegistrationFailure) as error:
@@ -420,7 +426,7 @@ def source_paths(config: Path | None = None) -> tuple[Path, ...]:
     actions, needs, completed = action_source_paths()
     questions: list[Path] = []
     try:
-        _ = _refusal_question_paths(questions)
+        _ = _refusal_question_paths(questions, [])
     except OSError:
         pass
     paths = (actions, actions / "cleared-rebuilds", needs, completed, config, *questions)
@@ -652,11 +658,9 @@ def read(config: Path | None = None, *,
     records, actions_count = _read_actions(watch, unavailable, skipped_action, check_github=check_github)
     rows = [action_row(record, names.get(record.requested_by, record.requested_by)) for record in records]
     sources: list[Path] = []
-    try:
-        refusal_rows = _refusal_question_rows(names, sources, unavailable)
-    except OSError as error:
-        unavailable.append(UnavailableSource("refusal questions", str(error), partial=True))
-        refusal_rows = []
+    refusal_failures: list[UnavailableSource] = []
+    refusal_rows = _refusal_question_rows(names, sources, refusal_failures)
+    unavailable.extend(refusal_failures)
     if watch is not None:
         for path in sources:
             watch.watch(path)
@@ -753,6 +757,10 @@ def read(config: Path | None = None, *,
     count = _open_count(actions_count, requests_count, compared_count)
     if not isinstance(count, UnavailableOpenCount):
         count = replace(count, value=count.value - len(cleared) + len(refusal_rows))
+        if refusal_failures:
+            parts = count.affected_parts if isinstance(count, PartialOpenCount) else (
+                count.kept_parts if isinstance(count, StaleOpenCount) else ())
+            count = PartialOpenCount(count.value, (*parts, ForYouCountPart.REFUSAL_QUESTIONS))
     return ForYouSnapshot(tuple(rows), tuple(unavailable), visible_machines, answer.refresh_due,
                           answer.comparison_deadline, rebuild_reasons, count, members=members,
                           uses_retained_store_count=uses_retained_store_count)
