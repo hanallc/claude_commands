@@ -36,7 +36,7 @@ from scripts.style import style_ledger
 from scripts.style import style_rules
 from scripts.style.approved_renames import (ApprovedRename, BindingRename, BindingScope, NoAppliedCheck, RenameNotApplied,
                               approved_rename, binding_rename, BindingScopeReader)
-from scripts.style.declarations import declaration_line
+from scripts.style.declarations import Declaration, declaration_line
 from scripts.production.issues import Issue, frontmatter, plain
 from scripts.production import proposal_issue, record_store, session_staff, staff, unit_config, unit_lookup
 from scripts.production.proposal_issue import (GOAL, INHERITED_FIELDS, STAR, ApprovedDecision, DecisionNotFiled, DeclinedDecision, Refusal,
@@ -1841,42 +1841,91 @@ DeclarationChange = (style_ledger.DeclarationMoved | style_ledger.DeclarationRem
 def follow_line(outcome: DeclarationChange, tip: str) -> str:
     """The line that names what the step does to the finding."""
     finding = outcome.finding
-    site = f"{finding.finding_id} {finding.rule} {finding.path}:{finding.line}"
+    render = FollowLine(finding.finding_id, finding.rule, finding.path, finding.line).render
     if isinstance(outcome, style_ledger.FindingSite):
         match outcome.evidence:
             case style_ledger.UnchangedSite(path, line):
-                return f"follow {site} -> {path}:{line}: unchanged source site"
+                return render(FollowMessage.UNCHANGED, path=path, line=line)
             case style_ledger.NeedsJudgment(reason):
-                return f"left {site}: needs judgment: {reason}"
+                return render(FollowMessage.NEEDS_JUDGMENT, reason=reason)
             case style_ledger.FilingEligibleWithoutHistory():
-                return f"left {site}: eligible for filing without source history"
-    suffix = (style_ledger.outside_evidence_suffix(outcome.evidence)
-              if isinstance(outcome, (style_ledger.DeclarationRemoved, style_ledger.DeclarationGoneFromFile,
-                                      style_ledger.DeclaredInSeveralFiles, style_ledger.DeclaredInAnotherCrate))
-              and isinstance(outcome.evidence, style_ledger.OutsideRenameNotProven) else "")
+                return render(FollowMessage.FILING_ELIGIBLE_WITHOUT_HISTORY)
     match outcome:
         case style_ledger.OutsideRenameUnresolved():
-            return f"left {site}: {style_ledger.outside_evidence_line(outcome.evidence)}"
+            return render(FollowMessage.OUTSIDE_RENAME_UNRESOLVED, refusal=outcome.evidence)
         case style_ledger.DeclarationMoved():
-            return f"follow {site} -> {outcome.path}:{outcome.line}: {declaration_line(outcome.declaration)}"
+            return render(FollowMessage.MOVED, declaration=outcome.declaration, path=outcome.path, line=outcome.line)
         case style_ledger.DeclarationRemoved():
-            return (f"withdraw {site}: {declaration_line(outcome.declaration)} "
-                    + style_ledger.withdrawn_line(style_ledger.DeclarationGone(tip)) + suffix)
+            return render(FollowMessage.REMOVED, declaration=outcome.declaration,
+                          reason=style_ledger.DeclarationGone(tip), outside=outcome.evidence)
         case style_ledger.DeclaredInSeveralFiles():
-            return f"left {site}: {declaration_line(outcome.declaration)} declared in {', '.join(outcome.paths)}" + suffix
+            return render(FollowMessage.DECLARED_IN_SEVERAL_FILES, declaration=outcome.declaration,
+                          paths=outcome.paths, outside=outcome.evidence)
         case style_ledger.TraitIdentityUncertain():
-            return f"left {site}: {declaration_line(outcome.declaration)} trait identity uncertain"
+            return render(FollowMessage.TRAIT_IDENTITY_UNCERTAIN, declaration=outcome.declaration)
         case style_ledger.StatementNotFollowed():
-            return f"left {site}: {declaration_line(outcome.declaration)} moved to {outcome.path}; {outcome.reason}"
+            return render(FollowMessage.STATEMENT_NOT_FOLLOWED, declaration=outcome.declaration,
+                          path=outcome.path, reason=outcome.reason)
         case style_ledger.DeclaredInAnotherCrate():
-            return f"left {site}: {declaration_line(outcome.declaration)} declared in another crate: {outcome.path}" + suffix
+            return render(FollowMessage.DECLARED_IN_ANOTHER_CRATE, declaration=outcome.declaration,
+                          path=outcome.path, outside=outcome.evidence)
         case style_ledger.DeclarationRenamed():
-            return (f"built {site}: {declaration_line(outcome.declaration)} renamed to {outcome.renamed.name} "
-                    + f"in {outcome.path}:{outcome.line}")
+            return render(FollowMessage.RENAMED, declaration=outcome.declaration, name=outcome.renamed.name,
+                          path=outcome.path, line=outcome.line)
         case style_ledger.DeclarationGoneFromFile():
-            return f"left {site}: {declaration_line(outcome.declaration)} declaration gone; waive it or declare it again" + suffix
+            return render(FollowMessage.GONE_FROM_FILE, declaration=outcome.declaration, outside=outcome.evidence)
         case style_ledger.KeptForOpenBuild():
-            return f"kept {site}: open ticket {outcome.ticket} builds it"
+            return render(FollowMessage.KEPT_FOR_OPEN_BUILD, ticket=outcome.ticket)
+
+
+class FollowMessage(Enum):
+    UNCHANGED = "follow {site} -> {path}:{line}: unchanged source site"
+    NEEDS_JUDGMENT = "left {site}: needs judgment: {reason}"
+    FILING_ELIGIBLE_WITHOUT_HISTORY = "left {site}: eligible for filing without source history"
+    OUTSIDE_RENAME_UNRESOLVED = "left {site}: {refusal}"
+    MOVED = "follow {site} -> {path}:{line}: {declaration}"
+    REMOVED = "withdraw {site}: {declaration} {reason}{outside_suffix}"
+    DECLARED_IN_SEVERAL_FILES = "left {site}: {declaration} declared in {paths}{outside_suffix}"
+    TRAIT_IDENTITY_UNCERTAIN = "left {site}: {declaration} trait identity uncertain"
+    STATEMENT_NOT_FOLLOWED = "left {site}: {declaration} moved to {path}; {reason}"
+    DECLARED_IN_ANOTHER_CRATE = "left {site}: {declaration} declared in another crate: {path}{outside_suffix}"
+    RENAMED = "built {site}: {declaration} renamed to {name} in {path}:{line}"
+    GONE_FROM_FILE = "left {site}: {declaration} declaration gone; waive it or declare it again{outside_suffix}"
+    KEPT_FOR_OPEN_BUILD = "kept {site}: open ticket {ticket} builds it"
+
+
+FollowMessageField = str | int | tuple[str, ...] | Declaration | style_ledger.DeclarationGone | style_ledger.OutsideRenameNotProven
+
+
+@dataclass(frozen=True)
+class FollowLine:
+    finding_id: str
+    rule: str
+    path: str
+    line: int
+
+    def render(self, message: FollowMessage, *,
+               outside: style_ledger.NoOutsideEvidence | style_ledger.OutsideRenameNotProven = style_ledger.NoOutsideEvidence(),
+               **fields: FollowMessageField) -> str:
+        """Render one follow message with fields from either selection reader."""
+        suffix = style_ledger.outside_evidence_suffix(outside) if isinstance(outside, style_ledger.OutsideRenameNotProven) else ""
+        site = f"{self.finding_id} {self.rule} {self.path}:{self.line}"
+        return message.value.format(site=site, outside_suffix=suffix,
+                                    **{name: _follow_message_field(field) for name, field in fields.items()})
+
+
+def _follow_message_field(field: FollowMessageField) -> str | int:
+    match field:
+        case Declaration():
+            return declaration_line(field)
+        case style_ledger.DeclarationGone():
+            return style_ledger.withdrawn_line(field)
+        case style_ledger.OutsideRenameNotProven():
+            return style_ledger.outside_evidence_line(field)
+        case tuple():
+            return ", ".join(field)
+        case _:
+            return field
 
 
 def approved_decision(issue: Path) -> bool:
