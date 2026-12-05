@@ -191,8 +191,8 @@ SEND = "scripts/message/send.py"
 NONE: tuple[Part, ...] = ()
 
 
-def _seconds(file: str, key: str, before: str = "") -> Setting:
-    return Setting(file, key, Unit.SECONDS, before)
+def _seconds(file: str, key: str, before: str = "", *, after: str = "") -> Setting:
+    return Setting(file, key, Unit.SECONDS, before, after=after)
 
 
 def _minutes(file: str, key: str) -> Setting:
@@ -345,8 +345,9 @@ SECTIONS: tuple[Section, ...] = (
               _fixed("Per change"), "—", LEDGER),
         Alert(68, "Cost read failed", "A paid Cost Explorer read fails", NONE, "bob",
               _fixed("Once per streak"), "Next good read", LEDGER),
-        Alert(69, "Cost read overdue", "A Cost Explorer read is overdue", NONE, "bob",
-              _fixed("Once per overdue streak"), "Next read", LEDGER),
+        Alert(69, "Cost read overdue", "A Cost Explorer read is overdue",
+              (_seconds("aws_target", "cost_explorer_interval_seconds", after=" + 2 ticks"),), "bob",
+              _fixed("Per streak"), "Next read attempt", LEDGER),
         Alert(27, "Snapshot failed", "AWS refuses the hourly snapshot",
               (_seconds("aws_target", "snapshot_notification_timeout_s"),), "Phone", _fixed("Once per streak"),
               "Next snapshot", "scripts/aws_target/aws_target.py"),
