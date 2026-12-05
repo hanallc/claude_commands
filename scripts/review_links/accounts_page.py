@@ -1451,6 +1451,8 @@ def github_unlock_board(reading: accounts.StatusReading, *, notice_days: int) ->
             end = f'<time datetime="{state.ends_at.isoformat()}">{at:%a %m-%d %H:%M %Z}</time>'
             days = str(ceil(remaining / timedelta(days=1)))
             status = ('<span class="warning">Unlocked</span>' if remaining <= timedelta(days=1) else "Unlocked")
+            if not state.cache_limit_known:
+                status += f" ({github_unlock.AGENT_CACHE_LIMIT_UNKNOWN})"
         elif isinstance(state, github_unlock.Locked):
             status = f'<span class="error">Locked: run <code>github-warmup</code> at a terminal on {machine}</span>'
         else:

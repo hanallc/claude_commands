@@ -9,13 +9,14 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Self, cast, override
 from unittest.mock import call, patch
 
 from scripts.agents import remote
-from scripts.lib import conf, file_lock
+from scripts.lib import conf, file_lock, user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami import github_unlock
 
@@ -53,7 +54,27 @@ def peer_reply(observation: github_unlock.UnlockObservation = PEER_OBSERVATION) 
     return subprocess.CompletedProcess(SSH_COMMAND, 0, observation.json_line(), "")
 
 
+class AgentLifetimeTests(unittest.TestCase):
+    def test_agent_start_accepts_the_managed_linux_and_mac_commands(self) -> None:
+        home = Path("/fixture/home/.gnupg")
+        pid = subprocess.CompletedProcess(("gpg-connect-agent",), 0, "D 123\nOK\n", "")
+        for elapsed, age, flags in (
+            ("1-01:02:03", timedelta(days=1, hours=1, minutes=2, seconds=4), "--supervised"),
+            ("02:03", timedelta(minutes=2, seconds=4), f"--homedir {home} --use-standard-socket --daemon"),
+        ):
+            with self.subTest(flags=flags):
+                process = subprocess.CompletedProcess(("ps",), 0, f"{elapsed} /bin/gpg-agent {flags}\n", "")
+                with (patch.object(github_unlock, "datetime", FixtureClock),
+                      patch.dict(os.environ, {"GNUPGHOME": str(home)}),
+                      patch.object(github_unlock, "_unlock_time", return_value=AT),
+                      patch.object(github_unlock, "_config_changed_at",
+                                   return_value=int((AT - age).timestamp()) * 1_000_000_000 - 1_000_000_000),
+                      patch.object(subprocess, "run", side_effect=[pid, process, options(), cache()])):
+                    self.assertEqual(github_unlock.observe().lifetime_seconds, 600)
+
+
 class GitHubUnlockTests(unittest.TestCase):
+    config: Path = Path()
     notes: Path = Path()
     state: Path = Path()
     unlocked_at: Path = Path()
@@ -67,7 +88,7 @@ class GitHubUnlockTests(unittest.TestCase):
         self.unlocked_at = root / ".local/state/github-warmup/unlocked-at"
         self.unlocked_at.parent.mkdir(parents=True)
         self.write_unlock_time(AT - timedelta(seconds=20))
-        config = root / "config" / "accounts.conf"
+        config = self.config = root / "config" / "accounts.conf"
         _ = write_config_fixture(config, f"github_unlock_remote_read_minutes={PEER_INTERVAL_MINUTES}\n"
                                  + f"github_unlock_days={UNLOCK_DAYS}\n")
         _ = write_config_fixture(config.with_name("machines.conf"),
@@ -78,6 +99,8 @@ class GitHubUnlockTests(unittest.TestCase):
         })))
         _ = self.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
         _ = self.enterContext(patch.object(remote, "other_machine", return_value="mac"))
+        _ = self.enterContext(patch.object(github_unlock, "_agent_start", return_value=AT - timedelta(minutes=1)))
+        _ = self.enterContext(patch.object(github_unlock, "_config_changed_at", return_value=0))
         _ = self.enterContext(patch.object(subprocess, "run", side_effect=AssertionError("Unexpected command.")))
 
     def write_unlock_time(self, at: datetime) -> None:
@@ -112,6 +135,7 @@ class GitHubUnlockTests(unittest.TestCase):
         document = cast(object, json.loads((self.state / "natedev.json").read_text()))
         self.assertEqual(document, {
             "unlocked_at": (AT - timedelta(seconds=20)).isoformat(), "lifetime_seconds": 600,
+            "lifetime_verified": True,
             "ssh_key_cached": "warm", "checked_at": AT.isoformat(),
         })
         self.assertEqual(list(self.notes.iterdir()), [])
@@ -302,6 +326,50 @@ class GitHubUnlockTests(unittest.TestCase):
         self.assertEqual(github_unlock.read_all(AT)[0], github_unlock.MachineUnlock(
             "natedev", github_unlock.Warm(AT - timedelta(seconds=20) + timedelta(days=UNLOCK_DAYS))))
 
+    def test_new_setting_changes_the_end_without_a_new_observation(self) -> None:
+        agent_ttl = 3 * 86400
+        _ = self.publish(ssh_ttl=agent_ttl, general_ttl=agent_ttl, peer=peer_reply())
+        _ = write_config_fixture(self.config, f"github_unlock_remote_read_minutes={PEER_INTERVAL_MINUTES}\n"
+                                 + "github_unlock_days=1\n")
+        self.assertEqual(github_unlock.read_all(AT)[0], github_unlock.MachineUnlock(
+            "natedev", github_unlock.Warm(AT - timedelta(seconds=20) + timedelta(days=1))))
+
+    def test_agent_started_before_config_change_uses_the_setting_with_a_note(self) -> None:
+        with (patch.object(github_unlock, "_config_changed_at", return_value=int(AT.timestamp()) * 1_000_000_000),
+              patch.object(subprocess, "run", side_effect=[cache()]) as run):
+            observation = github_unlock.observe()
+        self.assertIs(observation.lifetime_seconds, github_unlock.UnavailableLifetime.UNKNOWN)
+        self.assertEqual([entry.args[0] for entry in run.call_args_list], [GPG_COMMAND])
+        with (patch.object(github_unlock, "observe", return_value=replace(observation, checked_at=AT)),
+              patch.object(sys, "argv", ["github_unlock.py", "end"]),
+              patch.object(user_zone, "user_zone", return_value=timezone.utc),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(github_unlock.main(), 0)
+        self.assertEqual(output.getvalue(), "Mon 11-30 15:59 UTC (Agent cache limit unknown)\n")
+
+    def test_old_observation_cannot_verify_the_running_cache_limit(self) -> None:
+        self.state.mkdir()
+        old = PEER_OBSERVATION.json_line().replace('"lifetime_verified": true, ', '')
+        _ = (self.state / "mac.json").write_text(old)
+        self.assertEqual(github_unlock.read_all(AT)[1], github_unlock.MachineUnlock(
+            "mac", github_unlock.Warm(AT - timedelta(minutes=1) + timedelta(days=UNLOCK_DAYS), False)))
+
+    def test_end_reports_a_cold_cache(self) -> None:
+        cold = replace(PEER_OBSERVATION, ssh_key_cached=github_unlock.SshCache.COLD)
+        with (patch.object(github_unlock, "observe", return_value=cold),
+              patch.object(sys, "argv", ["github_unlock.py", "end"]),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(github_unlock.main(), 1)
+        self.assertEqual(output.getvalue(), "locked\n")
+
+    def test_end_reports_the_verified_cache_limit(self) -> None:
+        with (patch.object(github_unlock, "observe", return_value=PEER_OBSERVATION),
+              patch.object(sys, "argv", ["github_unlock.py", "end"]),
+              patch.object(user_zone, "user_zone", return_value=timezone.utc),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(github_unlock.main(), 0)
+        self.assertEqual(output.getvalue(), "Sat 11-28 17:59 UTC\n")
+
     def relock(self, *, unlocked_at: datetime, replies: list[subprocess.CompletedProcess[str]]
                ) -> tuple[github_unlock.Relock, list[tuple[str, ...]]]:
         self.write_unlock_time(unlocked_at)
@@ -317,6 +385,15 @@ class GitHubUnlockTests(unittest.TestCase):
     def test_relock_clears_a_warm_cache_after_the_unlock_days_end(self) -> None:
         reload = subprocess.CompletedProcess(RELOAD_COMMAND, 0, "OK\n", "")
         self.assertEqual(self.relock(unlocked_at=AT - timedelta(days=UNLOCK_DAYS), replies=[cache(), reload]),
+                         (github_unlock.Relock.RELOCKED, [GPG_COMMAND, RELOAD_COMMAND]))
+
+    def test_relock_uses_the_saved_duration_on_its_next_check(self) -> None:
+        unlocked_at = AT - timedelta(days=1)
+        self.assertEqual(self.relock(unlocked_at=unlocked_at, replies=[]),
+                         (github_unlock.Relock.NOT_DUE, []))
+        _ = write_config_fixture(self.config, "github_unlock_days=1\n")
+        reload = subprocess.CompletedProcess(RELOAD_COMMAND, 0, "OK\n", "")
+        self.assertEqual(self.relock(unlocked_at=unlocked_at, replies=[cache(), reload]),
                          (github_unlock.Relock.RELOCKED, [GPG_COMMAND, RELOAD_COMMAND]))
 
     def test_relock_leaves_a_cold_cache_alone(self) -> None:

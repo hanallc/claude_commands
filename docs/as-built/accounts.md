@@ -1277,7 +1277,7 @@ It shows the machine, end time in the user's time zone, days left, and state.
 The notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
 The file name uses the configured workstation name.
 If another timer holds the publish lock, the timer skips this publish without waiting.
-It reads the unlock time and records the shorter of the two configured GPG cache lifetimes.
+It reads the unlock time and records the shorter of the two verified GPG cache lifetimes.
 It checks the SSH cache without starting the GPG agent.
 A missing agent or unlock file counts as locked. An unreadable unlock file gives an unknown state.
 
@@ -1290,15 +1290,21 @@ The page reads the local workstation first and the peer second.
 The page ignores files for other names.
 The page treats an observation as stale after three intervals.
 The page accepts a check time up to 60 seconds after its own time.
-It adds the shorter of the cache lifetime and `github_unlock_days` to the unlock time to calculate the end.
+The console and `github-warm-status` use the same end calculation.
+The end is the last warm-up plus `github_unlock_days`, limited by the running agent's cache lifetime.
+GnuPG does not report the running agent's cache lifetime.
+The reader uses the configured lifetime when the configuration and its links predate the agent's start.
+Without that evidence, the reader shows the end from the setting and reports that the agent cache limit is unknown.
 
 The `github_unlock_days` key in `config/accounts.conf` sets how many days one `github-warmup` unlock lasts, from 1 to 90.
 The default is 30 days. The Settings page changes it with a slider and Go.
+The card updates its dates after the save.
 `python3 -m scripts.whoami.github_unlock relock` clears the gpg-agent cache with `RELOADAGENT` once the unlock is older than that.
 It runs no command before then, leaves a cold cache alone, and prints one line: `not due`, `already locked`, or `relocked`.
 It exits 1 when the key is unusable or the reload fails.
-The nixos repo must run the command every five minutes and set the gpg-agent cache ceiling to 90 days.
-Until it does, the shorter gpg-agent cache lifetime ends the unlock, and the page shows that end.
+Both machines run the check every five minutes.
+The gpg-agent cache has a fixed ceiling of 90 days, the slider maximum.
+Changing the slider needs no rebuild, agent reload, or warm-up.
 
 The `github_unlock_notice_days` key in `config/accounts.conf` sets when an unlocked machine first appears.
 The default is seven days.

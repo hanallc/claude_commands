@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.agents import remote
-from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib import atomic_file, conf, file_lock, user_zone
 
 
 HOST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -21,6 +21,8 @@ COMMAND_TIMEOUT_SECONDS = 2
 SSH_TIMEOUT_SECONDS = 6
 CLOCK_SKEW = timedelta(seconds=60)
 CACHE_LIFETIME_OPTIONS = ("max-cache-ttl-ssh", "max-cache-ttl")
+AGENT_ELAPSED = re.compile(r"(?:(\d+)-)?(?:(\d+):)?(\d{2}):(\d{2})")
+AGENT_CACHE_LIMIT_UNKNOWN = "Agent cache limit unknown"
 UNLOCK_DAYS_KEY = "github_unlock_days"
 REMOTE_OBSERVE = (
     'PATH="$PATH:/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:/opt/homebrew/bin:/usr/local/bin" '
@@ -31,6 +33,7 @@ REMOTE_OBSERVE = (
 @dataclass(frozen=True)
 class Warm:
     ends_at: datetime
+    cache_limit_known: bool = True
 
 
 @dataclass(frozen=True)
@@ -85,6 +88,7 @@ class UnlockObservation:
         return json.dumps({
             "unlocked_at": self.unlocked_at.isoformat() if isinstance(self.unlocked_at, datetime) else self.unlocked_at.value,
             "lifetime_seconds": self.lifetime_seconds if isinstance(self.lifetime_seconds, int) else self.lifetime_seconds.value,
+            "lifetime_verified": isinstance(self.lifetime_seconds, int),
             "ssh_key_cached": self.ssh_key_cached.value,
             "checked_at": self.checked_at.isoformat(),
         }) + "\n"
@@ -123,9 +127,64 @@ def _unlock_days() -> int | UnavailableLifetime:
         return UnavailableLifetime.UNKNOWN
 
 
+def _agent_start(home: Path) -> datetime | None:
+    result = _run("gpg-connect-agent", "--no-autostart", "GETINFO pid", "/bye")
+    if isinstance(result, CommandUnavailable) or result.returncode != 0:
+        return None
+    pid = re.fullmatch(r"D ([1-9][0-9]*)\nOK\n?", result.stdout)
+    if pid is None:
+        return None
+    before = datetime.now(timezone.utc)
+    process = _run("ps", "-ww", "-p", pid[1], "-o", "etime=", "-o", "args=")
+    if isinstance(process, CommandUnavailable) or process.returncode != 0:
+        return None
+    fields = process.stdout.split()
+    if len(fields) < 2 or Path(fields[1]).name != "gpg-agent":
+        return None
+    flags = fields[2:]
+    if "--homedir" in flags:
+        index = flags.index("--homedir")
+        if flags[index + 1:index + 2] != [str(home)]:
+            return None
+        del flags[index:index + 2]
+    if set(flags) - {"--daemon", "--supervised", "--use-standard-socket"}:
+        return None
+    elapsed = AGENT_ELAPSED.fullmatch(fields[0])
+    if elapsed is None:
+        return None
+    days, hours, minutes, seconds = (int(value or 0) for value in elapsed.groups())
+    # Subtract one second because ps rounds the elapsed time to whole seconds.
+    return before - timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds + 1)
+
+
+def _config_changed_at(path: Path) -> int:
+    changed_at = 0
+    for _ in range(40):
+        changed_at = max(changed_at, path.lstat().st_ctime_ns)
+        if not path.is_symlink():
+            return changed_at
+        path = path.parent / path.readlink()
+    raise OSError("Too many gpg-agent configuration links.")
+
+
 def _lifetime_seconds() -> int | UnavailableLifetime:
+    home = Path(os.environ.get("GNUPGHOME") or Path.home() / ".gnupg")
+    path = home / "gpg-agent.conf"
+    started = _agent_start(home)
+    try:
+        changed_at = _config_changed_at(path)
+    except OSError:
+        return UnavailableLifetime.UNKNOWN
+    # gpgconf reads the file. The running agent can still use an older file.
+    if started is None or changed_at >= started.timestamp() * 1_000_000_000:
+        return UnavailableLifetime.UNKNOWN
     result = _run("gpgconf", "--list-options", "gpg-agent")
     if isinstance(result, CommandUnavailable) or result.returncode != 0:
+        return UnavailableLifetime.UNKNOWN
+    try:
+        if _config_changed_at(path) != changed_at:
+            return UnavailableLifetime.UNKNOWN
+    except OSError:
         return UnavailableLifetime.UNKNOWN
     values: dict[str, int] = {}
     for line in result.stdout.splitlines():
@@ -197,7 +256,7 @@ def _decode(text: str) -> UnlockObservation:
     if seconds == UnavailableLifetime.UNKNOWN.value:
         lifetime = UnavailableLifetime.UNKNOWN
     elif isinstance(seconds, int) and not isinstance(seconds, bool) and seconds >= 0:
-        lifetime = seconds
+        lifetime = seconds if fields.get("lifetime_verified") is True else UnavailableLifetime.UNKNOWN
     else:
         raise ValueError("Expected a cache lifetime.")
     return UnlockObservation(unlocked_at, lifetime, SshCache(fields.get("ssh_key_cached")),
@@ -275,22 +334,28 @@ def _read(path: Path, now: datetime, max_age: timedelta, days: int | Unavailable
         return Unknown()
     if checked_after is not None and observation.checked_at <= checked_after:
         return Unknown()
+    return _state(observation, now, days)
+
+
+def _state(observation: UnlockObservation, now: datetime, days: int | UnavailableLifetime) -> Warm | Locked | Unknown:
     unlocked_at = observation.unlocked_at
     if unlocked_at is UnavailableUnlockTime.UNREADABLE:
         return Unknown()
     if unlocked_at is UnavailableUnlockTime.MISSING or observation.ssh_key_cached is SshCache.COLD:
         return Locked()
     lifetime = observation.lifetime_seconds
-    if unlocked_at > observation.checked_at or not isinstance(lifetime, int) or isinstance(days, UnavailableLifetime):
+    if unlocked_at > observation.checked_at or isinstance(days, UnavailableLifetime):
         return Unknown()
     try:
-        # The relock timer ends an unlock after github_unlock_days, before a longer agent cache lifetime.
-        ends_at = unlocked_at + min(timedelta(seconds=lifetime), timedelta(days=days))
+        duration = timedelta(days=days)
+        if isinstance(lifetime, int) and lifetime < duration.total_seconds():
+            duration = timedelta(seconds=lifetime)
+        ends_at = unlocked_at + duration
     except OverflowError:
         return Unknown()
     if ends_at <= now:
         return Locked()
-    return Warm(ends_at) if observation.ssh_key_cached is SshCache.WARM else Unknown()
+    return Warm(ends_at, isinstance(lifetime, int)) if observation.ssh_key_cached is SshCache.WARM else Unknown()
 
 
 def _observation_max_age() -> timedelta:
@@ -343,9 +408,10 @@ def relock() -> Relock:
         return Relock.NOT_DUE
     if _ssh_cache() is SshCache.COLD:
         return Relock.COLD
+    if _unlock_time() != unlocked_at or _unlock_days() != days:
+        return Relock.NOT_DUE
     result = _run("gpg-connect-agent", "--no-autostart", "RELOADAGENT", "/bye")
-    if (isinstance(result, CommandUnavailable) or result.returncode != 0
-            or any(line == "ERR" or line.startswith("ERR ") for line in result.stdout.splitlines())):
+    if isinstance(result, CommandUnavailable) or result.returncode != 0 or result.stdout.strip() != "OK":
         return Relock.FAILED
     return Relock.RELOCKED
 
@@ -355,12 +421,21 @@ def main() -> int:
         case ["observe"]:
             print(observe().json_line(), end="")
             return 0
+        case ["end"]:
+            observation = observe()
+            state = _state(observation, observation.checked_at, _unlock_days())
+            if not isinstance(state, Warm):
+                print("locked")
+                return 1
+            limit = "" if state.cache_limit_known else f" ({AGENT_CACHE_LIMIT_UNKNOWN})"
+            print(f"{state.ends_at.astimezone(user_zone.user_zone()):%a %m-%d %H:%M %Z}{limit}")
+            return 0
         case ["relock"]:
             result = relock()
             print(result.value)
             return 1 if result in (Relock.NO_SETTING, Relock.FAILED) else 0
         case _:
-            print("Usage: python3 -m scripts.whoami.github_unlock (observe | relock)", file=sys.stderr)
+            print("Usage: python3 -m scripts.whoami.github_unlock (observe | end | relock)", file=sys.stderr)
             return 2
 
 

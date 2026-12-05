@@ -840,6 +840,32 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     else url.searchParams.set(placeKey(entry.dataset.page), place);
     history.replaceState(state, '', url);
   }
+  function connectGitHubUnlock(doc, frame) {
+    const card = doc.getElementById('github-unlock');
+    const go = doc.getElementById('github-unlock-go');
+    if (!card || !go) return;
+    const note = doc.createElement('p');
+    note.className = 'unlock-note';
+    note.textContent = 'If the agent cache limit is unknown, credentials can lock before the date shown.';
+    card.querySelector('.unlock-note')?.before(note);
+    let newestRead = 0;
+    go.addEventListener('setting-saved', async () => {
+      const read = ++newestRead;
+      try {
+        const response = await fetch(doc.location.href, {cache: 'no-store'});
+        if (!response.ok) throw new Error('Settings could not be read.');
+        const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+        const fresh = page.getElementById('github-unlock');
+        if (!fresh) throw new Error('GitHub unlock could not be read.');
+        if (doc !== frame.contentDocument || read !== newestRead) return;
+        card.querySelector('.unlock-machines')?.remove();
+        const machines = fresh.querySelector('.unlock-machines');
+        if (machines) note.before(machines);
+      } catch (_) {
+        if (doc === frame.contentDocument && read === newestRead) doc.location.reload();
+      }
+    });
+  }
   function frameFor(entry) {
     let frame = frames.get(entry.dataset.page);
     if (frame) return frame;
@@ -874,6 +900,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
       readyDocument = doc;
       reloading = false;
       doc.addEventListener('click', openFrameLink);
+      if (entry.dataset.page === 'settings') connectGitHubUnlock(doc, frame);
       if (entry.dataset.page === 'studio') {
         doc.addEventListener('console-document-ready', event => {
           const card = event.target;
