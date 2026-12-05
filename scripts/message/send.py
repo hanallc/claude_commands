@@ -3473,7 +3473,7 @@ def relay_socket(message: Message, timeout: float, *,
             if member is None or member.awaits_legacy_removal:
                 return message, RecipientNotReached("failed", "the staff recipient is unavailable")
             mailbox = StaffClaudeRecipient(member.id, ConversationRecipient(machine(), str(member.current_session)))
-        plan = _claude_delivery_plan(message, mailbox, registry, sessions.running_records(registry))
+        plan = _ordinary_claude_delivery_plan(message, mailbox, registry, sessions.running_records(registry))
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         if isinstance(message.acceptance, OrdinarySendAcceptance):
             raise
@@ -5714,6 +5714,15 @@ def _unique_message_owner(conversation: str, registry: sessions.RegistryRead, ca
     return _message_proof.ProvedMessageOwner(conversation=conversation, pid=pid, start=started)
 
 
+def _ordinary_claude_delivery_plan(message: Message, mailbox: ClaudeMailbox, registry: sessions.RegistryRead,
+                                   records: list[sessions.SessionRecord]) -> RelayPlan:
+    """Queue a staff message when the owner check fails."""
+    plan = _claude_delivery_plan(message, mailbox, registry, records)
+    if isinstance(plan, ClaudeRoutingFailed) and isinstance(mailbox, StaffClaudeRecipient):
+        return SessionIdWithoutLiveRecipient(mailbox)
+    return plan
+
+
 def _claude_delivery_plan(message: Message, mailbox: ClaudeMailbox, registry: sessions.RegistryRead,
                           records: list[sessions.SessionRecord]) -> RelayPlan:
     conversation = conversation_recipient(mailbox).conversation
@@ -5737,9 +5746,6 @@ def _claude_delivery_plan(message: Message, mailbox: ClaudeMailbox, registry: se
         attempt = ClaudeDeliveryAttempt(mailbox, checked.pid, started, path, fallback_pane=checked.place)
         return RelayAttempt(replace(message, to=f"uds:{path}", claude_attempt=attempt))
     if isinstance(checked, unit_lookup.UnknownUnit):
-        if (isinstance(checked, session_staff.ConversationOwnerChanging)
-                and isinstance(mailbox, StaffClaudeRecipient) and not registry.unreadable):
-            return SessionIdWithoutLiveRecipient(mailbox)
         return ClaudeRoutingFailed(unit_lookup.SocketUnavailable(checked.reason))
     if isinstance(checked, unit_lookup.ProvedAbsentUnit):
         if registry.unreadable:
@@ -5771,7 +5777,7 @@ def relay_plan(message: Message, registry: sessions.RegistryRead, records: list[
         return _socket_delivery_plan(message, registry, records, membership, mailbox)
     if isinstance(mailbox, NoRelayReplyMailbox):
         return ClaudeRoutingFailed(unit_lookup.SocketUnavailable("no Claude conversation was selected at routing"))
-    return _claude_delivery_plan(message, mailbox, registry, records)
+    return _ordinary_claude_delivery_plan(message, mailbox, registry, records)
 
 
 def _postmaster_recipient(attempt: RelayAttempt, records: list[sessions.SessionRecord],

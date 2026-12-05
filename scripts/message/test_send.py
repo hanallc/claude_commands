@@ -7807,19 +7807,17 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(send.remove_queued_key("staff:fixed", "shared", recipient=send.StableRecipient("staff:fixed")), 1)
         self.assertEqual(path.read_bytes(), original)
 
-    def test_unreadable_registry_cannot_admit_an_offline_staff_queue(self) -> None:
+    def test_staff_send_queues_when_the_registry_is_unreadable(self) -> None:
         self.staff_member("offline", "Offline")
         registry = sessions.RegistryRead((), (self.root / "sessions" / "unreadable.json",))
         with (mock.patch.object(sessions, "read_registry", return_value=registry),
               mock.patch.object(unit_lookup, "checked_conversation",
                                 return_value=unit_lookup.ProvedAbsentUnit())):
-            result = self.send("--to", "staff:offline", "--key", "unproved", "--text", "Do not enqueue.")
-        self.assertIsInstance(result, send.RecipientNotReached)
-        self.assertEqual(result.outcome, "failed")
-        self.assertIn("registry is unreadable", result.detail)
+            result = self.send("--to", "staff:offline", "--text", "Keep this message.")
+        self.assertEqual(result.outcome, "queued", result.detail)
         self.assertEqual(self.relayed, [])
-        self.assertFalse((self.root / "keys.json").exists())
-        self.assertFalse((self.root / "queue").exists())
+        self.session("offline", "Offline")
+        self.assertEqual(send.pending("session:offline").count("Keep this message."), 1)
 
     def test_staff_send_queues_when_the_recipient_restarts_during_lookup(self) -> None:
         self.session("recipient", "Recipient")
@@ -7834,8 +7832,11 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         old_file = fixture.with_name(f"{old_pid}.json")
         new_file = fixture.with_name(f"{new_pid}.json")
         place = HerdrPlace("fixture", "w1:p1")
+        new_place = HerdrPlace(place.session, "w1:p2")
         process = herdr.HerdrProcess(old_pid, place, {"CLAUDE_CODE_SESSION_ID": "recipient"}, "claude", "")
+        successor = replace(process, pid=new_pid, place=new_place)
         options = local_options(["--to", "Recipient", "--from", "fixture", "--urgent", "--text", "Restart message"])
+        read_liveness = sessions.process_liveness
 
         def read_native(pid: int, *_arguments: object) -> herdr.NativeAgentProcess:
             if pid == old_pid:
@@ -7844,31 +7845,56 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(pid, new_pid)
             return herdr.NativeAgentProcess(herdr.EnvironmentThread("recipient"), replacement.get("procStart", ""), {})
 
-        for change in ("pane closed", "process exited", "new process"):
+        for change in ("pane closed", "process exited", "new process", "pane closed before scan", "shell", "new pane"):
             with self.subTest(change=change):
                 _ = old_file.write_text(json.dumps({**replacement, "pid": old_pid, "procStart": old_start}))
-                panes: list[dict[str, object]] = [{"pane_id": place.pane, "session_id": "recipient"}]
+
+                def scan_processes(*, inherited_marks_only: bool) -> list[herdr.HerdrProcess]:
+                    self.assertTrue(inherited_marks_only)
+                    if change in ("pane closed before scan", "new pane"):
+                        old_file.unlink()
+                        if change == "new pane":
+                            _ = new_file.write_text(json.dumps(replacement))
+                            return [successor]
+                        return []
+                    return [process]
+
+                def process_liveness(pid: int, recorded_start: str) -> (
+                    sessions.LiveSessionProcess | sessions.SessionNotLive | sessions.SessionLivenessUnknown
+                ):
+                    if pid == old_pid and not old_file.exists():
+                        return sessions.SessionNotLive()
+                    return read_liveness(pid, recorded_start)
 
                 def list_panes(_kind: str) -> list[dict[str, object]]:
-                    return list(panes)
+                    if change == "pane closed before scan" or not old_file.exists() and change == "pane closed":
+                        return []
+                    return [{"pane_id": new_place.pane if change == "new pane" else place.pane,
+                             "session_id": "recipient"}]
 
                 def process_info(*arguments: str) -> dict[str, object]:
-                    self.assertEqual(arguments, ("pane", "process-info", "--pane", place.pane))
+                    pane = new_place.pane if change == "new pane" else place.pane
+                    self.assertEqual(arguments, ("pane", "process-info", "--pane", pane))
                     if change == "pane closed":
-                        panes.clear()
                         old_file.unlink()
                         raise herdr_types.HerdrFailure("herdr pane process-info: pane_not_found: pane not found",
                                                        "pane_not_found")
+                    if change == "shell":
+                        old_file.unlink()
+                        return {"process_info": {"shell_pid": new_pid, "foreground_process_group_id": new_pid,
+                                                 "foreground_processes": [{"pid": new_pid, "argv": ["bash"]}]}}
                     pid = old_pid
                     if change == "new process":
                         old_file.unlink()
+                    if change in ("new process", "new pane"):
                         pid = new_pid
                     return {"process_info": {"foreground_processes": [{"pid": pid, "argv": ["claude"]}]}}
 
                 with (mock.patch.object(unit_lookup, "checked_conversation", REAL_CHECKED_CONVERSATION),
                       mock.patch.object(herdr, "herdr_binary", return_value="fixture"),
                       mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
-                      mock.patch.object(herdr, "herdr_processes", return_value=[process]),
+                      mock.patch.object(herdr, "herdr_processes", side_effect=scan_processes),
+                      mock.patch.object(sessions, "process_liveness", side_effect=process_liveness),
                       mock.patch.object(herdr.Herdr, "listed", side_effect=list_panes),
                       mock.patch.object(herdr.Herdr, "result", side_effect=process_info),
                       mock.patch.object(herdr, "native_process", side_effect=read_native)):
@@ -7879,12 +7905,13 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 entry, = send.read_queue(send.queue_for("staff:recipient"))
                 self.assertEqual(entry["text"], "Restart message")
                 with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "recipient"}):
-                    with self.assertRaisesRegex(ValueError, "runs inside a live Claude session"):
-                        _ = send.pending(None)
-                    _ = new_file.write_text(json.dumps(replacement))
+                    if change != "new pane":
+                        with self.assertRaisesRegex(ValueError, "runs inside a live Claude session"):
+                            _ = send.pending(None)
+                        _ = new_file.write_text(json.dumps(replacement))
                     self.assertEqual(send.pending(None).count("Restart message"), 1)
                     self.assertEqual(send.pending(None), "")
-                new_file.unlink()
+                new_file.unlink(missing_ok=True)
 
     def test_unknown_owner_with_socket_error_text_never_starts_recovery(self) -> None:
         canonical, row = self.canonical_recipient()
