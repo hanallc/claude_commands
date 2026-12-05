@@ -58,11 +58,13 @@ agents_exec_main() {
         codex)
             workers_home="$(agents_workers_home)" || return 1
             [[ "$working_dir" == /* ]] || working_dir="$PWD/$working_dir"
-            command=("$script_dir/../lib/py" "$script_dir/member_launch.py" "$mode" "$workers_home"
-                "${AGENT_MODEL:-}" "${AGENT_EFFORT:-}" "${AGENT_SERVICE_TIER:-}" "$working_dir" "$output_file")
-            if [[ -n "${AGENT_EXEC_EXTRA_ARGS:-}" ]]; then
-                command+=("${extra_args[@]}")
+            command=("$script_dir/../lib/py" "$script_dir/member_launch.py")
+            if [[ "${AGENT_EXEC_DRY_RUN:-}" == "1" ]]; then
+                command+=(--dry-run)
             fi
+            command+=("$mode" "$workers_home"
+                "${AGENT_MODEL:-}" "${AGENT_EFFORT:-}" "${AGENT_SERVICE_TIER:-}" "$working_dir" "$output_file")
+            command+=(${extra_args[@]+"${extra_args[@]}"})
 
             # Pass the prompt on stdin to support prompts larger than one argument.
             if [[ "${AGENT_EXEC_DRY_RUN:-}" == "1" ]]; then
@@ -105,10 +107,7 @@ agents_exec_main() {
             fi
             command+=(--settings '{"sandbox":{"enabled":false}}')
             command+=(--verbose --output-format stream-json)
-            command+=("${family_args[@]}" "${window_args[@]}")
-            if [[ -n "${AGENT_EXEC_EXTRA_ARGS:-}" ]]; then
-                command+=("${extra_args[@]}")
-            fi
+            command+=(${family_args[@]+"${family_args[@]}"} ${window_args[@]+"${window_args[@]}"} ${extra_args[@]+"${extra_args[@]}"})
             # The prompt goes in on stdin, never as an argument: a broad review
             # prompt carries the whole phase diff, and Linux caps one argv
             # string at 128 KiB, so an argument form dies with

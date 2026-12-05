@@ -6,9 +6,11 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from contextlib import chdir, nullcontext, redirect_stderr
 from dataclasses import replace
@@ -24,47 +26,70 @@ from scripts.direct import claude_worker
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import models_registry, nix_env, relaunch, session_folder
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff, worker_admission
 
 
 _CODEX_FLAG = re.compile(r"--(?:sandbox|ask-for-approval|approval-policy|no-daemon|ephemeral)\b"
                         + r"|\b(?:model_reasoning_effort|service_tier|projects|CODEX_HOME)="
                         + r"|\b(?:agents_codex_args|codex_model_arguments)\b")
-_CODEX_NAME = re.compile(r"(?:^|[/_'\"\s])codex(?:['\"\s)]|$)")
-_CODEX_OPTION = re.compile(r"(?:^|['\"\s])(?:--model|-m|resume|fork|exec)(?:['\"\s=]|$)")
-_SHELL_CODEX_COMMAND = re.compile(r"(?:^|[/\s'\"])codex['\"]?\s+(?:--model|-m|resume|fork|exec)\b")
+_SHELL_PROGRAM = r'''["']?(?:[^\s"'();|&<>]+/)?codex["']?(?=$|[\s);|&<>])'''
+_SHELL_CODEX_COMMAND = re.compile(
+    r"(?:^|[;|&({$])\s*(?:(?:exec|env|command|which|if|elif|then|while|until|do|time|nohup|!)\s+|-[\w-]+\s+|\w+=\S+\s+)*"
+    + _SHELL_PROGRAM + r"|\b\w+=" + _SHELL_PROGRAM)
+_HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(?:['\"])?([A-Za-z_][A-Za-z_0-9]*)(?:['\"])?")
+_PROGRAM_CALLS = frozenset({"which", "exec", "executable", "resolve_program", "_launch_program", "Popen", "run",
+                            "execv", "execve", "execvp", "execvpe", "execl", "execlp", "execle", "execlpe"})
 
-# Keep exceptions on the exact lines that inspect arguments or supply other commands.
-_NON_LAUNCH_FLAGS = {
-    "accounts/accounts.py": {
+# Allow only the stated source lines outside the launch builder.
+_NON_LAUNCH_LINES = {
+    "accounts/accounts.py": {  # Account maintenance, sign-in, and routing through the Accounts gate.
         """command = 'CODEX_HOME="$HOME/.codex" "$HOME/.local/bin/codex" update >&2 && "$HOME/.local/bin/codex" --version'""",
         'return f"CODEX_HOME={shlex.quote(str(selected.home))}"',
         'login = (f"run CODEX_HOME={shlex.quote(str(status.home))} codex login" if isinstance(status, CodexStatus)',
         'return f"env CODEX_HOME={shlex.quote(str(home))} codex login"',
         'step = (f"CODEX_HOME={shlex.quote(str(selected.home))} codex login" if selected.home.is_dir()',
+        'program = resolve_program("codex", environment=environment)',  # Update and version check.
+        'program = _launch_program("codex", os.environ, override=override) if override else ""',  # Accounts gate.
+        'return _exec_agent("codex", program or _launch_program("codex", environment), arguments, models_registry.agent_environment(environment))',
     },
-    "accounts/new_account.py": {
+    "accounts/new_account.py": {  # Account sign-in, sign-out, and form parsing.
         'return ["env", f"CODEX_HOME={directory}", "codex", "login"]',
         """return f'env CODEX_HOME="$HOME/.{self.account.label}" codex login'""",
         'return f"env CODEX_HOME={self.account.folder} codex logout"',
+        'given_tool = argv[0] if argv[:1] in (["claude"], ["codex"]) and len(argv) > 1 else None',  # Parser.
     },
-    "agents/codex_trust.py": {'return "projects={" + projects + "}"'},
+    "agents/agent_exec.sh": {"codex)"},  # Family case label.
+    "agents/codex_trust.py": {'return "projects={" + projects + "}"'},  # Trust option for the builder.
+    "agents/default_models.sh": {  # Display labels.
+        '[[ "$switched" == "codex" ]] && ex_other="claude" || ex_other="codex"',
+        '[[ "$family" == "codex" ]] && ex_other="claude" || ex_other="codex"',
+    },
     # This compatibility function prints fragments for the model registry tests.
     "agents/models_config.sh": {
         'agents_codex_args() {',
         r'''printf ' %s %s' '-c' "model_reasoning_effort=\"$AGENT_EFFORT\""''',
         r'''printf ' %s %s' '-c' "service_tier=\"$AGENT_SERVICE_TIER\""''',
+        'tasks="$(_models_cli_rows codex --keys-only)" || return 1',  # Registry lookup.
     },
-    "herdr/herdr.py": {
+    "agents/restart.py": {'return "codex", command.environment, command.arguments'},  # Builder result.
+    "build_queue/memory_feed.py": {
+        'group = "Codex servers" if program in ("codex", "codex-real") else "unowned processes"',  # Process label.
+    },
+    "build_targets/working_set.py": {'Category("Codex", ("codex", "codex-*")),'},  # Build category.
+    "cli_agent/cli_agent.sh": {"codex)"},  # Family case label.
+    "herdr/herdr.py": {  # Process argument checks.
+        'kind: Literal["codex", "claude"]',  # Family type.
         '"-C", "--cd", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",',
         'elif option in {"--no-daemon", "--no-alt-screen", "--full-auto", "--search", "--oss",',
         'if "--no-daemon" not in arguments:',
     },
-    "herdr/pane_launch.py": {
+    "herdr/pane_launch.py": {  # Saved argument checks.
         'if option in {"--sandbox", "--ask-for-approval", "-c"}:',
         'if option != "-c" or not value.startswith("projects="):',
     },
-    "herdr/worker_panes.py": {
+    "herdr/worker_panes.py": {  # Saved launch settings and policy checks.
+        'def _turn_end_arguments(kind: Literal["codex", "claude"]) -> list[str]:',  # Family type.
         'service_tier=recorded["service_tier"])',
         'if _argument_values(arguments, frozenset({"--sandbox", "-s"})) != [READ_ONLY_SANDBOX]:',
         'if _argument_values(arguments, frozenset({"--ask-for-approval", "-a"})) != ["never"]:',
@@ -73,43 +98,116 @@ _NON_LAUNCH_FLAGS = {
         'sandbox, permission = pairs.get("--sandbox", ""), pairs.get("--permission-mode", "")',
         '(not sandbox or pairs.get("--ask-for-approval") != "never") or owner.kind == "claude" and not permission):',
     },
-    "lib/agent_program.py": {'"-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",'},
-    "lib/live_state_tests.py": {
-        """'self.set_processes(f"{os.getppid()} 1 claude claude", f"40 {os.getppid()} codex codex exec task")'),""",
+    "hooks/codex_hooks.py": {
+        'return resolve_program("codex", override=os.path.abspath(configured) if configured else "")',  # App server.
     },
+    "lib/agent_program.py": {'"-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",'},  # Argument parser.
     # Only member_launch calls this model option helper.
     "lib/models_registry.py": {
         'def codex_model_arguments(settings: LaunchSettings) -> list[str]:',
         'arguments.extend(("-c", f"model_reasoning_effort={json.dumps(settings.effort)}"))',
         'arguments.extend(("-c", f"service_tier={json.dumps(settings.service_tier)}"))',
+        '_ = parser.add_argument("--family", choices=("codex", "claude"))',  # Parser choices.
     },
-    "lib/nix_env.py": {
+    "production/codex_hard_stop.py": {'AgentKind = Literal["codex", "claude"]'},  # Family type.
+    "production/unit_lookup.py": {
+        'agent = next((process for process in processes if process.command in ("codex", "node", "nodejs", "claude")), None)',
+    },  # Process lookup.
+    "shot_report/shot_report.py": {  # Report sources.
+        'if not parts or parts[0] not in ("codex", "claude", "timings") or ".." in parts or key in announced:',
+        'else frozenset(("codex", "timings")))',
+        '("codex", "Codex transcripts"),',
+        'mac_sources = MEASURED_SOURCES if mac_result.claude_included else frozenset(("codex", "timings"))',
+    },
+    "usage/collect.py": {  # Usage report sources.
+        '("claude", claude, claude_state), ("codex", codex, codex_state), ("history", history, history_state))',
+        '("claude", claude), ("codex", codex), ("history", history))',
+    },
+    "lib/nix_env.py": {  # Pass the prepared home to the Accounts gate.
         'assignment.startswith("CODEX_HOME=") and Path(target).is_absolute()',
         'environment["CODEX_HOME"] = assignment.removeprefix("CODEX_HOME=")',
     },
-    "whoami/account.py": {
+    "whoami/account.py": {  # Read the home from a running process.
         'if entry.startswith(b"CODEX_HOME="):',
         'return ProcessCodexHome(Path(os.fsdecode(entry.removeprefix(b"CODEX_HOME="))))',
     },
     "whoami/agent_accounts.py": {
-        'step = (f"CODEX_HOME={shlex.quote(str(selected.home))} codex login" if selected.home.is_dir()',
+        'step = (f"CODEX_HOME={shlex.quote(str(selected.home))} codex login" if selected.home.is_dir()',  # Sign-in text.
+        'executable("codex"), "app-server", "--listen", "stdio://",',  # Quota app server.
     },
 }
 
 
+def _codex_program(node: ast.expr) -> bool:
+    match node:
+        case ast.Constant(value=str() as value):
+            return value == "codex" or value.endswith("/codex")
+        case ast.JoinedStr(values=[*_, ast.Constant(value=str() as tail)]):
+            return tail.endswith("/codex")
+        case ast.BinOp(op=ast.Div(), right=right):
+            return _codex_program(right)
+        case ast.Call(func=ast.Name(id="Path" | "str"), args=[argument]):
+            return _codex_program(argument)
+        case _:
+            return False
+
+
+def _python_launch_lines(source: str) -> set[int]:
+    if "codex" not in source:
+        return set()
+    found: set[int] = set()
+    nodes = list(ast.walk(ast.parse(source)))
+    variables: set[str] = set()
+    for node in nodes:
+        if isinstance(node, (ast.List, ast.Tuple)) and node.elts and _codex_program(node.elts[0]):
+            found.add(node.elts[0].lineno)
+        elif isinstance(node, (ast.List, ast.Tuple)) and node.elts and isinstance(node.elts[0], ast.Name):
+            variables.add(node.elts[0].id)
+        if isinstance(node, ast.Call):
+            name = node.func.id if isinstance(node.func, ast.Name) else (
+                node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            if name in _PROGRAM_CALLS:
+                programs = node.args[:1] + [kw.value for kw in node.keywords if kw.arg in {"args", "executable", "program"}]
+                found.update(program.lineno for program in programs if _codex_program(program))
+                variables.update(program.id for program in programs if isinstance(program, ast.Name))
+    for node in nodes:
+        if isinstance(node, ast.Assign) and _codex_program(node.value) and any(
+                isinstance(target, ast.Name) and target.id in variables for target in node.targets):
+            found.add(node.value.lineno)
+    return found
+
+
+def _shell_launch_lines(lines: list[str]) -> set[int]:
+    found: set[int] = set()
+    marker = ""
+    body: list[str] = []
+    for index, line in enumerate(lines, 1):
+        if not line.lstrip().startswith("#") and _SHELL_CODEX_COMMAND.search(line):
+            found.add(index)
+        if marker:
+            if line.strip() != marker:
+                body.append(line)
+                continue
+            try:
+                python = textwrap.dedent("\n".join(body))
+                found.update(index - len(body) - 1 + number for number in _python_launch_lines(python))
+            except SyntaxError:
+                pass  # The shell scan also covers heredoc bodies.
+            marker = ""
+        elif heredoc := _HEREDOC.search(line.partition("#")[0]):
+            marker = heredoc[1]
+            body = []
+    return found
+
+
 def codex_launch_bypasses(path: str, source: str) -> list[str]:
     lines = source.splitlines()
-    allowed = {line.strip() for line in _NON_LAUNCH_FLAGS.get(path, ())}
-    found = {index for index, line in enumerate(lines, 1) if not line.lstrip().startswith("#")
-             and line.strip() not in allowed and (_CODEX_FLAG.search(line) or _SHELL_CODEX_COMMAND.search(line))}
-    if path.endswith(".py") and "codex" in source:
-        for node in ast.walk(ast.parse(source, filename=path)):
-            if not isinstance(node, (ast.List, ast.Tuple)) or not node.elts:
-                continue
-            if _CODEX_NAME.search(ast.unparse(node.elts[0])) and any(
-                    _CODEX_OPTION.search(ast.unparse(part)) for part in node.elts[1:]):
-                found.add(node.lineno)
-    return [f"{path}:{index}: {lines[index - 1].strip()}" for index in sorted(found)]
+    found = _python_launch_lines(source) if path.endswith(".py") else _shell_launch_lines(lines)
+    found.update(index for index, line in enumerate(lines, 1)
+                 if not line.lstrip().startswith("#") and _CODEX_FLAG.search(line))
+    allowed = _NON_LAUNCH_LINES.get(path, set())
+    return [f"{path}:{index}: {lines[index - 1].strip()}" for index in sorted(found)
+            if lines[index - 1].strip() not in allowed]
 
 
 class CodexCommandTests(unittest.TestCase):
@@ -126,15 +224,24 @@ class CodexCommandTests(unittest.TestCase):
 
     def test_guard_finds_commands_with_different_program_forms(self) -> None:
         examples = (
-            ("launcher.py", 'command = ("codex", "resume", thread)'),
-            ("launcher.py", 'command = [resolve_program("codex"), "--model", model]'),
-            ("launcher.py", 'command = ["/usr/bin/codex", "fork", thread]'),
-            ("launcher.py", 'command = [program, "--sandbox", sandbox]'),
-            ("launcher.sh", 'exec "$HOME/bin/codex" --model "$model"'),
+            ("launcher.py", 'command = ("codex", "resume", thread)', 1),
+            ("launcher.py", 'command = [resolve_program("codex"), "--model", model]', 1),
+            ("launcher.py", 'command = ["/usr/bin/codex", "fork", thread]', 1),
+            ("launcher.py", 'command = [program, "--sandbox", sandbox]', 1),
+            ("launcher.py", 'program = shutil.which("codex")\ncommand = (program, "resume", thread)', 1),
+            ("launcher.py", 'program = "/usr/bin/codex"\ncommand = (program, "resume", thread)', 1),
+            ("launcher.py", 'os.execvp("codex", argv)', 1),
+            ("launcher.sh", 'exec "$HOME/bin/codex" --model "$model"', 1),
+            ("launcher.sh", 'cmd=(codex resume "$thread")', 1),
+            ("launcher.sh", 'program=$(command -v codex)\n"$program" resume "$thread"', 1),
+            ("launcher.sh", 'python3 - <<\'PY\'\nprogram = shutil.which("codex")\nos.execv(program, (program,))\nPY', 2),
+            ("launcher.sh", "bash <<'SH'\nprogram=$(which codex)\n\"$program\"\nSH", 2),
+            ("agents/models_config.sh", 'agents_codex_args() {\n    codex\n}', 2),
         )
-        for path, source in examples:
+        for path, source, expected_line in examples:
             with self.subTest(source=source):
-                self.assertEqual(codex_launch_bypasses(path, source), [f"{path}:1: {source}"])
+                line = source.splitlines()[expected_line - 1].strip()
+                self.assertEqual(codex_launch_bypasses(path, source), [f"{path}:{expected_line}: {line}"])
 
     def test_start_resume_and_fork_use_the_selected_home_and_settings(self) -> None:
         settings = models_registry.LaunchSettings("codex", "gpt-fixture", "high", "fast")
@@ -164,6 +271,102 @@ class CodexCommandTests(unittest.TestCase):
         self.assertEqual(command.arguments, ["exec", "-m", "gpt-fixture", "-c", 'service_tier="flex"',
             "--add-dir", "/extra", "--ephemeral", "--sandbox", "read-only", "-C", "/work", "-o", "result", "-"])
         self.assertEqual(command.environment, {"CODEX_HOME": "/home/workers"})
+
+
+class ShellCodexLaunchTests(unittest.TestCase):
+    root: Path = Path()
+    scripts: Path = Path()
+    work: Path = Path()
+    record: Path = Path()
+    bash: str = ""
+    environment: Mapping[str, str] = {}
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.record = self.root / "record"
+        source = Path(__file__).resolve().parents[1]
+        self.scripts = self.root / "scripts"
+        for relative in ("agents/agent_exec.sh", "agents/member_launch.py", "cli_agent/cli_agent.sh"):
+            target = self.scripts / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _ = target.write_bytes((source / relative).read_bytes())
+        _ = (self.scripts / "agents/models_config.sh").write_text("""
+models_launch_configuration() { return 0; }
+models_agent_environment() { return 0; }
+agents_resolve() { AGENT_FAMILY=codex; AGENT_MODEL=fixture; }
+agents_workers_home() { printf '%s\\n' "$HOME/workers"; }
+_models_registry_scope() { shift; "$@"; }
+""")
+        shim = self.root / "shim.py"
+        _ = shim.write_text("""
+import json, os, runpy, sys
+from pathlib import Path
+from scripts.lib import nix_env
+def record(args):
+    values = [os.getcwd(), os.environ.get('PWD'), os.environ.get('OLDPWD'), args]
+    Path(os.environ['FIXTURE_RECORD']).write_text(json.dumps(values))
+    return 0
+nix_env.main = record
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+""")
+        binary = self.root / "codex"
+        _ = binary.write_text("#!/bin/sh\nexit 86\n")
+        binary.chmod(0o700)
+        runner = self.scripts / "lib/py"
+        runner.parent.mkdir()
+        _ = runner.write_text('#!/bin/sh\nexec "$FIXTURE_PYTHON" "$FIXTURE_SHIM" "$@"\n')
+        runner.chmod(0o700)
+        _ = (self.root / "prompt").write_text("fixture prompt")
+        entry = Path(member_launch.__file__).resolve()
+        self.environment = {"HOME": str(self.root), "PATH": str(self.root) + os.pathsep + os.environ["PATH"],
+            "PYTHONPATH": str(entry.parents[2]), "VERIFY_PY_ENTRY": str(entry),
+            "FIXTURE_PYTHON": sys.executable, "FIXTURE_SHIM": str(shim),
+            "FIXTURE_RECORD": str(self.record), "PWD": str(self.root), "OLDPWD": str(self.root / "old")}
+        self.bash = shutil.which("bash") or "/bin/bash"
+        for candidate in dict.fromkeys(("/bin/bash", self.bash, shutil.which("bash3"), shutil.which("bash32"))):
+            if candidate and Path(candidate).is_file():
+                version = subprocess.check_output([candidate, "-c", 'printf "%s" "$BASH_VERSION"'], text=True,
+                                                  timeout=TEST_HANG_GUARD_SECS)
+                if version.startswith("3.2."):
+                    self.bash = candidate
+                    break
+
+    def run_shell(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([self.bash, *arguments], env=self.environment, cwd=self.root, text=True,
+                              capture_output=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+
+    def exec_script(self, setup: str = "") -> subprocess.CompletedProcess[str]:
+        return self.run_shell("-c", setup + '\nsource "$1"\nshift\nagents_exec_main "$@"', "fixture",
+                              str(self.scripts / "agents/agent_exec.sh"), "fixture", "readonly", "work", "prompt",
+                              "output", "log")
+
+    def test_interactive_codex_passes_an_empty_array_under_nounset(self) -> None:
+        script = self.scripts / "cli_agent/cli_agent.sh"
+        result = self.run_shell(str(script))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Check the Bash 3.2 expansion when this test runs on a newer Bash.
+        self.assertNotIn('"${agent_args[@]}"', script.read_text().replace('${agent_args[@]+"${agent_args[@]}"}', ""))
+        self.assertTrue(self.record.is_file())
+
+    def test_a_shell_local_dry_run_prints_the_exported_preview(self) -> None:
+        local = self.exec_script("AGENT_EXEC_DRY_RUN=1")
+        self.assertEqual(local.returncode, 0, local.stderr)
+        self.assertFalse(self.record.exists())
+        exported = self.exec_script("export AGENT_EXEC_DRY_RUN=1")
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.assertEqual(local.stdout, exported.stdout)
+        self.assertIn("--ephemeral", local.stdout)
+        self.assertFalse(self.record.exists())
+
+    def test_one_shot_child_gets_the_work_and_caller_folders(self) -> None:
+        result = self.exec_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        received = cast(list[object], json.loads(self.record.read_text()))
+        self.assertEqual(received[:3], [str(self.work), str(self.work), str(self.root)])
 
 
 class ConfiguredLaunchTests(unittest.TestCase):

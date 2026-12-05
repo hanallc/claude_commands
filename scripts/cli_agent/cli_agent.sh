@@ -53,7 +53,7 @@ cli_agent_run() {
                 agent_args+=("$invocation")
             fi
             exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../agents/member_launch.py" interactive "$workers_home" \
-                "${AGENT_MODEL:-}" "${AGENT_EFFORT:-}" "${AGENT_SERVICE_TIER:-}" "${agent_args[@]}"
+                "${AGENT_MODEL:-}" "${AGENT_EFFORT:-}" "${AGENT_SERVICE_TIER:-}" ${agent_args[@]+"${agent_args[@]}"}
             ;;
         claude)
             source "$CLI_AGENT_DIR/../agents/claude_account.sh"
@@ -63,9 +63,9 @@ cli_agent_run() {
             models_agent_environment
             program="$(_agents_program claude)" || return 1
             if [[ -z "$invocation" ]]; then
-                exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec-claude "$program" "${agent_args[@]}"
+                exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec-claude "$program" ${agent_args[@]+"${agent_args[@]}"}
             fi
-            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec-claude "$program" "${agent_args[@]}" -- "/$invocation"
+            exec "$CLI_AGENT_DIR/../lib/py" "$CLI_AGENT_DIR/../lib/nix_env.py" exec-claude "$program" ${agent_args[@]+"${agent_args[@]}"} -- "/$invocation"
             ;;
     esac
 }

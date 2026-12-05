@@ -108,8 +108,11 @@ def _shell_launch(arguments: list[str]) -> int:
     from scripts.lib import nix_env
     from scripts.lib.agent_program import resolve_program
 
+    dry_run = arguments[:1] == ["--dry-run"]
+    if dry_run:
+        arguments = arguments[1:]
     if len(arguments) < 5 or arguments[0] not in ("interactive", "write", "readonly"):
-        print("member_launch: expected MODE HOME MODEL EFFORT TIER [REQUEST...]", file=sys.stderr)
+        print("member_launch: expected [--dry-run] MODE HOME MODEL EFFORT TIER [REQUEST...]", file=sys.stderr)
         return 2
     mode, home, model, effort, tier, *request = arguments
     if mode != "interactive" and len(request) < 2:
@@ -128,15 +131,18 @@ def _shell_launch(arguments: list[str]) -> int:
                                     sandbox="danger-full-access" if mode == "write" else "read-only",
                                     working_dir=directory, output=output)
         launch = ["exec", "/usr/bin/env", f"CODEX_HOME={command.environment['CODEX_HOME']}", *command.argv]
+        if dry_run:
+            lib = Path(__file__).parent / ".." / "lib"
+            formatted = subprocess.check_output(
+                ["bash", "-c", 'printf "%q " "$@"', "bash", str(lib / "py"), str(lib / "nix_env.py"), *launch],
+                text=True)
+            print(formatted.rstrip(" "), end="")
+            return 0
         if directory:
-            if os.environ.get("AGENT_EXEC_DRY_RUN") == "1":
-                lib = Path(__file__).parent / ".." / "lib"
-                formatted = subprocess.check_output(
-                    ["bash", "-c", 'printf "%q " "$@"', "bash", str(lib / "py"), str(lib / "nix_env.py"), *launch],
-                    text=True)
-                print(formatted.rstrip(" "), end="")
-                return 0
+            caller = os.environ.get("PWD") or os.getcwd()
+            directory = os.path.normpath(directory)
             os.chdir(directory)
+            os.environ.update(PWD=directory, OLDPWD=caller)
         return nix_env.main(launch)
     except OSError as error:
         print(error, file=sys.stderr)
