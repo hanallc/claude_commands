@@ -1057,6 +1057,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if len(arguments) == 2 and arguments[0] == "_retired-retry-journal":
         return retry_retirement_journal_here(arguments[1])
+    if len(arguments) == 2 and arguments[0] == "_recover-director-groups":
+        return recover_director_groups(staff.StaffId(arguments[1]))
     if len(arguments) == 3 and arguments[0] == "_keep-workers-check":
         return _remote_keep_workers_check(arguments[1], arguments[2])
     options = _parse_command(arguments)
@@ -3096,6 +3098,51 @@ def release_retirement_groups(row: staff.StaffRow) -> bool:
         report_retirement_cleanup(row, "Saved group delivery is incomplete", str(error))
         return False
     return True
+
+
+def release_saved_retirement_groups(identity: staff.StaffId, record: staff.StaffSnapshot) -> None:
+    """Retry only the group delivery from a local retirement journal."""
+    from scripts.message import send
+
+    try:
+        row = retirement_receipt(identity, record)
+        if isinstance(row, NoRetirementReceipt) or row.id != identity:
+            raise ValueError("the director's retirement journal is unavailable")
+        if row.kind == "showrunner":
+            saved = read_showrunner_retirement(row)
+            host = showrunner_retirement_machine(row)
+            if (not isinstance(saved, (PendingShowrunnerCleanup, CompletedShowrunnerCleanup))
+                    or not unit_machine_is_local(host)
+                    or record.retirement_cleanup.get(identity) != staff.ShowrunnerRetirementReceipt(saved.members.token, host)):
+                raise ValueError("the staff record does not confirm showrunner retirement")
+        else:
+            token = cleanup_journal(row).get("cleanup_token")
+            if not isinstance(token, str) or _worktree_is_remote(row):
+                raise ValueError("the local retirement journal has no staff receipt")
+            require_retirement_receipt(row, token)
+        send.release_retired_director_groups(row)
+    except (RetirementDeferred, RetirementRace) as error:
+        raise ValueError(str(error)) from error
+
+
+def recover_director_groups(identity: staff.StaffId) -> int:
+    from scripts.message import send
+
+    try:
+        record = staff.authority_snapshot()
+        row = record.by_id(identity)
+        if row is not None:
+            result = send.recover_director_groups(row)
+            if result.outcome not in ("sent", "queued", "kept", "skipped"):
+                raise OSError(result.detail)
+        else:
+            if identity in record.retirement_cleanup:
+                release_saved_retirement_groups(identity, record)
+            review_hold.stop_director_group_retry(identity)
+    except RETIREMENT_IO_ERRORS as error:
+        print(f"director group for {identity}: {error}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def clean_retired_unit(unit: RetiringUnit, record: staff.StaffSnapshot, saved: dict[str, object],

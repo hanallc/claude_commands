@@ -98,6 +98,8 @@ A retired director can receive the group while the original process still owns t
 Retirement tries the director's supervisors in reporting order after a confirmed miss at the original conversation.
 Retirement also sends unread groups from the retired director's staff mailbox to a supervisor.
 A confirmed socket miss permits retirement to try the next supervisor.
+A proved peer mismatch before the relay writes any bytes is a confirmed miss.
+An unreadable peer identity keeps the group pending for the same recipient.
 An uncertain send stays with its recorded recipient until a receipt confirms acceptance.
 Retirement removes an unread mailbox entry after the supervisor accepts its group.
 Retirement keeps its cleanup journal and the saved group while delivery is incomplete.
@@ -127,10 +129,12 @@ The warning stays with the group until delivery succeeds.
 An early timer schedules the current release time when necessary.
 If a director group timer cannot start, the new message uses normal delivery.
 Typed input updates producer and showrunner batches by staff ID.
-Session start restores director timers that a reboot removed.
-It checks the current conversation and older groups for the same staff ID in sent order.
+Session start arms a recurring timer for the director's staff ID before it tries delivery.
+The timer checks saved conversations for that staff ID in sent order.
 The release checks current staff ownership and the live process before it sends.
 An earlier pending group delays a later group.
+A busy lock or unreadable receipt keeps the timer active.
+A timer start failure reports an error and keeps the saved groups.
 A normal send checks for a due group before it saves the new message.
 
 An active producer receives a message marked `--urgent` or prefixed with `URGENT:` at once.

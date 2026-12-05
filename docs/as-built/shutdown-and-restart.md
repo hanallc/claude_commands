@@ -106,6 +106,10 @@ The sender also seals the follow-up before delivery.
 Each snapshot carries the IDs of the groups it contains.
 A retry checks each receipt against its own snapshot and settles the groups in that snapshot.
 A read error keeps the transfer for a retry.
+Resume matches a saved transfer by staff ID and continuation key before it seals the file.
+A required transfer write failure keeps the continuation pending.
+Before resume removes the open hold, it saves any group outside both accepted snapshots for retry under its original receipt.
+Resume verifies the retry timer before it removes the open hold.
 An older snapshot can prove a group with the saved markers for all its messages.
 A retry recovers the pending continuation even when the director is active.
 When the required messages have acceptance receipts, resume clears its pending record.
@@ -156,6 +160,7 @@ It tries the original conversation for a group with no receipt.
 It tries supervisors in reporting order after a confirmed miss.
 For an unread group in the staff mailbox, it tries the supervisors directly.
 An uncertain delivery leaves the group at its attempted destination and keeps the cleanup journal.
+The director's timer uses the local retirement journal to retry group delivery.
 Resume starts an exited director through the shared role-account path and removes its exit record after success.
 The Claude prompt hook adds the hold instruction to prompts that reach a paused director, including the pause notice.
 An own-pane resume resolves the agent executable before it removes the exit record.

@@ -25,6 +25,14 @@ def main() -> None:
         record = staff.local_snapshot()
     except staff.StaffAbsent:
         record = staff.StaffSnapshot(())
+    row = record.by_current_session(session)
+    if payload.get("source") != "compact" and row is not None and row.kind in ("unit", "showrunner") and (
+            row.id in review_hold.saved_director_batch_owners().values()
+            or review_hold.director_batch_needs_retry(session)):
+        try:
+            review_hold.start_director_batch_release(row.id)
+        except OSError as error:
+            print(f"director group: {error}", file=sys.stderr)
     review_hold.sweep_legacy_reviews(lambda: record)
     previous_session = ""
     if payload.get("source") == "clear":
@@ -37,11 +45,6 @@ def main() -> None:
         except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound):
             pass
     review_hold_delivery.migrate_legacy_review(record, session, previous_session=previous_session)
-    row = record.by_current_session(session)
-    if payload.get("source") != "compact" and row is not None and row.kind in ("unit", "showrunner") and (
-            row.id in review_hold.saved_director_batch_owners().values()
-            or review_hold.has_producer_batch(review_hold.BatchRecipientKey.director(session))):
-        review_hold.start_director_batch_release(session)
     key = review_hold_delivery.key_in(record, session)
     if isinstance(key, review_hold_delivery.NoProducerBatchKey) and previous_session:
         key = review_hold_delivery.key_in(record, previous_session)

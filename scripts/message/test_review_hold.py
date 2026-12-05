@@ -79,16 +79,19 @@ else:
         callbacks: list[TimerCallback] = []
         for line in log.splitlines():
             args = cast(list[str], json.loads(line))
-            if args[0] == "systemd-run" and "release-producer-batch" in args:
+            action = next((arg for arg in args if arg in ("release-producer-batch", "_recover-director-groups")), "")
+            if args[0] == "systemd-run" and action:
                 unit = next(arg.removeprefix("--unit=") for arg in args if arg.startswith("--unit="))
-                callbacks.append(TimerCallback(args, unit, args[args.index("release-producer-batch"):]))
+                callbacks.append(TimerCallback(args, unit, args[args.index(action):]))
         return callbacks
 
     def stop(self, callback: TimerCallback) -> None:
         (self.root / f"{callback.unit}.timer").unlink(missing_ok=True)
 
     def active_callbacks(self) -> list[TimerCallback]:
-        return [callback for callback in self.callbacks() if (self.root / f"{callback.unit}.timer").is_file()]
+        active = {callback.unit: callback for callback in self.callbacks()
+                  if (self.root / f"{callback.unit}.timer").is_file()}
+        return list(active.values())
 
 
 def write_legacy_hold(root: Path, session: str, at: float, *, report_for: str = "") -> tuple[str, str]:

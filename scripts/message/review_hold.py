@@ -618,6 +618,11 @@ class PauseFiles:
     def followup_key(self) -> str:
         return f"pause-followup:{self.continuation_key}"
 
+    def owns_transfer(self, resume_key: str) -> bool:
+        origin = PauseFiles.for_key(resume_key)
+        return (origin is not None and origin.identity == self.identity
+                and origin.continuation_key == self.continuation_key)
+
     @property
     def path(self) -> Path:
         digest = hashlib.sha256(self.identity.encode()).hexdigest()
@@ -642,8 +647,9 @@ class PauseFiles:
             write_text_atomic(self.path, contents + marker + legacy.read_text(encoding="utf-8"),
                               new_file_mode=0o600)
 
-    def discard_accepted(self) -> None:
+    def discard_accepted(self, *, directory: Path | None = None) -> None:
         if self.sealed_path.exists():
+            finish_director_pause_transfers(self, time(), message_state_directory() if directory is None else directory)
             self.path.unlink(missing_ok=True)
 
     def late_messages(self) -> str:
@@ -933,6 +939,21 @@ def _timer_prefix(key: BatchRecipientKey) -> str:
     return f"producer-batch-{digest}-"
 
 
+def _launch_timer(unit: str, release: ProducerReleaseTime, invocation: list[str], *, report_failure: bool = True) -> bool:
+    names = ("XDG_STATE_HOME", "CONF_DIR", "SHUTDOWN_STATE_DIR")
+    environment = [f"{name}={os.environ[name]}" for name in names if name in os.environ]
+    if sys.platform == "darwin":
+        command = ["ssh", "-o", "BatchMode=yes", "mac", shlex.join(["env", *environment, *invocation])]
+        environment = []
+    else:
+        command = invocation
+        environment = [f"--setenv={setting}" for setting in environment]
+    delay = max(0.001, release.epoch - time())
+    return _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
+                       f"--on-active={delay:.6f}s", "--on-unit-inactive=30s",
+                       "--timer-property=AccuracySec=1ms", *environment, *command], report_failure=report_failure)
+
+
 def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: ProducerReleaseTime, *,
               replace_active: bool = False, require_timer: bool = False) -> RecipientBatchState:
     timer = state.timer
@@ -942,18 +963,7 @@ def _schedule(key: BatchRecipientKey, state: RecipientBatchState, release: Produ
             and _timer_active(timer.unit)):
         return state
     unit = _timer_prefix(key) + uuid4().hex
-    if sys.platform == "darwin":
-        invocation = ["env", *(f"{name}={os.environ[name]}" for name in ("XDG_STATE_HOME", "CONF_DIR") if name in os.environ),
-                      *_release_command(key), unit]
-        command = ["ssh", "-o", "BatchMode=yes", "mac", shlex.join(invocation)]
-        environment: list[str] = []
-    else:
-        command = [*_release_command(key), unit]
-        environment = [f"--setenv={name}={os.environ[name]}" for name in ("XDG_STATE_HOME", "CONF_DIR") if name in os.environ]
-    delay = max(0.001, release.epoch - time())
-    if not _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
-                       f"--on-active={delay:.6f}s", "--on-unit-inactive=30s",
-                       "--timer-property=AccuracySec=1ms", *environment, *command]):
+    if not _launch_timer(unit, release, [*_release_command(key), unit]):
         if require_timer:
             raise DirectorTimerUnavailable()
         return state
@@ -1037,9 +1047,32 @@ def _start_release(command: list[str]) -> None:
         print(f"producer batch release: {error}", file=sys.stderr)
 
 
-def start_director_batch_release(session: str) -> None:
-    send = Path(__file__).resolve().with_name("send.py")
-    _start_release([sys.executable, str(send), "release-director-batch", session])
+def director_retry_unit(identity: StaffId) -> str:
+    digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
+    return f"director-group-recovery-{sys.platform}-{digest}"
+
+
+def _director_retry_command(identity: StaffId) -> list[str]:
+    shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
+    return [sys.executable, str(shutdown), "_recover-director-groups", str(identity)]
+
+
+def arm_director_group_retry(identity: StaffId) -> None:
+    unit = director_retry_unit(identity)
+    if _timer_active(unit):
+        return
+    if not _launch_timer(unit, ProducerReleaseTime(time() + 30), _director_retry_command(identity),
+                         report_failure=False) and not _timer_active(unit):
+        raise OSError(f"cannot start the group retry timer for staff ID {identity}")
+
+
+def stop_director_group_retry(identity: StaffId) -> None:
+    _stop_timer(director_retry_unit(identity))
+
+
+def start_director_batch_release(identity: StaffId) -> None:
+    arm_director_group_retry(identity)
+    _start_release(_director_retry_command(identity))
 
 
 def start_legacy_review_release(session: str) -> None:
@@ -1194,6 +1227,14 @@ def saved_director_batch_owners() -> dict[str, StaffId]:
     return {session: owner for _, session, owner in sorted(owners)}
 
 
+def director_batch_needs_retry(session: str) -> bool:
+    path = BatchRecipientKey.director(session).state_path
+    try:
+        return bool(_read_state(path).saved)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return True
+
+
 def director_batch_has_pending_delivery(key: BatchRecipientKey) -> bool:
     with _locked(key.state_path):
         state = _read_state(key.state_path)
@@ -1305,23 +1346,17 @@ def complete_pause_transfers(files: PauseFiles, resume_key: str, at: float, dire
         return
     hold = DirectorPauseHold(files.identity, files.continuation_key, SealedContinuation())
     keys = read_message_keys(directory, require_readable=True)
-    transfers: list[tuple[SavedBatchPauseTransfer, bool]] = []
+    transfers: list[SavedBatchPauseTransfer] = []
     for key in pause_batch_keys(files.identity):
         path = key.state_path
         if path.exists():
             with _locked(path):
-                transfers.extend((item, path.name.startswith(DIRECTOR_BATCH_PREFIX)) for item in _read_state(path).paused)
-    for transfer, director in sorted(transfers, key=lambda entry: min(item.sent for item in entry[0].messages)):
-        if (PauseFiles.for_key(transfer.resume_key) == files
+                transfers.extend(_read_state(path).paused)
+    for transfer in sorted(transfers, key=lambda entry: min(item.sent for item in entry.messages)):
+        if (files.owns_transfer(transfer.resume_key)
                 and (transfer.resume_key == resume_key or resume_key == files.followup_key)
                 and not _pause_transfer_was_accepted(transfer, keys)):
-            try:
-                hold.keep_review(transfer.messages, at, batch_receipt=transfer.receipt)
-            except OSError as error:
-                if not director:
-                    raise
-                print(f"director group transfer: {error}", file=sys.stderr)
-                break
+            hold.keep_review(transfer.messages, at, batch_receipt=transfer.receipt)
 
 
 def pause_batch_keys(identity: StaffId) -> tuple[BatchRecipientKey, ...]:
@@ -1372,7 +1407,14 @@ def producer_batch_waits_for_resume(key: BatchRecipientKey, batch: ReservedMessa
         return any(transfer.receipt == batch.receipt for transfer in _read_state(key.state_path).paused)
 
 
-def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory: Path, *, schedule: bool = True) -> None:
+def finish_director_pause_transfers(files: PauseFiles, at: float, directory: Path) -> None:
+    """Account for director groups before the caller under the pause lock removes the open file."""
+    for key in pause_batch_keys(files.identity)[1:]:
+        record_resumed_producer_batches(key, at, directory, schedule=False, completed_pause=files)
+
+
+def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory: Path, *, schedule: bool = True,
+                                   completed_pause: PauseFiles | None = None) -> None:
     path = key.state_path
     if not path.exists():
         return
@@ -1391,6 +1433,14 @@ def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory
                                             require_readable=True)
             else:
                 pending.append(transfer)
+        if completed_pause is not None and any(completed_pause.owns_transfer(item.resume_key) for item in pending):
+            if not _continuation_accepted(keys, completed_pause.continuation_key):
+                raise ValueError("the director continuation has no receipt")
+            arm_director_group_retry(completed_pause.identity)
+            if isinstance(releasing, NoReservedMessageBatch) and completed_pause.owns_transfer(pending[0].resume_key):
+                transfer = pending.pop(0)
+                releasing = ReservedMessageBatch(transfer.receipt.removeprefix("producer-batch:"),
+                                                 transfer.messages, transfer.urgent_id)
         if releasing != state.releasing or len(pending) != len(state.paused):
             state = replace(state, releasing=releasing, paused=tuple(pending))
             _write_state(path, state)
