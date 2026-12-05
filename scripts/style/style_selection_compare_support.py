@@ -20,14 +20,15 @@ from scripts.style.style_stage_times import StageReport
 
 LedgerRows = dict[str, list[tuple[object, ...]]]
 
-# Python memoizes refill results in these tables. Rust uses its own cache.
-PYTHON_REFILL_MEMO = frozenset({"refill_cells", "refill_objects", "refill_results", "refill_tables"})
+# Python stores refill memos in these tables. Rust stores its facts separately.
+PYTHON_REFILL_MEMO = frozenset({"refill_cells", "refill_findings", "refill_inputs", "refill_objects", "refill_results",
+                               "refill_tables"})
 LEDGER_TIMESTAMPS = frozenset({"built_at", "corrected_at", "created_at", "processed_at", "recorded_at",
                                "since", "synced_at", "unfolded_at", "updated_at", "widened_at"})
 
 
 def ledger_rows(database: Path) -> LedgerRows:
-    """Read each compared table without its write timestamps."""
+    """Read selection effects without write timestamps or Python refill memos."""
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         tables = cast(list[tuple[str]], connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall())
@@ -39,8 +40,14 @@ def ledger_rows(database: Path) -> LedgerRows:
             quoted_table = quote_identifier(table)
             columns = [quote_identifier(name) for _, name, *_ in cast(list[tuple[object, str]], connection.execute(
                 f"PRAGMA table_info({quoted_table})").fetchall()) if name not in LEDGER_TIMESTAMPS]
-            rows[table] = sorted(cast(list[tuple[object, ...]], connection.execute(
-                f"SELECT {','.join(columns)} FROM {quoted_table}").fetchall()), key=repr)
+            query = f"SELECT {','.join(columns)} FROM {quoted_table}"
+            parameters: tuple[str, ...] = ()
+            if table == "refill_dependencies":
+                parameters = tuple(sorted(PYTHON_REFILL_MEMO))
+                placeholders = ",".join("?" for _ in parameters)
+                query += f" WHERE consumer_table NOT IN ({placeholders})"
+            rows[table] = sorted(cast(list[tuple[object, ...]], connection.execute(query, parameters).fetchall()),
+                                 key=repr)
     return rows
 
 
