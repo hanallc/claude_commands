@@ -97,7 +97,7 @@ An offline director receives the group in the staff mailbox. A later clear keeps
 A retired director can receive the group while the original process still owns the conversation.
 The system archives an undeliverable group and sends one notice per saved sender staff ID.
 If staff admission reuses a sender's ID, the notice can reach the replacement (List 2315).
-If an older group lacks proof of a sender's staff ID, that notice stays pending.
+If an older group lacks proof of a sender's staff ID, the release logs the missed report.
 A failed release keeps the saved messages and lets the lifecycle operation continue.
 
 After an uncertain socket write, the group waits for the relay owner process to exit.
@@ -106,18 +106,19 @@ The check reads both plain and compressed copies.
 It checks Claude user records with a peer origin, including `isMeta` records.
 It also checks the peer message body in queued attachments.
 A receipt settles the group without another send.
-The release reuses scan results for unchanged transcript files.
-When a plain transcript grows, the release resumes from the end of its last complete scan for an absent receipt.
-The release can verify a saved receipt by reading the matching record at its saved offset.
+Each scan starts at the beginning of the transcript because record timestamps can be out of order.
 An unreadable transcript or a scan timeout gives an unknown receipt.
 The first unknown result starts a wait for the saved relay limit.
 If the wait expires without a receipt, the release archives the group as undeliverable.
-After the saved relay limit passes, proved absence permits one retry with the original group key and receipt.
+After the saved relay limit passes, proved absence permits one retry when the recorded relay owner matches the submission owner.
+If the submission owner cannot be verified, the release archives the group as undeliverable.
+The retry uses the original group key and receipt.
 The retry checks the current director's process again, including after an account move.
 If the retry also has an uncertain result, the release checks for a receipt again.
 If the retry receipt is absent after its relay limit, the release archives the group as undeliverable.
 If relay timing is missing and receipt recovery cannot confirm delivery, the release archives the group as undeliverable.
-Each sender receives an undeliverable report with the group ID and archive path.
+The release closes the reservation before it attempts to report the group ID and archive path to each sender.
+The release logs report failures and continues to schedule later groups.
 
 **Known limits.** If direct delivery succeeds and its receipt write fails, a later release can send a second copy (List 2315).
 The recipient still receives the message.

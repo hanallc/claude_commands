@@ -287,14 +287,6 @@ class TranscriptRecordBoundary(Enum):
     COMPLETE_LINES_WITH_TAIL = "read complete lines and report any incomplete final line"
 
 
-def transcript_record(line: bytes) -> dict[str, object] | TornTranscriptRecord | None:
-    try:
-        fields = cast(object, json.loads(line))
-    except json.JSONDecodeError:
-        return TornTranscriptRecord()
-    return cast(dict[str, object], fields) if isinstance(fields, dict) else None
-
-
 def transcript_records(source: Path, *, offset: int = 0,
                        boundary: TranscriptRecordBoundary = TranscriptRecordBoundary.ALL_RECORDS
                        ) -> Generator[dict[str, object] | TornTranscriptRecord]:
@@ -306,8 +298,13 @@ def transcript_records(source: Path, *, offset: int = 0,
                 if boundary is TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL:
                     yield IncompleteTranscriptTail()
                 break
-            if (record := transcript_record(line)) is not None:
-                yield record
+            try:
+                fields = cast(object, json.loads(line))
+            except json.JSONDecodeError:
+                yield TornTranscriptRecord()
+                continue
+            if isinstance(fields, dict):
+                yield cast(dict[str, object], fields)
 
 
 def transcript_entries(source: Path, changed: set[str]) -> Generator[str | TornTranscriptRecord]:

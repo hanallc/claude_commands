@@ -59,7 +59,7 @@ from scripts.message.roster import roster as read_roster
 from scripts.message import repeat_guard
 from scripts.message.relay_identity import publish_relay_identity, relay_session_name
 from scripts.message.relay_test_support import write_relay_record
-from scripts.lib import conf, names, operation_deadline, process_start, models_registry, transcripts
+from scripts.lib import conf, names, operation_deadline, process_start, models_registry
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.production import fake_unit_host, session_staff, staff, stall_watch, the_list, unit_lookup
 from scripts.message import send_result
@@ -3091,6 +3091,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertIn(callback, FakeProducerTimers(self.root).active_callbacks())
 
     def test_director_relay_stops_when_the_receipt_cannot_confirm_delivery(self) -> None:
+        from scripts.lib.transcripts import open_transcript
+        from scripts.production import worker_admission
+
         at = self.director_batch()
         owner = send.PostmasterOwner(entry_id="0123456789abcdef0123456789abcdef",
                                      owner_pid=987654, owner_start="saved owner lifetime")
@@ -3101,6 +3104,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
         for scenario, reason in (
             ("absent-after-retry", "receipt absent after retry"),
+            ("missing-submission", "relay submission has no matching owner"),
+            ("other-owner", "relay submission has no matching owner"),
             ("unknown", "receipt unknown"),
             ("timeout", "receipt unknown"),
             ("missing-limit", "relay timing is missing or invalid"),
@@ -3134,21 +3139,24 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     }
                     if scenario == "absent-after-retry":
                         state["director_relay_retry"] = {**receipt}
+                    if scenario == "missing-submission":
+                        del state["batch_submission"]
+                    if scenario == "other-owner":
+                        state["batch_submission"] = {"stage": "submitting", "owner_pid": owner["owner_pid"],
+                                                     "owner_start": "another process lifetime"}
                     states[batch.receipt] = state
                 source = self.root / ".claude2/projects/fixture" / f"{scenario}.jsonl"
                 source.parent.mkdir(parents=True, exist_ok=True)
                 _ = source.write_text("{" if scenario == "unknown" else stream({"type": "user"}))
                 initial = len(self.relayed)
                 first_check = at + timedelta(minutes=5)
-                open_transcript = transcripts.open_transcript
-
                 @contextmanager
                 def expired_transcript(path: Path) -> Generator[BinaryIO]:
                     with open_transcript(path) as stream, operation_deadline.within(time.monotonic() - 1):
                         yield stream
 
                 if scenario == "timeout":
-                    _ = context.enter_context(mock.patch.object(transcripts, "open_transcript", new=expired_transcript))
+                    _ = context.enter_context(mock.patch.object(worker_admission, "open_transcript", new=expired_transcript))
                 with (mock.patch.object(process_start, "process_start", new=owner_exited),
                       mock.patch.object(send, "now", return_value=first_check) as clock):
                     first = send.release_director_batch(scenario, force=True)
@@ -3171,38 +3179,100 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertIn(batch.id, notice.text)
                 self.assertFalse(send.once_accepted(batch.receipt))
 
-    def test_director_receipt_scan_resumes_after_the_saved_complete_lines(self) -> None:
-        from scripts.production import worker_admission
+    def test_director_release_scans_the_current_transcript(self) -> None:
+        ordinary = stream({"type": "user", "message": {"role": "user", "content": "Earlier prompt."}})
+        later = stream({"type": "user", "message": {"role": "user", "content": "A" * 5000}})
+        owner = send.PostmasterOwner(entry_id="0123456789abcdef0123456789abcdef",
+                                     owner_pid=987654, owner_start="saved owner lifetime")
+        at = send.now()
+        for scenario in ("rewrite-and-grow", "append-after-stat", "merge-receipt-with-previous-line"):
+            with self.subTest(scenario=scenario), ExitStack() as context:
+                key = f"producer-batch:{scenario}"
+                address = f"session:{scenario}"
+                receipt: send.RelayTranscriptReceipt = {"session": scenario, "text": "Batch receipt: " + owner["entry_id"]}
+                peer = stream({
+                    "type": "user", "origin": {"kind": "peer"}, "message": {"role": "user", "content": receipt["text"]},
+                })
+                pending = send.PendingDelivery(
+                    started=at.isoformat(), limit_seconds=40.0, once_per_key=False,
+                    postmaster={"stage": "relay-unconfirmed", **owner, "transcript_receipt": receipt})
+                with send.key_states() as states:
+                    states[key] = {"last": {}, "pending": {address: pending}}
+                source = self.root / ".claude2/projects/fixture" / f"{scenario}.jsonl"
+                source.parent.mkdir(parents=True, exist_ok=True)
+                if scenario == "rewrite-and-grow":
+                    _ = source.write_text(ordinary.rstrip("\n").ljust(512) + "\n" + later)
+                elif scenario == "merge-receipt-with-previous-line":
+                    _ = source.write_text(ordinary + peer)
+                else:
+                    _ = source.write_text(ordinary)
 
+                _ = context.enter_context(mock.patch.object(process_start, "process_start", return_value=process_start.Gone()))
+                _ = context.enter_context(mock.patch.object(send, "now", return_value=at))
+                self.assertIsInstance(send.once_relay_status(key, director_state=send.read_key_states()[key]), send.ClaimGranted)
+                pending["once_per_key"] = True
+                with send.key_states() as states:
+                    states[key]["pending"] = {address: pending}
+                if scenario == "rewrite-and-grow":
+                    _ = source.write_text(peer.rstrip("\n").ljust(512) + "\n" + later + ordinary)
+                elif scenario == "merge-receipt-with-previous-line":
+                    _ = source.write_text(ordinary.rstrip("\n") + " " + peer)
+                else:
+                    original_stat = Path.stat
+                    appended = False
+
+                    def append_after_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+                        nonlocal appended
+                        observed = original_stat(path, follow_symlinks=follow_symlinks)
+                        if path == source and not appended:
+                            appended = True
+                            with source.open("a", encoding="utf-8") as output:
+                                _ = output.write(peer)
+                        return observed
+
+                    _ = context.enter_context(mock.patch.object(Path, "stat", new=append_after_stat))
+                result = send.once_relay_status(key, director_state=send.read_key_states()[key])
+                if scenario == "merge-receipt-with-previous-line":
+                    self.assertIsInstance(result, send.BatchSubmissionUnconfirmed)
+                    self.assertFalse(send.once_accepted(key))
+                else:
+                    self.assertIsInstance(result, send.RepeatAccepted)
+
+    def test_director_receipt_scan_reads_a_complete_final_record_without_a_newline(self) -> None:
         receipt: send.RelayTranscriptReceipt = {"session": "director-scan", "text": "Batch receipt: scan"}
         source = self.root / ".claude2/projects/fixture/director-scan.jsonl"
         source.parent.mkdir(parents=True)
-        _ = source.write_text(stream({"type": "user", "message": {"role": "user", "content": "Earlier prompt."}}))
-        checkpoints: send.DirectorTranscriptCheckpoints = {}
-        with mock.patch.object(worker_admission, "transcript_record", wraps=worker_admission.transcript_record) as read:
-            self.assertIs(send.director_relay_receipt_status(receipt, checkpoints), send.RelayReceiptStatus.ABSENT)
-            read.reset_mock()
-            restored = cast(send.DirectorTranscriptCheckpoints, json.loads(json.dumps(checkpoints)))
-            self.assertIs(send.director_relay_receipt_status(receipt, restored), send.RelayReceiptStatus.ABSENT)
-            read.assert_not_called()
-            appended = stream({
-                "type": "user", "origin": {"kind": "peer"}, "message": {"role": "user", "content": receipt["text"]},
-            }).encode()
-            with source.open("ab") as output:
-                _ = output.write(appended)
-            self.assertIs(send.director_relay_receipt_status(receipt, restored), send.RelayReceiptStatus.PRESENT)
-            read.assert_called_once_with(appended)
-            read.reset_mock()
-            later = stream({"type": "user"}).encode()
-            with source.open("ab") as output:
-                _ = output.write(later)
-            self.assertIs(send.director_relay_receipt_status(receipt, restored), send.RelayReceiptStatus.PRESENT)
-            read.assert_not_called()
-            replacement = source.with_suffix(".replacement")
-            _ = replacement.write_bytes(later)
-            _ = replacement.replace(source)
-            self.assertIs(send.director_relay_receipt_status(receipt, restored), send.RelayReceiptStatus.ABSENT)
-            read.assert_called_once_with(later)
+        record = stream({
+            "type": "user", "origin": {"kind": "peer"}, "message": {"role": "user", "content": receipt["text"]},
+        }).rstrip("\n")
+        _ = source.write_text(record)
+        self.assertIs(send.director_relay_receipt_status(receipt), send.RelayReceiptStatus.PRESENT)
+        _ = source.write_text(record[:-1])
+        self.assertIs(send.director_relay_receipt_status(receipt), send.RelayReceiptStatus.UNKNOWN)
+
+    def test_director_archive_releases_the_reservation_when_the_report_fails(self) -> None:
+        at = self.director_batch()
+        key = review_hold.BatchRecipientKey.director("recipient")
+        self.assertEqual(self.send_director("Archive this group.").outcome, "kept")
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        later = replace(batch.messages[0], text="Deliver the next group.", message_id="later-message")
+        _ = review_hold.keep_producer_message(
+            key, later, urgent=False, wait=review_hold.BatchWait.DIRECTOR,
+            generation=review_hold.director_batch_generation(key), director_owner=review_hold.director_batch_owner(key))
+        with (mock.patch.object(send, "director_batch_receipt",
+                               return_value=send.DirectorBatchUndeliverable("failed", "receipt absent after retry")),
+              mock.patch.object(send, "report_undeliverable_director_batch", return_value=False),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "failed")
+        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        self.assertIn("Archive this group.", archive.read_text())
+        self.assertIn(batch.id, errors.getvalue())
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        delivered, = self.relayed
+        self.assertIn("Deliver the next group.", delivered.text)
+        self.assertNotIn("Archive this group.", delivered.text)
 
     def test_director_receipt_scan_rejects_assistant_and_tool_records(self) -> None:
         receipt: send.RelayTranscriptReceipt = {
@@ -3852,14 +3922,14 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                       mock.patch.object(send, "write_key_states", side_effect=retire_at_receipt_write),
                       mock.patch.object(send, "report_undeliverable_director_batch", wraps=report) as notices):
                     if boundary == "archive":
-                        notices.return_value = False
+                        notices.side_effect = OSError("fixture report failed")
                     released = send.release_director_batch(session, stopped=True)
                     self.assertEqual(released.outcome, "failed", released.detail)
                 if boundary == "recovery":
                     entry, = send.read_queue(queue)
                     self.assertEqual(entry["key"], batch.receipt)
                     self.assertFalse(archive.exists())
-                if boundary in ("recovery", "archive"):
+                if boundary == "recovery":
                     self.assertEqual(len(self.relayed), initial)
                     send.record_once(batch.receipt)
                     released = send.release_director_batch(session, force=True)
@@ -3868,8 +3938,10 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertFalse(send.once_accepted(batch.receipt))
                 self.assertEqual(send.read_queue(queue), [])
                 self.assertEqual(send.release_director_batch(session, force=True).outcome, "skipped")
-                self.assertEqual([item.to for item in self.relayed[initial:]],
-                                 [f"uds:{self.root / 'fixture.sock'}", f"uds:{self.root / (current + '.sock')}"])
+                expected_notices = [] if boundary == "archive" else [
+                    f"uds:{self.root / 'fixture.sock'}", f"uds:{self.root / (current + '.sock')}",
+                ]
+                self.assertEqual([item.to for item in self.relayed[initial:]], expected_notices)
                 self.assertEqual(send.pending(f"session:{sender}"), "")
 
         with self.subTest(legacy="unverified sender"):
@@ -3878,10 +3950,10 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 review_hold.ReviewMessage("original sender", 1, "Legacy report.", "session:sender-publication"),
                 urgent=False, wait=review_hold.BatchWait.DIRECTOR)
             initial = len(self.relayed)
-            for _ in range(2):
-                self.assertEqual(send.release_director_batch("legacy-without-sender", force=True).outcome, "failed")
+            self.assertEqual(send.release_director_batch("legacy-without-sender", force=True).outcome, "failed")
+            self.assertEqual(send.release_director_batch("legacy-without-sender", force=True).outcome, "skipped")
             self.assertEqual(len(self.relayed), initial)
-            self.assertTrue(review_hold.has_producer_batch(key))
+            self.assertFalse(review_hold.has_producer_batch(key))
             archive, = key.state_path.with_suffix(".undeliverable").iterdir()
             self.assertIn("Legacy report.", archive.read_text())
 

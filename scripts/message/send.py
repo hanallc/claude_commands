@@ -520,23 +520,6 @@ class DirectorRelayRetryReceipt(RelayTranscriptReceipt):
     limit_seconds: NotRequired[float]
 
 
-class DirectorTranscriptWitness(TypedDict):
-    offset: int
-    size: int
-    digest: str
-
-
-class DirectorTranscriptCheckpoint(TypedDict):
-    stamp: list[int]
-    text: str
-    status: str
-    boundary_hash: NotRequired[str]
-    witness: NotRequired[DirectorTranscriptWitness]
-
-
-DirectorTranscriptCheckpoints = dict[str, DirectorTranscriptCheckpoint]
-
-
 class KeyState(TypedDict):
     # Map each recipient to its claim time. A failed send releases its claim.
     last: dict[str, str]
@@ -554,7 +537,6 @@ class KeyState(TypedDict):
     batch_submission: NotRequired[BatchSubmission]
     director_relay_retry: NotRequired[DirectorRelayRetryReceipt]
     director_receipt_unknown_since: NotRequired[float]
-    director_transcript_checkpoints: NotRequired[DirectorTranscriptCheckpoints]
 
 
 KeyStates = dict[str, KeyState]
@@ -2371,77 +2353,10 @@ def _director_receipt_in_record(record: dict[str, object], text: str) -> bool:
             return False
 
 
-def _transcript_stamp(file: os.stat_result) -> list[int]:
-    return [file.st_dev, file.st_ino, file.st_size, file.st_mtime_ns, file.st_ctime_ns]
-
-
-def _transcript_range_hash(source: Path, start: int, size: int) -> str:
-    with source.open("rb") as stream:
-        _ = stream.seek(start)
-        return hashlib.sha256(stream.read(size)).hexdigest()
-
-
-def _transcript_boundary_hash(source: Path, offset: int) -> str:
-    start = max(0, offset - 4096)
-    return _transcript_range_hash(source, start, offset - start)
-
-
-def _scan_director_transcript(source: Path, file: os.stat_result, text: str,
-                              checkpoints: DirectorTranscriptCheckpoints) -> RelayReceiptStatus:
+def director_relay_receipt_status(receipt: RelayTranscriptReceipt) -> RelayReceiptStatus:
+    """Read each account without assuming that transcript timestamps are in order."""
     from scripts.production import worker_admission
 
-    path = str(source)
-    stamp = _transcript_stamp(file)
-    previous = checkpoints.get(path)
-    plain = source.suffix != ".zst"
-    offset = 0
-    if previous is not None and previous["text"] == text:
-        saved = previous["stamp"]
-        if saved == stamp:
-            return RelayReceiptStatus(previous["status"])
-        if plain and saved[:2] == stamp[:2]:
-            witness = previous.get("witness")
-            if witness is not None and _transcript_range_hash(source, witness["offset"], witness["size"]) == witness["digest"]:
-                return RelayReceiptStatus.PRESENT
-            if (previous["status"] == RelayReceiptStatus.ABSENT.value and saved[2] < file.st_size
-                    and saved[3] <= file.st_mtime_ns
-                    and previous.get("boundary_hash") == _transcript_boundary_hash(source, saved[2])):
-                offset = saved[2]
-    status = RelayReceiptStatus.ABSENT
-    checkpoint = DirectorTranscriptCheckpoint(stamp=stamp, text=text, status=status.value)
-    with transcripts.open_transcript(source) as stream:
-        _ = stream.seek(offset)
-        for line in stream:
-            operation_deadline.check()
-            if not line.endswith(b"\n"):
-                status = RelayReceiptStatus.UNKNOWN
-                break
-            record = worker_admission.transcript_record(line)
-            if isinstance(record, worker_admission.TornTranscriptRecord):
-                status = RelayReceiptStatus.UNKNOWN
-            elif record is not None and _director_receipt_in_record(record, text):
-                status = RelayReceiptStatus.PRESENT
-                if plain:
-                    checkpoint["witness"] = DirectorTranscriptWitness(
-                        offset=offset, size=len(line), digest=hashlib.sha256(line).hexdigest())
-                break
-            offset += len(line)
-    checkpoint["status"] = status.value
-    if status is RelayReceiptStatus.PRESENT and plain:
-        checkpoints[path] = checkpoint
-        return status
-    if plain and status is RelayReceiptStatus.ABSENT:
-        checkpoint["boundary_hash"] = _transcript_boundary_hash(source, file.st_size)
-    if _transcript_stamp(source.stat()) != stamp:
-        return RelayReceiptStatus.PRESENT if status is RelayReceiptStatus.PRESENT else RelayReceiptStatus.UNKNOWN
-    checkpoints[path] = checkpoint
-    return status
-
-
-def director_relay_receipt_status(receipt: RelayTranscriptReceipt,
-                                  checkpoints: DirectorTranscriptCheckpoints | None = None) -> RelayReceiptStatus:
-    """Read each account and keep complete scans for the next release."""
-    checkpoints = {} if checkpoints is None else checkpoints
     scanned: set[tuple[int, int, str]] = set()
     unreadable = False
     try:
@@ -2475,10 +2390,16 @@ def director_relay_receipt_status(receipt: RelayTranscriptReceipt,
                 continue
             try:
                 operation_deadline.check()
-                status = _scan_director_transcript(source, file, receipt["text"], checkpoints)
-                if status is RelayReceiptStatus.PRESENT:
-                    return status
-                unreadable |= status is RelayReceiptStatus.UNKNOWN
+                for record in worker_admission.transcript_records(source):
+                    operation_deadline.check()
+                    if isinstance(record, worker_admission.TornTranscriptRecord):
+                        unreadable = True
+                    elif _director_receipt_in_record(record, receipt["text"]):
+                        return RelayReceiptStatus.PRESENT
+                after = source.stat()
+                if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                        file.st_dev, file.st_ino, file.st_size, file.st_mtime_ns, file.st_ctime_ns):
+                    unreadable = True
                 scanned.add(identity)
             except TimeoutError:
                 return RelayReceiptStatus.UNKNOWN
@@ -2487,8 +2408,7 @@ def director_relay_receipt_status(receipt: RelayTranscriptReceipt,
     return RelayReceiptStatus.UNKNOWN if unreadable or not scanned else RelayReceiptStatus.ABSENT
 
 
-def director_relay_receipts(state: KeyState,
-                            checkpoints: DirectorTranscriptCheckpoints) -> dict[tuple[str, str], RelayReceiptStatus]:
+def director_relay_receipts(state: KeyState) -> dict[tuple[str, str], RelayReceiptStatus]:
     receipts: dict[tuple[str, str], RelayTranscriptReceipt] = {}
     if (retry := state.get("director_relay_retry")) is not None:
         receipts[retry["session"], retry["text"]] = retry
@@ -2498,7 +2418,7 @@ def director_relay_receipts(state: KeyState,
                 and "transcript_receipt" in claim and _owner_released(claim)):
             receipt = claim["transcript_receipt"]
             receipts[receipt["session"], receipt["text"]] = receipt
-    return {identity: director_relay_receipt_status(receipt, checkpoints) for identity, receipt in receipts.items()}
+    return {identity: director_relay_receipt_status(receipt) for identity, receipt in receipts.items()}
 
 
 def _director_receipt_wait(state: KeyState, status: RelayReceiptStatus, limit: float | None,
@@ -2602,13 +2522,13 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
                                 release_postmaster_claim(state, recipient, pending)
                                 del state["batch_submission"]
                                 return ClaimGranted()
+                            return DirectorRelayUndeliverable("relay submission has no matching owner")
                 if present:
                     started = pending.get("started") or state["last"].get(recipient) or now().isoformat()
                     pending["started"] = started
                     _ = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
                     state["last"][recipient] = started
                     state["once_accepted"] = True
-                    _ = state.pop("director_transcript_checkpoints", None)
                     return RepeatAccepted("the transcript contains the relay receipt")
             return BatchSubmissionUnconfirmed(POSTMASTER_UNCONFIRMED)
         if reservation["stage"] == "relay-unconfirmed" and batch is not None and batch["stage"] == "prepared":
@@ -6751,14 +6671,9 @@ def finish_pause_delivery(options: Options, files: review_hold.PauseFiles, resul
 def once_relay_status(key: str, *, require_readable: bool = False,
                       director_state: KeyState | None = None) -> ClaimGranted | RepeatAccepted | RepeatPending:
     status: ClaimGranted | RepeatPending = ClaimGranted()
-    saved_checkpoints = {} if director_state is None else director_state.get("director_transcript_checkpoints", {})
-    checkpoints = saved_checkpoints.copy()
-    director_receipts = None if director_state is None else director_relay_receipts(director_state, checkpoints)
+    director_receipts = None if director_state is None else director_relay_receipts(director_state)
     with key_states(require_readable=require_readable) as states:
         state = states.get(key, {"last": {}})
-        if (checkpoints != saved_checkpoints and key in states
-                and state.get("director_transcript_checkpoints", {}) == saved_checkpoints):
-            state["director_transcript_checkpoints"] = checkpoints
         retry_status = RelayReceiptStatus.ABSENT
         retry = state.get("director_relay_retry") if director_receipts is not None else None
         if director_receipts is not None and retry is not None:
@@ -6767,7 +6682,6 @@ def once_relay_status(key: str, *, require_readable: bool = False,
             retry_status = director_receipts.get((retry["session"], retry["text"]), RelayReceiptStatus.UNKNOWN)
             if retry_status is RelayReceiptStatus.PRESENT:
                 state["once_accepted"] = True
-                _ = state.pop("director_transcript_checkpoints", None)
                 return RepeatAccepted("the transcript contains the relay receipt")
         for address, attempt in pending_deliveries(state).items():
             if not attempt.get("once_per_key"):
@@ -7508,7 +7422,6 @@ def remove_undeliverable_director_queue(session: str, owner: staff.StaffId | rev
         if state is not None:
             _ = state.pop("once_accepted", None)
             _ = state.pop("once_confirmed", None)
-            _ = state.pop("director_transcript_checkpoints", None)
 
 
 def director_fallback_receipt(message: review_hold.ReviewMessage) -> str:
@@ -7651,9 +7564,16 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         write_atomic(archive, json.dumps({"reason": result.detail, **asdict(remaining)}), new_file_mode=0o600)
                     sync_folder(archive.parent)
                     remove_undeliverable_director_queue(session, owner, batch.receipt)
-                    if report_undeliverable_director_batch(remaining, archive, result.detail):
-                        review_hold.settle_producer_batch(key, batch, now().timestamp(),
-                            review_hold.BatchSettlement.UNDELIVERABLE, schedule=not stopped)
+                    review_hold.settle_producer_batch(key, batch, now().timestamp(),
+                        review_hold.BatchSettlement.UNDELIVERABLE, schedule=not stopped)
+                    try:
+                        reported = report_undeliverable_director_batch(remaining, archive, result.detail)
+                    except (Exception, RecipientResolutionFailed) as error:
+                        print(f"send.py: Group {batch.id}: undeliverable report failed: {error}", file=sys.stderr)
+                    else:
+                        if not reported:
+                            print(f"send.py: Group {batch.id}: some senders did not receive the undeliverable report.",
+                                  file=sys.stderr)
                     return Result("failed", f"{result.detail} The undeliverable group is saved in {archive}.")
                 if not transferred and result.outcome not in ("sent", "queued") and not (
                             result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
