@@ -450,10 +450,11 @@ def _approval_names(name: PublicName) -> set[str]:
 
 def _studio_approvals(accepted_names: Collection[set[str]]) -> set[str]:
     """Read Studio approvals in a child process while the caller holds the push lock."""
-    python = Path(__file__).resolve().parents[1] / "lib/py"
+    root = Path(__file__).resolve().parents[2]
+    python = root / "scripts/lib/py"
     result = subprocess.run([str(python), "-m", "scripts.review_links.public_item_approvals"],
                             input=json.dumps([sorted(names) for names in accepted_names]),
-                            capture_output=True, encoding="utf-8", check=False)
+                            cwd=root, capture_output=True, encoding="utf-8", check=False)
     if result.returncode:
         detail = result.stderr.strip().rpartition("\n")[2]
         raise PublicCheckError(f"Cannot read Studio approvals. {detail or f'Exit status {result.returncode}.'}")
