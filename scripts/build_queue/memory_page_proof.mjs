@@ -5081,7 +5081,7 @@ try {
             const running=tokenReview.walk.find(row=>row.queued&&!row.ci);
             tokenReview.walk=[
               {...running,name:'hana nextest',unit:'queue',machine:'claude-aws',tokens:6,
-                machine_name:'c7a.4xlarge',started_at:tokenReview.read_at-3600,
+                machine_name:'c7a.4xlarge',aws_region:'eu-south-2',started_at:tokenReview.read_at-3600,
                 launch:{launch_id:'eu-south-2:i-original',elapsed_seconds:1800},
                 spot_price:{usd_per_hour:'0.60',source:'saved Spot price',zone:'eu-south-2b'}},
               {...running,name:'tools nextest',unit:'tests',machine:'natedev',machine_name:'natedev',pid:51},
@@ -5104,6 +5104,7 @@ try {
               const status=document.querySelector('[data-page-status]');
               const ageLimit=JSON.parse(status.dataset.statusOptions).ageLimit;
               const costCell=(key='cost-aws')=>document.querySelector('td[data-cost-row="'+key+'"]');
+              const costRowKey=()=>costCell().closest('tr').dataset.tip;
               const pair=key=>[costCell(key).previousElementSibling.textContent,costCell(key).textContent];
               const value=(key,label)=>{
                 showTip(key,700,420);
@@ -5188,9 +5189,16 @@ try {
                 const iconHeader=table.querySelector('thead th.machine');
                 const cost=costCell();
                 const tokens=rows.map(row=>value(row.dataset.tip,'Tokens'));
-                const hourly=value(cost.dataset.tip,'Spot price');
-                const costLabels=[...document.querySelectorAll('#tip dt')].map(cell=>cell.textContent);
-                const columns={tokens,hourly,costLabels,reportResult,
+                cost.dispatchEvent(new PointerEvent('pointermove',{
+                  bubbles:true,pointerType:'mouse',clientX:700,clientY:420,
+                }));
+                const costFields=[...document.querySelectorAll('#tip.on dt')].map(cell=>
+                  [cell.textContent,cell.nextElementSibling.textContent]);
+                const regionIndex=costFields.findIndex(([label])=>label==='AWS region');
+                const costHover={ownTip:cost.hasAttribute('data-tip'),key:tips.key(),
+                  awsFields:costFields.slice(regionIndex,regionIndex+2),
+                  priceLines:costFields.filter(([label])=>label==='Spot price').length};
+                const columns={tokens,costHover,reportResult,
                   headers:[iconHeader.querySelector('svg')!==null,
                     iconHeader.nextElementSibling.textContent,iconHeader.nextElementSibling.nextElementSibling.textContent],
                   tokenColumns:table.querySelectorAll('th.tokens,td.tokens').length,
@@ -5227,14 +5235,17 @@ try {
                 Date.now=()=>(lower.fresh_until+ageLimit+2)*1000;
                 await read(priced(lower,'1.20'));
                 result('Late rate change');
-                const lateRate=value(costCell().dataset.tip,'Spot price');
+                const lateRate=value(costRowKey(),'Spot price');
                 hideTip();
-                const replacement=updateRow(priced(lower,'0.60'),{machine_name:'c7a.8xlarge',
+                const replacement=updateRow(lower,{machine_name:'c7a.8xlarge',aws_region:'eu-west-1',
+                  spot_price:{...lower.walk[0].spot_price,usd_per_hour:'0.60',zone:'eu-west-1b'},
                   launch:{launch_id:'replacement',elapsed_seconds:1200}});
                 await read(updateRow(replacement,{spot_price:undefined}));
                 result('Late replacement without a price');
                 await read(replacement);
                 result('Late replacement');
+                columns.lateReplacementAws=['AWS region','Spot price'].map(label=>value(costRowKey(),label));
+                hideTip();
                 const first={...replacement.walk[0],key:'cost-first-late',pid:52,machine_name:'c7a.2xlarge',
                   launch:{...replacement.walk[0].launch,launch_id:'first-late'}};
                 const firstSeen={...replacement,walk:[...replacement.walk,first]};
@@ -5252,7 +5263,7 @@ try {
                 result('first Late launch returns to Live','cost-first-late');
                 await read(updateRow(replacement,{launch:{launch_id:'replacement'}}));
                 result('Live row without elapsed time');
-                const untimed=value(costCell().dataset.tip,'Spot price');
+                const untimed=value(costRowKey(),'Spot price');
                 hideTip();
                 await read(replacement);
                 moveClock(360);
@@ -5315,7 +5326,7 @@ try {
                   result('Live replacement during a move');
                   previewQueueMove(queueDrag.items[0]);
                   result('old queue preview');
-                  const previewRate=value(costCell().dataset.tip,'Spot price');
+                  const previewRate=value(costRowKey(),'Spot price');
                   hideTip();
                   moveClock(660);
                   afterCostTick('tick after the old queue preview');
@@ -5363,8 +5374,8 @@ try {
             assert.deepEqual(runColumns.headers,[true,'Machine','Cost']);
             assert.equal(runColumns.tokenColumns,0);
             assert.deepEqual(runColumns.tokens,['6','—']);
-            assert.equal(runColumns.hourly,'$0.60 / hr');
-            assert.deepEqual(runColumns.costLabels,['Spot price']);
+            assert.deepEqual(runColumns.costHover,{ownTip:false,key:'row:cost-aws',
+              awsFields:[['AWS region','eu-south-2'],['Spot price','$0.60 / hr']],priceLines:1});
             assert.deepEqual(runColumns.reportResult,{reads:1,draws:1,queueCommitAges:[1,2,3],shown:true});
             assert.deepEqual([runColumns.initial,runColumns.afterTick,runColumns.afterClockChange],['$0.300','$0.310','$0.320']);
             assert.equal(runColumns.feedReads,0);
@@ -5400,6 +5411,7 @@ try {
               ['cost rounds up at the midpoint','Live','c7a.4xlarge','$0.060'],
             ]) assert.deepEqual(runColumns.cases[name],[state,machine,cost],name);
             assert.equal(runColumns.lateRate,'$0.30 / hr');
+            assert.deepEqual(runColumns.lateReplacementAws,['eu-south-2','$0.30 / hr']);
             assert.equal(runColumns.untimed,'$0.60 / hr');
             assert.equal(runColumns.previewRate,'$1.20 / hr');
             assert.equal(runColumns.finishedRunCleared,true);
