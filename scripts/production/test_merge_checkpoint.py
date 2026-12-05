@@ -276,8 +276,8 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                             unit_type="merge", runtime_id=fixture_runtime_id("example-merges"))
 
     def test_productions_share_the_serving_merge_unit_gate(self) -> None:
-        with mock.patch.dict(os.environ, self.env):
-            _ = os.environ.pop("MERGE_CHECKPOINT_GATE_ROOT")
+        with mock.patch.dict(os.environ):
+            _ = os.environ.pop("MERGE_CHECKPOINT_GATE_ROOT", None)
             production = production_doc.read_production("example")
             merge_unit = self.record_serving_merge_unit(production)
             child_doc = self.promote / "child-production.md"
@@ -294,7 +294,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             self.assertNotEqual(merge_checkpoint.single_green_path(gate), merge_checkpoint.single_green_path(child_gate))
 
     def test_gate_root_uses_the_serving_merge_unit_name(self) -> None:
-        with mock.patch.dict(os.environ, self.env):
+        with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": self.env["MERGE_CHECKPOINT_GATE_ROOT"]}):
             production = production_doc.read_production("example")
             merge_unit = self.record_serving_merge_unit(production)
 
@@ -306,7 +306,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual((git_dir / "checkpoint-gate-owner").read_text(), f"{common}\n{merge_unit.name}\n")
 
     def test_open_gate_checkout_reuses_the_merge_unit_gate(self) -> None:
-        with mock.patch.dict(os.environ, self.env):
+        with mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_GATE_ROOT": self.env["MERGE_CHECKPOINT_GATE_ROOT"]}):
             production = production_doc.read_production("example")
             _ = self.record_serving_merge_unit(production)
             gate = merge_checkpoint.open_gate_checkout(production)
