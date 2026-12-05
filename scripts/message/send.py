@@ -2332,7 +2332,7 @@ def director_relay_receipt_status(receipt: RelayTranscriptReceipt) -> RelayRecei
     """Check each account and retain read errors until a receipt proves acceptance."""
     from scripts.production import worker_admission
 
-    scanned: set[tuple[int, int]] = set()
+    scanned: set[tuple[int, int, str]] = set()
     unreadable = False
     try:
         configs = sessions.config_dirs()
@@ -2340,34 +2340,31 @@ def director_relay_receipt_status(receipt: RelayTranscriptReceipt) -> RelayRecei
         return RelayReceiptStatus.UNKNOWN
     for config in configs:
         try:
-            candidates = list(transcripts.claude_transcript_candidates(config, receipt["session"]))
+            sources = [source for candidate in transcripts.claude_transcript_candidates(config, receipt["session"])
+                       for source in (candidate, candidate.with_suffix(".jsonl.zst"))]
         except FileNotFoundError:
             unreadable |= (config / "projects").is_symlink()
             continue
         except (OSError, ValueError):
             unreadable = True
             continue
-        for candidate in candidates:
+        for source in sources:
             try:
-                source = transcripts.transcript_source(candidate)
                 file = source.stat()
-                if source != candidate and candidate.is_symlink():
-                    unreadable = True
             except (FileNotFoundError, NotADirectoryError):
-                unreadable |= candidate.is_symlink() or candidate.with_suffix(".jsonl.zst").is_symlink() or (
-                    candidate.parent.is_symlink() and not candidate.parent.exists())
+                unreadable |= source.is_symlink() or (source.parent.is_symlink() and not source.parent.exists())
                 continue
             except OSError:
                 unreadable = True
                 continue
-            identity = file.st_dev, file.st_ino
+            identity = file.st_dev, file.st_ino, source.suffix
             if identity in scanned:
                 continue
             if not stat.S_ISREG(file.st_mode):
                 unreadable = True
                 continue
             try:
-                for entry in worker_admission.transcript_entries(source, set()):
+                for entry in worker_admission.transcript_entries(source, set(), include_meta_user=True):
                     operation_deadline.check()
                     if isinstance(entry, worker_admission.TornTranscriptRecord):
                         unreadable = True

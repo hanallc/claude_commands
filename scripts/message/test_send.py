@@ -2959,7 +2959,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         def exited(pid: int) -> process_start.ProcessStart:
             return process_start.Gone() if pid == previous_pid else read_start(pid)
 
-        for scenario in ("absent", "present", "unreadable", "moved", "retry-uncertain"):
+        for scenario in ("absent", "present", "meta-user", "compressed-copy", "unreadable", "moved", "retry-uncertain"):
             with self.subTest(scenario=scenario), ExitStack() as context:
                 session = f"director-{scenario}"
                 self.session(session, session, listen=True)
@@ -2991,10 +2991,17 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 for path in (first, moved):
                     path.parent.mkdir(parents=True, exist_ok=True)
                 ordinary = {"type": "user", "message": {"role": "user", "content": "An earlier prompt."}}
-                confirmation = {"type": "user", "message": {"role": "user", "content": f"Report\n{marker}"}}
+                confirmation: dict[str, object] = {
+                    "type": "user", "message": {"role": "user", "content": f"Report\n{marker}"},
+                }
                 _ = first.write_text(json.dumps(ordinary) + "\n")
-                if scenario == "present":
-                    _ = first.write_text(json.dumps(confirmation) + "\n")
+                if scenario in ("present", "meta-user"):
+                    delivered_record = {**confirmation, "isMeta": True} if scenario == "meta-user" else confirmation
+                    _ = first.write_text(stream(delivered_record))
+                if scenario == "compressed-copy":
+                    compressed = subprocess.run(["zstd", "-q", "-c"], input=stream(confirmation).encode(),
+                                                capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+                    _ = first.with_suffix(".jsonl.zst").write_bytes(compressed.stdout)
                 if scenario == "moved":
                     _ = moved.write_text(json.dumps(confirmation) + "\n")
                     self.assertIn(moved, sessions.transcript_locations(session))

@@ -102,6 +102,7 @@ A failed release keeps the saved messages and lets the lifecycle operation conti
 
 After an uncertain socket write, the group waits for the relay owner process to exit.
 The retry checks the exact receipt in the original conversation's transcripts across Claude accounts.
+The check includes Claude's `isMeta` user records and reads both plain and compressed copies.
 A receipt settles the group without another send.
 An unreadable transcript keeps the group pending until a receipt confirms delivery or a complete read proves absence.
 After the saved relay limit passes, proved absence permits one retry with the original group key and receipt.

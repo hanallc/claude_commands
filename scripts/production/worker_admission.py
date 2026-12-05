@@ -238,8 +238,8 @@ def reply_ends_dispatch(reply: str, dispatch_id: str) -> bool:
     return bool(lines and lines[-1] in (marker, marker + "."))
 
 
-def transcript_entry(fields: dict[str, object], changed: set[str]) -> str:
-    if fields.get("isMeta") is True:
+def transcript_entry(fields: dict[str, object], changed: set[str], *, include_meta_user: bool = False) -> str:
+    if fields.get("isMeta") is True and not (include_meta_user and fields.get("type") == "user"):
         return ""
     if isinstance(fields.get("message"), dict) and fields.get("type") not in ("user", "assistant"):
         return ""
@@ -307,9 +307,13 @@ def transcript_records(source: Path, *, offset: int = 0,
                 yield cast(dict[str, object], fields)
 
 
-def transcript_entries(source: Path, changed: set[str]) -> Generator[str | TornTranscriptRecord]:
+def transcript_entries(source: Path, changed: set[str], *, include_meta_user: bool = False
+                       ) -> Generator[str | TornTranscriptRecord]:
     for fields in transcript_records(source):
-        yield fields if isinstance(fields, TornTranscriptRecord) else transcript_entry(fields, changed)
+        if isinstance(fields, TornTranscriptRecord):
+            yield fields
+        else:
+            yield transcript_entry(fields, changed, include_meta_user=include_meta_user)
 
 
 def conversation_entries(row: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend,
