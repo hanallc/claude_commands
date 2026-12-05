@@ -29,10 +29,8 @@ PEER_OBSERVATION = github_unlock.UnlockObservation(
 GPG_COMMAND = ("gpg-connect-agent", "--no-autostart", "keyinfo --ssh-list", "/bye")
 AGENT_PID_COMMAND = ("gpg-connect-agent", "--no-autostart", "GETINFO pid", "/bye")
 AGENT_PROCESS_COMMAND = ("ps", "-ww", "-p", "123", "-o", "lstart=", "-o", "args=")
-AGENT_OPTIONS = "/nix/store/fixture-gpg-agent.conf"
-AGENT_PROCESS = f"Sat Nov 28 14:50:55 2026 /bin/gpg-agent --options {AGENT_OPTIONS} --supervised"
 TOKEN_COMMAND = ("gpg", "--no-autostart", "--batch", "--yes", "--pinentry-mode", "error", "--quiet",
-                 "--output", os.devnull, "--decrypt")
+                 "--status-fd", "2", "--output", os.devnull, "--decrypt")
 RELOAD_COMMAND = ("gpg-connect-agent", "--no-autostart", "RELOADAGENT", "/bye")
 UNLOCK_DAYS = 2
 SSH_COMMAND = ("ssh", "-o", "BatchMode=yes", "mac", github_unlock.REMOTE_OBSERVE)
@@ -50,7 +48,18 @@ def agent_pid(pid: int = 123) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(AGENT_PID_COMMAND, 0, f"D {pid}\nOK\n", "")
 
 
-def agent_process(process: str = AGENT_PROCESS) -> subprocess.CompletedProcess[str]:
+def agent_process_line(options: Path) -> str:
+    return f"Sat Nov 28 14:50:55 2026 /bin/gpg-agent --options {options} --supervised"
+
+
+def write_agent_options(path: Path, seconds: int) -> None:
+    _ = path.write_text(
+        f"default-cache-ttl {seconds}\nmax-cache-ttl {seconds}\n"
+        + f"default-cache-ttl-ssh {seconds}\nmax-cache-ttl-ssh {seconds}\n"
+    )
+
+
+def agent_process(process: str) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(AGENT_PROCESS_COMMAND, 0, process + "\n", "")
 
 
@@ -65,11 +74,13 @@ def peer_reply(observation: github_unlock.UnlockObservation = PEER_OBSERVATION) 
 class AgentLifetimeTests(unittest.TestCase):
     def test_agent_start_accepts_the_managed_linux_and_mac_commands(self) -> None:
         home = self.enterContext(tempfile.TemporaryDirectory())
+        options = Path(home) / "gpg-agent.conf"
+        write_agent_options(options, 600)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"GNUPGHOME": home})))
         for pid, mode, launch_replies in (("123", "supervised", []), ("current", "daemon", [agent_pid()])):
             with self.subTest(mode=mode):
-                process = AGENT_PROCESS.replace("--supervised", "--" + mode)
-                with (patch.object(sys, "argv", ["github_unlock.py", "record-agent-limit", pid, "600", AGENT_OPTIONS]),
+                process = agent_process_line(options).replace("--supervised", "--" + mode)
+                with (patch.object(sys, "argv", ["github_unlock.py", "record-agent-limit", pid, "600", str(options)]),
                       patch.object(subprocess, "run", side_effect=[*launch_replies, agent_process(process)])):
                     self.assertEqual(github_unlock.main(), 0)
                 self.assertEqual((Path(home) / "github-cache-limit").read_text(), f"123 600\n{process}\n")
@@ -78,9 +89,10 @@ class AgentLifetimeTests(unittest.TestCase):
 
     def test_the_writer_rejects_an_agent_without_the_managed_options(self) -> None:
         home = self.enterContext(tempfile.TemporaryDirectory())
-        process = AGENT_PROCESS.replace(f" --options {AGENT_OPTIONS}", "")
+        options = Path(home) / "gpg-agent.conf"
+        process = agent_process_line(options).replace(f" --options {options}", "")
         with (patch.dict(os.environ, {"GNUPGHOME": home}),
-              patch.object(sys, "argv", ["github_unlock.py", "record-agent-limit", "current", "600", AGENT_OPTIONS]),
+              patch.object(sys, "argv", ["github_unlock.py", "record-agent-limit", "current", "600", str(options)]),
               patch.object(subprocess, "run", side_effect=[agent_pid(), agent_process(process)])):
             self.assertEqual(github_unlock.main(), 1)
         self.assertFalse((Path(home) / "github-cache-limit").exists())
@@ -92,6 +104,8 @@ class GitHubUnlockTests(unittest.TestCase):
     state: Path = Path()
     unlocked_at: Path = Path()
     limit_file: Path = Path()
+    agent_options: Path = Path()
+    agent_process: str = ""
 
     @override
     def setUp(self) -> None:
@@ -104,7 +118,10 @@ class GitHubUnlockTests(unittest.TestCase):
         self.write_unlock_time(AT - timedelta(seconds=20))
         self.limit_file = root / ".gnupg" / "github-cache-limit"
         self.limit_file.parent.mkdir()
-        _ = self.limit_file.write_text(f"123 600\n{AGENT_PROCESS}\n")
+        self.agent_options = self.limit_file.with_name("gpg-agent.conf")
+        self.agent_process = agent_process_line(self.agent_options)
+        write_agent_options(self.agent_options, 600)
+        _ = self.limit_file.write_text(f"123 600\n{self.agent_process}\n")
         config = self.config = root / "config" / "accounts.conf"
         _ = write_config_fixture(config, f"github_unlock_remote_read_minutes={PEER_INTERVAL_MINUTES}\n"
                                  + f"github_unlock_days={UNLOCK_DAYS}\n")
@@ -126,8 +143,10 @@ class GitHubUnlockTests(unittest.TestCase):
                 cache_reply: subprocess.CompletedProcess[str] | subprocess.TimeoutExpired | None = None,
                 peer: subprocess.CompletedProcess[str] | subprocess.TimeoutExpired | None = None
                 ) -> github_unlock.PublishResult | github_unlock.PeerReadFailed:
-        _ = self.limit_file.write_text(f"123 {min(ssh_ttl, general_ttl)}\n{AGENT_PROCESS}\n")
-        replies = [agent_pid(), agent_process(), cache(cached) if cache_reply is None else cache_reply]
+        limit = min(ssh_ttl, general_ttl)
+        write_agent_options(self.agent_options, limit)
+        _ = self.limit_file.write_text(f"123 {limit}\n{self.agent_process}\n")
+        replies = [agent_pid(), agent_process(self.agent_process), cache(cached) if cache_reply is None else cache_reply]
         if peer is not None:
             replies.append(peer)
         with (patch.object(github_unlock, "datetime", FixtureClock),
@@ -285,7 +304,7 @@ class GitHubUnlockTests(unittest.TestCase):
               patch.object(remote, "this_machine", return_value="mac"),
               patch.object(remote, "other_machine", return_value="natedev"),
               patch.object(github_unlock, "datetime", FixtureClock),
-              patch.object(subprocess, "run", side_effect=[agent_pid(), agent_process(), cache()])):
+              patch.object(subprocess, "run", side_effect=[agent_pid(), agent_process(self.agent_process), cache()])):
             self.assertIs(github_unlock.publish(), github_unlock.PublishResult.COMPLETE)
         with (patch.object(remote, "local_machine", return_value="old-mac-host"),
               patch.object(remote, "other_machine", return_value="natedev")):
@@ -327,7 +346,7 @@ class GitHubUnlockTests(unittest.TestCase):
     def test_observe_cli_prints_one_line_and_writes_no_state(self) -> None:
         with (patch.object(sys, "argv", ["github_unlock.py", "observe"]),
               patch.object(github_unlock, "datetime", FixtureClock),
-              patch.object(subprocess, "run", side_effect=[agent_pid(), agent_process(), cache()]) as run,
+              patch.object(subprocess, "run", side_effect=[agent_pid(), agent_process(self.agent_process), cache()]) as run,
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(github_unlock.main(), 0)
         self.assertEqual([entry.args[0] for entry in run.call_args_list],
@@ -366,9 +385,18 @@ class GitHubUnlockTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "Mon 11-30 15:59 UTC (Agent cache limit unknown)\n")
 
     def test_a_reused_pid_does_not_verify_the_cache_limit(self) -> None:
-        process = agent_process(AGENT_PROCESS.replace("14:50:55", "15:00:00"))
+        process = agent_process(self.agent_process.replace("14:50:55", "15:00:00"))
         with patch.object(subprocess, "run", side_effect=[agent_pid(), process, cache()]):
             self.assertIs(github_unlock.observe().lifetime_seconds, github_unlock.UnavailableLifetime.UNKNOWN)
+
+    def test_missing_or_changed_options_do_not_verify_the_running_cache_limit(self) -> None:
+        self.agent_options.unlink()
+        for seconds in (None, 800):
+            with self.subTest(seconds=seconds):
+                if seconds is not None:
+                    write_agent_options(self.agent_options, seconds)
+                with patch.object(subprocess, "run", side_effect=[agent_pid(), agent_process(self.agent_process), cache()]):
+                    self.assertIs(github_unlock.observe().lifetime_seconds, github_unlock.UnavailableLifetime.UNKNOWN)
 
     def test_old_observation_cannot_verify_the_running_cache_limit(self) -> None:
         self.state.mkdir()
@@ -395,6 +423,22 @@ class GitHubUnlockTests(unittest.TestCase):
 
     def test_end_reports_an_unreadable_setting_as_unavailable_with_a_warm_cache(self) -> None:
         with (patch.object(conf, "read", side_effect=conf.Unusable("Fixture config is unusable.")),
+              patch.object(github_unlock, "observe", return_value=PEER_OBSERVATION),
+              patch.object(sys, "argv", ["github_unlock.py", "end"]),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(github_unlock.main(), 2)
+        self.assertEqual(output.getvalue(), "unavailable\n")
+
+    def test_end_reports_a_missing_warmup_time_as_unavailable_with_a_warm_cache(self) -> None:
+        observation = replace(PEER_OBSERVATION, unlocked_at=github_unlock.UnavailableUnlockTime.MISSING)
+        with (patch.object(github_unlock, "observe", return_value=observation),
+              patch.object(sys, "argv", ["github_unlock.py", "end"]),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(github_unlock.main(), 2)
+        self.assertEqual(output.getvalue(), "unavailable\n")
+
+    def test_end_reports_an_invalid_time_zone_as_unavailable_with_a_warm_cache(self) -> None:
+        with (patch.dict(os.environ, {"USER_ZONE": "Invalid/Fixture"}),
               patch.object(github_unlock, "observe", return_value=PEER_OBSERVATION),
               patch.object(sys, "argv", ["github_unlock.py", "end"]),
               redirect_stdout(io.StringIO()) as output):
@@ -429,7 +473,7 @@ class GitHubUnlockTests(unittest.TestCase):
 
     def test_relock_leaves_a_cold_cache_alone(self) -> None:
         command = (*TOKEN_COMMAND, str(Path.home() / ".config/gh/token.gpg"))
-        token = subprocess.CompletedProcess(command, 2, "", "")
+        token = subprocess.CompletedProcess(command, 2, "", "[GNUPG:] ERROR pkdecrypt_failed 67108949\n")
         self.assertEqual(self.relock(unlocked_at=AT - timedelta(days=UNLOCK_DAYS + 1),
                                      replies=[cache(cached=False), token]),
                          (github_unlock.Relock.COLD, [GPG_COMMAND, command]))
@@ -437,6 +481,14 @@ class GitHubUnlockTests(unittest.TestCase):
     def test_relock_checks_the_token_when_the_ssh_cache_is_cold(self) -> None:
         command = (*TOKEN_COMMAND, str(Path.home() / ".config/gh/token.gpg"))
         token = subprocess.CompletedProcess(command, 0, "", "")
+        reload = subprocess.CompletedProcess(RELOAD_COMMAND, 0, "OK\n", "")
+        self.assertEqual(self.relock(unlocked_at=AT - timedelta(days=UNLOCK_DAYS),
+                                     replies=[cache(cached=False), token, reload]),
+                         (github_unlock.Relock.RELOCKED, [GPG_COMMAND, command, RELOAD_COMMAND]))
+
+    def test_relock_clears_the_cache_when_the_token_file_cannot_be_read(self) -> None:
+        command = (*TOKEN_COMMAND, str(Path.home() / ".config/gh/token.gpg"))
+        token = subprocess.CompletedProcess(command, 2, "", "gpg: can't open token.gpg: Permission denied\n")
         reload = subprocess.CompletedProcess(RELOAD_COMMAND, 0, "OK\n", "")
         self.assertEqual(self.relock(unlocked_at=AT - timedelta(days=UNLOCK_DAYS),
                                      replies=[cache(cached=False), token, reload]),

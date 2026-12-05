@@ -1292,10 +1292,11 @@ The page treats an observation as stale after three intervals.
 The page accepts a check time up to 60 seconds after its own time.
 The console and `github-warm-status` use the same end calculation.
 The end is the last warm-up plus `github_unlock_days`, limited by the running agent's cache lifetime.
-The managed start paths use an immutable GnuPG options file.
+Each managed start registers a Nix garbage-collection root for its immutable GnuPG options file.
+Each options file has its own root, so a later configuration does not replace the root.
 They save the PID, cache limit in seconds, and process start details in `github-cache-limit` in the GnuPG home.
-The reader uses the limit when the record matches the agent PID and process.
-Without a match, it labels the end as an estimate.
+The reader checks the agent PID, process start details, and all four cache limits in the options file.
+If a check fails, the reader labels the end as an estimate.
 `github-warm-status` reports an unavailable end separately when both credentials are warm.
 
 The `github_unlock_days` key in `config/accounts.conf` sets how many days one `github-warmup` unlock lasts, from 1 to 90.
@@ -1303,8 +1304,8 @@ The default is 30 days. The Settings page changes it with a slider and Go.
 The card updates its dates after the save.
 `python3 -m scripts.whoami.github_unlock relock` clears the gpg-agent cache with `RELOADAGENT` once the unlock is older than that.
 It runs no agent command before then.
-After the end, it clears the cache if either credential is warm.
-It leaves the cache alone when both credentials are cold.
+After the end, it clears the cache if either credential is warm or a cache check fails.
+It skips the reload when both cache checks confirm cold credentials.
 It exits 1 when the key is unusable or the reload fails.
 Both machines run the check every five minutes.
 The gpg-agent cache has a fixed ceiling of 90 days, the slider maximum.
