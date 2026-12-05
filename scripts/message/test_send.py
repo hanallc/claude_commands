@@ -2959,7 +2959,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         def exited(pid: int) -> process_start.ProcessStart:
             return process_start.Gone() if pid == previous_pid else read_start(pid)
 
-        for scenario in ("absent", "present", "meta-user", "compressed-copy", "queued-peer",
+        for scenario in ("absent", "present", "meta-user", "compressed-copy", "queued-peer", "queued-human",
                          "unreadable", "moved", "retry-uncertain"):
             with self.subTest(scenario=scenario), ExitStack() as context:
                 session = f"director-{scenario}"
@@ -2992,8 +2992,13 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 for path in (first, moved):
                     path.parent.mkdir(parents=True, exist_ok=True)
                 ordinary = {"type": "user", "message": {"role": "user", "content": "An earlier prompt."}}
-                confirmation: dict[str, object] = {
+                human_prompt: dict[str, object] = {
                     "type": "user", "message": {"role": "user", "content": f"Report\n{marker}"},
+                    "promptId": "fixture-prompt",
+                }
+                confirmation: dict[str, object] = {
+                    **human_prompt,
+                    "origin": {"kind": "peer", "body": f"Report\n{marker}"},
                 }
                 _ = first.write_text(json.dumps(ordinary) + "\n")
                 if scenario in ("present", "meta-user"):
@@ -3012,6 +3017,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                                    "msg_id": "fixture-message", "name": "fixture", "verifiedPeerPid": 1234,
                                    "verifiedPeerProcStart": "fixture-start"},
                     }}))
+                if scenario == "queued-human":
+                    _ = first.write_text(stream(human_prompt))
                 if scenario == "moved":
                     _ = moved.write_text(json.dumps(confirmation) + "\n")
                     self.assertIn(moved, sessions.transcript_locations(session))
@@ -3029,6 +3036,17 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 _ = context.enter_context(mock.patch.object(Path, "open", open_transcript))
                 _ = context.enter_context(mock.patch.object(process_start, "process_start", new=exited))
                 self.relayed.clear()
+                if scenario == "queued-human":
+                    receipt: send.RelayTranscriptReceipt = {"session": session, "text": marker}
+                    status = send.director_relay_receipt_status(receipt)
+                    with mock.patch.object(send, "now", return_value=at + timedelta(seconds=39)):
+                        code = send.main(callback.callback)
+                    self.assertEqual(
+                        (status, code, send.once_accepted(saved.receipt), review_hold.reserved_batch(key)),
+                        (send.RelayReceiptStatus.ABSENT, send.EXIT["pending"], False, saved),
+                    )
+                    self.assertEqual(self.relayed, [])
+                    continue
                 if scenario == "absent":
                     with mock.patch.object(send, "now", return_value=at + timedelta(seconds=39)):
                         self.assertEqual(send.main(callback.callback), send.EXIT["pending"])

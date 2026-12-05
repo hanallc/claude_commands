@@ -2335,7 +2335,7 @@ def _director_receipt_in_record(record: dict[str, object], text: str) -> bool:
             "origin": {"kind": "peer", "body": str(body)},
         }}:
             return text in body.splitlines()
-        case {"type": "user", "message": {"role": "user"}}:
+        case {"type": "user", "message": {"role": "user"}, "origin": {"kind": "peer"}}:
             from scripts.production import worker_admission
 
             entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
