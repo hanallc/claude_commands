@@ -100,8 +100,16 @@ If staff admission reuses a sender's ID, the notice can reach the replacement (L
 If an older group lacks proof of a sender's staff ID, the release logs the missed report.
 A failed release keeps the saved messages and lets the lifecycle operation continue.
 
-Recovery can check an uncertain socket write while the relay owner runs.
-The release holds the pause locks for admission and releases them during the socket write.
+An ordinary send releases any due director group outside its pause locks.
+The release checks admission under the pause locks and releases them before relay setup.
+The proxy checks the current pause under the director's pause lock before it writes.
+The proxy releases that lock when the frame write ends.
+If the pause prevents the write, the group moves to the pause hold without a transport refusal.
+The timer settles an existing attempt under the conversation and key locks, even while the proxy holds the director's pause lock.
+The proxy and timer check the saved deadline under the key lock.
+If the ready attempt expires, the release saves its cancellation and timing before it archives the group.
+A ready attempt has no transcript receipt because the proxy saves the receipt before it writes any frame bytes.
+If the proxy starts the attempt before the deadline, recovery checks its receipt even while the relay owner runs.
 The release checks the saved attempt and durable acceptance again after it scans the transcript.
 The release checks the exact receipt in the original conversation's transcripts across Claude accounts.
 The check reads both plain and compressed copies.

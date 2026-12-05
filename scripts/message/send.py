@@ -428,6 +428,10 @@ class DirectRelayReady(PostmasterOwner):
     stage: Literal["direct-relay-ready"]
 
 
+class DirectRelayExpired(PostmasterOwner):
+    stage: Literal["direct-relay-expired"]
+
+
 class RelayRetryBlocked(PostmasterOwner):
     """The postmaster allowed fallback. Older direct relays also used this stage."""
 
@@ -463,7 +467,7 @@ class ResolvedPostmaster(PostmasterOwner):
 
 PostmasterReservation = (
     ReservedPostmaster | PublishingPostmaster | DirectRelayInProgress | DirectRelayReady | RelayRetryBlocked
-    | RelayAcceptanceUnconfirmed | ResolvedPostmaster
+    | DirectRelayExpired | RelayAcceptanceUnconfirmed | ResolvedPostmaster
 )
 
 
@@ -2433,6 +2437,14 @@ def _director_receipt_wait(pending: Mapping[str, object]) -> BatchSubmissionUnco
     return DirectorRelayUndeliverable(DIRECTOR_RECEIPT_NOT_CONFIRMED)
 
 
+def expire_ready_director_relay(pending: PendingDelivery, reservation: DirectRelayReady) -> bool:
+    if not isinstance(_director_receipt_wait(pending), DirectorRelayUndeliverable):
+        return False
+    pending["postmaster"] = DirectRelayExpired(stage="direct-relay-expired", entry_id=reservation["entry_id"],
+        owner_pid=reservation["owner_pid"], owner_start=reservation["owner_start"])
+    return True
+
+
 def record_relay_refusal(state: KeyState) -> None:
     """Release a batch submission after a definite refusal."""
     _ = state.pop("batch_submission", None)
@@ -2480,6 +2492,10 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
             states, key, recipient, reservation):
         release_postmaster_claim(state, recipient, pending)
         return ClaimGranted()
+    if reservation["stage"] == "direct-relay-expired" or (
+            reservation["stage"] == "direct-relay-ready" and director_receipts is not None
+            and expire_ready_director_relay(pending, reservation)):
+        return DirectorRelayUndeliverable(DIRECTOR_RECEIPT_NOT_CONFIRMED)
     if director_receipts is not None and reservation["stage"] in ("direct-relay", "relaying"):
         return _director_receipt_wait(pending)
     if (reservation["stage"] == "reserved" or reservation["stage"] == "direct-relay"
@@ -2653,17 +2669,20 @@ def publish_postmaster_entry(message: Message, entry_id: str, source: Path, targ
 
 def cancel_unpublished_postmaster_claim(message: Message, entry_id: str) -> None:
     """Cancel a reservation when its setup fails before transport starts."""
-    if message.key is None:
-        return
+    if message.key is not None:
+        cancel_unwritten_claim(DirectRelayClaim(message.key, message.to, entry_id))
+
+
+def cancel_unwritten_claim(claim: DirectRelayClaim) -> None:
     with key_states() as states:
-        state = states.get(message.key, {"last": {}})
-        marker = pending_deliveries(state).get(message.to)
+        state = states.get(claim.key, {"last": {}})
+        marker = pending_deliveries(state).get(claim.recipient)
         if marker is not None and "postmaster" in marker:
             reservation = marker["postmaster"]
-            if (reservation["entry_id"] == entry_id and reservation["stage"] in (
+            if (reservation["entry_id"] == claim.entry_id and reservation["stage"] in (
                     "reserved", "direct-relay", "direct-relay-ready")
                     and _owns_attempt(reservation)):
-                release_postmaster_claim(state, message.to, marker)
+                release_postmaster_claim(state, claim.recipient, marker)
 
 
 def mark_direct_relay_write(claim: DirectRelayClaim,
@@ -2715,8 +2734,13 @@ def mark_direct_relay_write(claim: DirectRelayClaim,
         assert saved is not None
         director_group = "director_relay_failures" in saved[0]
         if director_group:
-            # Recovery can start while the proxy writes the prefix.
             state, marker = saved
+            if state.get("once_accepted") or state.get("once_confirmed"):
+                raise ValueError("the relay key already has an acceptance receipt")
+            if expire_ready_director_relay(marker, reservation):
+                write_key_states(states)
+                raise TimeoutError("the saved director relay limit passed before the write")
+            # Recovery can start while the proxy writes the prefix.
             marker["postmaster"] = unconfirmed
             start_batch_submission(state, reservation["owner_pid"], reservation["owner_start"])
             write_key_states(states)
@@ -2814,6 +2838,9 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
         stages = ("direct-relay-ready", "relay-unconfirmed", "relaying") if message.once_per_key else ("direct-relay", "relaying")
         if (reservation["stage"] not in stages or reservation["entry_id"] != entry_id
                 or not _owns_attempt(reservation)):
+            return False
+        if (reservation["stage"] == "direct-relay-ready" and "director_relay_failures" in state
+                and expire_ready_director_relay(marker, reservation)):
             return False
         if isinstance(result, UncertainRelayDelivery):
             if reservation["stage"] != "relay-unconfirmed":
@@ -4544,6 +4571,10 @@ class RefusedRelayRequest(RecipientNotReached):
     """The relay refused the request before it wrote any bytes."""
 
 
+class DirectorRelayDeferred(Result):
+    """The pause lock or a pause hold prevented the write."""
+
+
 RelayWriteState = RelayRequestNotForwarded | RelayPrefixOnly | RelayRequestInterrupted | RelayRequestForwarded
 RelayForward = RelayWriteState | RefusedRelayRequest
 
@@ -5120,7 +5151,7 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
                           expected: str, write: RelayRecipientWrite,
                           claim: DirectRelayClaim | NoDirectRelayClaim, *,
                           count_move_write: bool,
-                          review_batch: bool = False) -> RelayForward | unit_lookup.SocketUnavailable:
+                          review_batch: bool = False) -> RelayForward | unit_lookup.SocketUnavailable | DirectorRelayDeferred:
     """Forward the approved request on the connection that passed the owner check."""
     request_bytes = bytearray()
 
@@ -5195,35 +5226,47 @@ def _forward_relay_socket(listener: socket.socket, peer: socket.socket, stop: so
                             write.state = RelayRequestForwarded(tool_id, payload)
                             return None
 
-                        if isinstance(claim, DirectRelayClaim):
-                            # Leave the JSON frame incomplete until the claim records the final write.
-                            frame_end = len(request_bytes.rstrip()) - 1
-                            prefix = request_bytes[:frame_end]
+                        with ExitStack() as frame_lock:
+                            group = attempt.director_group
+                            if group and isinstance(group.owner, FixedStaffLookup):
+                                try:
+                                    _ = frame_lock.enter_context(review_hold.pause_lock(group.owner.to, timeout=0))
+                                except TimeoutError as error:
+                                    return DirectorRelayDeferred("retry", str(error))
+                                if isinstance(current_director_hold(group.owner.to), review_hold.DirectorPauseHold):
+                                    if isinstance(claim, DirectRelayClaim):
+                                        with suppress(TimeoutError):
+                                            cancel_unwritten_claim(claim)
+                                    return DirectorRelayDeferred("retry", "the director paused during group release")
+                            if isinstance(claim, DirectRelayClaim):
+                                # Leave the frame incomplete until the claim records the final write.
+                                frame_end = len(request_bytes.rstrip()) - 1
+                                prefix = request_bytes[:frame_end]
 
-                            def start_frame() -> unit_lookup.SocketUnavailable | None:
-                                moved = _validate_attempt_recipient(attempt)
-                                if isinstance(moved, unit_lookup.SocketUnavailable):
-                                    return moved
-                                cap_recipient_write()
-                                write.state = RelayPrefixOnly()
-                                peer.sendall(prefix)
-                                return None
+                                def start_frame() -> unit_lookup.SocketUnavailable | None:
+                                    moved = _validate_attempt_recipient(attempt)
+                                    if isinstance(moved, unit_lookup.SocketUnavailable):
+                                        return moved
+                                    cap_recipient_write()
+                                    write.state = RelayPrefixOnly()
+                                    peer.sendall(prefix)
+                                    return None
 
-                            destination = attempt.recipient
-                            receipt: RelayTranscriptReceipt | NoRelayTranscriptReceipt = NoRelayTranscriptReceipt.UNAVAILABLE
-                            if review_batch and not isinstance(destination, RelayProcessRecipient):
-                                receipt = RelayTranscriptReceipt(session=conversation_recipient(destination).conversation,
-                                                                 text=relay_batch_receipt_text(claim))
-                            request_bytes = bytearray(request_bytes[frame_end:])
-                            bounded = worker_lifecycle.effective_deadline() != math.inf
-                            refused = mark_direct_relay_write(claim, receipt, start_frame,
-                                                              finish_write=finish_frame if bounded else None)
-                            if refused is not None:
-                                return refused
-                        if not isinstance(write.state, RelayRequestForwarded):
-                            refused = finish_frame()
-                            if refused is not None:
-                                return refused
+                                destination = attempt.recipient
+                                receipt: RelayTranscriptReceipt | NoRelayTranscriptReceipt = NoRelayTranscriptReceipt.UNAVAILABLE
+                                if review_batch and not isinstance(destination, RelayProcessRecipient):
+                                    receipt = RelayTranscriptReceipt(session=conversation_recipient(destination).conversation,
+                                                                     text=relay_batch_receipt_text(claim))
+                                request_bytes = bytearray(request_bytes[frame_end:])
+                                bounded = worker_lifecycle.effective_deadline() != math.inf
+                                refused = mark_direct_relay_write(claim, receipt, start_frame,
+                                                                  finish_write=finish_frame if bounded else None)
+                                if refused is not None:
+                                    return refused
+                            if not isinstance(write.state, RelayRequestForwarded):
+                                refused = finish_frame()
+                                if refused is not None:
+                                    return refused
                     outgoing.shutdown(socket.SHUT_WR)
                     _ = reader.unregister(incoming)
                     del readers[incoming]
@@ -5326,7 +5369,7 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
                     deadline = worker_lifecycle.effective_deadline()
                     count_move_write = isinstance(message.acceptance, MovePromptAcceptance) and message.key is None
 
-                    def forward() -> RelayForward | unit_lookup.SocketUnavailable:
+                    def forward() -> RelayForward | unit_lookup.SocketUnavailable | DirectorRelayDeferred:
                         with operation_deadline.within(deadline):
                             return _forward_relay_socket(listener, peer, stop, attempt, approved, payload, write,
                                                          message.direct_relay_claim, count_move_write=count_move_write,
@@ -5346,6 +5389,8 @@ def _bound_relay(message: Message, timeout: float, command: list[str], env: dict
                         if isinstance(message.acceptance, OrdinarySendAcceptance) and not isinstance(error, (OSError, ValueError)):
                             raise
                         return unaccepted(write.state, f"cannot forward through the checked socket: {error}")
+        if isinstance(forwarded, DirectorRelayDeferred):
+            return forwarded
         if isinstance(forwarded, unit_lookup.SocketUnavailable):
             if attempt.director_group and not isinstance(write.state, RelayRequestNotForwarded):
                 return unaccepted(write.state, forwarded.reason)
@@ -7500,34 +7545,55 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
         released = Result("skipped", "no director messages are due")
         if not key.state_path.exists():
             return released
-        with review_hold.try_director_release_locks(), ExitStack() as locks:
+        with review_hold.try_director_release_locks(), ExitStack() as locks, ExitStack() as pause:
             operation_deadline.check()
+            _ = locks.enter_context(review_hold.pause_lock(staff.StaffId(key.value), timeout=0))
             membership = staff.authority_snapshot()
             owner = review_hold.director_batch_owner(key)
             row = (membership.by_current_session(session) if isinstance(owner, review_hold.NoDirectorBatchOwner)
                    else membership.by_id(owner))
-            if row is not None:
-                if row.kind not in ("unit", "showrunner") or row.awaits_legacy_removal:
-                    return Result("retry", "the director who owns the group is uncertain")
-                _ = locks.enter_context(review_hold.pause_lock(row.id, timeout=0))
-                membership = staff.authority_snapshot()
-                current = membership.by_id(row.id)
-                if current is None or current.kind != row.kind or current.awaits_legacy_removal:
-                    return Result("retry", "the director changed during group release")
-                row = current
-            _ = locks.enter_context(review_hold.pause_lock(staff.StaffId(key.value), timeout=0))
-            at = now().timestamp()
-            hold = review_hold.director_pause(row, directory=STATE) if row is not None else review_hold.NoDirectorPause()
-            review_hold.record_resumed_producer_batches(key, at, STATE, schedule=not stopped)
-            review_hold.recover_batch_pause_transfer(key, hold, at)
             while True:
+                pause.close()
                 operation_deadline.check()
-                batch = review_hold.reserve_producer_batch(
-                    key, now().timestamp(), force=force or stopped or isinstance(hold, review_hold.DirectorPauseHold),
-                    schedule=not stopped)
-                if isinstance(batch, review_hold.NoReservedMessageBatch):
+                batch = review_hold.reserved_batch(key)
+                if isinstance(batch, review_hold.NoReservedMessageBatch) and not review_hold.has_producer_batch(key):
+                    _ = review_hold.reserve_producer_batch(key, now().timestamp(), schedule=not stopped)
                     return released
-                archive = key.state_path.with_suffix(".undeliverable") / file_name(batch.receipt)
+                archive_dir = key.state_path.with_suffix(".undeliverable")
+                archive = (archive_dir / file_name(batch.receipt)
+                           if isinstance(batch, review_hold.ReservedMessageBatch) else None)
+                prior = (director_batch_receipt(batch, session, owner)
+                         if isinstance(batch, review_hold.ReservedMessageBatch) and archive is not None
+                         and not archive.exists() else ClaimGranted())
+                if isinstance(prior, RepeatPending):
+                    _ = review_hold.reserve_producer_batch(key, now().timestamp(), schedule=not stopped)
+                    return Result("pending", prior.reason)
+                at = now().timestamp()
+                hold: review_hold.DirectorPauseHold | review_hold.NoDirectorPause = review_hold.NoDirectorPause()
+                if isinstance(prior, ClaimGranted) and (archive is None or not archive.exists()):
+                    if row is not None:
+                        # A sender can hold the staff lock while it waits for the conversation lock.
+                        _ = pause.enter_context(review_hold.pause_lock(row.id, timeout=0))
+                        membership = staff.authority_snapshot()
+                        current = membership.by_id(row.id)
+                        if (current is None or current.kind != row.kind or current.kind not in ("unit", "showrunner")
+                                or current.awaits_legacy_removal):
+                            return Result("retry", "the director changed during group release")
+                        row = current
+                        hold = review_hold.director_pause(row, directory=STATE)
+                    review_hold.record_resumed_producer_batches(key, at, STATE, schedule=not stopped)
+                    review_hold.recover_batch_pause_transfer(key, hold, at)
+                    reserved = review_hold.reserve_producer_batch(
+                        key, at, force=force or stopped or isinstance(hold, review_hold.DirectorPauseHold),
+                        schedule=not stopped)
+                    if isinstance(reserved, review_hold.NoReservedMessageBatch):
+                        return released
+                    if reserved != batch:
+                        batch = reserved
+                        archive = archive_dir / file_name(batch.receipt)
+                        if not archive.exists():
+                            prior = director_batch_receipt(batch, session, owner)
+                assert isinstance(batch, review_hold.ReservedMessageBatch) and archive is not None
                 if archive.exists():
                     saved = as_dict(loads(archive.read_text(encoding="utf-8")))
                     reason = as_str(saved.get("reason"))
@@ -7536,7 +7602,6 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     remaining = replace(batch, messages=review_hold.read_review_messages(saved["messages"]))
                     prior = DirectorBatchUndeliverable("failed", reason)
                 else:
-                    prior = director_batch_receipt(batch, session, owner)
                     remaining = replace(batch, messages=undelivered_director_messages(batch))
                 if isinstance(prior, RepeatPending):
                     return Result("pending", prior.reason)
@@ -7547,12 +7612,6 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     result = Result("skipped", ONCE_ACCEPTED)
                 else:
                     generation = review_hold.director_batch_generation(key)
-                    if row is not None:
-                        membership = staff.authority_snapshot()
-                        current = membership.by_id(row.id)
-                        if current is None or current.kind != row.kind or current.awaits_legacy_removal:
-                            return Result("retry", "the director changed during group release")
-                        row = current
                     if not stopped and isinstance(hold, review_hold.DirectorPauseHold):
                         transferred = not isinstance(owner, review_hold.NoDirectorBatchOwner)
                         if not transferred and isinstance(generation, review_hold.DirectorBatchGeneration):
@@ -7570,17 +7629,19 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
 
                         def unlock_for_transport() -> None:
                             nonlocal unlocked
+                            pause.close()
                             locks.close()
                             unlocked = True
 
                         result = route_director_batch(session, remaining, generation, owner, row, membership,
                                                       stopped=stopped, unlock=unlock_for_transport)
                         if unlocked:
-                            if row is not None:
-                                _ = locks.enter_context(review_hold.pause_lock(row.id, timeout=0))
                             _ = locks.enter_context(review_hold.pause_lock(staff.StaffId(key.value), timeout=0))
                             if review_hold.reserved_batch(key) != batch:
                                 return Result("skipped", "the group reservation has ended")
+                        if (isinstance(result, DirectorRelayDeferred) and row is not None
+                                and isinstance(current_director_hold(row.id), review_hold.DirectorPauseHold)):
+                            continue
                         if result.outcome in ("failed", "refused") and not isinstance(result, DirectorBatchUndeliverable):
                             with locked():
                                 state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
@@ -7761,6 +7822,13 @@ def confirmed_director_socket(plan: RelayPlan, timeout: float) -> bool:
     return True
 
 
+def director_accepts_group(current: staff.StaffRow | None, expected: staff.StaffRow) -> bool:
+    return (current is not None and isinstance(current.paused, staff.Active)
+            and not isinstance(current.exited, staff.Exited)
+            and not isinstance(current.resume_pending, staff.ResumePending)
+            and current.current_session == expected.current_session and current.kind == expected.kind)
+
+
 @dataclass(frozen=True)
 class DirectorBatchFallback:
     repeat: repeat_guard.Decision
@@ -7777,9 +7845,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
                  else review_hold.BatchRecipientKey(str(row.id)))
     held: repeat_guard.Decision | None = None
     try:
-        if is_director:
-            _ = release_director_batch(str(row.current_session))
-        elif not urgent:
+        if not is_director and not urgent:
             _ = release_producer_batch(batch_key)
         prior = recorded_delivery(replace(message, to=stable.value), window, started,
                                   aliases=(attempt.value, staff_queue_key(row.id)))
@@ -7789,9 +7855,7 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             return Result("pending", prior.reason)
         saved = saved or batch_message(message, stable, started, urgent=urgent)
         if is_director and not review_hold.director_batch_fits(batch_key, saved):
-            _ = release_director_batch(str(row.current_session), force=True)
-            if not review_hold.director_batch_fits(batch_key, saved):
-                return None
+            return None
         held = repeat_guard.check(STATE / "repeats", repeat_guard.Attempt(
             message.sender, attempt.value, message.text, machine(), started.timestamp(),
             repeat_guard_protected(message)))
@@ -8046,7 +8110,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         if isinstance(director, staff.StaffRow):
             _ = delivery_access.enter_context(review_hold.pause_lock(director.id, timeout=0))
             if isinstance(current_director_hold(director.id), review_hold.DirectorPauseHold):
-                return Result("retry", "the director paused during group release")
+                return DirectorRelayDeferred("retry", "the director paused during group release")
             if (wait is review_hold.BatchWait.WHILE_TYPING and batch_key is not None and isinstance(plan, RelayAttempt)
                     and review_hold.typing_recent(batch_key, started.timestamp())):
                 return Result("retry", "nate is typing in the showrunner's session")
@@ -8077,31 +8141,44 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
         return Result("failed", "the pause message requires a staff director")
     if (isinstance(director, staff.StaffRow) and not options.director_release
             and (key is not None or not announcement_to_open_session)):
-        try:
-            _ = delivery_access.enter_context(review_hold.pause_lock(director.id))
-            current = staff.authority_snapshot().by_id(director.id)
+        pause_access = delivery_access.enter_context(ExitStack())
+        director_id = director.id
+
+        def lock_director() -> staff.StaffRow | None:
+            nonlocal waits_for_input
+            _ = pause_access.enter_context(review_hold.pause_lock(director_id))
             waits_for_input = (
                 wait is review_hold.BatchWait.WHILE_TYPING and batch_key is not None
                 and not announcement_to_open_session and not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
                 and (review_hold.typing_recent(batch_key, now().timestamp()) or review_hold.has_producer_batch(batch_key)))
+            return staff.authority_snapshot().by_id(director_id)
+
+        try:
+            current = lock_director()
             if director_group:
                 session = str(director.current_session)
-                if (current is None or not isinstance(current.paused, staff.Active)
-                      or isinstance(current.exited, staff.Exited)
-                      or isinstance(current.resume_pending, staff.ResumePending)
-                      or current.current_session != director.current_session or current.kind != director.kind):
+                if not director_accepts_group(current, director):
+                    pause_access.close()
                     release_director_batch_for_lifecycle(session)
+                    current = lock_director()
                 elif isinstance(plan, RelayAttempt) and pause_delivery is PauseDelivery.ORDINARY and not waits_for_input:
                     saved = director_batch_message(message, options, membership, started)
                     if isinstance(saved, review_hold.DirectorReviewMessage):
                         director_key = review_hold.BatchRecipientKey.director(session)
                         try:
-                            _ = delivery_access.enter_context(review_hold.pause_lock(staff.StaffId(director_key.value)))
+                            result = None
                             if confirmed_director_socket(plan, options.timeout):
-                                result = keep_producer_send(message, director, stable, attempt_recipient, started, window,
-                                                            urgent=False, wait=review_hold.BatchWait.DIRECTOR, saved=saved)
-                            else:
-                                result = None
+                                pause_access.close()
+                                try:
+                                    _ = release_director_batch(session)
+                                    if not review_hold.director_batch_fits(director_key, saved):
+                                        _ = release_director_batch(session, force=True)
+                                finally:
+                                    current = lock_director()
+                                if director_accepts_group(current, director) and not waits_for_input:
+                                    _ = pause_access.enter_context(review_hold.pause_lock(staff.StaffId(director_key.value)))
+                                    result = keep_producer_send(message, director, stable, attempt_recipient, started, window,
+                                                                urgent=False, wait=review_hold.BatchWait.DIRECTOR, saved=saved)
                         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
                             print(f"director group for {session}: {one_line(str(error))}", file=sys.stderr)
                             result = None
@@ -8382,6 +8459,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 if options.director_release:
                     delivery_access.close()
                 relayed = relay_and_queue(attempt, timeout)
+                if isinstance(relayed, DirectorRelayDeferred):
+                    cancel_unpublished_postmaster_claim(postmaster_identity, entry_id)
+                    return relayed
                 if not complete_postmaster_fallback(postmaster_identity, stable, entry_id, started, relayed):
                     claim_result = RepeatPending("a later send took the key")
                 elif postmaster_identity.key is not None and relayed.outcome in ("sent", "queued"):

@@ -19,6 +19,7 @@ import os
 import re
 import resource
 import runpy
+import select
 import socket
 import sqlite3
 import subprocess
@@ -6090,6 +6091,162 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
     def test_director_timer_recovers_while_the_first_writer_stalls(self) -> None:
         with socket.socket(socket.AF_UNIX) as listener:
             self.check_keyed_relay_retry("director-stalled-writer", "the final write stalls", listener)
+
+    def test_ordinary_director_send_releases_without_holding_the_conversation_lock(self) -> None:
+        self.check_director_relay_boundary("ordinary")
+
+    def test_director_pause_during_relay_setup_keeps_the_group_without_a_write(self) -> None:
+        self.check_director_relay_boundary("pause")
+
+    def test_director_ready_attempt_cannot_write_after_its_saved_limit(self) -> None:
+        for checkpoint in ("timer", "proxy"):
+            with self.subTest(checkpoint=checkpoint):
+                self.check_director_relay_boundary(checkpoint)
+
+    def check_director_relay_boundary(self, checkpoint: str) -> None:
+        recipient = f"boundary-{checkpoint}"
+        self.session(recipient, recipient)
+        row = replace(self.staff_rows[recipient], kind="unit", unit_type=staff.UnitDetails("direct"))
+        self.staff_rows[recipient] = row
+        self.session("fixture", "fixture")
+        key = review_hold.BatchRecipientKey.director(recipient)
+        at = send.now()
+        process = process_start.process_start(os.getpid())
+        assert isinstance(process, process_start.Started)
+        generation = review_hold.DirectorBatchGeneration(os.getpid(), process.start)
+        first_body, next_body = "The first group.", "The next group."
+        _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", at.timestamp(), first_body),
+            urgent=False, wait=review_hold.BatchWait.DIRECTOR, generation=generation, director_owner=row.id)
+        callback = FakeProducerTimers(self.root).active_callbacks()[-1]
+        accepted: list[bytes] = []
+        stalled, resume = Event(), Event()
+        path = self.root / f"{recipient}.sock"
+        path.unlink()
+        sendall = socket.socket.sendall
+
+        def stall() -> None:
+            stalled.set()
+            self.assertTrue(resume.wait(8), checkpoint)
+
+        def stall_final(connection: socket.socket, data: bytes | bytearray, flags: int = 0) -> None:
+            if checkpoint == "ordinary" and isinstance(data, bytearray) and bytes(data) == b"}\n" and not stalled.is_set():
+                stall()
+            sendall(connection, data, flags)
+
+        def write_staff(edit: Callable[[list[staff.StaffRow]], staff.StaffRow]) -> staff.StaffRow:
+            rows = list(self.staff_rows.values())
+            changed = edit(rows)
+            self.staff_rows[recipient] = changed
+            return changed
+
+        with socket.socket(socket.AF_UNIX) as listener, ExitStack() as stack:
+            listener.bind(str(path))
+            listener.listen()
+            listener.settimeout(3)
+
+            def launch(command: list[str], prompt: str, _timeout: float, _env: dict[str, str] | None,
+                       _cwd: Path | None) -> tuple[int | None, str, str]:
+                if checkpoint != "ordinary" and not stalled.is_set():
+                    stall()
+                target = cast(str, json.loads(next(line[6:] for line in prompt.splitlines() if line.startswith("- to: "))))
+                summary = cast(str, json.loads(next(line[11:] for line in prompt.splitlines() if line.startswith("- summary: "))))
+                wire = relay_wire(expected_relay_text(command))
+                with socket.socket(socket.AF_UNIX) as client, listener.accept()[0] as peer:
+                    client.settimeout(3)
+                    peer.settimeout(8)
+                    client.connect(target[4:])
+                    self.assertEqual(approve_relay_call(command, target, STAND_IN, summary), 0)
+                    client.sendall(wire)
+                    client.shutdown(socket.SHUT_WR)
+                    readable, _, _ = select.select([client, peer], [], [], 8)
+                    if peer not in readable:
+                        self.assertIn(client, readable)
+                        self.assertEqual(client.recv(1), b"")
+                        peer.setblocking(False)
+                        with peer.makefile("rb") as request:
+                            self.assertIn(request.read(), (None, b""))
+                        return 1, "", ""
+                    with peer.makefile("rb") as request:
+                        received = request.read()
+                    self.assertEqual(received, wire)
+                    accepted.append(received)
+                    peer.sendall(b"k")
+                    self.assertEqual(client.recv(1), b"k")
+                return 0, stream(INIT, call(STAND_IN, target=target, summary=summary), answer(OK)), ""
+
+            for subject, name, value in (
+                    (send, "relay", REAL_RELAY), (send, "run", launch), (socket.socket, "sendall", stall_final),
+                    (staff, "_transaction", write_staff)):
+                _ = stack.enter_context(mock.patch.object(subject, name, new=value))
+            _ = stack.enter_context(mock.patch.object(send, "claude_binary", return_value="/fixture/claude"))
+            _ = stack.enter_context(mock.patch.object(accounts, "account_for_unscoped_launch",
+                                                       return_value=accounts.LegacyHomeLaunch()))
+            _ = stack.enter_context(mock.patch.object(models_registry, "claude_model", return_value="fixture"))
+            _ = stack.enter_context(mock.patch.object(staff, "runtime_id", return_value="fixture"))
+            _ = stack.enter_context(mock.patch.object(staff, "is_owner", return_value=True))
+            _ = stack.enter_context(mock.patch.object(send, "confirmed_director_socket", return_value=True))
+            report = stack.enter_context(mock.patch.object(send, "report_undeliverable_director_batch", return_value=True))
+            clock = stack.enter_context(mock.patch.object(send, "now", return_value=at + timedelta(minutes=20)))
+            release = partial(send.release_director_batch, recipient, force=True)
+            writer = stack.enter_context(ThreadPoolExecutor(max_workers=1)).submit(
+                partial(self.send_director, next_body, recipient=recipient) if checkpoint == "ordinary" else release)
+            _ = stack.callback(resume.set)
+            self.assertTrue(stalled.wait(5), checkpoint)
+            batch = review_hold.reserved_batch(key)
+            assert isinstance(batch, review_hold.ReservedMessageBatch)
+            pending, = send.pending_deliveries(send.read_key_states()[batch.receipt]).values()
+            clock.return_value = datetime.fromisoformat(pending["started"]) + timedelta(seconds=pending["limit_seconds"])
+            if checkpoint == "pause":
+                clock.return_value = datetime.fromisoformat(pending["started"])
+                paused = staff.set_hold(str(row.id), staff.Paused(at.isoformat(), "operator", "maintenance"))
+                hold = review_hold.director_pause(paused, directory=send.STATE)
+                assert isinstance(hold, review_hold.DirectorPauseHold)
+                resume.set()
+                self.assertEqual(writer.result(timeout=8).outcome, "kept")
+                self.assertEqual(accepted, [])
+                self.assertEqual(hold.path.read_text().count(first_body), 1)
+                self.assertEqual(send.read_key_states()[batch.receipt].get("director_relay_failures"), 0)
+                report.assert_not_called()
+                return
+            if checkpoint == "timer":
+                def deny_archive(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+                    if path.parent.suffix == ".undeliverable":
+                        raise OSError("fixture archive write failed")
+                    write_text_atomic(path, text, new_file_mode=new_file_mode)
+
+                with mock.patch.object(send, "write_atomic", new=deny_archive):
+                    result = release()
+                    self.assertIn("fixture archive write failed", result.detail)
+                    self.assertEqual(review_hold.reserved_batch(key), batch)
+                    resume.set()
+                    _ = writer.result(timeout=8)
+                    self.assertEqual(accepted, [])
+                    report.assert_not_called()
+                clock.return_value = datetime.fromisoformat(pending["started"])
+            if checkpoint in ("ordinary", "timer"):
+                self.assertEqual(send.main(callback.callback), send.EXIT["failed"])
+                self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+                self.assertEqual(accepted, [])
+            resume.set()
+            result = writer.result(timeout=8)
+            if checkpoint == "ordinary":
+                self.assertEqual(result.outcome, "kept", result.detail)
+                first, = accepted
+                self.assertIn(first_body.encode(), first)
+                self.assertEqual(release().outcome, "sent")
+                self.assertEqual(len(accepted), 2)
+                self.assertIn(next_body.encode(), accepted[1])
+            else:
+                self.assertEqual(accepted, [])
+                expired, = send.pending_deliveries(send.read_key_states()[batch.receipt]).values()
+                assert "postmaster" in expired
+                self.assertEqual(expired["postmaster"]["stage"], "direct-relay-expired")
+                self.assertEqual(expired["started"], pending["started"])
+                self.assertEqual(expired["limit_seconds"], pending["limit_seconds"])
+                if checkpoint == "proxy":
+                    self.assertEqual(send.main(callback.callback), send.EXIT["failed"])
+            self.assertEqual(release().outcome, "skipped")
+            report.assert_called_once_with(batch, mock.ANY, "receipt not confirmed")
 
     def check_keyed_relay_retry(self, fault: str, detail: str, listener: socket.socket) -> None:
         recipient = f"recipient-{fault}"
