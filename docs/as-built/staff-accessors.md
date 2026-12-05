@@ -460,6 +460,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/unit_staff_test_support.py` | read | staff.json path |
 | `scripts/statusline/adhoc_items.py` | read | local_by_current_session; keys the open review count file by the staff ID |
 | `scripts/statusline/assignment.py` | read | StaffRow.from_json, StaffSnapshot |
+| `scripts/statusline/codex_footer.py` | read | `record_path` supplies the local staff file path to the shared footer reader. |
 | `scripts/statusline/counts_row.py` | read | record_path, by_id, parent_of, StaffId (StaffRefused exception) |
 | `scripts/statusline/statusline.sh` | read | staff.json (shell) |
 | `scripts/style/add_style.py` | read | snapshot, LiveDoc, WrappedDoc |
