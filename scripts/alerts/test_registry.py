@@ -9,7 +9,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.alerts import registry
-from scripts.lint.memory_test_support import copy_config_file_fixture
+from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
@@ -42,11 +42,19 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(registry.setting_text(registry.Setting("holds", "absent_key", registry.Unit.COUNT), configs), "—")
         self.assertEqual(registry.setting_text(registry.Setting("absent_file", "key", registry.Unit.COUNT), configs), "—")
 
-    def test_cost_read_failure_repeats_once_per_streak(self) -> None:
-        for number, shown in ((68, "Once per streak"), (69, "Per streak")):
+    def test_cost_read_rows_show_their_threshold_and_repeat(self) -> None:
+        config = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(config / "aws_target.conf", "cost_explorer_interval_seconds=60\n")
+        _ = write_config_fixture(config / "hana_aws.conf", "tick_interval_s=45\n")
+        configs = registry.Configs()
+        cases = ((69, "1 min + 90 s", "aws_target.conf cost_explorer_interval_seconds + 2 × hana_aws.conf tick_interval_s"),
+                 (68, "—", ""))
+        for number, threshold, source in cases:
             with self.subTest(alert=number):
                 alert = next(alert for alert in registry.alerts() if alert.number == number)
-                self.assertEqual(registry.parts_text(alert.repeats, registry.Configs()), shown)
+                self.assertEqual(registry.parts_text(alert.threshold, configs), threshold)
+                self.assertEqual(registry.parts_source(alert.threshold), source)
+                self.assertEqual(registry.parts_text(alert.repeats, configs), "Per streak")
 
     def test_a_value_shows_in_its_largest_whole_unit(self) -> None:
         cases = ((registry.Unit.SECONDS, 90, "90 s"), (registry.Unit.SECONDS, 600, "10 min"),
