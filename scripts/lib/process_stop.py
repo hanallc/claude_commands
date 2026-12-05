@@ -84,6 +84,7 @@ class ControllerCleanupFailedAfterSliceEnd(GateControllerStopFailed):
 class SliceRelease(Enum):
     COMPLETE = auto()
     POPULATED = auto()
+    CONTROLLER_REMAINS = auto()
 
 
 class _SliceRemoved(FileNotFoundError):
@@ -869,12 +870,12 @@ def release_slice(run_slice: RunSliceIdentity) -> SliceRelease:
             if not _slice_is_empty(run_slice, events):
                 return SliceRelease.POPULATED
     except _SliceRemoved:
-        return SliceRelease.POPULATED if _gate_controller_records(run_slice["unit"]) else SliceRelease.COMPLETE
+        return SliceRelease.CONTROLLER_REMAINS if _gate_controller_records(run_slice["unit"]) else SliceRelease.COMPLETE
     except _SliceIdentityChanged:
         return SliceRelease.COMPLETE
     if _gate_controller_records(run_slice["unit"]):
         # A gate controller still holds the slice. The retry index keeps it.
-        return SliceRelease.POPULATED
+        return SliceRelease.CONTROLLER_REMAINS
     records = _gate_controllers(run_slice["unit"])
     with suppress(FileNotFoundError):
         if not any(records.iterdir()):

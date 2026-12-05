@@ -3818,7 +3818,7 @@ sys.exit(status)
 
                 with (self.darwin_without_pidfds(),
                       patch.object(detached_runs, "_scope_stop_graces", return_value=(grace, 2.0)),
-                      patch.object(detached_runs, "_reap_orphans", return_value=[]) as reap,
+                      patch.object(detached_runs, "_scan_and_deliver_orphan_results", return_value=[]) as reap,
                       patch.object(os, "getpgrp", side_effect=[leader, os.getpgrp()]),
                       patch.object(os, "setsid"),
                       patch.object(os, "killpg", side_effect=send_term),
@@ -3856,7 +3856,7 @@ sys.exit(status)
               patch.object(process_stop, "supported", return_value=True),
               patch.object(detached_runs, "stop_command", return_value=False),
               patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 2.0)),
-              patch.object(detached_runs, "_reap_orphans", return_value=[]) as reap,
+              patch.object(detached_runs, "_scan_and_deliver_orphan_results", return_value=[]) as reap,
               patch.object(os, "setsid"),
               patch.object(process_start, "proc_table_start", side_effect=read_start) as read,
               patch.object(subprocess, "run", side_effect=scan) as ps,

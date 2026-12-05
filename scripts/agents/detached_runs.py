@@ -734,8 +734,8 @@ def _finish_slice_stop(
     _confirm_slice_end(path, run_slice)
 
 
-class ControllerCleanupComplete(Enum):
-    CONFIRMED = auto()
+class ControllerReceiptsUnchecked(Enum):
+    UNCHECKED = auto()
 
 
 def _retain_controller_cleanup_failure(
@@ -747,7 +747,7 @@ def _retain_controller_cleanup_failure(
 
 def _confirm_slice_end(
     path: Path, run_slice: process_stop.RunSliceIdentity, *,
-    cleanup: ControllerCleanupFailure | ControllerCleanupComplete = ControllerCleanupComplete.CONFIRMED,
+    cleanup: ControllerCleanupFailure | ControllerReceiptsUnchecked = ControllerReceiptsUnchecked.UNCHECKED,
 ) -> None:
     """Confirm pending hold requests after the caller verifies the slice ended."""
     with record_lock(path):
@@ -763,14 +763,13 @@ def _confirm_slice_end(
             _ = record.pop("self_stop", None)
         if pending_requests:
             record["hold_stop_requests"] = list(dict.fromkeys([*record.get("hold_stop_requests", []), *pending_requests]))
-        if (cleanup is ControllerCleanupComplete.CONFIRMED and "exit_code" in record
-                and "completion_cleanup_failure" not in record):
+        if not isinstance(cleanup, ControllerReceiptsUnchecked):
+            record["completion_cleanup_failure"] = cleanup
+        elif "exit_code" in record and "completion_cleanup_failure" not in record:
             try:
                 process_stop.report_missing_gate_cleanup_receipts(run_slice)
             except process_stop.ControllerCleanupFailedAfterSliceEnd as error:
-                cleanup = _retain_controller_cleanup_failure(run_slice, error)
-        if not isinstance(cleanup, ControllerCleanupComplete):
-            record["completion_cleanup_failure"] = cleanup
+                record["completion_cleanup_failure"] = _retain_controller_cleanup_failure(run_slice, error)
         if cleanup_pending or pending_requests or builds_refused or "completion_cleanup_failure" in record:
             write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
@@ -1272,14 +1271,13 @@ def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
     runs = _runs_dir(session_dir)
     if runs.is_dir():
         _retry_orphan_slice_reads(sorted(runs.glob("*.json")), worker)
-    return _reap_orphans(runs, worker)
+    return _scan_and_deliver_orphan_results(runs, worker)
 
 
-def _reap_orphans(runs: Path, worker: str = "") -> list[str]:
-    """Recover results after the command and owned group processes end.
+def _scan_and_deliver_orphan_results(runs: Path, worker: str = "") -> list[str]:
+    """Scan orphan records and deliver completed results.
 
-    Deliver the saved command status when available.
-    The start lock serializes orphan scans.
+    The caller selects and retries slice reads before this scan.
     """
     result = OrphanReapResult()
     if runs.is_dir():
@@ -4760,7 +4758,7 @@ def command_supervisor_gone(args: argparse.Namespace) -> int:
             time.sleep(min(0.05, remaining))
     path = path.resolve()
     _retry_orphan_slice_reads((path,))
-    _ = _reap_orphans(path.parent)
+    _ = _scan_and_deliver_orphan_results(path.parent)
     return 0
 
 

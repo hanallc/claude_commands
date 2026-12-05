@@ -469,7 +469,7 @@ class ReleaseSliceTests(unittest.TestCase):
               patch.object(process_stop, "SYSTEM_CGROUP_ROOT", self.cgroups),
               patch.object(process_stop, "_gate_controller_records", return_value=[self.cgroups / "gate.controller"]),
               patch.object(subprocess, "run") as run):
-            self.assertIs(process_stop.release_slice(self.identity), process_stop.SliceRelease.POPULATED)
+            self.assertIs(process_stop.release_slice(self.identity), process_stop.SliceRelease.CONTROLLER_REMAINS)
         run.assert_not_called()
 
     def test_a_slice_outside_the_system_tree_needs_no_stop(self) -> None:
