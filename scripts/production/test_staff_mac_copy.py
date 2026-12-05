@@ -84,6 +84,18 @@ def use_default() -> Path:
     return Path.home() / ".local/state/staff/staff.json"
 
 
+def copy_staff_to_fixture_mac(home: Path, *, reachable: bool = True) -> Path:
+    tools = home / "copy-bin"
+    tools.mkdir(parents=True, exist_ok=True)
+    ssh = tools / "ssh"
+    _ = ssh.write_text('#!/bin/sh\nHOME="$FIXTURE_MAC_HOME" exec sh -c "$4"\n' if reachable else '#!/bin/sh\nexit 255\n')
+    ssh.chmod(0o700)
+    with (mock.patch.dict(os.environ, {"PATH": f"{tools}:{os.environ['PATH']}", "FIXTURE_MAC_HOME": str(home)}),
+          mock.patch.object(staff, "_copies_staff_to_mac", return_value=True)):
+        copy_to_mac(detached=False)
+    return home / ".local/state/staff/staff.json"
+
+
 # The staff owner starts through the real launcher, before a test replaces subprocess.Popen.
 START_PROCESS = subprocess.Popen
 
@@ -183,9 +195,9 @@ class MacCopyTests(StaffTestCase):
         command = arguments[-2]
         self.assertIn('directory="$HOME/.local/state/staff"', command)
         self.assertIn('mktemp "$directory/staff.json.mac-copy.XXXXXXXX"', command)
-        self.assertLess(command.index('cat > "$temporary"'), command.index('mv -f'))
+        self.assertLess(command.index('} > "$temporary"'), command.index('mv -f'))
         self.assertIn('mv -f "$temporary" "$directory/staff.json"', command)
-        self.assertIn('trap \'rm -f "$temporary"\' EXIT', command)
+        self.assertIn('trap \'rm -f "$temporary"', command)
 
 
 class MacCopyOrderTests(StaffTestCase):

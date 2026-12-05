@@ -2541,15 +2541,26 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
         document["priority_request_proofs"] = {key.value: outcome
                                                for key, outcome in previous.priority_request_proofs.items()}
     content = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    path = _file()
     for row in rows:
         old = previous.rows_by_id.get(row.id)
         if old is not None and old.current_session != row.current_session:
-            _migrate_local_review(old, row.current_session)
+            if _copies_staff_to_mac():
+                _ = atomic_file.create_text_atomic(path.with_name("mac-review-copies") / old.current_session, row.id)
+            migrate = cast(Callable[[StaffRow, str], None],
+                           import_module("scripts.message.review_hold").migrate_legacy_before_session_change)
+            migrate(old, row.current_session)
     if before_replace is None:
-        atomic_file.write_text_atomic(_file(), content)
+        atomic_file.write_text_atomic(path, content)
     else:
-        atomic_file.write_text_atomic(_file(), content, before_replace=before_replace)
+        atomic_file.write_text_atomic(path, content, before_replace=before_replace)
     _copy_to_mac()
+
+
+def _copies_staff_to_mac() -> bool:
+    from scripts.agents import remote
+
+    return "STAFF_FILE" not in os.environ and remote.local_machine() == OWNER_MACHINE
 
 
 def _copy_to_mac(*, detached: bool = True) -> None:
@@ -2558,31 +2569,71 @@ def _copy_to_mac(*, detached: bool = True) -> None:
     from scripts.agents import remote
 
     try:
-        if "STAFF_FILE" in os.environ or remote.local_machine() != OWNER_MACHINE:
+        if not _copies_staff_to_mac():
             return
+        path = _file()
         if detached:
             code = "from scripts.production import staff; staff._copy_to_mac(detached=False)"
             # A retained stderr pipe would make captured CLI callers wait for SSH.
-            with _default_file().with_name("mac-copy.log").open("a", encoding="utf-8") as errors:
+            with path.with_name("mac-copy.log").open("a", encoding="utf-8") as errors:
                 _ = subprocess.Popen(
                     [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", code], stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True,
                 )
             return
-        path = _default_file()
         command = '''set -e
 directory="$HOME/.local/state/staff"
+reviews="$HOME/.local/state/adhoc_review"
 mkdir -p "$directory"
 temporary=$(mktemp "$directory/staff.json.mac-copy.XXXXXXXX")
-trap 'rm -f "$temporary"' EXIT
-cat > "$temporary"
+receipt_temp=
+trap 'rm -f "$temporary" ${receipt_temp:+"$receipt_temp"}' EXIT
+IFS= read -r line
+while [ "${line#review }" != "$line" ]; do
+    entry=${line#review }
+    old=${entry%% *}
+    owner=${entry#* }
+    case "$old" in ''|*[!a-zA-Z0-9-]*) exit 1;; esac
+    case "$owner" in ''|*[!a-zA-Z0-9-]*) exit 1;; esac
+    if { [ "$old" != "$owner" ] && [ -e "$reviews/$old" ]; } || [ -e "$reviews/.holds/$old.json" ]; then
+        receipts="$reviews/.legacy-clears"
+        mkdir -p "$receipts"
+        receipt="$receipts/$old"
+        if [ ! -e "$receipt" ]; then
+            receipt_temp=$(mktemp "$receipts/.mac-copy.XXXXXXXX")
+            printf '%s' "$owner" > "$receipt_temp"
+            ln "$receipt_temp" "$receipt" || [ -e "$receipt" ]
+            rm -f "$receipt_temp"
+            receipt_temp=
+        fi
+    fi
+    IFS= read -r line
+done
+{ printf '%s\\n' "$line"; cat; } > "$temporary"
 mv -f "$temporary" "$directory/staff.json"
 '''
         seconds = remote.STANDARD_TIME_LIMIT["seconds"]
+        # Open the staff record before reading the queued receipts.
         # The holder keeps the lock if the copier exits before SSH.
         result = subprocess.run([
             "flock", str(path.with_name("mac-copy.lock")), "sh", "-c",
-            'exec timeout -s KILL "$1" ssh -o BatchMode=yes "$2" "$3" < "$4"',
+            '''set -e
+exec 3< "$4"
+seconds=$1 host=$2 command=$3
+set -- "${4%/*}/mac-review-copies/"*
+if [ ! -f "$1" ]; then
+    exec timeout -s KILL "$seconds" ssh -o BatchMode=yes "$host" "$command" <&3
+fi
+packet=$(mktemp "${TMPDIR:-/tmp}/staff-mac-copy.XXXXXXXX")
+trap 'rm -f "$packet"' EXIT
+for receipt do
+    owner=$(cat "$receipt")
+    printf 'review %s %s\\n' "${receipt##*/}" "$owner"
+done > "$packet"
+cat <&3 >> "$packet"
+timeout -s KILL "$seconds" ssh -o BatchMode=yes "$host" "$command" < "$packet"
+rm -f -- "$@"
+''',
             "sh", str(seconds), remote.other_machine(), command, str(path),
         ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
         if result.returncode in (124, 137):
@@ -2683,6 +2734,8 @@ def _staff_transaction(
                     and proofs == original.priority_request_proofs and updated is original):
                 # A prior replace may have succeeded before its folder sync failed.
                 atomic_file.sync_folder(path.parent)
+                if _copies_staff_to_mac() and any(path.with_name("mac-review-copies").glob("[!.]*")):
+                    _copy_to_mac()
                 if report_unchanged:
                     print("unchanged", file=sys.stderr)
             else:
@@ -2716,19 +2769,6 @@ def _required(rows: list[StaffRow], staff_id: StaffId) -> StaffRow:
     if row is None:
         raise StaffNotFound(staff_id)
     return row
-
-
-def _migrate_local_review(row: StaffRow | None, session: str) -> None:
-    if row is not None and row.current_session != session:
-        migrate = cast(Callable[[StaffRow, str], None],
-                       import_module("scripts.message.review_hold").migrate_legacy_before_session_change)
-        migrate(row, session)
-
-
-def _review_snapshot() -> StaffSnapshot:
-    with suppress(StaffUnreadable):
-        return local_snapshot()
-    return StaffSnapshot(())
 
 
 def _document_for_owner(rows: list[StaffRow], owner: StaffId,
@@ -2808,15 +2848,11 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
            worktree: PresentWorktree | RemovedWorktree | WorktreeUnfilled = WORKTREE_UNFILLED,
            doc: LiveDoc | WrappedDoc | DocUnfilled = DOC_UNFILLED,
            showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED,
-           runtime_id: str = "", unit_type: UnitType | None = None, previous: StaffRow | None = None) -> StaffRow:
+           runtime_id: str = "", unit_type: UnitType | None = None) -> StaffRow:
     """Admit the identity and its location in the same owner transaction."""
     if kind == "session":
         raise StaffRefused("use create-session to admit a session")
     if not is_owner():
-        if runtime_id:
-            old = previous or next((row for row in _review_snapshot().rows
-                                    if (row.kind, row.name, row.parent) == (kind, name, parent)), None)
-            _migrate_local_review(old, runtime_id)
         arguments = ["ensure", kind, f"--name={name}", f"--runtime-id={runtime_id}"]
         if unit_type is not None:
             arguments.extend(("--unit-type", unit_type))
@@ -2888,10 +2924,6 @@ def ensure_worker(identity: StaffId, name: str, parent: StaffId, *,
         command = ["ensure-worker", identity, "--name", name, "--parent", parent]
         if isinstance(design_claim, DesignWorkerClaim):
             command.extend(("--design-role", str(design_claim)))
-        else:
-            old = next((row for row in _review_snapshot().rows
-                        if (row.kind, row.name, row.parent) == ("worker", name, ReportsTo(parent))), None)
-            _migrate_local_review(old, identity)
         return _remote_row(command)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
@@ -2993,14 +3025,10 @@ _KEEP_SESSION_HOME = HomeUnknown()
 
 
 def update_current_session(old_session: StaffId, new_session: StaffId, *,
-                           home: SessionHome | HomeUnknown = _KEEP_SESSION_HOME,
-                           previous: StaffRow | None = None) -> StaffRow:
+                           home: SessionHome | HomeUnknown = _KEEP_SESSION_HOME) -> StaffRow:
     """Publish a proved runtime handoff without changing the member or its links."""
     _ = native_id(new_session)
     if not is_owner():
-        if old_session != new_session:
-            old = previous or _review_snapshot().by_current_session(old_session)
-            _migrate_local_review(old, new_session)
         return _remote_row(["update-current-session", old_session, new_session,
                             *(["--home", str(home.path)] if isinstance(home, SessionHome) else [])])
     def edit(rows: list[StaffRow]) -> StaffRow:
@@ -3022,14 +3050,10 @@ def update_current_session(old_session: StaffId, new_session: StaffId, *,
         return _transaction(edit)
 
 
-def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, folder: PresentWorktree, *,
-                      previous: StaffRow | None = None) -> StaffRow:
+def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, folder: PresentWorktree) -> StaffRow:
     """Give a producer row to a proved conversation: its session, account home and launch folder."""
     _ = native_id(session)
     if not is_owner():
-        old = previous or _review_snapshot().rows_by_id.get(identity)
-        if old is not None and old.kind == "producer":
-            _migrate_local_review(old, session)
         return _remote_row(["transfer-producer", identity, session, "--home", str(home.path),
                             "--machine", folder.machine, "--path", str(folder.path)])
     def edit(rows: list[StaffRow]) -> StaffRow:

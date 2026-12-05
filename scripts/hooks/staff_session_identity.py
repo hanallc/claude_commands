@@ -136,7 +136,7 @@ def handle(payload: Mapping[str, object], environment: Mapping[str, str]) -> Cle
     proof = prove(payload, environment)
     if payload.get("hook_event_name") != "SessionEnd":
         try:
-            _ = staff.update_current_session(proof.old_id, proof.new_id, previous=record.by_current_session(proof.old_id))
+            _ = staff.update_current_session(proof.old_id, proof.new_id)
         except staff.StaffNotFound:
             current = staff.initial_snapshot()
             if current.by_current_session(proof.old_id) is None and current.by_current_session(proof.new_id) is None:

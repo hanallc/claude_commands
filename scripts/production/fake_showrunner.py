@@ -22,7 +22,7 @@ def write_timer(notifier_dir: Path, production_name: str, session_id: str, zone:
     except staff.StaffRefused:
         runtime = staff.native_id(fixture_runtime_id(session_id))
     if row.current_session != runtime:
-        row = staff.update_current_session(row.current_session, runtime, previous=row)
+        row = staff.update_current_session(row.current_session, runtime)
     instance = notifier_dir / f"showrunner-{row.id}"
     instance.mkdir(parents=True, exist_ok=True)
     path = Path(doc)

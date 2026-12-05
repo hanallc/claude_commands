@@ -680,9 +680,8 @@ class FamilyHandoffTests(StaffTestCase):
                         events.append("dispatch:" + published.row.current_session + str(type(published.handoff)))
                         return worker_admission.SwitchState.ASSIGNMENT_ACCEPTED
 
-                    def publish(old_session: str, new_session: str, *, previous: staff.StaffRow) -> staff.StaffRow:
+                    def publish(old_session: str, new_session: str) -> staff.StaffRow:
                         self.assertEqual((old_session, new_session), (old.current_session, identity))
-                        self.assertEqual(previous, old)
                         raise staff.StaffUnreadable("publication failed")
 
                     def cleanup(proved: str) -> worker_admission.CleanupOutcome:

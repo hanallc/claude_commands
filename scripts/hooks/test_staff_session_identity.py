@@ -198,9 +198,8 @@ class StaffSessionIdentityTests(StaffTestCase):
     def test_clear_row_removed_during_publication_records_new_launch_without_adopting_another_row(self) -> None:
         remaining: list[bytes] = []
 
-        def removed(old: staff.StaffId, new: staff.StaffId, *, previous: staff.StaffRow | None) -> staff.StaffRow:
+        def removed(old: staff.StaffId, new: staff.StaffId) -> staff.StaffRow:
             self.assertEqual((old, new), (self.fixture.worker.current_session, self.fixture.new_id))
-            self.assertEqual(previous, self.fixture.worker)
             self.forget_rows(self.fixture.worker.id)
             remaining.append(self.staff_file.read_bytes())
             raise staff.StaffNotFound(old)

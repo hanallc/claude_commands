@@ -46,6 +46,7 @@ from scripts.agents import code_mode, restart, shutdown
 from scripts.agents.unit_staff_test_support import unit_host
 from scripts.production import fake_unit_host, session_staff, staff, worker, worker_admission
 from scripts.production import test_holds, test_worker
+from scripts.production.test_staff_mac_copy import copy_staff_to_fixture_mac
 from scripts.accounts import accounts, role_map
 from scripts.whoami import agent_accounts, note_file, quota_state
 from scripts.whoami.account import Account, UnknownAccountName
@@ -6165,10 +6166,11 @@ class CodeModeTakeoverTests(RestartTestCase):
 
         def publish(arguments: list[str]) -> staff.StaffRow:
             self.assertEqual(arguments[:3], ["update-current-session", old, self.takeover_session])
-            self.assertEqual(receipt.read_text(encoding="utf-8"), row.id)
             self.assertTrue(count.exists())
             self.assertTrue(source_hold.exists())
             with (patch.object(staff, "is_owner", return_value=True),
+                  patch.object(staff, "_copies_staff_to_mac", return_value=True),
+                  patch.object(staff, "_copy_to_mac"),
                   patch.dict(os.environ, {"HOME": str(owner_home)})):
                 return staff.update_current_session(old, self.takeover_session, home=staff.SessionHome(self.account))
 
@@ -6186,10 +6188,13 @@ class CodeModeTakeoverTests(RestartTestCase):
               patch.object(shutdown_record, "launch_folder", return_value=(remote.local_machine(), self.folder)),
               patch.object(herdr, "launch_prepared_agent", side_effect=launch)):
             self.assertEqual(restart.start_row(row, record, self.client), "w1:p9")
+            copy = copy_staff_to_fixture_mac(self.folder)
+            self.assertEqual(receipt.read_text(encoding="utf-8"), row.id)
         owner.assert_called_once()
 
         self.assertEqual(staff.by_id(row.id), replace(row, current_session=self.takeover_session))
-        self.assertEqual(adhoc_items.row(self.takeover_session), "67 adhoc items")
+        with patch.dict(os.environ, {"STAFF_FILE": str(copy)}):
+            self.assertEqual(adhoc_items.row(self.takeover_session), "67 adhoc items")
         self.assertFalse(count.exists())
         self.assertFalse(source_hold.exists())
         self.assertFalse(receipt.exists())

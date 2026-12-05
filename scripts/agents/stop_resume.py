@@ -204,7 +204,7 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
         admitted = staff.update_current_session(row.current_session, identity,
-                                                home=staff.SessionHome(transcript.config_dir.absolute()), previous=row)
+                                                home=staff.SessionHome(transcript.config_dir.absolute()))
         _ = pane_launch.staff_admitted(admitted)
 
     return herdr.OpeningPrompt(text, herdr.SessionTranscript(home, ""), publish)
@@ -225,7 +225,7 @@ def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOp
             continue
         if row.current_session != pending.session:
             admitted = staff.update_current_session(row.current_session, pending.session,
-                                                    home=staff.SessionHome(pending.home.absolute()), previous=row)
+                                                    home=staff.SessionHome(pending.home.absolute()))
             _ = pane_launch.staff_admitted(admitted)
         transcript = herdr.SessionTranscript(pending.home, pending.session)
         cursor = DirectorTakeoverCursor(transcript, pending.since)
@@ -818,8 +818,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                 folder = member.worktree
             if not isinstance(member.doc, staff.DocUnfilled):
                 document = member.doc
-        row = staff.ensure("producer", name=request.name, runtime_id=identity, worktree=folder, doc=document,
-                           previous=member if isinstance(member, staff.StaffRow) else None)
+        row = staff.ensure("producer", name=request.name, runtime_id=identity, worktree=folder, doc=document)
         expectation = pane_launch.ProducerLaunchRequest(row.id, identity, kind, request.folder, pending.home)
         with (pane_launch.producer_launch_request(expectation),
               pane_launch.producer_publication_configuration(configuration)):
