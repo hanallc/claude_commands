@@ -3383,7 +3383,17 @@ assert not loaded, loaded
         self.assertNotEqual(folders.repository_key(first), folders.repository_key(second))
         self.assertEqual(folders.repository_key(first), folders.repository_key(alias))
 
+    def fixture_live_build_root(self) -> Path:
+        home = self.root / "home"
+        live = home / "build"
+        _ = cast(object, self.enterContext(mock.patch("socket.gethostname", return_value="linux-guest")))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "HOME": str(home), folders.TEST_LIVE_BUILD_ROOT_ENV: str(live),
+        })))
+        return live
+
     def test_private_config_without_folder_rules_uses_repository_without_git(self) -> None:
+        _ = self.fixture_live_build_root()
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
         original = config.read_text()
         fallback = self.root / "fallback/build_folders.conf"
@@ -3418,11 +3428,11 @@ assert not loaded, loaded
 
     def test_fixture_build_root_that_keeps_the_live_value_uses_the_run_folder(self) -> None:
         template = self.root / "template"
-        live = self.root / "live" / "build"
-        write_private_build_roots(template / "build_folders.conf", live.parent, host_name())
+        live = self.fixture_live_build_root()
+        _ = write_config_fixture(template / "build_folders.conf")
         run = live / folders.TEST_RUNS_NAME / "r1"
         outside = Path(os.sep) / "outside-test-run"
-        with mock.patch.dict(os.environ, {"CONF_DIR": str(template), folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}):
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(template)}):
             for form in (folders.PerUnitBuildFolders(), folders.FixedRepositoryBuildFolders("mac")):
                 with self.subTest(form=form, mark="process"), folders.mark_test_run_folder(run):
                     self.assertEqual(folders.build_root(form=form), run / "build")
