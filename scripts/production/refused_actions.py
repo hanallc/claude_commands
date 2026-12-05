@@ -406,7 +406,7 @@ def _log_member_error(member: staff.StaffRow, error: Exception) -> None:
 
 def scan(job: RefusalScan, members: staff.StaffSnapshot) -> None:
     """File known cases before the scan reads more transcripts."""
-    if job.machine != "natedev":
+    if job.machine != staff.OWNER_MACHINE:
         return
     job.folder.mkdir(parents=True, exist_ok=True)
     notices: dict[staff.StaffId, OwnerNotice] = {}
@@ -499,8 +499,8 @@ def main(argv: list[str] | None = None) -> int:
     options = parser.parse_args(argv, namespace=RefusalArguments())
     try:
         command = options.command
-        if local_machine() != "natedev":
-            raise ValueError("Refusal questions are available on natedev.")
+        if local_machine() != staff.OWNER_MACHINE:
+            raise ValueError(f"Refusal questions are available on {staff.OWNER_MACHINE}.")
         if command == "decode":
             _decode_archive(options.archive, options.source, options.cache)
             return 0

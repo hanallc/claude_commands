@@ -1248,7 +1248,7 @@ def _retain_refusal_sessions(record: Path, original: StaffSnapshot, proposed: li
         previous = original.by_id(row.id)
         if (previous is None or previous.current_session == row.current_session
                 or previous.kind not in ("unit", "showrunner", "producer")
-                or member_machine(previous) not in ("", "natedev")):
+                or member_machine(previous) not in ("", OWNER_MACHINE)):
             continue
         marker = _refusal_handoff_folder(record, row.id) / previous.current_session
         if not marker.exists():
