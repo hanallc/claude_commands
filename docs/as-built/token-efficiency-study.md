@@ -31,6 +31,7 @@ Run again without `--dry-run` before the current session IDs change.
 The command uses the local staff record.
 It keeps the newer count when both keys exist.
 It combines pending messages from old holds and leaves delivery archives at their original paths.
+If either review file is unreadable or invalid, the command leaves both files in place.
 
 ### The study layout (`~/.local/state/nightly-review/token-study/`)
 

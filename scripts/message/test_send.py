@@ -2822,7 +2822,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 recent = write_legacy_hold(modern, at, report_for=f"{session} batch") if state == "pending" else ()
                 if state != "pending":
                     _ = modern.write_text({"empty": "", "message-free": "{}", "bad": "{invalid"}[state], encoding="utf-8")
-                older = write_legacy_hold(review_hold.SessionReviewHoldKey(session).state_path, at,
+                older = write_legacy_hold(review_hold.LegacyReviewHoldKey(session).state_path, at,
                                           report_for=f"{session} hold")
                 with redirect_stderr(io.StringIO()) as errors:
                     result = send.release_legacy_review(session, membership)
@@ -2834,6 +2834,49 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(delivered.count(report), 1)
                 with redirect_stderr(io.StringIO()):
                     self.assertEqual(send.release_legacy_review(session, membership).outcome, "skipped")
+
+    def test_bad_batch_does_not_hide_the_hold_for_the_same_key(self) -> None:
+        for fault in ("malformed", "unreadable", "timestamp", "format"):
+            with self.subTest(fault=fault):
+                session = f"review-{fault}"
+                self.session(session, session)
+                key = review_hold.BatchRecipientKey(session)
+                if fault == "malformed":
+                    self.staff_rows[session] = replace(self.staff_rows[session], kind="producer", unit_type=staff.NotUnit(),
+                                                       current_session=staff.StaffId("new-review-session"))
+                    self.session("new-review-session", "Review after clear")
+                    del self.staff_rows["new-review-session"]
+                else:
+                    del self.staff_rows[session]
+                at = send.now().timestamp() - 60
+                hold = review_hold.LegacyReviewHoldKey(key.value)
+                reports = write_legacy_hold(hold.state_path, at)
+                _ = write_legacy_hold(key.state_path, at)
+                if fault == "malformed":
+                    _ = key.state_path.write_text("{invalid", encoding="utf-8")
+                if fault in ("timestamp", "format"):
+                    sent = 253402300800 if fault == "timestamp" else at
+                    body = "\ud800" if fault == "format" else "Bad timestamp."
+                    _ = key.state_path.write_text(json.dumps({
+                        "typed_at": None,
+                        "messages": [{"sender": "impl", "sent": sent, "text": body}],
+                    }), encoding="utf-8")
+                stat_path = Path.stat
+
+                def stat_review(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+                    if fault == "unreadable" and path == key.state_path:
+                        raise PermissionError("cannot read the batch")
+                    return stat_path(path, follow_symlinks=follow_symlinks)
+
+                before = len(self.relayed)
+                with (mock.patch.object(Path, "stat", stat_review), redirect_stderr(io.StringIO()) as errors):
+                    result = (send.release_producer_batch(key) if fault == "malformed"
+                              else send.release_legacy_review(session, staff.local_snapshot()))
+                self.assertEqual(result.outcome, "sent", result.detail)
+                delivered, = self.relayed[before:]
+                for report in reports:
+                    self.assertIn(report, self.batch_text(delivered))
+                self.assertEqual(errors.getvalue().count(f"saved review messages: {key.state_path}:"), 1)
 
     def release_legacy_hold_from_hook(self, session: str, trigger: str) -> None:
         hooks = Path(__file__).resolve().parents[1] / "hooks"
@@ -5647,7 +5690,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         batch_key = review_hold.BatchRecipientKey(recipient)
         if batch_fault:
             options = options._replace(review_delivery=True,
-                producer_release=send.LegacyReviewDelivery(review_hold.ReservedMessageBatch(fault, ())))
+                producer_release=send.LegacyReviewDelivery(review_hold.ReservedMessageBatch(fault, ()), batch_key))
             _ = transcript.write_text("", encoding="utf-8")
         if delayed_receipt:
             row = self.staff_rows[recipient]

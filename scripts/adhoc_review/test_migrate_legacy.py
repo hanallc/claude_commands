@@ -72,7 +72,7 @@ class MigrateLegacyTests(StaffTestCase):
         _ = write_legacy_hold(old, 10.0)
         os.utime(saved, ns=(2, 2))
         os.utime(old, ns=(1, 1))
-        bad = source.parent / ".holds" / f"{session}.json"
+        bad = source.parent / ".holds" / f"{member.id}.json"
         bad.parent.mkdir()
         _ = bad.write_text("{invalid", encoding="utf-8")
         unmatched = source.with_name("unmatched")
@@ -96,7 +96,7 @@ class MigrateLegacyTests(StaffTestCase):
         session = staff.native_id(fixture_runtime_id("cleared-review"))
         _ = staff.update_current_session(member.id, session)
         key = review_hold.BatchRecipientKey(member.id)
-        old = review_hold.SessionReviewHoldKey(member.id).state_path
+        old = review_hold.LegacyReviewHoldKey(member.id).state_path
         held = write_legacy_hold(old, 10.0, report_for="staff hold")
         saved = write_legacy_hold(key.state_path, 20.0, report_for="staff batch")
         old_bytes, saved_bytes = old.read_bytes(), key.state_path.read_bytes()
@@ -118,7 +118,7 @@ class MigrateLegacyTests(StaffTestCase):
     def test_moves_the_unstaffed_hold_to_its_session_batch(self) -> None:
         session = fixture_runtime_id("unstaffed-review")
         key = review_hold.BatchRecipientKey(session)
-        old = review_hold.SessionReviewHoldKey(session).state_path
+        old = review_hold.LegacyReviewHoldKey(session).state_path
         reports = write_legacy_hold(old, 10.0)
         key.state_path.parent.mkdir(parents=True)
         key.state_path.touch()
@@ -129,6 +129,43 @@ class MigrateLegacyTests(StaffTestCase):
             batch = review_hold.reserve_producer_batch(key, 15.0, force=True, schedule=False)
         assert isinstance(batch, review_hold.ReservedMessageBatch)
         self.assertEqual(tuple(message.text for message in batch.messages), reports)
+
+    def test_leaves_both_files_when_either_has_bad_review_state(self) -> None:
+        for bad_file in ("batch", "hold"):
+            with self.subTest(bad_file=bad_file):
+                member = fixture_member("showrunner", name=f"bad-review-{bad_file}")
+                batch, hold = review_hold.review_file_keys(member.id)
+                _ = write_legacy_hold(batch.state_path, 10.0)
+                _ = write_legacy_hold(hold.state_path, 20.0)
+                bad_path = batch.state_path if bad_file == "batch" else hold.state_path
+                _ = bad_path.write_text("{invalid", encoding="utf-8")
+                saved = (batch.state_path.read_bytes(), hold.state_path.read_bytes())
+
+                self.assertEqual(len(self.migrate().splitlines()), 1)
+                self.assertEqual((batch.state_path.read_bytes(), hold.state_path.read_bytes()), saved)
+                hold.state_path.unlink()
+                batch.state_path.unlink()
+
+    def test_leaves_both_files_of_a_bad_pair_with_an_old_session_id(self) -> None:
+        for bad_file in ("batch", "hold"):
+            with self.subTest(bad_file=bad_file):
+                member = fixture_member("showrunner", name=f"old-review-{bad_file}")
+                session = staff.native_id(fixture_runtime_id(f"old-review-{bad_file}"))
+                _ = staff.update_current_session(member.id, session)
+                batch, hold = review_hold.review_file_keys(session)
+                _ = write_legacy_hold(batch.state_path, 10.0)
+                _ = write_legacy_hold(hold.state_path, 20.0)
+                bad_path = batch.state_path if bad_file == "batch" else hold.state_path
+                _ = bad_path.write_text("{invalid", encoding="utf-8")
+                saved = (batch.state_path.read_bytes(), hold.state_path.read_bytes())
+
+                result = self.migrate()
+                self.assertEqual(len(result.splitlines()), 1, result)
+                self.assertIn("Skipped ", result)
+                self.assertEqual((batch.state_path.read_bytes(), hold.state_path.read_bytes()), saved)
+                self.assertFalse(review_hold.BatchRecipientKey(member.id).state_path.exists())
+                hold.state_path.unlink()
+                batch.state_path.unlink()
 
     def test_leaves_delivery_archives_at_their_original_paths(self) -> None:
         member = fixture_member("showrunner", name="archive-owner")

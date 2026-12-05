@@ -38,6 +38,43 @@ if TYPE_CHECKING:
 BATCH_READ_ERRORS = (OSError, ValueError, OverflowError, TypeError, KeyError, AttributeError, RecursionError)
 
 
+class ReviewFileError(ValueError):
+    """A saved review file could not be read or formatted."""
+
+    def __init__(self, path: Path, error: Exception) -> None:
+        super().__init__(f"saved review messages: {path}: {' '.join(str(error).splitlines())}")
+        self.path: Path = path
+
+
+_reported_review_files: ContextVar[set[Path] | None] = ContextVar("reported_review_files", default=None)
+
+
+@contextmanager
+def report_review_errors_once() -> Generator[None]:
+    token = _reported_review_files.set(set())
+    try:
+        yield
+    finally:
+        _reported_review_files.reset(token)
+
+
+def report_review_error(error: ReviewFileError) -> None:
+    reported = _reported_review_files.get()
+    if reported is not None:
+        if error.path in reported:
+            return
+        reported.add(error.path)
+    print(error, file=sys.stderr)
+
+
+@contextmanager
+def read_and_format_review(path: Path) -> Generator[None]:
+    try:
+        yield
+    except BATCH_READ_ERRORS as error:
+        raise ReviewFileError(path, error) from error
+
+
 URGENT_PREFIX = "URGENT:"
 DIRECTOR_BATCH_PREFIX = "director:"
 RELEASED_AT = "Released at "
@@ -156,18 +193,22 @@ class BatchRecipientKey:
 
 
 @dataclass(frozen=True)
-class SessionReviewHoldKey(BatchRecipientKey):
+class LegacyReviewHoldKey(BatchRecipientKey):
     @property
     @override
     def state_path(self) -> Path:
         return _legacy_hold_directory() / (self.value + ".json")
 
 
-def saved_review_keys(session: str, member: StaffRow | None) -> tuple[BatchRecipientKey, ...]:
+def review_file_keys(identity: str) -> tuple[BatchRecipientKey, LegacyReviewHoldKey]:
+    return BatchRecipientKey(identity), LegacyReviewHoldKey(identity)
+
+
+def direct_review_keys(session: str, member: StaffRow | None) -> tuple[BatchRecipientKey, ...]:
     if member is None:
-        return BatchRecipientKey(session), SessionReviewHoldKey(session)
+        return review_file_keys(session)
     if isinstance(batch_wait(member.kind), NoBatchWait):
-        return (BatchRecipientKey(member.id),)
+        return review_file_keys(member.id)
     return ()
 
 
@@ -395,8 +436,6 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
                    for item in cast(list[dict[str, object]], value.get("paused", [])))
     saved = (*legacy, *messages)
     if _is_legacy_review(value):
-        for item in saved:
-            _ = datetime.fromtimestamp(item.sent, timezone.utc)
         if isinstance(typed_at, float):
             _ = datetime.fromtimestamp(typed_at, timezone.utc)
         saved = tuple(item if item.message_id else replace(item, message_id=hashlib.sha256(
@@ -419,7 +458,9 @@ def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
     messages: list[ReviewMessage] = []
     for item in cast(list[dict[str, str | float | bool]], value):
         key = str(item.get("key", ""))
-        fields = (str(item["sender"]), float(item["sent"]), str(item["text"]),
+        sent = float(item["sent"])
+        _ = datetime.fromtimestamp(sent, timezone.utc)
+        fields = (str(item["sender"]), sent, str(item["text"]),
                   str(item.get("native_id", "unavailable")), key, str(item.get("key_recipient", "")),
                   item.get("once_per_key", key.startswith("agents-resume:")) is True,
                   str(item.get("message_id", "")))
@@ -451,21 +492,21 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
     return "typed_at" not in record and "messages" in record
 
 
-def _validated_batch(path: Path) -> RecipientBatchState:
+def _migration_batch_state(path: Path) -> RecipientBatchState:
     state = _read_state(path)
     for message in state.saved:
-        _ = datetime.fromtimestamp(message.sent, timezone.utc)
+        _ = message.sender.encode(), message.native_id.encode(), message.text.encode()
     return state
 
 
 def validate_batch_file(path: Path) -> None:
-    _ = _validated_batch(path)
+    _ = _migration_batch_state(path)
 
 
 def merge_legacy_hold(source: Path, target: Path, *, dry_run: bool) -> None:
     """Combine pending review messages under the migration command's locks."""
-    incoming = _validated_batch(source)
-    current = _validated_batch(target)
+    incoming = _migration_batch_state(source)
+    current = _migration_batch_state(target)
     if dry_run:
         return
 
@@ -495,9 +536,10 @@ def kept_once(key: str) -> bool:
         if path.name.startswith(DIRECTOR_BATCH_PREFIX):
             continue
         try:
-            state = _read_state(path)
-        except BATCH_READ_ERRORS as error:
-            print(f"saved review messages: {path}: {error}", file=sys.stderr)
+            with read_and_format_review(path):
+                state = _read_state(path)
+        except ReviewFileError as error:
+            report_review_error(error)
             continue
         if any(item.key == key and item.once_per_key for item in state.saved):
             return True
@@ -1016,15 +1058,20 @@ def record_user_prompt(key: BatchRecipientKey, at: float) -> None:
 
 def deliver_at_session_start(key: BatchRecipientKey) -> None:
     path = key.state_path
-    if not path.exists():
-        return
-    with _locked(path):
-        state = _read_state(path)
-        at = time()
-        _ = _schedule_pending(key, state, at)
-        if (_ready(state, at) or isinstance(state.releasing, ReservedMessageBatch)
-                or _pause_transfer_needs_recovery(key, state)):
-            _start_release(_release_command(key))
+    due = has_saved_review(LegacyReviewHoldKey(key.value))
+    try:
+        with read_and_format_review(path):
+            if path.exists():
+                with _locked(path):
+                    state = _read_state(path)
+                    at = time()
+                    _ = _schedule_pending(key, state, at)
+                    due |= (_ready(state, at) or isinstance(state.releasing, ReservedMessageBatch)
+                            or _pause_transfer_needs_recovery(key, state))
+    except ReviewFileError as error:
+        report_review_error(error)
+    if due:
+        _start_release(_release_command(key))
 
 
 def producer_timer_fired(key: BatchRecipientKey, unit: str) -> None:
@@ -1078,9 +1125,10 @@ def has_producer_batch(key: BatchRecipientKey) -> bool:
 
 def has_saved_review(key: BatchRecipientKey) -> bool:
     try:
-        return has_producer_batch(key)
-    except BATCH_READ_ERRORS as error:
-        print(f"saved review messages: {key.state_path}: {error}", file=sys.stderr)
+        with read_and_format_review(key.state_path):
+            return has_producer_batch(key)
+    except ReviewFileError as error:
+        report_review_error(error)
         return False
 
 
@@ -1255,15 +1303,18 @@ def transfer_batch_to_pause(key: BatchRecipientKey, batch: ReservedMessageBatch,
 
 def complete_pause_transfers(files: PauseFiles, resume_key: str, at: float) -> None:
     """Complete saved transfers before the continuation reads the pause file."""
-    key = BatchRecipientKey(str(files.identity))
-    path = key.state_path
-    if not path.exists():
-        return
     hold = DirectorPauseHold(files.identity, files.continuation_key, SealedContinuation())
-    with _locked(path):
-        for transfer in _read_state(path).paused:
-            if transfer.resume_key == resume_key:
-                hold.keep_review(transfer.messages, at)
+    for key in review_file_keys(files.identity):
+        path = key.state_path
+        try:
+            with read_and_format_review(path):
+                if path.exists():
+                    with _locked(path):
+                        for transfer in _read_state(path).paused:
+                            if transfer.resume_key == resume_key:
+                                hold.keep_review(transfer.messages, at)
+        except ReviewFileError as error:
+            report_review_error(error)
 
 
 def recover_batch_pause_transfer(key: BatchRecipientKey, hold: DirectorPauseHold | NoDirectorPause, at: float) -> None:

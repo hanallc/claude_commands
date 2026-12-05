@@ -40,6 +40,15 @@ def _validate_file(path: Path, kind: LegacyFileKind) -> None:
         review_hold.validate_batch_file(path)
 
 
+def _validate_session_pair(batch: Path, hold: Path) -> None:
+    try:
+        _ = _modified(hold)
+    except FileNotFoundError:
+        return
+    review_hold.validate_batch_file(hold)
+    review_hold.validate_batch_file(batch)
+
+
 def _move(source: Path, target: Path, locks: set[Path], kind: LegacyFileKind,
           preview: dict[Path, int] | None) -> None:
     with ExitStack() as scope:
@@ -69,9 +78,9 @@ def _move(source: Path, target: Path, locks: set[Path], kind: LegacyFileKind,
             return
 
         _validate_file(source, kind)
+        if saved is not None and not planned:
+            _validate_file(target, kind)
         if saved is not None and saved >= written:
-            if not planned:
-                _validate_file(target, kind)
             if preview is None:
                 source.unlink()
             print(f"Skipped {source}: kept {target}")
@@ -97,6 +106,7 @@ def main() -> None:
 
     root = Path.home() / ".local/state/adhoc_review"
     batches, holds = root / ".batches", root / ".holds"
+    skipped_session_pairs: set[str] = set()
     layouts = (
         (root, root, "", LegacyFileKind.COUNT),
         (batches, batches, ".json", LegacyFileKind.BATCH),
@@ -108,6 +118,8 @@ def main() -> None:
             if directory == root and source.is_dir():
                 continue
             identity = source.name.removesuffix(suffix)
+            if directory == holds and identity in skipped_session_pairs:
+                continue
             if directory == batches and identity.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
                 continue
             if kind is LegacyFileKind.PENDING_HOLD:
@@ -125,6 +137,12 @@ def main() -> None:
             locks = ({root / ".counts.lock"} if directory == root else
                      {directory / (identity + ".lock"), destination / (owner + ".lock")})
             try:
+                if kind is LegacyFileKind.BATCH:
+                    try:
+                        _validate_session_pair(source, holds / source.name)
+                    except review_hold.BATCH_READ_ERRORS:
+                        skipped_session_pairs.add(identity)
+                        raise
                 with ExitStack() as scope:
                     if preview is None and kind is LegacyFileKind.PENDING_HOLD:
                         for recipient in sorted({staff.StaffId(identity), owner}):
