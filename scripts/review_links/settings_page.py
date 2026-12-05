@@ -347,8 +347,7 @@ def _unlock_state(state: github_unlock.Warm | github_unlock.Locked | github_unlo
     if isinstance(state, github_unlock.Warm):
         at = state.ends_at.astimezone(user_zone.user_zone())
         days = ceil((state.ends_at - now) / timedelta(days=1))
-        label = "unlocked until" if state.cache_limit_known else "estimated end"
-        return (f'{label} <time datetime="{state.ends_at.isoformat()}">{at:%a %m-%d %H:%M %Z}</time> '
+        return (f'unlocked until <time datetime="{state.ends_at.isoformat()}">{at:%a %m-%d %H:%M %Z}</time> '
                 + f'({days} {"day" if days == 1 else "days"} left)')
     if isinstance(state, github_unlock.Locked):
         return f'locked: run <code>github-warmup</code> in a terminal on {html.escape(machine)}'

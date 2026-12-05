@@ -147,8 +147,7 @@ The **GitHub unlock** card follows this switch. Its Days slider and Go button se
 The card lists each machine as unlocked until a time with the days left, locked, or unknown.
 A Go confirmation says "Change from <live> to <choice> days." The change writes the key on both machines through `tune.py`.
 The Settings page refreshes the dates as soon as the save succeeds.
-It uses the same end as `github-warm-status`, with the running agent's cache lifetime as a limit when known.
-The card labels the end as an estimate on each machine with an unknown cache limit.
+It uses the same end as `github-warm-status`. The end is unknown for a warm cache with no warm-up time.
 The `github-relock` job reads the new setting at its next five-minute check.
 A locked machine stays locked until `github-warmup` runs on it.
 The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Task, and Scheduled.

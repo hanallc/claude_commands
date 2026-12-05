@@ -146,10 +146,9 @@ class GitHubUnlockCardTests(TestCase):
         now = datetime.now(timezone.utc)
         state = home / ".local/state/github-unlock"
         state.mkdir(parents=True)
-        lifetime = int(timedelta(days=UNLOCK_DAYS + 1).total_seconds())
         for machine, cached in (("natedev", github_unlock.SshCache.WARM), ("mac", github_unlock.SshCache.COLD)):
             _ = (state / f"{machine}.json").write_text(github_unlock.UnlockObservation(
-                now - timedelta(hours=1), lifetime, cached, now).json_line(), encoding="utf-8")
+                now - timedelta(hours=1), None, cached, now).json_line(), encoding="utf-8")
         review_config = config.with_name("review_links.conf")
         _ = write_config_fixture(review_config)
         page = settings_page.render(home / "reviews", conf.read(review_config), "fixture-token")
@@ -161,11 +160,11 @@ class GitHubUnlockCardTests(TestCase):
         self.assertIn("<b>mac</b><span>locked: run <code>github-warmup</code> in a terminal on mac</span>", card)
 
         _ = (state / "mac.json").write_text(github_unlock.UnlockObservation(
-            now - timedelta(hours=1), github_unlock.UnavailableLifetime.UNKNOWN, github_unlock.SshCache.WARM, now)
+            github_unlock.UnavailableUnlockTime.MISSING, None, github_unlock.SshCache.WARM, now)
             .json_line(), encoding="utf-8")
-        with_estimate = settings_page.unlock_card()
-        self.assertIn("<b>natedev</b><span>unlocked until <time", with_estimate)
-        self.assertIn("<b>mac</b><span>estimated end <time", with_estimate)
+        with_missing_time = settings_page.unlock_card()
+        self.assertIn("<b>natedev</b><span>unlocked until <time", with_missing_time)
+        self.assertIn("<b>mac</b><span>unknown</span>", with_missing_time)
         self.assertEqual(firefox_probe_results(page.replace(b"</body>", UNLOCK_REFRESH_PROBE + b"</body>")), [[]])
 
     def test_the_go_route_accepts_only_whole_days_from_1_to_90(self) -> None:

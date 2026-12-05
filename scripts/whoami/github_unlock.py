@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -21,9 +21,6 @@ HOST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 COMMAND_TIMEOUT_SECONDS = 2
 SSH_TIMEOUT_SECONDS = 6
 CLOCK_SKEW = timedelta(seconds=60)
-AGENT_CACHE_LIMIT_UNKNOWN = "Agent cache limit unknown"
-MANAGED_AGENT_PROCESS = re.compile(r".*[/ ]gpg-agent --options (/.+) --(?:supervised|daemon)")
-AGENT_CACHE_OPTIONS = frozenset(("default-cache-ttl", "max-cache-ttl", "default-cache-ttl-ssh", "max-cache-ttl-ssh"))
 GPG_ERR_NO_PIN_ENTRY = 85
 UNLOCK_DAYS_KEY = "github_unlock_days"
 REMOTE_OBSERVE = (
@@ -35,12 +32,11 @@ REMOTE_OBSERVE = (
 @dataclass(frozen=True)
 class Warm:
     ends_at: datetime
-    cache_limit_known: bool = True
 
 
 @dataclass(frozen=True)
 class Locked:
-    """The unlock is absent, the cache is cold, or the unlock has ended."""
+    """The cache is cold or the unlock has ended."""
 
 
 @dataclass(frozen=True)
@@ -57,10 +53,6 @@ class MachineUnlock:
 class UnavailableUnlockTime(Enum):
     MISSING = "missing"
     UNREADABLE = "unreadable"
-
-
-class UnavailableLifetime(Enum):
-    UNKNOWN = "unknown"
 
 
 class Relock(Enum):
@@ -82,15 +74,14 @@ class SshCache(Enum):
 @dataclass(frozen=True)
 class UnlockObservation:
     unlocked_at: datetime | UnavailableUnlockTime
-    lifetime_seconds: int | UnavailableLifetime
+    # Keep the second constructor argument for existing callers.
+    _legacy_lifetime_seconds: int | None = field(compare=False, repr=False)
     ssh_key_cached: SshCache
     checked_at: datetime
 
     def json_line(self) -> str:
         return json.dumps({
             "unlocked_at": self.unlocked_at.isoformat() if isinstance(self.unlocked_at, datetime) else self.unlocked_at.value,
-            "lifetime_seconds": self.lifetime_seconds if isinstance(self.lifetime_seconds, int) else self.lifetime_seconds.value,
-            "lifetime_verified": isinstance(self.lifetime_seconds, int),
             "ssh_key_cached": self.ssh_key_cached.value,
             "checked_at": self.checked_at.isoformat(),
         }) + "\n"
@@ -122,77 +113,20 @@ def _run(*args: str, timeout: int = COMMAND_TIMEOUT_SECONDS) -> subprocess.Compl
         return CommandUnavailable.VALUE
 
 
-def _unlock_days() -> int | UnavailableLifetime:
+def _unlock_days() -> int | None:
     try:
         return conf.read("accounts").whole(UNLOCK_DAYS_KEY)
     except (OSError, ValueError):
-        return UnavailableLifetime.UNKNOWN
-
-
-def _agent_pid() -> str | None:
-    result = _run("gpg-connect-agent", "--no-autostart", "GETINFO pid", "/bye")
-    if isinstance(result, CommandUnavailable) or result.returncode != 0:
         return None
-    pid = re.fullmatch(r"D ([1-9][0-9]*)\nOK\n?", result.stdout)
-    return pid[1] if pid else None
 
 
-def _agent_process(pid: str) -> str:
-    process = _run("ps", "-ww", "-p", pid, "-o", "lstart=", "-o", "args=")
-    if isinstance(process, CommandUnavailable) or process.returncode != 0:
-        return ""
-    return process.stdout.strip()
-
-
-def _agent_limit_path() -> Path:
-    home = Path(os.environ.get("GNUPGHOME") or Path.home() / ".gnupg")
-    return home / "github-cache-limit"
-
-
-def _record_agent_limit(pid: str, seconds: str, options: str) -> bool:
-    """Record the limit only for an agent launched with the managed options."""
-    if pid == "current":
-        pid = _agent_pid() or ""
-    if not re.fullmatch(r"[1-9][0-9]*", pid) or not re.fullmatch(r"[0-9]{1,9}", seconds):
-        return False
-    process = _agent_process(pid)
-    managed = MANAGED_AGENT_PROCESS.fullmatch(process)
-    if managed is None or managed[1] != options:
-        return False
+def _deadline(unlocked_at: datetime, days: int | None) -> datetime | None:
+    if days is None:
+        return None
     try:
-        atomic_file.write_text_atomic(_agent_limit_path(), f"{pid} {seconds}\n{process}\n", new_file_mode=0o600)
-    except OSError:
-        return False
-    return True
-
-
-def _options_match_limit(path: Path, seconds: str) -> bool:
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, ValueError):
-        return False
-    matched: set[str] = set()
-    for line in lines:
-        fields = line.split()
-        if fields and fields[0] in AGENT_CACHE_OPTIONS:
-            option = fields[0]
-            if option in matched or fields[1:] != [seconds]:
-                return False
-            matched.add(option)
-    return AGENT_CACHE_OPTIONS.issubset(matched)
-
-
-def _lifetime_seconds() -> int | UnavailableLifetime:
-    try:
-        header, process = _agent_limit_path().read_text(encoding="utf-8").splitlines()
-    except (OSError, ValueError):
-        return UnavailableLifetime.UNKNOWN
-    record = re.fullmatch(r"([1-9][0-9]*) ([0-9]{1,9})", header)
-    managed = MANAGED_AGENT_PROCESS.fullmatch(process)
-    if (record and managed and record[1] == _agent_pid() and process == _agent_process(record[1])
-            and _options_match_limit(Path(managed[1]), record[2])):
-        return int(record[2])
-    return UnavailableLifetime.UNKNOWN
+        return unlocked_at + timedelta(days=days)
+    except OverflowError:
+        return None
 
 
 def _no_agent(result: subprocess.CompletedProcess[str]) -> bool:
@@ -239,8 +173,8 @@ def _unlock_time() -> datetime | UnavailableUnlockTime:
 
 
 def observe() -> UnlockObservation:
-    """Read the unlock time, cache lifetime, and cache state on this machine."""
-    return UnlockObservation(_unlock_time(), _lifetime_seconds(), _ssh_cache(), datetime.now(timezone.utc))
+    """Read the unlock time and cache state on this machine."""
+    return UnlockObservation(_unlock_time(), None, _ssh_cache(), datetime.now(timezone.utc))
 
 
 def _timestamp(value: object) -> datetime:
@@ -261,15 +195,7 @@ def _decode(text: str) -> UnlockObservation:
     unlocked_at = (UnavailableUnlockTime(unlock)
                    if unlock in (UnavailableUnlockTime.MISSING.value, UnavailableUnlockTime.UNREADABLE.value)
                    else _timestamp(unlock))
-    seconds = fields.get("lifetime_seconds")
-    if seconds == UnavailableLifetime.UNKNOWN.value:
-        lifetime = UnavailableLifetime.UNKNOWN
-    elif isinstance(seconds, int) and not isinstance(seconds, bool) and seconds >= 0:
-        lifetime = seconds if fields.get("lifetime_verified") is True else UnavailableLifetime.UNKNOWN
-    else:
-        raise ValueError("Expected a cache lifetime.")
-    return UnlockObservation(unlocked_at, lifetime, SshCache(fields.get("ssh_key_cached")),
-                             _timestamp(fields.get("checked_at")))
+    return UnlockObservation(unlocked_at, None, SshCache(fields.get("ssh_key_cached")), _timestamp(fields.get("checked_at")))
 
 
 def _state_dir() -> Path:
@@ -333,7 +259,7 @@ def publish() -> PublishResult | PeerReadFailed:
         return PublishResult.COMPLETE
 
 
-def _read(path: Path, now: datetime, max_age: timedelta, days: int | UnavailableLifetime, *,
+def _read(path: Path, now: datetime, max_age: timedelta, days: int | None, *,
           checked_after: datetime | None = None) -> Warm | Locked | Unknown:
     try:
         observation = _decode(path.read_text(encoding="utf-8"))
@@ -346,25 +272,20 @@ def _read(path: Path, now: datetime, max_age: timedelta, days: int | Unavailable
     return _state(observation, now, days)
 
 
-def _state(observation: UnlockObservation, now: datetime, days: int | UnavailableLifetime) -> Warm | Locked | Unknown:
+def _state(observation: UnlockObservation, now: datetime, days: int | None) -> Warm | Locked | Unknown:
     unlocked_at = observation.unlocked_at
     if unlocked_at is UnavailableUnlockTime.UNREADABLE:
         return Unknown()
-    if unlocked_at is UnavailableUnlockTime.MISSING or observation.ssh_key_cached is SshCache.COLD:
+    if observation.ssh_key_cached is SshCache.COLD:
         return Locked()
-    lifetime = observation.lifetime_seconds
-    if unlocked_at > observation.checked_at or isinstance(days, UnavailableLifetime):
+    if not isinstance(unlocked_at, datetime) or unlocked_at > observation.checked_at:
         return Unknown()
-    try:
-        duration = timedelta(days=days)
-        if isinstance(lifetime, int) and lifetime < duration.total_seconds():
-            duration = timedelta(seconds=lifetime)
-        ends_at = unlocked_at + duration
-    except OverflowError:
+    ends_at = _deadline(unlocked_at, days)
+    if ends_at is None:
         return Unknown()
     if ends_at <= now:
         return Locked()
-    return Warm(ends_at, isinstance(lifetime, int)) if observation.ssh_key_cached is SshCache.WARM else Unknown()
+    return Warm(ends_at) if observation.ssh_key_cached is SshCache.WARM else Unknown()
 
 
 def _observation_max_age() -> timedelta:
@@ -407,11 +328,8 @@ def relock() -> Relock:
     if not isinstance(unlocked_at, datetime):
         return Relock.NOT_DUE
     days = _unlock_days()
-    if isinstance(days, UnavailableLifetime):
-        return Relock.NO_SETTING
-    try:
-        ends_at = unlocked_at + timedelta(days=days)
-    except OverflowError:
+    ends_at = _deadline(unlocked_at, days)
+    if ends_at is None:
         return Relock.NO_SETTING
     if datetime.now(timezone.utc) < ends_at:
         return Relock.NOT_DUE
@@ -431,12 +349,7 @@ def relock() -> Relock:
 
 def _end() -> tuple[int, str]:
     observation = observe()
-    days = _unlock_days()
-    if (isinstance(days, UnavailableLifetime)
-            or (observation.unlocked_at is UnavailableUnlockTime.MISSING
-                and observation.ssh_key_cached is not SshCache.COLD)):
-        return 2, "unavailable"
-    state = _state(observation, observation.checked_at, days)
+    state = _state(observation, observation.checked_at, _unlock_days())
     if isinstance(state, Unknown):
         return 2, "unavailable"
     if isinstance(state, Locked):
@@ -445,8 +358,7 @@ def _end() -> tuple[int, str]:
         end = state.ends_at.astimezone(user_zone.user_zone())
     except (OSError, ValueError, OverflowError, ZoneInfoNotFoundError):
         return 2, "unavailable"
-    limit = "" if state.cache_limit_known else f" ({AGENT_CACHE_LIMIT_UNKNOWN})"
-    return 0, f"{end:%a %m-%d %H:%M %Z}{limit}"
+    return 0, f"{end:%a %m-%d %H:%M %Z}"
 
 
 def main() -> int:
@@ -458,15 +370,12 @@ def main() -> int:
             code, message = _end()
             print(message)
             return code
-        case ["record-agent-limit", pid, seconds, options]:
-            return 0 if _record_agent_limit(pid, seconds, options) else 1
         case ["relock"]:
             result = relock()
             print(result.value)
             return 1 if result in (Relock.NO_SETTING, Relock.FAILED) else 0
         case _:
-            print("Usage: python3 -m scripts.whoami.github_unlock "
-                  + "(observe | end | relock | record-agent-limit PID SECONDS OPTIONS)", file=sys.stderr)
+            print("Usage: python3 -m scripts.whoami.github_unlock (observe | end | relock)", file=sys.stderr)
             return 2
 
 
