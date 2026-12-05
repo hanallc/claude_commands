@@ -840,11 +840,12 @@ def commit_id(repo: Path, name: str) -> str:
     return result.stdout.strip()
 
 
-def committed(phase_dir: Path, commit: str, ticket: str = "", worktree: Path | None = None) -> None:
+def committed(phase_dir: Path, commit: str, ticket: str = "", repo: Path | None = None) -> None:
     """Record the checkpoint commit as a full object id.
 
     A pending checkpoint without a ticket can advance while berth still holds the reservation.
     A style ticket holds its reservation until `release-held` runs at the ticket's merge."""
+    worktree = repository_root(repo) if ticket and repo is not None else None
     if ticket and worktree is None:
         raise StateRefused(f"ticket {ticket} needs the worktree its merge releases from")
     with phase_lock(phase_dir):
@@ -852,7 +853,7 @@ def committed(phase_dir: Path, commit: str, ticket: str = "", worktree: Path | N
         kind = _string(state.get("kind"))
         if kind == ACTIVE:
             pending = {**_object(state.get("active_phase_reservation")), "checkpoint_commit": commit}
-            if ticket:
+            if worktree is not None:
                 pending |= {HELD_FOR_TICKET: ticket, WORKTREE: str(worktree)}
             _write_state(phase_dir, {"kind": PENDING, PENDING_FIELD: pending})
             return
@@ -860,7 +861,7 @@ def committed(phase_dir: Path, commit: str, ticket: str = "", worktree: Path | N
             pending = _object(state.get(PENDING_FIELD))
             previous = _string(pending.get("checkpoint_commit"))
             reservation = _string(pending.get("reservation_id"))
-            repo = worktree if worktree is not None else WORKING_DIRECTORY
+            repo = repo if repo is not None else WORKING_DIRECTORY
             if HELD_FOR_TICKET not in pending and previous and reservation:
                 try:
                     checkpoint = commit_id(repo, previous)
@@ -1576,7 +1577,7 @@ def _state_command(command: str, args: argparse.Namespace) -> int:
         elif command == "committed":
             ticket = cast(str, args.ticket)
             repo = Path(cast(str, args.repo))
-            committed(phase_dir, commit_id(repo, cast(str, args.commit)), ticket, repository_root(repo) if ticket else repo)
+            committed(phase_dir, commit_id(repo, cast(str, args.commit)), ticket, repo)
             print(f"phase {phase}: {PENDING}" + (f", held for ticket {ticket}" if ticket else ""))
         elif command == "release-held":
             ticket = cast(str, args.ticket)
