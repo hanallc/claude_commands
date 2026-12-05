@@ -99,6 +99,26 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual((row.name, row.natedev.used, row.natedev.limit, shown.natedev.unattributed),
                          ("project", 1, 2, 0))
 
+    def test_replacing_build_limits_keeps_the_hana_gpu_reading(self) -> None:
+        base = head_reading()
+        gpu = records.GpuTestSlots(2, frozenset({"hana"}))
+        reading = replace(base, explanation=replace(base.explanation,
+            policy=replace(base.explanation.policy, gpu_tests=gpu)))
+        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None))
+        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+        metric = shown.natedev_hana_gpu
+        assert isinstance(metric, limits_view.Metric)
+
+        copied = replace(shown, lane_read_at=1.0)
+        self.assertIs(copied.natedev_hana_gpu, metric)
+        payload = cast(dict[str, object], snapshot_codec.snapshot_value(copied))
+        self.assertEqual(payload["natedev_hana_gpu"], snapshot_codec.snapshot_value(metric))
+
+        empty = limits_view.BuildLimits(shown.natedev, shown.mac, shown.aws, (), False, {},
+                                       natedev_hana_gpu=None)
+        payload = cast(dict[str, object], snapshot_codec.snapshot_value(replace(empty)))
+        self.assertIsNone(payload["natedev_hana_gpu"])
+
     def test_an_unreadable_repository_list_keeps_the_hana_gpu_row(self) -> None:
         reading = head_reading()
         gpu = records.GpuTestSlots(2, frozenset({"hana"}))
@@ -738,10 +758,12 @@ class BuildLimitsTests(unittest.TestCase):
         empty = limits_view.MachineLimits("", (), {})
         section = limits_view.BuildLimits(empty, empty, empty,
             (limits_view.RepositoryRow("hana", natedev=cell),), False, {})
+        payload = cast(dict[str, object], snapshot_codec.snapshot_value(section))
+        self.assertIsNone(payload["natedev_hana_gpu"])
         rendered, tooltip = cast(list[str], test_memory_hover.MemoryHoverTests().page_expression("""(() => {
             renderBuildLimits(data.build_limits);
             return [$('build-limits-content').innerHTML, pageTooltipHtml('limit:cell:natedev:hana', data)];
-        })()""", {"build_limits": snapshot_codec.snapshot_value(section)}, limits=True))
+        })()""", {"build_limits": payload}, limits=True))
         self.assertIn("The admission service needs a restart.", tooltip)
         for output in (rendered, tooltip):
             self.assertNotIn("null", output)

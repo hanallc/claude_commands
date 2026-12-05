@@ -209,6 +209,11 @@ class Metric:
     exempt_runs: int = 0
 
 
+# The page payload uses JSON null for an absent Hana GPU reading.
+type AbsentHanaGpuReading = Literal[None]
+HANA_GPU_READING_ABSENT: AbsentHanaGpuReading = None
+
+
 class CellPolicy(StrEnum):
     UNRESOLVED = "unresolved"
     CONFIGURED = "configured"
@@ -258,6 +263,8 @@ class MachineLimits:
 
 @dataclass(frozen=True)
 class BuildLimits:
+    """The data that the Build limits page reads."""
+
     natedev: MachineLimits
     mac: MachineLimits
     aws: MachineLimits
@@ -269,8 +276,11 @@ class BuildLimits:
     lane_settings: Mapping[str, Mapping[str, LaneSetting]] = field(default_factory=dict[str, dict[str, LaneSetting]])
     lane_read_at: float = 0.0
     aws_hana_gpu: Cell | None = None
-    natedev_hana_gpu: Metric | None = None
+    natedev_hana_gpu: Metric | AbsentHanaGpuReading = HANA_GPU_READING_ABSENT
     shared_aws_gate_repositories: frozenset[str] = field(default_factory=frozenset[str])
+
+class RepositoryRowMatch(Enum):
+    UNMATCHED = "unmatched"
 
 
 def recorded_origin(identity: str) -> str:
@@ -1053,21 +1063,21 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     if isinstance(snapshots, tuple):
         mac_targets.update(snapshot.target.name for snapshot in snapshots if snapshot.target.platform == "macos")
 
-    def repository_row(word: str) -> str:
+    def repository_row(word: str) -> str | RepositoryRowMatch:
         name = target_config.lane_repository_name(word)
-        return name if name in rows else ""
+        return name if name in rows else RepositoryRowMatch.UNMATCHED
 
-    def remote_repository_row(word: str, folder: str) -> str:
+    def remote_repository_row(word: str, folder: str) -> str | RepositoryRowMatch:
         # Older remote records can omit the repository word.
         return repository_row(word or short_name(origins.resolve("", folder)))
 
-    def remote_wait(machine: str, name: str, step: str, *, scaler: bool = False) -> WaitGroups:
+    def remote_wait(machine: str, name: str | RepositoryRowMatch, step: str, *, scaler: bool = False) -> WaitGroups:
         if machine == "mac-linux":
-            return rows[name].mac_linux.waits if name else mac_linux_waits
+            return rows[name].mac_linux.waits if isinstance(name, str) else mac_linux_waits
         if machine == "hana-gpu" and step in records.TEST_BINARY_STEPS:
             return aws_hana_gpu_waits
         if scaler or machine == "hana-gpu" or machine in saved.aws_targets:
-            return rows[name].aws.waits if name else aws_waits
+            return rows[name].aws.waits if isinstance(name, str) else aws_waits
         return unplaced
 
     gpu_claims = saved.hana_gpu.claims if isinstance(saved.hana_gpu, HanaGpuCapacity) else ReadingState.OMITTED
@@ -1135,9 +1145,11 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         if isinstance(entry, wire.CloudRow):
             if isinstance(entry.wait, wire.CloudSlotWait):
                 name = remote_repository_row("", entry.identity.folder)
-                if name:
+                if isinstance(name, str):
                     shared_gate_rows.add(name)
-                destination = rows[name].aws.waits if name else metric_waits.setdefault("cloud", {})
+                    destination = rows[name].aws.waits
+                else:
+                    destination = metric_waits.setdefault("cloud", {})
                 record_wait(destination, entry.wait, visible.name)
             continue
         step = entry.step
@@ -1150,14 +1162,15 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                           and not isinstance(candidate.eligibility, placement.FixedExclusion)}
         machine = reason.machine if isinstance(reason, records.RunLimitWait) else pinned
         lane_word = reason.repository if isinstance(reason, records.RunLimitWait) else word
-        name = remote_repository_row(lane_word, step.folder) if scaler_targets or machine != local else ""
-        if scaler_targets and name:
+        name = (remote_repository_row(lane_word, step.folder) if scaler_targets or machine != local
+                else RepositoryRowMatch.UNMATCHED)
+        if scaler_targets and isinstance(name, str):
             shared_gate_rows.add(name)
         if (machine in mac_targets or (not isinstance(reason, records.RunLimitWait)
                                        and isinstance(step.route, target_config.MacOnly))):
             scope = reason.repository if isinstance(reason, records.RunLimitWait) else origins.mac_scopes.get(step.folder, "")
             mac_name = repository_row(mac_row_name(scope)) if scope else name
-            destination = rows[mac_name].mac.waits if mac_name else mac_waits
+            destination = rows[mac_name].mac.waits if isinstance(mac_name, str) else mac_waits
         elif machine != local:
             destination = remote_wait(machine, name, step.step, scaler=machine in scaler_targets)
         elif isinstance(reason, records.RunLimitWait):
@@ -1207,7 +1220,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         if execution in scaler_executions:
             continue
         scaler_executions.add(execution)
-        if name := remote_repository_row(step.project, step.folder):
+        if isinstance(name := remote_repository_row(step.project, step.folder), str):
             record_cloud_run(name, clean_label(names.get(step.session_id, ""), step.unit, step.session_name, name))
         else:
             aws_unattributed += 1
@@ -1216,7 +1229,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             cloud_slots = reading.cloud_slots
         for cloud in reading.cloud:
             name = remote_repository_row("", cloud.identity.folder)
-            if name:
+            if isinstance(name, str):
                 shared_gate_rows.add(name)
             if isinstance(cloud.wait, wire.CloudSlotWait):
                 if isinstance(cloud.wait.state, ReservedCloudSlot):
@@ -1224,7 +1237,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                     cloud_waiting += 1
                 continue
             cloud_used += 1
-            if name:
+            if isinstance(name, str):
                 record_cloud_run(name, clean_label(cloud_names.get(cloud.owner, ""), cloud.identity.unit, name))
             else:
                 aws_unattributed += 1
@@ -1234,12 +1247,13 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
 
     hana = () if isinstance(saved.hana, ReadingState) else tuple(dict.fromkeys(saved.hana))
     # Hana control aliases share one lifecycle controller.
-    hana_cpu_rows = {name for capacity in hana if (name := repository_row(short_name(capacity.repository)))}
+    hana_cpu_rows = {name for capacity in hana
+                     if isinstance(name := repository_row(short_name(capacity.repository)), str)}
     shared_gate_rows.difference_update(hana_cpu_rows)
     hana_unattributed = 0
     for capacity in hana:
         name = repository_row(short_name(capacity.repository))
-        if not name:
+        if not isinstance(name, str):
             if isinstance(capacity.used, int):
                 hana_unattributed = max(hana_unattributed, capacity.used)
             continue
@@ -1275,7 +1289,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                 cell.runs.append(label)
     hana_gpu_keys = {gpu.count_key(key) for key in gpu.repositories
                      if target_config.lane_repository_name(key) == "hana"}
-    natedev_hana_gpu = None
+    natedev_hana_gpu: Metric | AbsentHanaGpuReading = HANA_GPU_READING_ABSENT
     for count_key in sorted({gpu.count_key(word) for word in gpu.repositories}):
         limit = gpu.limit(count_key) if policy.enabled else 0
         used = gpu_used[count_key] if occupancy is not None else None
@@ -1283,9 +1297,9 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             natedev_hana_gpu = Metric("gpu", used, limit, waits=hana_gpu_waits)
         else:
             shared.append(Metric("gpu", used, limit))
-    if hana_gpu_waits and natedev_hana_gpu is None:
+    if hana_gpu_waits and natedev_hana_gpu is HANA_GPU_READING_ABSENT:
         natedev_hana_gpu = Metric("gpu", None, None, waits=hana_gpu_waits)
-    if natedev_hana_gpu is not None and "hana" in rows:
+    if isinstance(natedev_hana_gpu, Metric) and "hana" in rows:
         rows["hana"].natedev.gpu = natedev_hana_gpu
 
     for name, item in rows.items():
@@ -1344,11 +1358,15 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     mac_facts, mac_battery = machine_facts_display(facts, "mac", explanation.now, zone)
     aws_facts, aws_battery = machine_facts_display(facts, "aws", explanation.now, zone)
     guest_counts: Counter[str] = Counter()
+    guest_unattributed = 0
     for step in reading.view.running:
         if step.assignment_target == "mac-linux":
             word = step.project or (CLOUD_GATE_REPOSITORY if not step.folder else "")
-            guest_counts[remote_repository_row(word, step.folder)] += 1
-    guest_unattributed = guest_counts.pop("", 0)
+            name = remote_repository_row(word, step.folder)
+            if isinstance(name, str):
+                guest_counts[name] += 1
+            else:
+                guest_unattributed += 1
     for name, count in guest_counts.items():
         rows[name].mac_linux.used = count
         rows[name].quiet = False
