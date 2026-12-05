@@ -3418,12 +3418,11 @@ assert not loaded, loaded
 
     def test_fixture_build_root_that_keeps_the_live_value_uses_the_run_folder(self) -> None:
         template = self.root / "template"
-        _ = write_config_fixture(template / "build_folders.conf")
-        settings = conf.read(template / "build_folders.conf")
-        live = Path(settings.text("roots.build")).expanduser()
+        live = self.root / "live" / "build"
+        write_private_build_roots(template / "build_folders.conf", live.parent, host_name())
         run = live / folders.TEST_RUNS_NAME / "r1"
         outside = Path(os.sep) / "outside-test-run"
-        with mock.patch.dict(os.environ, {"CONF_DIR": str(template)}):
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(template), folders.TEST_LIVE_BUILD_ROOT_ENV: str(live)}):
             for form in (folders.PerUnitBuildFolders(), folders.FixedRepositoryBuildFolders("mac")):
                 with self.subTest(form=form, mark="process"), folders.mark_test_run_folder(run):
                     self.assertEqual(folders.build_root(form=form), run / "build")
