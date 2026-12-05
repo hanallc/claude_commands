@@ -1607,26 +1607,42 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         deliveries: list[change_page.MessageDelivery] = []
         refresh = "else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);"
         loads = "const linkedChangeLoads=new WeakMap();"
+        loaded = "if(slot.dataset.session===String(session)) delete slot.dataset.session;"
+        change_key = "const key=card.dataset.studioChange;"
         saving = "    card.dataset.changeSaving='true';"
         unconfirmed = "unconfirmed:showNotice,undone:showNotice,"
         finish = "    quick.forEach(control=>control.disabled=false);\n    refreshAfterListSave(refresh);"
         refresh_ready = "restorePictureDeletes();"
-        for original in (refresh, loads, saving, unconfirmed, finish, refresh_ready):
+        for original in (refresh, loads, loaded, change_key, saving, unconfirmed, finish, refresh_ready):
             self.assertIn(original, list_page.SCRIPT)
         script = (list_page.SCRIPT
                   .replace(refresh, refresh.replace("void", "return"), 1)
-                  .replace(loads, "let fixtureUnconfirmedVerdict;\n" + loads, 1)
-                  .replace(saving, saving + "\n    if(control?.dataset.changeVerdict) card.dataset.fixtureChangePending='';", 1)
+                  .replace(loads, r"""let fixtureUnconfirmedVerdict;
+document.addEventListener('click',()=>delete window.fixturePendingChange,true);
+""" + loads, 1)
+                  .replace(loaded, r"""if(slot.dataset.session===String(session)){
+    delete slot.dataset.session;
+    slot.dispatchEvent(new Event('fixture-change-loaded'));
+   }""", 1)
+                  .replace(change_key, change_key + "\n  const fixtureChange=control?.dataset.changeVerdict ? new EventTarget() : null;", 1)
+                  .replace(saving, saving + "\n    if(fixtureChange) window.fixturePendingChange=fixtureChange;", 1)
                   .replace(unconfirmed, r"""unconfirmed:reason=>{
     const action=control?.dataset.changeVerdict;
     if(action) fixtureUnconfirmedVerdict={key,action,view};
     showNotice(reason);
    },undone:showNotice,""", 1)
                   .replace(finish, r"""    quick.forEach(control=>control.disabled=false);
-    Promise.resolve(refreshAfterListSave(refresh)).finally(()=>{
-     delete card.dataset.fixtureChangePending;
-     card.dispatchEvent(new Event('fixture-change-finished'));
-    });""", 1)
+    const refreshed=refreshAfterListSave(refresh);
+    const finishChange=()=>{
+     if(window.fixturePendingChange===fixtureChange) delete window.fixturePendingChange;
+     fixtureChange.dispatchEvent(new Event('fixture-change-finished'));
+    };
+    if(fixtureChange) Promise.resolve(refreshed).then(()=>{
+     const updated=recordDetails(view.openItem)?.querySelector('[data-studio-change="'+CSS.escape(key)+'"]');
+     const loading=updated?.querySelector('[data-change-card][data-session]');
+     if(loading) loading.addEventListener('fixture-change-loaded',finishChange,{once:true});
+     else finishChange();
+    },finishChange);""", 1)
                   .replace(refresh_ready, refresh_ready + r"""
 window.fixtureRefreshList=async()=>{
  const verdict=fixtureUnconfirmedVerdict;
@@ -1670,9 +1686,8 @@ window.fixtureRefreshList=async()=>{
  const thumb=(number,action)=>change(number).querySelector('[data-change-verdict="'+action+'"]');
  const heading=()=>document.querySelector('.list-changes>h3').textContent;
  const state=()=>row(1).dataset.state;
- const ready=(condition,label)=>{
+ const ready=(condition,label,pending=window.fixturePendingChange)=>{
   if(condition()) return Promise.resolve();
-  const pending=document.querySelector('[data-fixture-change-pending]');
   const complete=pending ? new Promise(resolve=>{
    pending.addEventListener('fixture-change-finished',()=>resolve('The change finished without '+label+'.'),{once:true});
   }) : new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000));
@@ -1698,10 +1713,10 @@ window.fixtureRefreshList=async()=>{
   return readyLinkedItem();
  };
  const openChange=async number=>{
-  await ready(()=>change(number),'the loaded detail of C'+number);
+  await ready(()=>change(number),'the loaded detail of C'+number,null);
   const details=change(number).querySelector('details');
   if(!details.open) details.querySelector('summary').click();
-  await ready(()=>change(number).querySelector('.studio-change-card'),'the open change C'+number);
+  await ready(()=>change(number).querySelector('.studio-change-card'),'the open change C'+number,null);
  };
  const itemRead=()=>row(1).querySelector('[data-feedback-form] [value="read"]');
  const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]');
