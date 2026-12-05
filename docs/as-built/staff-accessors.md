@@ -165,7 +165,7 @@ Worktree migration uses the staff document for live and wrapped showrunners.
 The folder change updates these files.
 
 - `commands/showrunner/style_report.md`, `commands/showrunner/units.md`
-- `docs/as-built/showrunner-automation.md`, `docs/as-built/staff-accessors.md`, `docs/plans/builds-production.md`, `docs/plans/natedev-production.md`, `docs/plans/sdlc-production.md`, `docs/production_format.md`
+- `docs/as-built/showrunner-automation.md`, `docs/as-built/staff-accessors.md`, `docs/plans/builds-production-live.md`, `docs/plans/natedev-production.md`, `docs/plans/sdlc-production-live.md`, `docs/production_format.md`
 - `scripts/agents/shutdown_record.py`, `scripts/agents/test_shutdown.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/agents/test_shutdown_record.py`, `scripts/agents/test_stop_resume.py`
 - `scripts/astra/test_design_roles.py`
 - `scripts/bevy_upgrade/cli_test_support.py`, `scripts/bevy_upgrade/test_pins.py`, `scripts/bevy_upgrade/test_upgrade_record.py`, `scripts/bevy_upgrade/test_upgrade_report.py`
