@@ -112,13 +112,16 @@ def _workspace(argv: list[str], cwd: Path, environment: Mapping[str, str]) -> Ca
         cwd = (cwd / directory).resolve()
     home = cargo_target_config.cargo_home_folder(str(cwd), environment)
     manifest = cargo_target_config.cargo_workspace_manifest(argv, str(cwd), home).resolve()
-    checkout = git_files.locate(manifest.parent).toplevel
-    return CargoWorkspace(cwd, home, manifest.parent, checkout)
+    checkout = finished_output.checkout_for_output(manifest.parent)
+    if isinstance(checkout, finished_output.NoManagedOutput):
+        raise git_files.NotACheckout(f"{manifest.parent}: not in a Git checkout")
+    return CargoWorkspace(cwd, home, manifest.parent, checkout.toplevel)
 
 
 def assigned_output(checkout: Path) -> LinkedOutput | LocalOutput | UnassignedWorkspace:
     """The build output folder that the build folder model gives for the checkout."""
-    output = worktree_records.checked_assignment(checkout)
+    location = finished_output.checkout_for_output(checkout)
+    output = finished_output.verified_checkout_output(checkout, location)
     if isinstance(output, Path):
         return LinkedOutput(output)
     form = build_folders.parse_form(checkout)
@@ -128,8 +131,6 @@ def assigned_output(checkout: Path) -> LinkedOutput | LocalOutput | UnassignedWo
         return LocalOutput(checkout / "target")
     if isinstance(form, build_folders.CiOutput):
         return LocalOutput(checkout)
-    if (main := finished_output.main_checkout_output(checkout)) is not None:
-        return LinkedOutput(main)
     return UnassignedWorkspace(f"{checkout}: no build folder. Use worktrees.py make <repo> <unit> <short-name>")
 
 

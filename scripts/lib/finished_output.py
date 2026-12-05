@@ -1102,23 +1102,92 @@ class FinishedBuildFolders:
 STAFF_HOME_OUTPUT = "an active staff home uses this output"
 
 
-def main_checkout_output(checkout: Path) -> Path | None:
-    """Find output for a verified main checkout."""
+class NoManagedOutput(Enum):
+    ABSENT = "no managed checkout output"
+
+
+def checkout_for_output(folder: Path) -> git_files.Checkout | NoManagedOutput:
+    """Find the checkout that contains the launch folder."""
+    # A missing Git directory can hide a checkout-specific origin.
     try:
-        word = build_folders.repo_word(checkout)
-        if worktree_records.main_checkout_for_word(word) == checkout:
-            return build_folders.main_output_path(word)
-    except ValueError:
-        pass
-    return None
+        return git_files.locate(folder)
+    except git_files.NotACheckout:
+        return NoManagedOutput.ABSENT
 
 
-def recorded_output_names(checkout: Path) -> tuple[Path, ...]:
-    record = worktree_records.checkout_record(checkout)
-    if record is not None and isinstance(record.layout, worktree_records.RecordedWorktreeOutput):
-        return (record.layout.output,)
-    main = main_checkout_output(checkout) if (checkout / ".git").is_dir() else None
-    return () if main is None else (main,)
+def _main_checkout_output(checkout: git_files.Checkout) -> Path | NoManagedOutput:
+    if checkout.git_dir == checkout.common_dir:
+        try:
+            word = build_folders.repo_word(checkout.toplevel)
+            if worktree_records.main_checkout_for_word(word) == checkout.toplevel:
+                return build_folders.main_output_path(word)
+        except ValueError:
+            pass
+    return NoManagedOutput.ABSENT
+
+
+def verified_checkout_output(folder: Path, checkout: git_files.Checkout | NoManagedOutput) -> Path | NoManagedOutput:
+    """Verify the registered output or the configured main output."""
+    directory = checkout.toplevel if isinstance(checkout, git_files.Checkout) else folder
+    for location in dict.fromkeys((folder, directory)):
+        assigned = worktree_records.checked_assignment(location)
+        if isinstance(assigned, Path):
+            return assigned
+    return _main_checkout_output(checkout) if isinstance(checkout, git_files.Checkout) else NoManagedOutput.ABSENT
+
+
+def _linked_checkout_outputs(folder: Path, directory: Path) -> Iterator[Path]:
+    """Read the target links at the launch folder and checkout root."""
+    for location in dict.fromkeys((folder, directory)):
+        target = location / "target"
+        if target.is_symlink():
+            yield target.resolve()
+
+
+def _recorded_assignments(folder: Path, directory: Path) -> Iterator[Path]:
+    for location in dict.fromkeys((folder, directory)):
+        record = worktree_records.checkout_record(location)
+        if record is not None and isinstance(record.layout, worktree_records.RecordedWorktreeOutput):
+            yield record.layout.output
+
+
+def _could_be_main_checkout(directory: Path) -> bool:
+    home = Path.home()
+    if directory == (home / ".claude").resolve() or directory.parent == (home / "rust").resolve():
+        return True
+    prefix = "main_checkout."
+    settings = conf.read_or_repository("build_folders")
+    words = {key.removeprefix(prefix).split(".", 1)[0] for key in settings.keys() if key.startswith(prefix)}
+    return any(worktree_records.main_checkout_path(word).resolve() == directory for word in words)
+
+
+def recorded_output_names(folder: Path, *, verify_assignments: bool = False) -> tuple[Path, ...]:
+    """Read known outputs and verify assignments when staff publishes a location."""
+    try:
+        checkout = checkout_for_output(folder)
+    except git_files.MissingReferencedGitDirectory as error:
+        directory = error.path.parent
+        names = tuple(_recorded_assignments(folder, directory))
+        if verify_assignments and (names or _could_be_main_checkout(directory)):
+            raise
+        return tuple(dict.fromkeys((*names, *_linked_checkout_outputs(folder, directory))))
+    directory = checkout.toplevel if isinstance(checkout, git_files.Checkout) else folder
+    names = list(_recorded_assignments(folder, directory))
+    if verify_assignments and names and folder.is_dir():
+        for location in dict.fromkeys((folder, directory)):
+            try:
+                assigned = worktree_records.checked_assignment(location)
+            except worktree_records.ConflictingWorktreeOutputs as error:
+                names.extend(error.outputs)
+            else:
+                if isinstance(assigned, Path):
+                    names.append(assigned)
+    if not names and isinstance(checkout, git_files.Checkout):
+        main = _main_checkout_output(checkout)
+        if isinstance(main, Path):
+            names.append(main)
+    names.extend(_linked_checkout_outputs(folder, directory))
+    return tuple(dict.fromkeys(names))
 
 
 @lru_cache(maxsize=16)
@@ -1178,18 +1247,16 @@ def _staff_home_outputs(root: Path, record: staff.StaffSnapshot) -> set[Path]:
             protected.add(source)
         if source.is_relative_to(workspace):
             protected.add(root / source.relative_to(workspace))
-        target = source / "target"
-        if target.is_symlink():
-            protected.add(target.resolve())
+        checkout = checkout_for_output(source)
+        directory = checkout.toplevel if isinstance(checkout, git_files.Checkout) else source
+        protected.update(_linked_checkout_outputs(source, directory))
         try:
-            assigned = worktree_records.checked_assignment(source)
+            assigned = verified_checkout_output(source, checkout)
         except worktree_records.ConflictingWorktreeOutputs as error:
             protected.update(path.resolve() for path in error.outputs if path.is_relative_to(root))
         else:
             if isinstance(assigned, Path):
                 protected.add(assigned)
-            elif (source / ".git").is_dir() and (main := main_checkout_output(source)) is not None:
-                protected.add(main)
     return protected
 
 

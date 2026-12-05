@@ -18,7 +18,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, 
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
-from typing import Literal, cast, final, override
+from typing import Literal, Never, cast, final, override
 from unittest import mock
 
 from scripts.accounts import accounts
@@ -1628,6 +1628,26 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
         ])
         self.assertEqual(self.events, [])
         self.assertEqual(file_versions(self.root), before)
+
+    def test_showrunner_move_holds_the_checkout_above_its_document(self) -> None:
+        settings = Path(self.env["CONF_DIR"]) / "build_folders.conf"
+        _ = write_config_fixture(settings, f"roots.workspace={self.old_checkout.parent}\n")
+        sibling = self.old_checkout / "sibling"
+        sibling.mkdir()
+        sibling_names = build_folders.publication_names((sibling,))
+
+        def check_hold(_identity: str) -> Never:
+            self.assertTrue(sibling_names)
+            with self.assertRaises(build_folders.PublicationNameHeld):
+                with build_folders.hold_publication_names(sibling_names, borrow=False):
+                    self.fail("the source checkout must hold its sibling directory")
+            raise unit_move.RenameRefused("fixture ends before the row lock")
+
+        with (mock.patch.object(staff, "row_operation", side_effect=check_hold),
+              self.assertRaisesRegex(unit_move.RenameRefused, "fixture ends before the row lock")):
+            _ = unit_move.move_folder(self.showrunner.id, self.new_checkout)
+        self.assertTrue(self.doc.exists())
+        self.assertFalse(self.new_checkout.exists())
 
     def test_showrunner_move_leaves_no_old_path(self) -> None:
         with self.native_session():

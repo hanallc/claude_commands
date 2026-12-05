@@ -2880,18 +2880,26 @@ class _PublicationReservation(Protocol):
     @property
     def operation(self) -> UUID: ...
 
+    @property
+    def protected_names(self) -> tuple[_PublicationName, ...]: ...
+
 
 class _PublicationFiles(Protocol):
     def PublicationName(self, root: Path, path: Path, /) -> _PublicationName: ...
-    def checkout_publication_names(self, checkout: Path, /) -> tuple[_PublicationName, ...]: ...
+    def publication_names(self, paths: tuple[Path, ...], /) -> tuple[_PublicationName, ...]: ...
+    def checkout_publication_names(self, checkout: Path, /, *,
+                                   verify_assignments: bool = False) -> tuple[_PublicationName, ...]: ...
     def hold_checkout_publication(self, *checkouts: Path) -> AbstractContextManager[None]: ...
     def hold_publication_names(self, names: tuple[_PublicationName, ...], /, *,
                                wait: bool) -> AbstractContextManager[object]: ...
     def reserve_publication(self, operation: UUID, purpose: str, names: tuple[_PublicationName, ...],
-                            destination: _PublicationName, /) -> _PublicationReservation: ...
+                            destination: _PublicationName, /, *,
+                            destination_is_managed: bool = True) -> _PublicationReservation: ...
+    def pending_publication(self, purpose: str, /) -> _PublicationReservation | None: ...
     def settle_publication(self, reservation: _PublicationReservation, /) -> None: ...
     def publication_proof(self, operation: UUID, purpose: str, destination: _PublicationName,
-                          names: tuple[_PublicationName, ...], /) -> object: ...
+                          names: tuple[_PublicationName, ...], /, *,
+                          destination_is_managed: bool = True) -> object: ...
 
 
 def _publication_files() -> _PublicationFiles:
@@ -2904,6 +2912,14 @@ def _publication_purpose(command: Sequence[str]) -> str:
     return sha256(json.dumps(tuple(command)).encode()).hexdigest()
 
 
+def _destination_name(files: _PublicationFiles, path: Path) -> tuple[_PublicationName, bool]:
+    names = files.publication_names((path,))
+    if names:
+        return next((name for name in names if name.path == path), names[0]), True
+    resolved = path.resolve()
+    return files.PublicationName(resolved.parent, resolved), False
+
+
 def _staff_publication_proof(peer: PeerStaffPublication, purpose: str) -> StaffPublication:
     from scripts.agents import remote
 
@@ -2912,9 +2928,10 @@ def _staff_publication_proof(peer: PeerStaffPublication, purpose: str) -> StaffP
             files = _publication_files()
             destination = files.PublicationName(peer.root, peer.destination)
             names = _names_for_paths(files, peer.locations)
-            if destination not in names:
-                raise StaffRefused("the checkout host does not manage the publication destination")
-            _ = files.publication_proof(peer.operation, purpose, destination, names)
+            expected, managed = _destination_name(files, peer.locations[-1])
+            if destination != expected:
+                raise StaffRefused("the staff publication proof does not name the new assignment")
+            _ = files.publication_proof(peer.operation, purpose, destination, names, destination_is_managed=managed)
         except (OSError, ValueError) as error:
             raise StaffRefused(str(error)) from error
     elif _remote(["publication-proof", peer.encode(), purpose], machine=peer.machine) != str(peer.operation):
@@ -2923,7 +2940,11 @@ def _staff_publication_proof(peer: PeerStaffPublication, purpose: str) -> StaffP
 
 
 def _names_for_paths(files: _PublicationFiles, paths: tuple[Path, ...]) -> tuple[_PublicationName, ...]:
-    return tuple(dict.fromkeys(name for path in paths for name in files.checkout_publication_names(path)))
+    try:
+        return tuple(dict.fromkeys(name for path in paths
+                                   for name in files.checkout_publication_names(path, verify_assignments=True)))
+    except (OSError, ValueError) as error:
+        raise StaffRefused(str(error)) from error
 
 
 def _require_unmanaged_peer(machine: str, paths: tuple[Path, ...]) -> None:
@@ -2949,6 +2970,29 @@ def _publication_receipt(publication: StaffPublication) -> tuple[StaffSnapshot, 
     return record, receipt if receipt is not None else MissingPublicationReceipt.ABSENT
 
 
+def _recover_committed_location(purpose: str, recover: Callable[[StaffSnapshot], StaffRow | None],
+                                *, wait: bool, lock_row: StaffId | None = None) -> StaffRow | None:
+    files = _publication_files()
+    pending = files.pending_publication(purpose)
+    if pending is None:
+        return None
+    with (files.hold_publication_names(pending.protected_names, wait=wait),
+          row_operation(lock_row) if lock_row is not None else nullcontext()):
+        current = files.pending_publication(purpose)
+        if current is None:
+            return None
+        if current != pending:
+            raise StaffRefused("the saved staff publication changed")
+        record, receipt = _publication_receipt(StaffPublication(pending.operation, purpose))
+        if not isinstance(receipt, StaffPublicationReceipt) or receipt.outcome is not PublicationOutcome.COMMITTED:
+            return None
+        result = recover(record)
+        if result is None:
+            raise StaffUnreadable("the staff authority did not confirm the recovered location")
+        files.settle_publication(pending)
+        return result
+
+
 def _cancel_publication(publication: StaffPublication) -> None:
     _staff_transaction(lambda rows, pending, cleanup, proofs: None, publication=publication,
                        publication_outcome=PublicationOutcome.CANCELLED, report_unchanged=False)
@@ -2958,9 +3002,14 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
                             edit: Callable[[list[StaffRow]], StaffRow], *,
                             previous: PresentWorktree | RemovedWorktree | WorktreeUnfilled = WORKTREE_UNFILLED,
                             prepare: Callable[[], object] | None = None,
-                            recover: Callable[[StaffSnapshot], StaffRow | None] | None = None) -> StaffRow:
+                            recover: Callable[[StaffSnapshot], StaffRow | None] | None = None,
+                            lock_row: StaffId | None = None, wait: bool = True) -> StaffRow:
     """Fence a location change before the owner takes the record lock."""
     from scripts.agents import remote
+
+    def write(publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> StaffRow:
+        with row_operation(lock_row) if lock_row is not None else nullcontext():
+            return _transaction(edit, publication=publication)
 
     purpose = _publication_purpose(command)
     peer = _peer_staff_publication.get()
@@ -2971,7 +3020,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
                 or (not isinstance(previous, WorktreeUnfilled)
                     and not same_worktree_host(previous.machine, destination.machine))):
             raise StaffRefused("the staff publication proof does not match the requested locations")
-        return _transaction(edit, publication=_staff_publication_proof(peer, purpose))
+        return write(_staff_publication_proof(peer, purpose))
 
     files = _publication_files()
     local = remote.local_machine()
@@ -2983,10 +3032,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
             local_paths.append(location.path)
         else:
             peer_paths[location.machine] = (*peer_paths.get(location.machine, ()), location.path)
-    try:
-        names = _names_for_paths(files, tuple(local_paths))
-    except (OSError, ValueError) as error:
-        raise StaffRefused(str(error)) from error
+    names = _names_for_paths(files, tuple(local_paths))
     if peer_paths and names:
         raise StaffRefused("staff publication requires a verified reservation on each checkout host")
     for machine, remote_paths in peer_paths.items():
@@ -2994,14 +3040,14 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
     if not names:
         if prepare is not None:
             _ = prepare()
-        return _transaction(edit) if is_owner() else _remote_row(command)
-    new = files.checkout_publication_names(destination.path)
-    destination_name = next((name for name in new if name.path == destination.path), (new or names)[0])
-    with files.hold_publication_names(names, wait=True):
+        return write() if is_owner() else _remote_row(command)
+    with files.hold_publication_names(names, wait=wait):
         if names != _names_for_paths(files, paths):
             raise StaffRefused("the managed output changed during staff publication")
+        destination_name, managed = _destination_name(files, destination.path)
         operation = uuid4()
-        reservation = files.reserve_publication(operation, purpose, names, destination_name)
+        reservation = files.reserve_publication(operation, purpose, names, destination_name,
+                                                 destination_is_managed=managed)
         publication = StaffPublication(reservation.operation, purpose)
         request = PeerStaffPublication(reservation.operation, destination.machine, paths,
                                        destination_name.root, destination_name.path)
@@ -3017,7 +3063,7 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
         if prepare is not None:
             _ = prepare()
         try:
-            result = (_transaction(edit, publication=publication) if is_owner()
+            result = (write(publication) if is_owner()
                       else _remote_row(["--publication", request.encode(), *command]))
         except StaffRefused:
             _, receipt = _publication_receipt(publication)
@@ -3149,14 +3195,55 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
     return _transaction(edit) if is_owner() else _remote_row(arguments)
 
 
+def _clone_command(name: str, identity: StaffId, folder: SessionLaunchFolder | PresentWorktree,
+                   home: SessionHome, provenance: ProducerClone | NotAClone) -> list[str]:
+    command = (["create-producer-clone", identity, f"--name={name}", "--clone-of", provenance.source]
+               if isinstance(provenance, ProducerClone) else ["create-session", identity, f"--name={name}"])
+    return [*command, "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path)]
+
+
+def _confirmed_clone(record: StaffSnapshot, name: str, identity: StaffId,
+                     folder: SessionLaunchFolder | PresentWorktree, home: SessionHome,
+                     provenance: ProducerClone | NotAClone) -> StaffRow | None:
+    row = record.by_id(identity)
+    if row is None or (row.name, row.current_session, row.home, row.clone_of) != (name, identity, home, provenance):
+        return None
+    if isinstance(folder, SessionLaunchFolder):
+        return row if row.kind == "session" and row.launch_folder == folder else None
+    return row if row.kind == "producer" and row.worktree == folder else None
+
+
+def recover_clone_publication(name: str, identity: StaffId, folder: SessionLaunchFolder | PresentWorktree,
+                              home: SessionHome, provenance: ProducerClone | NotAClone) -> StaffRow | None:
+    """Confirm the saved fork at the staff authority before another admission."""
+    purpose = _publication_purpose(_clone_command(name, identity, folder, home, provenance))
+
+    def recover(record: StaffSnapshot) -> StaffRow | None:
+        return _confirmed_clone(record, name, identity, folder, home, provenance)
+
+    if row := _recover_committed_location(purpose, recover, wait=True):
+        return row
+    record = authority_snapshot()
+    if record.completeness is StaffCompleteness.INCOMPLETE:
+        raise StaffUnreadable("the staff authority snapshot is incomplete")
+    if row := recover(record):
+        if _publication_files().pending_publication(purpose) is not None:
+            raise StaffUnreadable("the saved clone publication is unconfirmed")
+        return row
+    if any(identity in (row.id, row.current_session) or row.name.casefold() == name.casefold()
+           for row in record.all_rows):
+        raise StaffRefused(f"{name}: the staff authority row does not match the saved fork")
+    return None
+
+
 def create_session(name: str, identity: str, folder: SessionLaunchFolder, home: SessionHome) -> StaffRow:
     """Admit a root session once, with its launch folder and account."""
     validate_name("session", name)
     if not home.path.is_absolute():
         raise StaffRefused(f"{name}: the session home must be absolute")
     session_id = native_id(identity)
-    command = ["create-session", session_id, f"--name={name}", "--machine", folder.machine,
-               "--path", str(folder.path), "--home", str(home.path)]
+    provenance = NotAClone()
+    command = _clone_command(name, session_id, folder, home, provenance)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         if any(session_id in (row.id, row.current_session) for row in rows):
@@ -3167,11 +3254,7 @@ def create_session(name: str, identity: str, folder: SessionLaunchFolder, home: 
         return row
 
     def recover(record: StaffSnapshot) -> StaffRow | None:
-        row = record.by_id(session_id)
-        if (row is not None and row.kind == "session" and row.name == name and row.current_session == session_id
-                and row.home == home and row.launch_folder == folder):
-            return row
-        return None
+        return _confirmed_clone(record, name, session_id, folder, home, provenance)
 
     return _publish_staff_location(command, folder, edit, recover=recover)
 
@@ -3198,14 +3281,11 @@ def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, fold
         rows[rows.index(row)] = clone
         return clone
 
-    command = ["create-producer-clone", identity, f"--name={name}", "--clone-of", clone_of.source,
-               "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path)]
+    session_id = native_id(identity)
+    command = _clone_command(name, session_id, folder, home, clone_of)
+
     def recover(record: StaffSnapshot) -> StaffRow | None:
-        row = record.by_id(native_id(identity))
-        if (row is not None and row.kind == "producer" and row.name == name and row.current_session == identity
-                and row.home == home and row.worktree == folder and row.clone_of == clone_of):
-            return row
-        return None
+        return _confirmed_clone(record, name, session_id, folder, home, clone_of)
 
     return _publish_staff_location(command, folder, edit, recover=recover)
 
@@ -3344,24 +3424,64 @@ def update_current_session(old_session: StaffId, new_session: StaffId, *,
         return _transaction(edit)
 
 
+def _transfer_producer_command(identity: StaffId, session: StaffId, home: SessionHome,
+                               folder: PresentWorktree) -> list[str]:
+    return ["transfer-producer", identity, session, "--home", str(home.path),
+            "--machine", folder.machine, "--path", str(folder.path)]
+
+
+@contextmanager
+def hold_producer_transfer(row: StaffRow, session: StaffId, home: SessionHome,
+                           folder: PresentWorktree) -> Generator[None]:
+    """Hold the transfer names before the caller takes the producer row lock."""
+    files = _publication_files()
+    purpose = _publication_purpose(_transfer_producer_command(row.id, session, home, folder))
+    pending = files.pending_publication(purpose)
+    if pending is not None:
+        with files.hold_publication_names(pending.protected_names, wait=False):
+            yield
+        return
+    paths = ((row.worktree.path, folder.path) if isinstance(row.worktree, (PresentWorktree, RemovedWorktree))
+             else (folder.path,))
+    with files.hold_checkout_publication(*paths):
+        yield
+
+
 def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, folder: PresentWorktree) -> StaffRow:
     """Give a producer row to a proved conversation: its session, account home and launch folder."""
     _ = native_id(session)
-    if not is_owner():
-        return _remote_row(["transfer-producer", identity, session, "--home", str(home.path),
-                            "--machine", folder.machine, "--path", str(folder.path)])
+    current = initial_snapshot().by_member_reference(identity)
+    previous = current.worktree if current is not None else WORKTREE_UNFILLED
+    command = _transfer_producer_command(identity, session, home, folder)
+
+    def recover(record: StaffSnapshot) -> StaffRow | None:
+        row = record.by_id(identity)
+        if (row is not None and row.kind == "producer" and not row.awaits_legacy_removal
+                and (row.current_session, row.home, row.worktree) == (session, home, folder)):
+            return row
+        return None
+
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
         if row.kind != "producer" or row.awaits_legacy_removal:
             raise StaffRefused("transfer-producer requires an active producer")
         if any(session in (other.id, other.current_session) for other in rows if other.id != row.id):
             raise StaffRefused(f"{session}: runtime identity already belongs to another member")
+        if row.worktree != previous:
+            raise StaffRefused(f"{identity}: the producer's location changed during transfer")
         changed = replace(row, current_session=session, home=home,
                           worktree=_keep_location_fields(folder, row.worktree))
         rows[rows.index(row)] = changed
         return changed
-    with row_operation(identity):
-        return _transaction(edit)
+    try:
+        if not isinstance(_peer_staff_publication.get(), PeerStaffPublication):
+            result = _recover_committed_location(_publication_purpose(command), recover, wait=False, lock_row=identity)
+            if result is not None:
+                return result
+        return _publish_staff_location(command, folder, edit, previous=previous, lock_row=identity, wait=False)
+    except BlockingIOError as error:
+        raise StaffRefused(str(error)) from error
+
 
 
 @dataclass(frozen=True)

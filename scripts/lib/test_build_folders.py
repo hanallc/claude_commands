@@ -102,11 +102,25 @@ class FolderFormTests(unittest.TestCase):
     def test_case_variants_share_existing_ancestor_lock(self) -> None:
         root = self.root / "output"
         (root / "Repo" / "Unit").mkdir(parents=True)
-        with mock.patch.object(folders, "publication_case_sensitive", return_value=False):
+        original_open = os.open
+
+        def casefold_open(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if dir_fd is not None and path in {"repo", "unit"}:
+                path = str(path).capitalize()
+            return original_open(path, flags, mode, dir_fd=dir_fd)
+
+        existing = (root / "Repo" / "Unit").stat()
+        verify = cast(Callable[[folders.PublicationName], folders.VerifiedPublicationName],
+                      getattr(folders, "_publication_name"))
+        variant = folders.PublicationName(root, root / "repo" / "unit" / "new")
+        with (mock.patch.object(folders, "publication_case_sensitive", return_value=False),
+              mock.patch.object(os, "open", side_effect=casefold_open)):
+            checked = verify(variant)
+            self.assertEqual(checked.ancestor, variant.path.parent)
+            self.assertEqual((checked.device, checked.inode), (existing.st_dev, existing.st_ino))
             with folders.hold_publication_names((folders.PublicationName(root, root / "Repo" / "Unit"),)):
                 with self.assertRaises(BlockingIOError):
-                    with folders.hold_publication_names(
-                            (folders.PublicationName(root, root / "repo" / "unit" / "new"),), borrow=False):
+                    with folders.hold_publication_names((variant,), borrow=False):
                         self.fail("the unit prefix is held")
 
     def test_case_variants_contend_before_leaf_creation(self) -> None:
@@ -195,6 +209,21 @@ for path in (original, staged, original.parent, staged / "child"):
         refused = subprocess.run(command, capture_output=True, text=True, timeout=15)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("JSONDecodeError", refused.stderr)
+
+    def test_cached_publication_index_refuses_an_edited_journal(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        name = folders.PublicationName(root, root / "repo")
+        names = (name,)
+        with folders.hold_publication_names(names):
+            pending = folders.reserve_publication(uuid4(), "adopt unit", names, name)
+        self.assertIn(str(pending.operation), folders.publication_removal_use(names))
+        journal = cast(Callable[[object], Path], getattr(folders, "_publication_journal"))(pending.operation)
+        before = journal.parent.stat()
+        _ = journal.write_text("invalid recovery state")
+        self.assertEqual(journal.parent.stat().st_mtime_ns, before.st_mtime_ns)
+        with self.assertRaises(json.JSONDecodeError):
+            _ = folders.publication_removal_use(names)
 
     def write_config(self, *, alias: str = "claude", machine_root: str = "disk") -> None:
         _ = self.config.write_text(

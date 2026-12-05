@@ -1375,6 +1375,20 @@ class StaffTests(StaffCommandTestCase):
             _ = staff.set_worktree(unit.id, staff.PresentWorktree("mac", managed), expected=location)
         self.assertEqual(staff.by_id(unit.id), published)
 
+    def test_transfer_producer_command_refuses_a_held_destination(self) -> None:
+        root = build_folders.build_root()
+        old = root / "project/producer/old"
+        new = root / "project/producer/new"
+        machine = remote.local_machine()
+        producer = fixture_member("producer", name="transfer", worktree=staff.PresentWorktree(machine, old))
+        before = self.staff_state()
+        with build_folders.hold_publication_names((build_folders.PublicationName(root, new),)):
+            result = Context().run(self.cli, "transfer-producer", producer.id, fixture_runtime_id("recipient"),
+                              "--home", str(self.root / "account"), "--machine", machine, "--path", str(new),
+                              code=2)
+        self.assertIn("publication", result.stderr)
+        self.assertEqual(self.staff_state(), before)
+
     def test_peer_proof_requires_the_former_and_new_assignment(self) -> None:
         root = build_folders.build_root()
         old = root / "project/models/former"
@@ -1394,6 +1408,94 @@ class StaffTests(StaffCommandTestCase):
             request = replace(request, operation=saved.operation)
             self.assertEqual(proof(request, "move"), staff.StaffPublication(saved.operation, "move"))
             build_folders.settle_publication(saved)
+
+    def test_peer_proof_refuses_the_former_assignment_as_destination(self) -> None:
+        root = build_folders.build_root()
+        old = root / "project/models/former"
+        new = root / "project/models/next"
+        machine = remote.local_machine()
+        names = build_folders.publication_names((old, new))
+        with build_folders.hold_publication_names(names):
+            saved = build_folders.reserve_publication(uuid4(), "move", names, names[0])
+            request = staff.PeerStaffPublication(saved.operation, machine, (old, new), root, old)
+            reply = self.cli("publication-proof", request.encode(), "move", code=2)
+            self.assertIn("does not name the new assignment", reply.stderr)
+            build_folders.settle_publication(saved)
+
+    def test_move_to_unmanaged_location_settles_the_former_assignment(self) -> None:
+        root = build_folders.build_root()
+        old = root / "project/models/former"
+        new = self.root / "outside-managed-roots"
+        new.mkdir()
+        machine = remote.local_machine()
+        _, unit, _ = self.tree()
+        former = staff.PresentWorktree(machine, old)
+        _ = staff.set_worktree(unit.id, former, expected=unit.worktree)
+        destination = staff.PresentWorktree(machine, new)
+        names = build_folders.checkout_publication_names(old)
+        self.assertEqual(staff.set_worktree(unit.id, destination, expected=former).worktree, destination)
+        self.assertEqual(build_folders.publication_removal_use(names), "")
+
+    def test_move_names_the_unmanaged_destination_with_a_managed_target_link(self) -> None:
+        machine = remote.local_machine()
+        settings = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+        write_private_build_roots(settings, self.root, machine)
+        root = self.root / "build"
+        self.assertEqual(build_folders.build_root(), root)
+        old = root / "project/models/former"
+        linked = root / "project/models/linked"
+        linked.mkdir(parents=True)
+        new = self.root / "outside-managed-roots"
+        new.mkdir()
+        (new / "target").symlink_to(linked, target_is_directory=True)
+        _, unit, _ = self.tree()
+        former = staff.PresentWorktree(machine, old)
+        _ = staff.set_worktree(unit.id, former, expected=unit.worktree)
+        destination = staff.PresentWorktree(machine, new)
+        names = build_folders.publication_names((old, linked))
+        with mock.patch.object(build_folders, "reserve_publication", wraps=build_folders.reserve_publication) as reserve:
+            self.assertEqual(staff.set_worktree(unit.id, destination, expected=former).worktree, destination)
+        reserve.assert_called_once_with(mock.ANY, mock.ANY, names, build_folders.PublicationName(new.parent, new),
+                                        destination_is_managed=False)
+        self.assertEqual(build_folders.publication_removal_use(names), "")
+
+    def test_move_to_an_unmanaged_mount_holds_the_former_managed_names(self) -> None:
+        machine = remote.local_machine()
+        settings = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+        write_private_build_roots(settings, self.root, machine)
+        build = self.root / "build"
+        old = build / "project/models/former"
+        new = self.root / "mounted-location"
+        new.mkdir()
+        _, unit, _ = self.tree()
+        former = staff.PresentWorktree(machine, old)
+        _ = staff.set_worktree(unit.id, former, expected=unit.worktree)
+        target = staff.PresentWorktree(machine, new)
+        names = build_folders.checkout_publication_names(old)
+        target_stat = new.stat()
+        mount = cast(Callable[[int], str], getattr(build_folders, "_removal_mount"))
+        write = cast(Callable[..., None], getattr(staff, "_store"))
+
+        def separate_mount(descriptor: int) -> str:
+            if os.path.samestat(os.fstat(descriptor), target_stat):
+                return "fixture mount"
+            return mount(descriptor)
+
+        def take_former_names() -> None:
+            with build_folders.hold_publication_names(names):
+                self.fail("the former location must stay held")
+
+        def observe_write(*args: object, **kwargs: object) -> None:
+            self.assertIn("remains unresolved", build_folders.publication_removal_use(names))
+            with self.assertRaises(build_folders.PublicationNameHeld):
+                Context().run(take_former_names)
+            write(*args, **kwargs)
+
+        with (mock.patch.object(build_folders, "_removal_mount", side_effect=separate_mount),
+              mock.patch.object(staff, "_store", side_effect=observe_write) as stored):
+            self.assertEqual(staff.set_worktree(unit.id, target, expected=former).worktree, target)
+        stored.assert_called_once()
+        self.assertEqual(build_folders.publication_removal_use(names), "")
 
     def test_clone_retries_settle_a_committed_publication_after_a_lost_reply(self) -> None:
         source = fixture_member("producer", name="morty")
@@ -2421,7 +2523,7 @@ class StaffTests(StaffCommandTestCase):
         home, folder = staff.SessionHome(self.root / "mac/.claude5"), staff.PresentWorktree("mac", self.root / "mac/launch")
         with self.machine("mac"):
             moved = staff.transfer_producer(morty.id, session, home, folder)
-        self.assertEqual([command[0] for command in self.ssh_commands()], ["transfer-producer"])
+        self.assertEqual([command[0] for command in self.ssh_commands()], ["show", "transfer-producer"])
         self.assertEqual(moved, replace(morty, current_session=session, home=home, worktree=folder))
         self.assertEqual(staff.by_id(morty.id), moved)
 
@@ -2443,7 +2545,7 @@ class StaffTests(StaffCommandTestCase):
                 self.assertEqual(staff.producer_creation_registry("read", "dwight"),
                                  staff.ProducerCreationRegistryStatus.ABSENT)
             self.assertNotIn("dwight", registry.read_text())
-            self.assertEqual([command[:2] for command in self.ssh_commands()[1:]],
+            self.assertEqual([command[:2] for command in self.ssh_commands()[2:]],
                              [["producer-creation", action] for action in
                               ("claim", "read-named", "claim", "finish", "read-named", "finish", "read-named")])
 

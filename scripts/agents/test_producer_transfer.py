@@ -4,7 +4,7 @@ from __future__ import annotations
 import io
 import os
 import unittest
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import replace
@@ -17,7 +17,7 @@ from scripts.agents import pane_record, producer_transfer, remote, restart, shut
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import build_folders
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
@@ -131,6 +131,60 @@ class ProducerTransferTests(unittest.TestCase):
             self.assertEqual(staff.by_id(row.id), row)
             self.assertEqual(pane_record.read("agents"), before)
             self.assertEqual(fixture.steps, [])
+
+    def test_transfer_recovers_the_former_names_after_the_staff_reply_is_lost(self) -> None:
+        with transfer_fixture("claude", "claude:opus:high") as fixture:
+            world = fixture.world
+            old = world.folder.parent / "former"
+            old.mkdir()
+            config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+            _ = write_config_fixture(config, f"roots.workspace={world.folder.parent}\n")
+            write_private_build_roots(config, world.case.root / "build")
+            producer = fixture.producer()
+            initial = staff.set_worktree(producer.id, staff.PresentWorktree(remote.local_machine(), old),
+                                         expected=producer.worktree)
+            former_names = build_folders.checkout_publication_names(old)
+            store = cast(Callable[..., None], getattr(staff, "_store"))
+
+            def lose_reply(*args: object, **kwargs: object) -> None:
+                store(*args, **kwargs)
+                raise staff.StaffUnreadable("lost staff reply")
+
+            with (patch.object(staff, "_store", side_effect=lose_reply),
+                  self.assertRaisesRegex(staff.StaffUnreadable, "lost staff reply")):
+                _ = fixture.transfer()
+            moved = staff.authority_snapshot().by_id(initial.id)
+            assert moved is not None
+            self.assertEqual(moved.current_session, world.identity)
+            self.assertIn("remains unresolved", build_folders.publication_removal_use(former_names))
+            with patch.object(staff, "_store", side_effect=AssertionError("transfer wrote the row again")):
+                _ = fixture.transfer()
+            self.assertEqual(staff.authority_snapshot().by_id(initial.id), moved)
+            self.assertEqual(build_folders.publication_removal_use(former_names), "")
+            self.assertEqual(fixture.steps.count(f"stop {OLD_SESSION}"), 1)
+
+    def test_transfer_refuses_a_target_link_added_after_an_empty_hold(self) -> None:
+        with transfer_fixture("claude", "claude:opus:high") as fixture:
+            folder = fixture.world.folder
+            config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+            _ = write_config_fixture(config, f"roots.workspace={fixture.world.case.root / 'other-worktrees'}\n")
+            root = fixture.world.case.root / "build"
+            write_private_build_roots(config, root)
+            self.assertEqual(build_folders.build_root(), root)
+            row = fixture.producer()
+            output = root / "project/producer/new"
+            output.mkdir(parents=True)
+            self.assertEqual(build_folders.checkout_publication_names(folder), ())
+
+            def stop(row: staff.StaffRow, client: herdr.Herdr) -> bool:
+                (folder / "target").symlink_to(output, target_is_directory=True)
+                return fixture.stop_row(row, client)
+
+            with (patch.object(restart, "stop_row", side_effect=stop),
+                  self.assertRaisesRegex(ValueError, "outside its outer hold")):
+                _ = fixture.transfer()
+            self.assertEqual(staff.by_id(row.id), row)
+            self.assertEqual(fixture.steps, ["panes", f"stop {OLD_SESSION}", f"close {OLD_PANE}"])
 
     def test_a_producer_moves_to_a_session_of_the_profile_family(self) -> None:
         cases: tuple[tuple[Literal["claude", "codex"], str], ...] = (

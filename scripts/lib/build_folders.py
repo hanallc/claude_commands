@@ -782,21 +782,20 @@ def publication_names(paths: Iterable[Path], *, build: Path | UseConfiguredValue
     return tuple(names)
 
 
-def checkout_publication_names(checkout: Path, *outputs: Path) -> tuple[PublicationName, ...]:
+def checkout_publication_names(checkout: Path, *outputs: Path,
+                               verify_assignments: bool = False) -> tuple[PublicationName, ...]:
     """Include a checkout, its corresponding output and its current target."""
     workspace = _publication_workspace()
     build = build_root().resolve()
     path = checkout.absolute()
     source = path.resolve()
-    names = [path, *outputs, *_output_folder_protection().recorded_output_names(path)]
+    protection = _output_folder_protection()
+    names = [path, *outputs, *protection.recorded_output_names(path, verify_assignments=verify_assignments)]
     if path != source:
-        names.extend(_output_folder_protection().recorded_output_names(source))
+        names.extend(protection.recorded_output_names(source, verify_assignments=verify_assignments))
     for location in dict.fromkeys((path, source)):
         if location.is_relative_to(workspace) and location != workspace:
             names.append(build / location.relative_to(workspace))
-    target = path / "target"
-    if target.is_symlink():
-        names.append(target.resolve())
     return publication_names(names, build=build, workspace=workspace)
 
 
@@ -821,7 +820,7 @@ def publication_case_sensitive(directory: int) -> bool:
     raise ValueError("cannot verify the publication volume's naming rules")
 
 
-def _publication_name(name: PublicationName) -> VerifiedPublicationName:
+def _publication_name(name: PublicationName, *, allow_leaf_mount: bool = False) -> VerifiedPublicationName:
     root, path = name.root, name.path
     if (not root.is_absolute() or path == root or not path.is_relative_to(root)
             or ".." in path.parts or root.resolve() != root):
@@ -856,7 +855,10 @@ def _publication_name(name: PublicationName) -> VerifiedPublicationName:
                 break
             _ = opened.callback(os.close, child)
             info = os.fstat(child)
-            if info.st_dev != root_info.st_dev or _removal_mount(child) != mount:
+            child_mount = _removal_mount(child)
+            if allow_leaf_mount and index == len(relative):
+                mount = child_mount
+            elif info.st_dev != root_info.st_dev or child_mount != mount:
                 raise ValueError(f"{path}: the publication path crosses a mount")
             directory = child
             ancestor /= component
@@ -949,7 +951,7 @@ class PublicationHold:
         return any(parent.contains(key) for parent in self.keys)
 
 
-_publication_hold: ContextVar[PublicationHold] = ContextVar("publication_hold", default=PublicationHold(frozenset()))
+_publication_hold: ContextVar[PublicationHold | None] = ContextVar("publication_hold", default=None)
 
 
 @contextmanager
@@ -959,13 +961,18 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
     verified = {name: _publication_name(name) for name in names}
     keys = frozenset(name.key for name in verified.values())
     outer = _publication_hold.get()
-    if borrow and outer.keys:
+    if borrow and outer is not None:
         if not all(outer.covers(key) for key in keys):
             raise ValueError("the publication needs names outside its outer hold")
         yield outer
         return
+    hold = PublicationHold(keys)
     if not keys:
-        yield outer
+        token = _publication_hold.set(hold)
+        try:
+            yield hold
+        finally:
+            _publication_hold.reset(token)
         return
     state = _publication_state()
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -983,7 +990,6 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
             current = _publication_name(name)
             if current != previous:
                 raise ValueError(f"{name.path}: the publication name changed during lock acquisition")
-        hold = PublicationHold(keys)
         token = _publication_hold.set(hold)
         try:
             yield hold
@@ -999,6 +1005,10 @@ class PublicationReservation:
     purpose: str
     names: tuple[PublicationKey, ...]
     destination: VerifiedPublicationName
+
+    @property
+    def protected_names(self) -> tuple[PublicationName, ...]:
+        return tuple(PublicationName(key.root, key.root.joinpath(*key.components)) for key in self.names)
 
     def encode(self) -> str:
         return json.dumps({
@@ -1042,7 +1052,7 @@ def _publication_reservation(path: Path, purpose: str, names: list[object],
               str() as ancestor, int() as device, int() as inode]:
             key = _publication_key([root, parts])
             keys = tuple(_publication_key(name) for name in names)
-            if key in keys and Path(ancestor).is_absolute():
+            if keys and Path(ancestor).is_absolute():
                 return PublicationReservation(UUID(path.stem), purpose, keys, VerifiedPublicationName(
                     key, root_device, root_inode, mount, Path(ancestor), device, inode))
         case _:
@@ -1055,10 +1065,11 @@ def _publication_journal(operation: UUID) -> Path:
 
 
 def publication_proof(operation: UUID, purpose: str, destination: PublicationName,
-                      names: Collection[PublicationName]) -> PublicationReservation:
+                      names: Collection[PublicationName], *,
+                      destination_is_managed: bool = True) -> PublicationReservation:
     """Verify the destination and find its outstanding journal on this host."""
     pending = _read_publication_reservation(_publication_journal(operation))
-    current = _publication_name(destination)
+    current = _publication_name(destination, allow_leaf_mount=not destination_is_managed)
     keys = {_publication_name(name).key for name in names}
     if keys != set(pending.names):
         raise ValueError("the staff publication journal does not cover every affected name")
@@ -1113,29 +1124,47 @@ class PendingPublicationIndex:
         return None
 
 
-def _pending_generation(folder: Path) -> tuple[int, int, int, int]:
+def _journal_identity(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _pending_generation(folder: Path) -> tuple[tuple[int, ...], tuple[tuple[str, tuple[int, ...]], ...]]:
     info = folder.lstat()
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError(f"{folder}: invalid staff publication journal directory")
-    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+    with os.scandir(folder) as entries:
+        journals = tuple(sorted((entry.name, _journal_identity(entry.stat(follow_symlinks=False)))
+                                for entry in entries if entry.name.endswith(".json")))
+    return _journal_identity(info), journals
 
 
 @lru_cache(maxsize=16)
-def _read_publication_index(folder: Path, generation: tuple[int, int, int, int]) -> PendingPublicationIndex:
+def _read_publication_index(
+    folder: Path, generation: tuple[tuple[int, ...], tuple[tuple[str, tuple[int, ...]], ...]],
+) -> PendingPublicationIndex:
     index = PendingPublicationIndex.read(folder)
     if _pending_generation(folder) != generation:
         raise ValueError("the staff publication journals changed during indexing")
     return index
 
 
-# The directory changes when a publisher creates or settles an immutable journal.
 def _publication_index() -> PendingPublicationIndex:
     folder = _publication_state() / "pending"
     try:
         generation = _pending_generation(folder)
     except FileNotFoundError:
+        if os.path.lexists(folder):
+            raise
         return PendingPublicationIndex((), {}, {})
     return _read_publication_index(folder, generation)
+
+
+def pending_publication(purpose: str) -> PublicationReservation | None:
+    """Find the saved operation for a request."""
+    matches = [pending for pending in _publication_index().entries if pending.purpose == purpose]
+    if len(matches) > 1:
+        raise ValueError("several staff publication journals match this request")
+    return matches[0] if matches else None
 
 
 def publication_removal_use(names: Collection[PublicationName]) -> str:
@@ -1158,7 +1187,8 @@ _parent_publication: ContextVar[frozenset[UUID]] = ContextVar("parent_publicatio
 @contextmanager
 def resume_publication(reservation: PublicationReservation) -> Generator[None]:
     """Allow a nested staff write under the existing durable reservation."""
-    if not all(map(_publication_hold.get().covers, reservation.names)):
+    hold = _publication_hold.get()
+    if hold is None or not all(map(hold.covers, reservation.names)):
         raise ValueError("resuming staff publication requires a hold for every affected name")
     token = _parent_publication.set(_parent_publication.get() | {reservation.operation})
     try:
@@ -1168,12 +1198,13 @@ def resume_publication(reservation: PublicationReservation) -> Generator[None]:
 
 
 def reserve_publication(operation: UUID, purpose: str, names: Collection[PublicationName],
-                        destination: PublicationName) -> PublicationReservation:
+                        destination: PublicationName, *, destination_is_managed: bool = True) -> PublicationReservation:
     """Save intent while the caller holds each affected name."""
-    verified = _publication_name(destination)
+    verified = _publication_name(destination, allow_leaf_mount=not destination_is_managed)
     keys = tuple(sorted({_publication_name(name).key for name in names}))
     hold = _publication_hold.get()
-    if verified.key not in keys or not all(map(hold.covers, keys)):
+    if (hold is None or not keys or (destination_is_managed and verified.key not in keys)
+            or not all(map(hold.covers, keys))):
         raise ValueError("staff publication requires a hold for every affected name")
     pending_entries = _publication_index().entries
     for pending in pending_entries:
@@ -1193,7 +1224,8 @@ def reserve_publication(operation: UUID, purpose: str, names: Collection[Publica
 
 def settle_publication(reservation: PublicationReservation) -> None:
     """Clear the journal only after the caller confirms the publication outcome."""
-    if not all(map(_publication_hold.get().covers, reservation.names)):
+    hold = _publication_hold.get()
+    if hold is None or not all(map(hold.covers, reservation.names)):
         raise ValueError("settling staff publication requires a hold for every affected name")
     path = _publication_journal(reservation.operation)
     if _read_publication_reservation(path) != reservation:
@@ -5965,7 +5997,7 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
 
 
 class _OutputFolderProtection(Protocol):
-    def recorded_output_names(self, checkout: Path, /) -> tuple[Path, ...]: ...
+    def recorded_output_names(self, checkout: Path, /, *, verify_assignments: bool = False) -> tuple[Path, ...]: ...
     def managed_move_names(self) -> Iterator[PublicationName]: ...
     def unprotected_output_folders(self, paths: tuple[Path, ...], root: Path, /) -> tuple[Path, ...]: ...
     def staff_home_output_use(self, path: Path, root: Path, /) -> str: ...
