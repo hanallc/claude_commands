@@ -2898,6 +2898,30 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(batch.count("Report after the lost reply."), 1)
         self.assertNotIn("Report before the lost reply.", batch)
 
+    def test_producer_timer_rearms_for_the_next_group_while_a_receipt_is_pending(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Report with a pending receipt.").outcome, "kept")
+        key = review_hold.BatchRecipientKey(str(self.staff_rows["recipient"].id))
+        due = at + timedelta(seconds=60)
+        with mock.patch.object(send, "now", return_value=due):
+            batch = review_hold.reserve_producer_batch(key, due.timestamp())
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        later = at + timedelta(seconds=61)
+        with mock.patch.object(send, "now", return_value=later):
+            report = review_hold.ReviewMessage("fixture", later.timestamp(), "Report for the next group.")
+            _ = review_hold.keep_producer_message(key, report, urgent=False)
+        timers = FakeProducerTimers(self.root)
+        callback, = timers.active_callbacks()
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=120)),
+              mock.patch.object(send, "send", return_value=send.Result("pending", send.POSTMASTER_UNCONFIRMED))):
+            self.assertEqual(send.release_batch_from_timer(key, callback.unit).outcome, "pending")
+
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        retry, = timers.active_callbacks()
+        self.assertNotEqual(retry.unit, callback.unit)
+        self.assertIn("--on-active=1.000000s", retry.arguments)
+
     def director_batch(self, *, showrunner: bool = False) -> datetime:
         self.session("recipient", "Recipient", listen=True)
         at = self.producer_batch()

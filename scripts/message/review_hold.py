@@ -1064,11 +1064,13 @@ def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
         if _stop_completed_timer(key, state, unit=unit) is not None:
             return False
         at = time()
-        if isinstance(state.releasing, NoReservedMessageBatch) and not _pause_transfer_needs_recovery(key, state):
+        director = key.value.startswith(DIRECTOR_BATCH_PREFIX)
+        if ((not director or isinstance(state.releasing, NoReservedMessageBatch))
+                and not _pause_transfer_needs_recovery(key, state)):
             release = _release_time(state)
             if isinstance(release, ProducerReleaseTime) and release.epoch > at and not state.ready:
                 _ = _schedule(key, state, release, replace_active=True)
-                return not key.value.startswith(DIRECTOR_BATCH_PREFIX)
+                return not director
         if not isinstance(timer, ScheduledProducerTimer) or timer.unit != unit:
             _write_state(path, replace(state, timer=ScheduledProducerTimer(unit, ProducerReleaseTime(at))))
         return True
