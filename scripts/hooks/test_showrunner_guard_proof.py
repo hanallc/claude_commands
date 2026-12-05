@@ -183,9 +183,7 @@ OTHER_CODEX = guard_group("Bash", "fixture-other-hook")
 def allow_slow_guard_fixture(environment: dict[str, str]) -> None:
     # Allow for a slow, loaded guest in tests that do not check the deadline.
     config = Path(environment["CONF_DIR"]) / "showrunner_write_guard.conf"
-    source, count = re.subn(r"(?m)^hook_io_overhead_seconds=.*$", "hook_io_overhead_seconds=15", config.read_text())
-    assert count == 1
-    _ = config.write_text(source)
+    _ = write_config_fixture(config, "policy_timeout_seconds=2\nreport_budget_seconds=0.1\nhook_io_overhead_seconds=15\n")
     environment["GUARD_PROOF_SETUP_SECONDS"] = "30"
 
 
@@ -780,6 +778,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         try:
             StandbyWriterFixture.setUpClass()
             fixture.setUp()
+            allow_slow_guard_fixture(fixture.env)
             _ = fixture.git("switch", "-c", "main")
             integration = fixture.root / "integration"
             _ = fixture.git("worktree", "add", str(integration), "build-followups")
@@ -838,6 +837,7 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         fixture.bind_fixture(self.root / "checkpoint-publication")
         with isolated_staff_file(Path(fixture.env["STAFF_FILE"]), fixture.env):
             fixture.build_fixture()
+            allow_slow_guard_fixture(fixture.env)
             fixture.known_flakes = "fixture"
             fixture.production_doc()
             test_output = "Guarded checkpoint test output."
