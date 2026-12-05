@@ -1302,6 +1302,79 @@ class BuildFolderTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(Path(folders.__file__)), *arguments],
                               text=True, capture_output=True, timeout=10)
 
+    def test_a_build_root_inside_the_guest_root_supports_claims_and_removal(self) -> None:
+        build = self.root / "build"
+        copy = build / "repo/unit/1"
+        copy.mkdir(parents=True)
+        info = self.root.stat()
+        with (folders.verified_guest_removal_root(self.root, (info.st_dev, info.st_ino)),
+              folders.use_build_root(build),
+              folders.authorized_removal_parent(copy) as parent):
+            with folders.build_folder_claim_lock(copy, build, exclusive=False) as claim:
+                self.assertIsNotNone(claim)
+                with (self.assertRaisesRegex(folders.BuildFolderClaimHeld, "the build folder claim lock is held"),
+                      folders.build_folder_claim_lock(copy, build, exclusive=True, checked_parent=parent)):
+                    self.fail("The exclusive claim was accepted while the shared claim was held.")
+                self.assertTrue(copy.is_dir())
+            with folders.build_folder_claim_lock(copy, build, exclusive=True, checked_parent=parent) as claim:
+                self.assertIsNotNone(claim)
+                self.assertTrue(folders.remove_build_folder(copy, parent=parent, wait=False))
+        self.assertFalse(copy.exists())
+
+    def test_a_guest_path_outside_the_build_root_checks_the_guest_identity(self) -> None:
+        guest = self.root / "guest"
+        build, candidate = guest / "build", guest / "candidate"
+        build.mkdir(parents=True)
+        candidate.mkdir()
+        info = guest.stat()
+        with (folders.verified_guest_removal_root(guest, (info.st_dev, info.st_ino)),
+              folders.use_build_root(build)):
+            with folders.authorized_removal_parent(candidate) as parent:
+                self.assertEqual(parent.root, guest)
+            _ = guest.rename(self.root / "former-guest")
+            candidate.mkdir(parents=True)
+            with self.assertRaisesRegex(folders.RemovalTreeChanged, "the guest gate parent changed"):
+                with folders.authorized_removal_parent(candidate):
+                    self.fail("The changed guest root was accepted.")
+        self.assertTrue(candidate.is_dir())
+
+    def test_a_build_root_inside_the_guest_root_checks_the_guest_identity(self) -> None:
+        guest = self.root / "guest"
+        build = guest / "build"
+        candidate = build / "candidate"
+        candidate.mkdir(parents=True)
+        info = guest.stat()
+        with (folders.verified_guest_removal_root(guest, (info.st_dev, info.st_ino)),
+              folders.use_build_root(build)):
+            _ = guest.rename(self.root / "former-guest")
+            candidate.mkdir(parents=True)
+            with self.assertRaisesRegex(folders.RemovalTreeChanged, "the guest gate parent changed"):
+                with folders.authorized_removal_parent(candidate):
+                    self.fail("The changed guest root was accepted.")
+        self.assertTrue(candidate.is_dir())
+
+    def test_a_build_root_inside_the_guest_root_refuses_an_intermediate_mount(self) -> None:
+        guest = self.root / "guest"
+        mounted = guest / "mount"
+        build = mounted / "build"
+        candidate = build / "candidate"
+        candidate.mkdir(parents=True)
+        info = guest.stat()
+        identity = mounted.stat()
+        mount_id = removal_guard.mount_id
+
+        def changed_mount(descriptor: int) -> str:
+            return "nested mount" if os.path.samestat(identity, os.fstat(descriptor)) else mount_id(descriptor)
+
+        with (folders.verified_guest_removal_root(guest, (info.st_dev, info.st_ino)),
+              folders.use_build_root(build),
+              mock.patch.object(removal_guard, "mount_id", side_effect=changed_mount),
+              mock.patch.object(folders, "_mac_mount_points", return_value={Path("/"), mounted})):
+            with self.assertRaisesRegex(folders.RemovalTreeChanged, "the removal crosses a mount"):
+                with folders.authorized_removal_parent(candidate):
+                    self.fail("The intermediate mount was accepted.")
+        self.assertTrue(candidate.is_dir())
+
     def test_refuses_a_directory_that_contains_the_configured_build_root(self) -> None:
         ancestor = self.root / "ancestor"
         build = ancestor / "build"
@@ -2167,7 +2240,7 @@ def lease_step(*args, **kwargs):
     interrupt()
 def fstat_step(fd):
     inode = fstat(fd)
-    if stat.S_ISREG(inode.st_mode):
+    if stat.S_ISREG(inode.st_mode) and lock.exists() and os.path.samestat(inode, lock.stat()):
         descriptors.append(fd)
         interrupt()
     return inode
@@ -2572,6 +2645,10 @@ locks.probe_retry_seconds=0.005
         checked = real / entry.relative_to(alias)
         replacement = self.root / "replacement"
         replacement.mkdir()
+        guest = self.root / "guest"
+        guest.mkdir()
+        guest_status = guest.stat()
+        enclosing_status = self.root.stat()
 
         resolve = Path.resolve
         resolved_after_lease: list[Path] = []
@@ -2589,8 +2666,15 @@ locks.probe_retry_seconds=0.005
             alias_moved = True
             return True
 
-        with folders.use_build_root(alias), mock.patch.object(Path, "resolve", track_resolve):
-            self.assertTrue(folders.remove_build_folder(entry, prepare=move_alias))
+        with folders.use_build_root(alias):
+            with folders.verified_guest_removal_root(
+                self.root, (enclosing_status.st_dev, enclosing_status.st_ino),
+            ):
+                self.assertFalse(folders.remove_build_folder(entry, prepare=move_alias))
+                self.assertFalse(alias_moved)
+            with (folders.verified_guest_removal_root(guest, (guest_status.st_dev, guest_status.st_ino)),
+                  mock.patch.object(Path, "resolve", track_resolve)):
+                self.assertTrue(folders.remove_build_folder(entry, prepare=move_alias))
         self.assertEqual(resolved_after_lease, [])
         self.assertFalse(checked.exists())
         self.assertFalse(checked.with_name(lock.name).exists())
