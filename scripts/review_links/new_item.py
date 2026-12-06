@@ -30,6 +30,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
 from scripts.production import investigation, producer_map, record_store, repeat_rule, staff, the_list
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, review_items, review_page, review_submissions
+from scripts.review_links.console_text import ModelReview
 
 SOURCE = "nate via /new_item"
 OPTIONS_TARGET = f"{review_page.NEW_ITEM_PATH}?page=list"
@@ -602,6 +603,14 @@ def words_text(item_type: ItemType, description: str, extra: str) -> str:
     return first + (f"\n\n{extra.strip()}" if extra.strip() else "")
 
 
+def _review_draft(session: str, assignee: staff.StaffId, kind: str, words: str) -> None:
+    """Give the model the title once and keep the original words for filing."""
+    title, _, body = words.lstrip().partition("\n")
+    draft = f"## {title.strip()}\n\n{body.lstrip()}" if body.strip() else f"## {title.strip()}"
+    if reason := ModelReview(("new-item", session, assignee, kind)).refusal(draft, kind):
+        raise record_store.SubmissionError(reason)
+
+
 class FilingRefusal(StrEnum):
     INVALID_SCHEDULE = "invalid schedule"
     UNKNOWN_ASSIGNEE = "unknown assignee"
@@ -924,8 +933,11 @@ def main(arguments: list[str] | None = None) -> int:
             else:
                 members = staff.snapshot()
                 filing = prepare_scheduled(args.assignee, words, members)
+                run = filing.schedule.first if isinstance(filing.schedule, the_list.ScheduledSeries) else filing.schedule
+                _review_draft(args.session, filing.member.id, args.item_type, run.words)
                 _say_schedule(filing.readback)
                 saved = filing.save()
+                ModelReview(("new-item", args.session, filing.member.id, args.item_type)).saved()
                 print(filing_receipt(filing.assignment, saved.id))
                 warning = scheduled_notice(saved, filing.keeper, members)
                 if warning:
@@ -967,6 +979,7 @@ def main(arguments: list[str] | None = None) -> int:
                 if isinstance(recipient, Refusal):
                     print(f"new_item: {recipient.reason}", file=sys.stderr)
                     return Outcome.REFUSED
+                _review_draft(args.session, member.id, item_type, words)
                 draft = PendingListDraft("r6-" + secrets.token_hex(16), recipient.id, new_item_dialog.PageRecipient.PRODUCER, member.id, reference)
                 path = scope / draft_path(address, args.session, member.id, item_type, words).with_suffix(".draft").name
                 scope.mkdir(mode=0o700, exist_ok=True)
@@ -983,6 +996,8 @@ def main(arguments: list[str] | None = None) -> int:
                 path.unlink()
                 if path.parent == scope and not any(scope.iterdir()):
                     scope.rmdir()
+            if reply.status == 200:
+                ModelReview(("new-item", args.session, draft.assignee, item_type)).saved()
         if reply.status != 200:
             print(f"new_item: {_server_error(reply)}", file=sys.stderr)
             return Outcome.FAILED

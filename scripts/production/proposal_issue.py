@@ -30,6 +30,7 @@ from typing import cast
 
 
 from scripts.console_text import check as console_text
+from scripts.review_links.console_text import ModelReview
 
 from scripts.lib import atomic_file, urgency  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
@@ -624,12 +625,15 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
     """Review the reply and return a function that checks and saves it."""
     selected = Issue(path, frontmatter(path))
     reply = "Answer: " + words
+    model = ModelReview(("review-answer", key.request_id, reply_tokens.digest(reply_tokens.RawReplyToken(token))))
     if not _submission_reply_is_repeat(selected, key, reply, token, owner, review_log(selected)):
-        console_text.require(words, "reply", identity=f"{path}/{key.request_id}", refusal=Refusal)
+        model.require_reply(words, Refusal)
 
     def save() -> bool:
-        return record_review(path, reply, NoMark(), datetime.now(user_zone()).date(), owner,
-                             submission_reply=ProposalSubmissionReply(owner, key, token, selected))
+        changed = record_review(path, reply, NoMark(), datetime.now(user_zone()).date(), owner,
+                                submission_reply=ProposalSubmissionReply(owner, key, token, selected))
+        model.saved()
+        return changed
 
     return save
 

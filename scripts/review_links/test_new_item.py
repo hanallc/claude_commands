@@ -24,9 +24,11 @@ from zoneinfo import ZoneInfo
 from uuid import uuid4
 
 from scripts.agents.remote import local_machine
+from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import conf, file_lock, main_publish
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.notify import review
 from scripts.production import investigation, record_store, staff, the_list
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
@@ -125,6 +127,7 @@ class ServerFixture(unittest.TestCase):
         _ = write_config_fixture(self.folder / "user_zone.conf")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.folder),
                                                                         "XDG_STATE_HOME": str(self.folder / "state")})))
+        self.enterContext(accepting_console_text())
         self.server = FakeServer()
         _ = self.enterContext(mock.patch.object(new_item, "exchange", side_effect=self.server.exchange))
         _ = self.enterContext(mock.patch.object(for_you, "console_address", return_value=ADDRESS))
@@ -368,6 +371,23 @@ class NewItemTests(ServerFixture):
         self.assertEqual((code, output), (0, "Bug \u2192 bob. List item 3.\n"))
         self.assertEqual(self.server.posts[0]["recipient_id"], BOB.id)
         self.assertEqual(self.server.posts[0]["assignee_id"], BOB.id)
+
+    def test_new_item_presents_the_first_line_to_the_model_once(self) -> None:
+        title = "Keep the preview on the same page."
+        words = title + "\n\nUse the current screenshot."
+
+        def check(_key: review.QuestionKey, draft: str, **_options: object) -> review.QuestionOutcome:
+            if draft.count(title) != 1:
+                return review.QuestionReviewFailed(draft, ("State each fact once.",))
+            self.assertEqual(draft, f"## {title}\n\nUse the current screenshot.")
+            return review.QuestionAccepted(draft)
+
+        with mock.patch.object(review, "review_question", side_effect=check) as reader:
+            outcome, _, errors = self.run_main("proposal", "bob", words)
+        self.assertEqual((outcome, errors), (0, ""))
+        reader.assert_called_once()
+        posted, = self.server.posts
+        self.assertEqual(posted["words"], words)
 
     def test_a_showrunner_with_a_row_files_nate_extra_words_as_written(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
@@ -770,7 +790,7 @@ class ScheduledNoticeTests(unittest.TestCase):
 
 
 class NewItemServerTests(unittest.TestCase):
-    def test_each_type_files_words_that_fail_console_text_review(self) -> None:
+    def test_each_type_accepts_an_edited_draft_after_one_model_refusal(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)
         server.setUp()
@@ -783,22 +803,33 @@ class NewItemServerTests(unittest.TestCase):
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         address = for_you.ConsoleAddress("127.0.0.1", server.port)
-        words = "Check /tmp/layout.png.\n\nKeep the details as written."
+        draft = "Check the layout.\n\nKeep the details as written."
+        words = draft + "\nUse the current screenshot."
         with (mock.patch.object(server.server, "review_cache", cache),
               mock.patch.object(server.server, "delivery_status", case.status),
               mock.patch.object(for_you, "console_address", return_value=address),
               mock.patch.object(change_page, "send_message"),
               mock.patch.object(new_item, "_deliver_scheduled_notice", return_value=True),
+              mock.patch.object(review, "review_question",
+                                return_value=review.QuestionReviewFailed(draft, ("Name the screenshot.",))) as reader,
               mock.patch("platform.system", return_value="Linux")):
             for item_type in (*new_item.ItemType, new_item_dialog.SCHEDULED_KIND):
                 with self.subTest(item_type=item_type):
                     description = words + " Start 2099-11-30T09:00Z." if item_type == "scheduled" else words
                     before = {item.id for item in the_list.records(keeper.id)}
                     output, errors = io.StringIO(), io.StringIO()
+                    start = " Start 2099-11-30T09:00Z." if item_type == "scheduled" else ""
+                    reader.reset_mock()
+                    with redirect_stdout(output), redirect_stderr(errors):
+                        refused = new_item.main([item_type, bob.name, draft + start])
+                    self.assertEqual(refused, new_item.Outcome.FAILED)
+                    self.assertIn("Name the screenshot.", errors.getvalue())
+                    self.assertEqual({item.id for item in the_list.records(keeper.id)}, before)
                     with redirect_stdout(output), redirect_stderr(errors):
                         outcome = new_item.main([item_type, bob.name, description])
                     server.finish_new_item_posts()
                     self.assertEqual(outcome, new_item.Outcome.FILED, errors.getvalue())
+                    reader.assert_called_once()
                     added, = (item for item in the_list.records(keeper.id) if item.id not in before)
                     self.assertIn(f"List item {added.number}.", output.getvalue())
                     if item_type == "scheduled":

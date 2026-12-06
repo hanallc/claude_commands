@@ -2696,6 +2696,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     saved = the_list.load(MORTY.id, identity)
                     self.assertEqual(getattr(saved, field), at_limit)
 
+    def test_list_fields_accept_edits_after_one_model_refusal(self) -> None:
+        item = self.add()
+        arguments = ("update", "--source", "nate", "--id", item.id)
+        first = ("--latest-status", "The page changed.", "--next-step", "Check the result.")
+        revised = ("--latest-status", "The preview stays open.", "--next-step", "Check the preview.")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question",
+                           return_value=review.QuestionReviewFailed("", ("Name the change.",))) as reader):
+            code, _, errors = self.command(*arguments, *first)
+            self.assertEqual(code, 1)
+            self.assertIn("latest_status: Revise the list field draft.", errors)
+            self.assertIn("next_step: Revise the list field draft.", errors)
+            self.assertIn("Name the change.", errors)
+            self.assertEqual(the_list.load(MORTY.id, item.id), item)
+            limit = LIST_TEXT_LIMITS["max_chars.latest_status"]
+            code, _, errors = self.command(*arguments, "--latest-status", "x" * (limit + 1))
+            self.assertEqual(code, 1)
+            self.assertIn("--latest-status limit is", errors)
+            self.assertEqual(self.command(*arguments, *revised), (0, "", ""))
+            self.assertEqual(reader.call_count, 2)
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual((saved.latest_status, saved.next_step), (revised[1], revised[3]))
+
     def test_done_when_saves_every_result_on_add_and_update(self) -> None:
         done = ("The operator can open the List, find the correct item, and see who owns the next step. "
                 "The producer can update that step and confirm that the List shows the new text after a reload.")

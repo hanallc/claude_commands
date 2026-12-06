@@ -35,6 +35,7 @@ from urllib.parse import parse_qs, urlsplit
 from weakref import WeakSet, WeakValueDictionary, finalize
 
 from scripts.console_text import check as console_text
+from scripts.notify import review
 
 from scripts.agents import remote
 from scripts.lib import build_folders, process_start
@@ -59,6 +60,7 @@ from scripts.production.production_doc import Refusal as Refusal, read_productio
 from scripts.feature_log import feature_log
 from scripts.review_links.question_path import AnswerTime, NO_ANSWER_TIME, answer_log_id
 from scripts.review_links.console_paths import CONSOLE_FOLDER as CONSOLE_FOLDER
+from scripts.review_links.console_text import ModelReview
 from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame, picture_links,
                                   question_record, review_events, reply_tokens, review_link, staff_names)
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
@@ -1982,8 +1984,8 @@ class DeliveryStatus:
         text = text.strip()
         if isinstance(self.question_for_reply(self.slots(page, row), question_id, text), AnsweredQuestion):
             return NO_ANSWER_TIME
-        console_text.require(text, "reply", identity=f"{page.review_list}/{row}/{question_id}",
-                             refusal=question_record.AnswerRefused)
+        model = ModelReview(("review-answer", str(page.review_list.resolve()), row, question_id))
+        model.require_reply(text, question_record.AnswerRefused)
         with self.locked():
             slots = self.slots(page, row)
             question = self.question_for_reply(slots, question_id, text)
@@ -2003,7 +2005,8 @@ class DeliveryStatus:
             answered_at = datetime.now(user_zone())
             self.write_slots(page, row, replace(slots, question=completed(question_id, question.text, text)),
                              answered_at=answered_at, answered_by=author)
-            return answered_at
+        model.saved()
+        return answered_at
 
     @staticmethod
     def question_for_reply(slots: DeliverySlots, question_id: str, text: str) -> OpenQuestion | AnsweredQuestion:
@@ -4353,8 +4356,17 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
     selected = reply_target(record, slots)
     if not text:
         raise update_registration.RegistrationFailure("reply", "the reply is empty")
-    unavailable = (update_registration.review_console_reply(record, text, question_id)
-                   if isinstance(selected, OpenQuestion) else None)
+    model = ModelReview(("review-answer", key, question_id))
+    unavailable = None
+    if isinstance(selected, OpenQuestion):
+        if console_text.fast_check(text, "reply"):
+            _ = update_registration.review_console_reply(record, text, question_id)
+        outcome = model.check(text, "reply")
+        if isinstance(outcome, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
+            reason = update_registration.question_review_details(outcome)
+            raise update_registration.RegistrationFailure("reply", "reply held for review: " + reason)
+        if isinstance(outcome, review.QuestionReviewUnavailable):
+            unavailable = outcome.reason
     with status.locked(), update_registration.wrap_question_locks(record.owner):
         current = read_current()
         slots = status.slots(page, row)
@@ -4401,6 +4413,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
             answered = AnsweredQuestion(question_id, question.text, text)
             status.write_slots(status.metadata_page(page), row, replace(slots, question=answered))
     file_saved_question(current, members)
+    model.saved()
     return changed
 
 
@@ -4453,6 +4466,7 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
             return False
 
         save: Callable[[], bool | investigation.Investigation | None]
+        model = None
         if isinstance(source, review_items.QuestionSource):
             save = update_registration.prepare_reply_record(
                 source.record, words, who, identities=update_registration.QuestionStaff.read(), question_id=question_id)
@@ -4461,8 +4475,9 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
                 source.record.owner, source.record.id, words, question_id=question_id)
         else:
             save = decision_store.prepare_answer(item, words, who)
-            console_text.require(words, "reply", identity=f"{path}/{row}/{question_id}",
-                                 refusal=question_record.AnswerRefused)
+            exchange = selected.question_id if isinstance(selected, OpenQuestion) else question_id
+            model = ModelReview(("review-answer", item.key, exchange))
+            model.require_reply(words, question_record.AnswerRefused)
 
         with status.locked():
             slots = status.slots(page, row)
@@ -4482,6 +4497,8 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
                                                                                            question.text, text)))
         if file_decision_reply:
             file_exchange()
+        if model is not None:
+            model.saved()
         return changed
     if isinstance(source,review_items.ChangeSource):
         assert isinstance(source.assignment.production,Path)
