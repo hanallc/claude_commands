@@ -50,6 +50,7 @@ UPKEEP_INTERVAL = timedelta(minutes=2)
 # The process tests stop a send after this many seconds; the live budget is send.py's.
 SHORT_SEND_SECONDS = 2.0
 LIST_TEXT_LIMITS = {
+    "max_chars.title": 200,
     "max_chars.latest_status": 80,
     "max_chars.next_step": 72,
     "max_chars.evidence_line": 90,
@@ -2695,6 +2696,44 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     identity = output.strip() if action == "add" else command[-1]
                     saved = the_list.load(MORTY.id, identity)
                     self.assertEqual(getattr(saved, field), at_limit)
+
+    def test_cli_add_and_update_check_title_length_before_saving(self) -> None:
+        title = "Review the source ".ljust(200, "x")
+        for action in ("add", "update"):
+            with self.subTest(action=action):
+                command = (("add", "--source", "nate", "--owner", RUNNER.id, "--item-type", "Task") if action == "add"
+                           else ("update", "--source", "nate", "--id", self.add().id))
+                before = the_list.records(MORTY.id)
+                code, output, error = self.command(*command, "--title", title + "x")
+                self.assertEqual((code, output), (1, ""))
+                self.assertIn("A title has 201 characters. The limit is 200.", error)
+                self.assertIn("A title states the work to do. A Bug title states the fix.", error)
+                self.assertIn("An Enhancement title states the new ability. Put results and details in the status.", error)
+                self.assertEqual(the_list.records(MORTY.id), before)
+                code, output, error = self.command(*command, "--title", title)
+                self.assertEqual((code, error), (0, ""))
+                identity = output.strip() if action == "add" else command[-1]
+                self.assertEqual(the_list.load(MORTY.id, identity).title, title)
+
+    def test_studio_checks_changed_title_length_before_saving(self) -> None:
+        item = self.add()
+        title = "Review the source ".ljust(200, "x")
+        request = uuid4().hex
+        with self.assertRaisesRegex(the_list.ListError, "201 characters.*limit is 200.*work to do"):
+            _ = the_list.save_title(MORTY.id, item.id, request, item.title, title + "x")
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+        saved = the_list.save_title(MORTY.id, item.id, request, item.title, title)
+        self.assertEqual(saved.title, title)
+
+    def test_old_long_title_loads_and_survives_status_updates(self) -> None:
+        title = "Review the source ".ljust(201, "x")
+        item = self.add(title)
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+        self.assertEqual(self.command("update", "--source", "nate", "--id", item.id,
+                                      "--latest-status", "The source is ready."), (0, "", ""))
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual((saved.title, saved.latest_status), (title, "The source is ready."))
+        self.assertEqual(the_list.save_title(MORTY.id, item.id, uuid4().hex, title, title).title, title)
 
     def test_done_when_saves_every_result_on_add_and_update(self) -> None:
         done = ("The operator can open the List, find the correct item, and see who owns the next step. "

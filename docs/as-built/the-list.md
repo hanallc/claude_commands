@@ -148,6 +148,18 @@ An unparked item appears under **Answers** until the user selects **Mark read** 
 Reading a linked change answer keeps the item state and saves no next-step notice.
 When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
 After a title conflict, the next save uses the current title as its starting value.
+A title states the work to do. A Bug title states the fix.
+An Enhancement title states the new ability. Put results and details in the status.
+The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
+New item checks the first line with words before it creates a Review record.
+A List item from Review uses at most 120 characters from that line.
+A Scheduled item uses the instruction as its title.
+
+| Type | Bad title | Good title |
+| --- | --- | --- |
+| Bug | Bug: more than one start route exists for a Codex worker | Bug: allow only one start route for a Codex worker |
+| Enhancement | Enhancement: the List shows only open items | Enhancement: add a filter for closed List items |
+
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
 The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.

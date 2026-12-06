@@ -602,6 +602,23 @@ def words_text(item_type: ItemType, description: str, extra: str) -> str:
     return first + (f"\n\n{extra.strip()}" if extra.strip() else "")
 
 
+def require_submitted_title(words: str, kind: object) -> None:
+    """Check the title line of a New item submission."""
+    if title := new_item_dialog.submitted_title(words, kind):
+        the_list.require_title_limit(title)
+
+
+def has_filing_record(request_id: str, *, receipt_only: bool) -> bool:
+    """Check for a draft filing without taking its write lock."""
+    folder = review_submissions._request_folder(request_id)  # pyright: ignore[reportPrivateUsage]
+    index = review_submissions._draft_index(folder)  # pyright: ignore[reportPrivateUsage]
+    for location in (index, folder):
+        record = review_submissions._read_location_hint(location, receipt_only=receipt_only)  # pyright: ignore[reportPrivateUsage]
+        if isinstance(record, (review_submissions.NativeSubmissionDestination, review_submissions.ListItemDestination)):
+            return True
+    return False
+
+
 class FilingRefusal(StrEnum):
     INVALID_SCHEDULE = "invalid schedule"
     UNKNOWN_ASSIGNEE = "unknown assignee"
@@ -634,9 +651,20 @@ def _mapped_producer(member: staff.StaffRow, members: staff.StaffSnapshot) -> pr
 
 def _checked_schedule(words: str) -> Scheduled:
     try:
-        return read_schedule(words, now=the_list.now(), zone=user_zone())
+        schedule = read_schedule(words, now=the_list.now(), zone=user_zone())
     except (ValueError, OverflowError) as error:
         raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, str(error)) from error
+    try:
+        the_list.require_title_limit(scheduled_title(schedule))
+    except the_list.ListError as error:
+        raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, str(error)) from error
+    return schedule
+
+
+def scheduled_title(schedule: Scheduled) -> str:
+    """Use the proposed instruction as the title."""
+    run = schedule.first if isinstance(schedule, the_list.ScheduledSeries) else schedule
+    return " ".join(run.words.split())
 
 
 @dataclass(frozen=True)
@@ -650,8 +678,7 @@ class ScheduledFiling:
 
     @property
     def title(self) -> str:
-        run = self.schedule.first if isinstance(self.schedule, the_list.ScheduledSeries) else self.schedule
-        return " ".join(run.words.split())
+        return scheduled_title(self.schedule)
 
     def save(self, *, new_item_draft_id: review_submissions.ListDraftOrigin = review_submissions.NoNewItemDraft.ABSENT,
              assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy = the_list.NoScheduledAssigneeCopy.ABSENT,
@@ -664,10 +691,9 @@ class ScheduledFiling:
                             new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save)
 
 
-def prepare_scheduled(assignee: str | staff.StaffRow, words: str, members: staff.StaffSnapshot, *,
+def prepare_scheduled(assignee: str | staff.StaffRow, schedule: Scheduled, members: staff.StaffSnapshot, *,
                       producer: staff.StaffRow | None = None) -> ScheduledFiling:
     """Check the schedule, owner and producer before the List write."""
-    schedule = _checked_schedule(words)
     if isinstance(assignee, str):
         member, mapped = _assignment(assignee, members)
         try:
@@ -759,10 +785,19 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
     if request.producer_route:
         fields.extend(("producer", new_item_dialog.assignment_id(request.assignment)))
     digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+    schedule: Scheduled | record_store.SubmissionError
+    try:
+        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
+        schedule = _checked_schedule(words)
+    except record_store.SubmissionError as error:
+        if not has_filing_record(request.request_id.value, receipt_only=False):
+            raise
+        schedule = error
 
     @contextmanager
     def prepare() -> Generator[tuple[review_submissions.ListDraftClaim, review_submissions.ListDraftWriter]]:
-        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
+        if isinstance(schedule, record_store.SubmissionError):
+            raise schedule
         with investigation.recipient_locks(request.recipient_id):
             members = staff.snapshot()
             recipient = review_submissions.selected_recipient(request.recipient_id, members)
@@ -770,7 +805,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
                 raise record_store.SubmissionError("Pick a producer.")
             producer = recipient if request.producer_route else None
             owner = review_submissions.assigned_member(request.assignment, recipient, members)
-            filing = prepare_scheduled(owner, words, members, producer=producer)
+            filing = prepare_scheduled(owner, schedule, members, producer=producer)
             notices, warning = _assignment_notices(
                 filing.title, filing.producer, filing.keeper, owner, members,
                 producer_assigns=request.producer_route and isinstance(request.assignment, new_item_dialog.ProducerAssigns))
@@ -897,11 +932,12 @@ def main(arguments: list[str] | None = None) -> int:
     try:
         if args.item_type == new_item_dialog.SCHEDULED_KIND:
             words = f"{args.description} {args.extra}"
+            schedule = _checked_schedule(words)
             if args.preview:
-                _say_schedule(schedule_lines(_checked_schedule(words)))
+                _say_schedule(schedule_lines(schedule))
             else:
                 members = staff.snapshot()
-                filing = prepare_scheduled(args.assignee, words, members)
+                filing = prepare_scheduled(args.assignee, schedule, members)
                 _say_schedule(filing.readback)
                 saved = filing.save()
                 print(filing_receipt(filing.assignment, saved.id))
@@ -926,13 +962,28 @@ def main(arguments: list[str] | None = None) -> int:
             raise
         scope = draft_scope(address, args.session, item_type, words)
         reference = args.assignee if "/" in args.assignee else args.assignee.casefold()
+
+        def find_draft(assignee: staff.StaffRow | producer_map.UnknownMember
+                       ) -> tuple[Path, PendingListDraft | NoPendingListDraft]:
+            path, draft = _draft_for_reference(scope, reference, assignee)
+            if isinstance(draft, NoPendingListDraft):
+                return _legacy_draft(address, args.session, item_type, words, args.assignee, reference, assignee)
+            return path, draft
+
+        title_refusal: the_list.ListError | None = None
+        try:
+            require_submitted_title(words, FILED_KINDS[item_type])
+        except the_list.ListError as error:
+            if isinstance(find_draft(member)[1], NoPendingListDraft):
+                raise
+            title_refusal = error
         scope.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         producer_note = ""
         with exclusive(scope.with_suffix(".lock")):
-            path, draft = _draft_for_reference(scope, reference, member)
+            path, draft = find_draft(member)
             if isinstance(draft, NoPendingListDraft):
-                path, draft = _legacy_draft(address, args.session, item_type, words, args.assignee, reference, member)
-            if isinstance(draft, NoPendingListDraft):
+                if title_refusal is not None:
+                    raise title_refusal
                 if isinstance(member, producer_map.UnknownMember):
                     print(unknown_name(member, members))
                     return Outcome.UNKNOWN_NAME
