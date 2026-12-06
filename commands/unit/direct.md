@@ -256,12 +256,16 @@ The closed list:
   question being asked.
 - **blocked** — Stop for a structural checkpoint block, a refused action or
   a launch failure after <WorkerLaunchFailure/>'s retry.
+  File a For you question at once when a refused action stops work.
+  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file`.
+  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when you solve the refusal another way.
+  Use `pending` in place of `file` to show the refusal IDs.
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
   With no showrunner, report the action if auto mode refused it.
   Use `send.py --to user --text-id auto_mode.refused` and its `--value`s.
   Read the send rule in `send.py --help`.
-  If you have no showrunner, have the item's producer open the Go ask with
+  If a List item needs a Go and you have no showrunner, have its producer open the Go ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
   Then send `send.py --to user --text-id session.needs_go
   --value "session=<session>" --value "item=N"`.
