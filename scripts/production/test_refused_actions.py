@@ -15,7 +15,7 @@ from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import BinaryIO, override
+from typing import BinaryIO, cast, final, override
 from unittest.mock import patch
 
 from scripts.lib import file_lock, transcripts
@@ -35,7 +35,7 @@ PRODUCER = staff.StaffRow(staff.StaffId(fixture_runtime_id("producer")), "produc
                           current_session=staff.StaffId(fixture_runtime_id("producer-session")))
 
 
-class RefusedActionTests(unittest.TestCase):
+class RefusedActionFixture(unittest.TestCase):
     root: Path = Path()
     path: Path = Path()
     projects: Path = Path()
@@ -108,6 +108,60 @@ class RefusedActionTests(unittest.TestCase):
 
     def questions(self) -> list[update_registration.QuestionRecord]:
         return update_registration.question_records_for_owner(OWNER.id, strict=True)
+
+
+class RefusalWatchStartTests(RefusedActionFixture):
+    def saved_state(self) -> dict[str, object]:
+        return cast(dict[str, object], json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+
+    def test_first_scan_ignores_refusals_through_the_watch_start(self) -> None:
+        self.call("old", "mv old new", NOW - 60 * MINUTE)
+        self.call("boundary", "mv next archive", NOW)
+        self.scan()
+        self.assertEqual(self.questions(), [])
+        self.assertEqual(self.saved_state()["refusals"], {})
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.questions(), [])
+        self.assertEqual(self.alerts, [])
+        self.assertEqual(self.saved_state()["resumed_through"], NOW)
+
+    def test_refusal_after_the_first_scan_files_at_the_hour(self) -> None:
+        self.scan(NOW - 61 * MINUTE)
+        self.call("new", "mv old new", NOW - 60 * MINUTE)
+        self.scan(NOW - 3 * MINUTE)
+        self.assertEqual(self.questions(), [])
+        self.scan()
+        question, = self.questions()
+        self.assertEqual(question.item.get("permission_refusals"), [f"{UNIT.id}/{UNIT.current_session}/new"])
+
+    def test_existing_state_without_a_watch_start_drops_old_pending_refusals(self) -> None:
+        self.folder.mkdir(parents=True)
+        prefix = f"{UNIT.id}/{UNIT.current_session}/"
+        old = refused_actions.PendingRefusal(at=NOW - 60 * MINUTE, label="mv old new", reason="Refused.")
+        later = refused_actions.PendingRefusal(at=NOW + MINUTE, label="mv next archive", reason="Refused.")
+        for keep_later in (False, True):
+            with self.subTest(keep_later=keep_later):
+                kept = {prefix + "later": later} if keep_later else {}
+                _ = (self.folder / f"{UNIT.id}.json").write_text(json.dumps({
+                    "sessions": [UNIT.current_session], "positions": {}, "resumed": {},
+                    "refusals": {prefix + "old": old, **kept}, "first_at": old["at"], "announced": "old notice",
+                }))
+                self.scan()
+                self.assertEqual(self.questions(), [])
+                self.assertEqual(self.alerts, [])
+                saved = self.saved_state()
+                self.assertEqual(saved["resumed_through"], NOW)
+                self.assertEqual(saved["refusals"], kept)
+                self.assertEqual(saved["first_at"], later["at"] if keep_later else 0)
+                self.assertEqual(saved["announced"], "old notice" if keep_later else "")
+
+
+@final
+class RefusedActionTests(RefusedActionFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.scan(NOW - 61 * MINUTE)
 
     def test_status_after_a_refused_reset_still_files_at_the_hour(self) -> None:
         self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
@@ -476,6 +530,7 @@ class RefusedActionTests(unittest.TestCase):
         other = replace(UNIT, id=staff.StaffId(fixture_runtime_id("other-unit")), name="other",
                         current_session=staff.StaffId(fixture_runtime_id("other-session")))
         self.members = staff.StaffSnapshot((OWNER, UNIT, other))
+        self.scan(NOW - 61 * MINUTE)
         self.call("first", "mv old new", NOW - 59 * MINUTE)
         self.scan(NOW - 3 * MINUTE)
         self.path = self.path.with_name(f"{other.current_session}.jsonl")
