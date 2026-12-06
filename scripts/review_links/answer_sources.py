@@ -28,7 +28,7 @@ from scripts.review_links import (
     image_store, new_item_dialog, question_path, question_record,
     review_events, review_items, review_submissions,
 )
-from scripts.review_links.review_events import ReviewLog
+from scripts.review_links.review_events import ReviewLog, is_staff_reply as _answer_event
 
 
 @dataclass(frozen=True)
@@ -149,10 +149,6 @@ def event_digest(event: ReviewLog) -> str:
 
 def _reply_origin(position: int, event: ReviewLog) -> TaggedReply | LoggedReply:
     return TaggedReply(event.feedback_request_id) if event.feedback_request_id else LoggedReply(position, event_digest(event))
-
-
-def _answer_event(event: ReviewLog) -> bool:
-    return event.who != Nate.USER and event.words.startswith("Answer: ") and bool(event.words[8:].strip())
 
 
 def _event_position(reply: ReplyOrigin, log: tuple[ReviewLog, ...]) -> int | None:
@@ -882,13 +878,16 @@ class ExchangeVerifier:
             self.verified_handoff_ids.add(identity)
             yield Exchange(source, key, identity, Direction.ANSWER_TO_NATE, reply["followup"],
                            asked_at, Nate.USER, author, answer, links, binding=binding)
-        if source is Source.SCOPED_REPLY and not closed and (pending := fields.get("followup")) is not None:
-            identity = f"followup:{len(replies) + 1}"
+        identity = f"followup:{len(replies) + 1}"
+        if not closed and (pending := fields.get("followup")) is not None:
             self.verified_handoff_ids.add(identity)
             yield Exchange(source, key, identity, Direction.ANSWER_TO_NATE, pending["text"],
-                           review_items.moment(pending["sent"], zone), Nate.USER, record.owner,
+                           review_items.moment(pending["sent"], zone), Nate.USER, pending.get("recipient", record.owner),
                            QuestionWithoutAnswer.OPEN, links,
                            binding=ExchangeBinding(QuestionRecord(identity), ReplyWithoutEvent.NO_ANSWER))
+        elif (closed and source is Source.STAFF_QUESTION and (saved := self.filed.get(identity)) is not None
+              and saved.direction is Direction.ANSWER_TO_NATE and saved.answer is QuestionWithoutAnswer.OPEN):
+            yield replace(_saved_scoped_exchange(saved, links, read_times, closed), answer=QuestionWithoutAnswer.CLOSED)
 
     def _native_positions(self) -> dict[int, VerifiedReply]:
         record = self.source
@@ -1287,7 +1286,7 @@ class ExchangeVerifier:
             pending = record.item.get("followup")
             return (all(words.get(f"followup:{index}") == (pair["followup"], pair["reply"])
                         for index, pair in enumerate(replies, 1))
-                    and ("review_submission" not in record.item or pending is None or any(
+                    and (record.status == "closed" or pending is None or any(
                         row.exchange_id == f"followup:{len(replies) + 1}" and row.question == pending["text"]
                         and row.answer is QuestionWithoutAnswer.OPEN for row in saved)))
         return False
