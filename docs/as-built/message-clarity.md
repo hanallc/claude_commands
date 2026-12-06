@@ -102,16 +102,25 @@ A failed release keeps the saved messages and lets the lifecycle operation conti
 
 If a relay owner exits before the final write starts, the next release can send the saved group again.
 A saved refusal also permits a retry when the final write did not start.
+The release keeps a refusal that it read if the claim is unchanged under the lock.
+A saved Postmaster failure or withdrawal permits a retry when the owner stopped.
 The release checks saved acceptance, transcript receipts, and Postmaster results before it acts on a refusal read error.
 A refusal read error keeps the group pending if the refusal can change the result.
+An independent completed scan can settle a due group despite a refusal read error on another claim.
+An incomplete scan of a due claim can keep the group pending.
 The saved limit applies when the release cannot prove that delivery did not start.
 The release scans the director's transcripts in all Claude accounts for these claims.
 At the saved limit, the release checks due claims before it reads the queue.
-The release checks the queue under the same lock that protects the claim changes before it retries a due group.
-A due group queued for a retired director gets one report and no acceptance receipt.
+When all due claims prove non-delivery, the release checks the queue under the lock that protects the claim changes.
+A queue receipt at this step takes priority over a younger pending claim.
+The release saves the due retry with the claim removal so the next timer can resume it.
+The release saves resolved acceptance for a due group under the first lock.
+A terminal failure of a due retry uses the archive to report once.
+A due group queued for a retired director gets no acceptance receipt.
 Saved expiry takes priority over saved acceptance for a due group.
 For a due group, the completion scope covers claim revalidation, the queue check, and settlement.
 The release restores the caller deadline before it routes a retry.
+Durable acceptance of a due retry lets the release finish settlement after the caller deadline.
 The scan reads plain and compressed files and checks user records and queued prompts from peers.
 The scan reads each resolved file once and uses its suffix to select the decoder.
 The scan skips damaged transcript lines.
