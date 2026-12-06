@@ -111,8 +111,11 @@ An incomplete scan of a due claim can keep the group pending.
 The saved limit applies when the release cannot prove that delivery did not start.
 The release scans the director's transcripts in all Claude accounts for these claims.
 At the saved limit, the release checks due claims before it reads the queue.
-When all due claims prove non-delivery, the release checks the queue under the lock that protects the claim changes.
-A queue receipt at this step takes priority over a younger pending claim.
+The release checks the queue under the lock that protects the claim changes.
+The release and mailbox keep the queue row while any claim can still confirm delivery.
+The mailbox keeps the row when it cannot read the key record.
+Relay and Postmaster receipts suppress duplicate rows in the session and staff mailboxes.
+When the queue proves acceptance, the release keeps one deliverable copy.
 The release saves the due retry with the claim removal so the next timer can resume it.
 The release saves resolved acceptance for a due group under the first lock.
 A terminal failure of a due retry uses the archive to report once.
@@ -120,7 +123,9 @@ A due group queued for a retired director gets no acceptance receipt.
 Saved expiry takes priority over saved acceptance for a due group.
 For a due group, the completion scope covers claim revalidation, the queue check, and settlement.
 The release restores the caller deadline before it routes a retry.
-Durable acceptance of a due retry lets the release finish settlement after the caller deadline.
+After a due retry saves acceptance or a pause transfer, the release finishes settlement even if its deadline expires.
+After a relay timeout, the release checks for saved acceptance before it returns a failure.
+The release returns the settled result if the deadline prevents the next reservation.
 The scan reads plain and compressed files and checks user records and queued prompts from peers.
 The scan reads each resolved file once and uses its suffix to select the decoder.
 The scan skips damaged transcript lines.
