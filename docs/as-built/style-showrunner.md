@@ -626,9 +626,12 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   Merge capture and retry use the same phase claim check.
   The check reads the saved claims, ticket phase references and pending checkpoint publications.
   It scans the configured run roots and the runs that staff or the ledger name.
+  It compares the directory lists before and after it reads the phase records.
+  Each claim ID must have Berth's canonical UUIDv7 form.
   Only a phase release can send a claim named by a phase record to Berth.
   A read error, invalid record or disagreement about a holder keeps the release pending.
   If the check fails, the merge saves the candidate IDs for retry.
+  If a peer checkout read fails, an independent ticket can still merge with its release pending.
   A retry reads the same inputs again before it sends a saved claim to Berth.
   The retry deletes the saved release if a live ticket uses the worktree or a phase record names the claim.
   Reconcile continues with tickets that can merge independently.

@@ -70,7 +70,7 @@ from importlib import import_module
 from pathlib import Path
 from stat import S_ISDIR
 from typing import Literal, NamedTuple, TypedDict, cast, overload
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_bytes_atomic, write_text_atomic
 from scripts.lib import berth_board, build_folders, copy_record, unit_runs
@@ -1056,6 +1056,19 @@ class PendingPhaseRelease(NamedTuple):
     worktree: Path | None
 
 
+def berth_claim_id(value: object, source: str | Path) -> str:
+    """Read a claim ID in Berth's canonical UUIDv7 form."""
+    if isinstance(value, str):
+        try:
+            identifier = UUID(value)
+        except ValueError:
+            pass
+        else:
+            if identifier.version == 7 and str(identifier) == value:
+                return value
+    raise StateRefused(f"{source}: invalid Berth claim ID {value!r}")
+
+
 def _required_field(path: Path, fields: dict[str, object], key: str, *, record: str = "phase record") -> str:
     value = fields.get(key)
     if key not in fields:
@@ -1220,7 +1233,7 @@ def _phase_claim(path: Path, run: Path, by_id: dict[str, staff.StaffRow],
             raise StateRefused(f"{path}: the active phase record also has a pending release")
         claim_fields = _object(fields.get(active_key))
         _validate_acquisition_fields(path, claim_fields)
-        claim = _required_field(path, claim_fields, "reservation_id")
+        claim = berth_claim_id(claim_fields.get("reservation_id"), path)
     else:
         if active_key in fields:
             raise StateRefused(f"{path}: the phase record has an unexpected active claim")
@@ -1229,7 +1242,7 @@ def _phase_claim(path: Path, run: Path, by_id: dict[str, staff.StaffRow],
             _ = _phase_directory_for_record(path, run, _required_field(path, fields, "phase"))
             return None
         claim_fields = _object(fields.get(PENDING_FIELD))
-        claim, saved = pending.reservation_id, pending.worktree
+        claim, saved = berth_claim_id(pending.reservation_id, path), pending.worktree
     directory = _phase_directory_for_record(path, run, _required_field(path, claim_fields, "phase"))
     return claim, _phase_record_worktree(directory, run, saved, by_id, open_runs)
 
@@ -1256,17 +1269,26 @@ def phase_claim_holders(checked: set[Path]) -> dict[str, Path]:
                 raise StateRefused(f"{run}: staff has more than one owner for the run")
             open_runs[run] = row
 
-    runs = {run.resolve(strict=True) for run in unit_runs.run_folders(strict=True)}
-    runs.update(open_runs)
+    def read_runs() -> set[Path]:
+        return {run.resolve(strict=True) for run in unit_runs.run_folders(strict=True)}
+
+    listed_runs = read_runs()
+    runs = listed_runs | open_runs.keys()
     runs.update(directory.parent.parent.resolve(strict=True) for directory in checked)
+    directories = {run: unit_runs.directory_children(run / PHASES_DIR) for run in sorted(runs)}
     claims: dict[str, Path] = {}
-    for run in sorted(runs):
-        for directory in (run, *unit_runs.directory_children(run / PHASES_DIR)):
+    for run, phases in directories.items():
+        for directory in (run, *phases):
             found = _phase_claim(directory / STATE_FILE, run, by_id, open_runs)
             if found is not None:
                 claim, checkout = found
                 if claims.setdefault(claim, checkout) != checkout:
                     raise StateRefused(f"{directory}: phase records disagree about the holder of {claim}")
+    for run, phases in directories.items():
+        if unit_runs.directory_children(run / PHASES_DIR) != phases:
+            raise StateRefused(f"{run}: the phase directory list changed during the release check")
+    if read_runs() != listed_runs:
+        raise StateRefused("the run directory list changed during the release check")
     return claims
 
 
