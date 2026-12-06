@@ -22,6 +22,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from functools import partial
 from io import BufferedReader
 from pathlib import Path
 from typing import cast
@@ -35,6 +36,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import production_doc, record_store, staff, unit_lookup
 from scripts.style import style_config, style_ledger, style_plan, style_reader, style_rules, style_stage_times
 from scripts.style.style_selection_compare_support import (
+    ComparisonPath, ComparisonReport, ComparisonResult, ComparisonStatus, ComparisonTrial,
     MeasurementReport, Scenario, ScenarioReport, SelectionEffects, Trial, WarmupStatus,
     differences, effect_files, ledger_rows, normalize_reply, quote_identifier, read_scope_measurement, reply_kind,
     summarize_trials,
@@ -46,12 +48,26 @@ COMPARE_LOG = "selection_compare.log"
 DIFFERENCES_LOG = "selection_compare_differences.log"
 SELECTION_EXIT_CODES = frozenset({0, 3, 4, 5, 6})
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)
+DEFAULT_COMPARISONS_PER_PATH = 10
+DEFAULT_STAFF_RETRIES = 2
+COMPARISON_MEMORY_LIMIT = 4 * 2**30
+
+type TrialScope = Callable[[list[str], dict[str, str], Path], subprocess.CompletedProcess[str]]
 
 
 @dataclass(frozen=True)
 class SelectionRun:
     effects: SelectionEffects
     seconds: float
+    memory_peak_bytes: int | None = None
+
+    def summary(self) -> ComparisonTrial:
+        kind = reply_kind(self.effects.output, self.effects.status)
+        paths: list[ComparisonPath] = ["new-work"] if kind == "assigned" else []
+        if self.effects.status == 0 and any(line.startswith("resume ") for line in self.effects.output.splitlines()):
+            paths.append("resume")
+        return {"seconds": self.seconds, "memory_peak_bytes": self.memory_peak_bytes,
+                "reply_kind": kind, "refill_paths": paths}
 
 
 class CaptureStart(Enum):
@@ -434,7 +450,8 @@ def prepare_new_work(saved: SelectionSnapshot, folder: Path) -> None:
     shutil.rmtree(private)
 
 
-def run_selection(saved: SelectionSnapshot, folder: Path, source: style_config.ReaderSource, bwrap: str) -> SelectionRun:
+def run_selection(saved: SelectionSnapshot, folder: Path, source: style_config.ReaderSource, bwrap: str, *,
+                  trial_scope: TrialScope | None = None) -> SelectionRun:
     private = folder / source.value
     prepare_copy(saved, folder, private)
     view = selection_view(saved, folder, private, source, bwrap)
@@ -445,15 +462,26 @@ def run_selection(saved: SelectionSnapshot, folder: Path, source: style_config.R
               + "raise SystemExit(run_and_record_files(Path(sys.argv[1]), tuple(map(Path, sys.argv[2:split])), "
               + "sys.argv[split + 1:]))")
     command = python_runner(runner, str(report), *(str(path) for path in saved.effect_paths), "--", *view.entrypoint)
-    started = time.monotonic()
-    result = selection_process([*view.mounts, *command], view.environment)
-    seconds = time.monotonic() - started
+    command = [*view.mounts, *command]
+    memory_peak = None
+    if trial_scope is None:
+        started = time.monotonic()
+        result = selection_process(command, view.environment)
+        seconds = time.monotonic() - started
+    else:
+        metrics = private / "scope.json"
+        result = trial_scope(command, view.environment, metrics)
+        if not metrics.is_file():
+            raise ValueError(f"comparison scope: {failure_detail(result)}")
+        measurement = read_scope_measurement(metrics)
+        seconds = measurement["seconds"]
+        memory_peak = measurement["memory_peak_bytes"]
     if result.returncode not in SELECTION_EXIT_CODES:
         raise style_ledger.LedgerError(f"{source} selection: {failure_detail(result)}")
     effects = SelectionEffects(result.returncode, normalize_reply(result.stdout),
                                saved.private_path(private, saved.plan).read_text(encoding="utf-8"),
                                ledger_rows(private / saved.ledger_relative), read_effect_files(report))
-    return SelectionRun(effects, seconds)
+    return SelectionRun(effects, seconds, memory_peak)
 
 
 def append_log(path: Path, text: str) -> None:
@@ -469,27 +497,81 @@ def _bubblewrap() -> str:
     return bwrap
 
 
-def compare(repo: Path, unit: str, start: CaptureStart = CaptureStart.CURRENT) -> str:
+type SelectionRunner = Callable[[SelectionSnapshot, Path, style_config.ReaderSource, str], SelectionRun]
+COMPARISON_PATHS: tuple[tuple[ComparisonPath, CaptureStart], ...] = (
+    ("new-work", CaptureStart.NEW_WORK),
+    ("resume", CaptureStart.CURRENT),
+)
+
+
+def compare_trials(repo: Path, unit: str, start: CaptureStart, run: SelectionRunner, *,
+                   reject_queued_sync: bool = False) -> tuple[str, ComparisonResult]:
     bwrap = _bubblewrap()
     with private_snapshot(repo, unit) as (live, saved, record):
         folder = saved.capture.root
         if start is CaptureStart.NEW_WORK:
             prepare_new_work(saved, folder)
-        python = run_selection(saved, folder, style_config.ReaderSource.PYTHON, bwrap)
-        rust = run_selection(saved, folder, style_config.ReaderSource.RUST, bwrap)
-        if start is CaptureStart.NEW_WORK and any(
-                run.effects.output.rstrip().endswith("queued main sync") for run in (python, rust)):
+        python = run(saved, folder, style_config.ReaderSource.PYTHON, bwrap)
+        rust = run(saved, folder, style_config.ReaderSource.RUST, bwrap)
+        if reject_queued_sync and start is CaptureStart.NEW_WORK and any(
+                trial.effects.output.rstrip().endswith("queued main sync") for trial in (python, rust)):
             raise style_ledger.LedgerError("new-work capture: queued main sync blocked selection")
         changes = tuple(differences(python.effects, rust.effects))
         staff_changed = record.changed()
-    status = ("staff changed" if staff_changed else "differ") if changes else "same"
+    status: ComparisonStatus = ("staff changed" if staff_changed else "differ") if changes else "same"
     stamp = datetime.now(user_zone()).isoformat(timespec="seconds")
     label = f"{stamp} tip {saved.tip}"
     if changes:
         append_log(live.database.parent / DIFFERENCES_LOG, label + "\n" + "".join(changes))
     line = f"{label} python {python.seconds:.2f} s rust {rust.seconds:.2f} s {status}"
     append_log(live.database.parent / COMPARE_LOG, line + "\n")
+    return line, {"stamp": stamp, "tip": saved.tip, "status": status,
+                  "python": python.summary(), "rust": rust.summary()}
+
+
+def compare(repo: Path, unit: str, start: CaptureStart = CaptureStart.CURRENT) -> str:
+    line, _ = compare_trials(repo, unit, start, run_selection, reject_queued_sync=True)
     return line
+
+
+def compare_batch(repo: Path, unit: str, count: int, staff_retries: int, report_path: Path,
+                  trial_scope: TrialScope) -> int:
+    report: ComparisonReport = {
+        "schema": 1, "unit": unit, "requested_per_path": count, "staff_retry_limit": staff_retries,
+        "status": "incomplete", "runs": [], "staff_changed": 0, "unresolved": [],
+        "totals": {path: {"same": 0, "differ": 0, "unresolved": 0} for path, _ in COMPARISON_PATHS},
+    }
+    run = partial(run_selection, trial_scope=trial_scope)
+    with report_path.expanduser().open("x", encoding="utf-8") as output:
+        try:
+            for path, start in COMPARISON_PATHS:
+                totals = report["totals"][path]
+                for number in range(1, count + 1):
+                    for attempt in range(staff_retries + 1):
+                        _, result = compare_trials(repo, unit, start, run)
+                        report["runs"].append({**result, "path": path, "number": number})
+                        if result["status"] == "staff changed":
+                            report["staff_changed"] += 1
+                            if attempt < staff_retries:
+                                continue
+                            reason = "staff retry limit"
+                        elif result["status"] == "differ":
+                            totals["differ"] += 1
+                            report["status"] = "differ"
+                            return 1
+                        elif path in result["python"]["refill_paths"] and path in result["rust"]["refill_paths"]:
+                            totals["same"] += 1
+                            break
+                        else:
+                            reason = "path not reached"
+                        totals["unresolved"] += 1
+                        report["unresolved"].append({"path": path, "number": number, "reason": reason})
+                        break
+            report["status"] = "unresolved" if report["unresolved"] else "same"
+            return 2 if report["unresolved"] else 0
+        finally:
+            json.dump(report, output, indent=2)
+            _ = output.write("\n")
 
 
 
@@ -552,17 +634,15 @@ def commit_trial_change(repo: Path, number: str) -> None:
     raise ValueError(f"{repo}: no clean tracked Rust file in a crate for the one_commit trial")
 
 
-type TrialScope = Callable[[list[str], dict[str, str], Path], subprocess.CompletedProcess[str]]
-
-
-def run_trial_scope(command: list[str], environment: dict[str, str], metrics: Path) -> subprocess.CompletedProcess[str]:
+def run_trial_scope(command: list[str], environment: dict[str, str], metrics: Path, *,
+                    memory_limit: int = 2**31) -> subprocess.CompletedProcess[str]:
     runner = ("from pathlib import Path\n"
               + "from scripts.style.style_selection_compare_support import run_in_scope\n"
-              + "raise SystemExit(run_in_scope(Path(sys.argv[1]), sys.argv[2:]))")
+              + "raise SystemExit(run_in_scope(Path(sys.argv[1]), sys.argv[3:], memory_limit=int(sys.argv[2])))")
     scoped = ["systemd-run", "--user", "--scope", "--slice-inherit", "--collect", "--quiet",
-              "-p", "MemoryAccounting=yes", "-p", "TasksAccounting=yes", "-p", "MemoryMax=2G",
+              "-p", "MemoryAccounting=yes", "-p", "TasksAccounting=yes", "-p", f"MemoryMax={memory_limit}",
               "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--",
-              *python_runner(runner, str(metrics), *command)]
+              *python_runner(runner, str(metrics), str(memory_limit), *command)]
     return selection_process(scoped, environment)
 
 
@@ -678,6 +758,13 @@ def positive_trials(value: str) -> int:
     return count
 
 
+def nonnegative_retries(value: str) -> int:
+    retries = int(value)
+    if retries < 0:
+        raise argparse.ArgumentTypeError("staff retries must be nonnegative")
+    return retries
+
+
 class Arguments(argparse.Namespace):
     command: str = ""
     repo: Path = Path()
@@ -685,23 +772,36 @@ class Arguments(argparse.Namespace):
     trials: int | None = None
     report: Path = Path()
     start: CaptureStart = CaptureStart.CURRENT
+    count: int = DEFAULT_COMPARISONS_PER_PATH
+    staff_retries: int = DEFAULT_STAFF_RETRIES
 
 
-def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope) -> int:
+def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope,
+         comparison_scope: TrialScope | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run")
     benchmark = commands.add_parser("measure")
-    for command in (run, benchmark):
+    batch = commands.add_parser("batch", help="compare both refill paths")
+    for command in (run, benchmark, batch):
         _ = command.add_argument("--repo", type=Path, required=True)
         _ = command.add_argument("--unit", required=True)
+    for command in (run, benchmark):
         _ = command.add_argument("--new-work", dest="start", action="store_const", const=CaptureStart.NEW_WORK,
                                  default=CaptureStart.CURRENT, help="drop open tickets in the private capture")
     _ = benchmark.add_argument("--trials", type=positive_trials)
-    _ = benchmark.add_argument("--report", type=Path, required=True)
+    for command in (benchmark, batch):
+        _ = command.add_argument("--report", type=Path, required=True)
+    _ = batch.add_argument("--trials", dest="count", type=positive_trials, default=DEFAULT_COMPARISONS_PER_PATH,
+                           help="comparisons per path (default: %(default)s)")
+    _ = batch.add_argument("--staff-retries", type=nonnegative_retries, default=DEFAULT_STAFF_RETRIES,
+                           help="retries per comparison after a staff change (default: %(default)s)")
     args = parser.parse_args(argv, namespace=Arguments())
     try:
         with stop_on_signal():
+            if args.command == "batch":
+                scope = comparison_scope or partial(run_trial_scope, memory_limit=COMPARISON_MEMORY_LIMIT)
+                return compare_batch(args.repo, args.unit, args.count, args.staff_retries, args.report, scope)
             if args.command == "measure":
                 return measure(args.repo, args.unit, args.trials, args.report, trial_scope, start=args.start)
             print(compare(args.repo, args.unit, args.start))

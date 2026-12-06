@@ -113,6 +113,52 @@ type BlockedReply = Literal["repair_first", "unavailable"]
 type TrialReply = BlockedReply | Literal["assigned", "resume", "merge_wait", "sync_wait", "structure_wait",
                                         "style_branch_wait", "failed", "unknown"]
 type Scenario = Literal["cold", "no_change", "one_commit", "assign"]
+type ComparisonPath = Literal["new-work", "resume"]
+type ComparisonStatus = Literal["same", "differ", "staff changed"]
+
+
+class ComparisonTrial(TypedDict):
+    seconds: float
+    memory_peak_bytes: int | None
+    reply_kind: TrialReply
+    refill_paths: list[ComparisonPath]
+
+
+class ComparisonResult(TypedDict):
+    stamp: str
+    tip: str
+    status: ComparisonStatus
+    python: ComparisonTrial
+    rust: ComparisonTrial
+
+
+class ComparisonAttempt(ComparisonResult):
+    path: ComparisonPath
+    number: int
+
+
+class ComparisonTotals(TypedDict):
+    same: int
+    differ: int
+    unresolved: int
+
+
+class UnresolvedComparison(TypedDict):
+    path: ComparisonPath
+    number: int
+    reason: Literal["path not reached", "staff retry limit"]
+
+
+class ComparisonReport(TypedDict):
+    schema: Literal[1]
+    unit: str
+    requested_per_path: int
+    staff_retry_limit: int
+    status: Literal["same", "differ", "unresolved", "incomplete"]
+    runs: list[ComparisonAttempt]
+    totals: dict[ComparisonPath, ComparisonTotals]
+    staff_changed: int
+    unresolved: list[UnresolvedComparison]
 
 
 class Trial(SelectionMeasurement):
@@ -168,15 +214,16 @@ class MeasurementReport(TypedDict):
     scenarios: dict[Scenario, ScenarioReport]
 
 
-def run_in_scope(report: Path, command: list[str]) -> int:
+def run_in_scope(report: Path, command: list[str], *, memory_limit: int = 2**31) -> int:
     """Read cgroup peaks before the scope exits."""
     membership = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
     control_group = next((line[3:] for line in membership if line.startswith("0::")), "")
     if not control_group.endswith(".scope"):
         raise ValueError("cannot identify the trial's cgroup v2 scope")
     cgroup = Path("/sys/fs/cgroup") / control_group.lstrip("/")
-    if (cgroup / "memory.max").read_text().strip() != str(2**31) or (cgroup / "memory.swap.max").read_text().strip() != "0":
-        raise ValueError("the trial scope does not enforce 2 GiB and no swap")
+    if ((cgroup / "memory.max").read_text().strip() != str(memory_limit)
+            or (cgroup / "memory.swap.max").read_text().strip() != "0"):
+        raise ValueError(f"the trial scope does not enforce a {memory_limit}-byte memory limit and no swap")
     started = time.monotonic()
     result = subprocess.run(command, check=False)
     readings: ScopeReadings = {
@@ -187,7 +234,7 @@ def run_in_scope(report: Path, command: list[str]) -> int:
     _ = report.write_text(json.dumps(readings), encoding="utf-8")
     events = dict(line.split(maxsplit=1) for line in (cgroup / "memory.events").read_text().splitlines())
     if int(events["oom_kill"]):
-        print("trial scope: the 2 GiB memory limit killed a process", file=sys.stderr)
+        print(f"trial scope: the {memory_limit}-byte memory limit killed a process", file=sys.stderr)
         return 137
     return result.returncode
 

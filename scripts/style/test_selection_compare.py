@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
@@ -27,7 +27,10 @@ from scripts.production.staff_test_support import isolated_staff_file
 from scripts.style import selection_compare, style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id
 from scripts.style.style_plan_test_support import CLASS_RULES, StylePlanFixture, install_unconfigured_board
-from scripts.style.style_selection_compare_support import ScopeReadings, Scenario, Trial, TrialReply, summarize_trials
+from scripts.style.style_selection_compare_support import (
+    ComparisonPath, ComparisonReport, ComparisonResult, ComparisonStatus, ComparisonTrial, ScopeReadings,
+    Scenario, SelectionEffects, Trial, TrialReply, summarize_trials,
+)
 
 
 def files_in(root: Path) -> dict[Path, bytes | str]:
@@ -89,6 +92,92 @@ class LiveStaffRecordTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("selection requires a local staff authority", errors.getvalue())
         record_path.assert_not_called()
+
+
+class SelectionBatchTests(unittest.TestCase):
+    def run_batch(self, attempts: Iterable[tuple[ComparisonStatus, ComparisonPath | None]],
+                  *options: str) -> tuple[int, ComparisonReport, list[selection_compare.CaptureStart]]:
+        replies = iter(attempts)
+        starts: list[selection_compare.CaptureStart] = []
+
+        def compare(_repo: Path, _unit: str, start: selection_compare.CaptureStart,
+                    _run: selection_compare.SelectionRunner) -> tuple[str, ComparisonResult]:
+            starts.append(start)
+            status, path = next(replies)
+            paths: list[ComparisonPath] = [] if path is None else [path]
+            python: ComparisonTrial = {"seconds": 1.25, "memory_peak_bytes": 100,
+                                       "reply_kind": "unknown", "refill_paths": paths}
+            rust: ComparisonTrial = {**python, "seconds": 0.5, "memory_peak_bytes": 80}
+            return "", {"stamp": "2026-12-05T20:00:00-05:00", "tip": "head", "status": status,
+                        "python": python, "rust": rust}
+
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.object(selection_compare, "compare_trials", new=compare)):
+            path = Path(folder) / "batch.json"
+            code = selection_compare.main(["batch", "--repo", ".", "--unit", "names", "--report", str(path), *options])
+            return code, cast(ComparisonReport, json.loads(path.read_text())), starts
+
+    def test_batch_stops_at_first_difference(self) -> None:
+        code, report, starts = self.run_batch([("staff changed", None), ("differ", None)])
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "differ")
+        self.assertEqual(starts, [selection_compare.CaptureStart.NEW_WORK] * 2)
+        self.assertEqual([entry["status"] for entry in report["runs"]], ["staff changed", "differ"])
+        self.assertEqual(report["staff_changed"], 1)
+        self.assertEqual(report["totals"]["new-work"], {"same": 0, "differ": 1, "unresolved": 0})
+        self.assertEqual(report["totals"]["resume"], {"same": 0, "differ": 0, "unresolved": 0})
+
+    def test_batch_retries_staff_changes_without_counting_them(self) -> None:
+        attempts: list[tuple[ComparisonStatus, ComparisonPath | None]] = [
+            ("staff changed", None), ("same", "new-work"), ("same", "new-work"),
+            ("same", "resume"), ("staff changed", None), ("same", "resume"),
+        ]
+        code, report, starts = self.run_batch(attempts, "--trials", "2", "--staff-retries", "1")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "same")
+        self.assertEqual(report["staff_changed"], 2)
+        self.assertEqual(starts, [selection_compare.CaptureStart.NEW_WORK] * 3
+                         + [selection_compare.CaptureStart.CURRENT] * 3)
+        self.assertEqual([(entry["path"], entry["number"]) for entry in report["runs"]],
+                         [("new-work", 1), ("new-work", 1), ("new-work", 2),
+                          ("resume", 1), ("resume", 2), ("resume", 2)])
+        self.assertEqual(report["totals"], {
+            "new-work": {"same": 2, "differ": 0, "unresolved": 0},
+            "resume": {"same": 2, "differ": 0, "unresolved": 0},
+        })
+        self.assertEqual(report["unresolved"], [])
+
+    def test_batch_reports_retry_exhaustion_and_a_path_that_did_not_run(self) -> None:
+        code, report, _ = self.run_batch([("staff changed", None), ("staff changed", None), ("same", "new-work")],
+                                         "--trials", "1", "--staff-retries", "1")
+        self.assertEqual(code, 2)
+        self.assertEqual(report["status"], "unresolved")
+        self.assertEqual(report["staff_changed"], 2)
+        self.assertEqual(report["unresolved"], [
+            {"path": "new-work", "number": 1, "reason": "staff retry limit"},
+            {"path": "resume", "number": 1, "reason": "path not reached"},
+        ])
+        self.assertEqual(report["totals"], {
+            "new-work": {"same": 0, "differ": 0, "unresolved": 1},
+            "resume": {"same": 0, "differ": 0, "unresolved": 1},
+        })
+
+    def test_batch_defaults_to_ten_per_path(self) -> None:
+        new_work: tuple[ComparisonStatus, ComparisonPath] = ("same", "new-work")
+        resume: tuple[ComparisonStatus, ComparisonPath] = ("same", "resume")
+        code, report, _ = self.run_batch([new_work] * 10 + [resume] * 10)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["requested_per_path"], 10)
+        self.assertEqual(report["staff_retry_limit"], 2)
+        self.assertEqual(len(report["runs"]), 20)
+        self.assertEqual(report["totals"]["new-work"]["same"], 10)
+        self.assertEqual(report["totals"]["resume"]["same"], 10)
+
+    def test_trial_reports_both_paths_when_the_reply_contains_both(self) -> None:
+        trial = selection_compare.SelectionRun(
+            SelectionEffects(0, "resume 13\nphase written: 14\n", "", {}, {}), 0.5, 100)
+        self.assertEqual(trial.summary(), {"seconds": 0.5, "memory_peak_bytes": 100, "reply_kind": "assigned",
+                                           "refill_paths": ["new-work", "resume"]})
 
 
 class SelectionCompareFixture(StylePlanFixture):
@@ -340,6 +429,32 @@ class SelectionCompareTests(SelectionCompareFixture):
         self.assertTrue(output.endswith(" staff changed\n"), output)
         self.assertEqual((live / selection_compare.COMPARE_LOG).read_text(), output)
         self.assertIn("different Rust reply", (live / selection_compare.DIFFERENCES_LOG).read_text())
+
+    def test_batch_records_each_readers_scope_measurement(self) -> None:
+        _ = self.approved_decision("global:rust/read.md", (self.sources[0],), "type")
+        report = self.root / "batch.json"
+        measured: list[str] = []
+
+        def scope(command: list[str], environment: dict[str, str], metrics: Path) -> subprocess.CompletedProcess[str]:
+            measured.append(environment["STYLE_TEST_SELECTION_SOURCE"])
+            result = selection_compare.selection_process(command, environment)
+            readings: ScopeReadings = {"seconds": len(measured) / 4, "memory_peak": str(len(measured) * 100),
+                                       "pids_peak": "10"}
+            _ = metrics.write_text(json.dumps(readings))
+            return result
+
+        code = selection_compare.main(["batch", "--repo", str(self.repo), "--unit", "names", "--trials", "1",
+                                       "--report", str(report)], comparison_scope=scope)
+        self.assertEqual(code, 2, report.read_text())
+        batch = cast(ComparisonReport, json.loads(report.read_text()))
+        new_work, current = batch["runs"]
+        self.assertEqual(measured, ["python", "rust", "python", "rust"])
+        self.assertEqual(new_work["python"], {"seconds": 0.25, "memory_peak_bytes": 100, "reply_kind": "assigned",
+                                              "refill_paths": ["new-work"]})
+        self.assertEqual(new_work["rust"], {"seconds": 0.5, "memory_peak_bytes": 200, "reply_kind": "assigned",
+                                            "refill_paths": ["new-work"]})
+        self.assertEqual(current["path"], "resume")
+        self.assertEqual(batch["unresolved"], [{"path": "resume", "number": 1, "reason": "path not reached"}])
 
 
 
