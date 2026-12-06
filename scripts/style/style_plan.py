@@ -38,7 +38,6 @@ from typing import IO, Literal, TextIO, TypedDict, assert_never, cast, override
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
-from scripts.agents.remote import local_machine
 from scripts.lib import berth_board
 from scripts.lib.git_blob import git_blob_id
 from scripts.lib.process_failure import failure_detail
@@ -64,7 +63,7 @@ from scripts.style import style_proposals
 from scripts.production.issues import Issue, frontmatter
 from scripts.production import record_store, session_staff, staff
 from scripts.production.production_doc import Refusal
-from scripts.production.proposal_issue import ApprovedDecision, decision_answer, require_generated_body
+from scripts.production.proposal_issue import ApprovedDecision, DecisionStores, decision_answer, require_generated_body, staff_reference
 from scripts.style.unit_files import UnitWorktree, changed_files, git, report_unit_problems_once, unit_file_holders, unit_worktrees
 from scripts.style.unit_plans import (AllCrates, PilotScope, crate_in_scope, delegation_context, family_plan_texts, family_pilot_scopes,
                         parse_pilot_scope, unit_plan_path)
@@ -3428,7 +3427,7 @@ def _select_observed_phase(
     except Refusal:
         decisions: tuple[Issue, ...] = ()
     else:
-        decisions = tuple(issue for issue in style_proposals.approved_decisions(folder, ledger.unit_name(unit))
+        decisions = tuple(issue for issue in _refill_decisions(folder, ledger.unit_name(unit))
                           if (definition := catalog_definition(definitions, issue.value("style_rule"))) is not None
                           and definition.family in families)
     def decision_members(issue: Path) -> tuple[style_ledger.HeldFinding, ...]:
@@ -4196,21 +4195,45 @@ class RustRefill:
     limit: int
 
 
-def decision_paths(ledger: style_ledger.Ledger, configured: Path) -> set[Path]:
-    """Find decision files in the proposal stores and ledger."""
-    members = staff.authority_snapshot()
+def _refill_decisions(folder: Path, unit: str, *, reads: list[style_next_adapter.DecisionInput] | None = None) -> tuple[Issue, ...]:
+    """Find the decisions for refill or collect the files that refill reads."""
+    members = staff.snapshot()
+    parent = members.parent_of(staff_reference(unit, "unit"))
+    owner = parent.id if parent is not None else staff.StaffId("")
     kind = record_store.RecordKind.PROPOSAL
-    machine = local_machine()
-    owners = record_store.store_owners(kind, members, strict=True)
-    owners.update((row.id, row) for row in members.retired_producers)
-    folders = {configured.resolve()}
-    for owner, row in owners.items():
-        doc = row.doc if row is not None else None
-        document = doc.path if isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)) and doc.machine == machine else None
-        folders.update(record_store.known_folders(kind, owner, document=document))
-    paths = set(record_store.stored_paths(folders, strict=True))
-    paths.update(ledger.proposal_paths())
-    return paths
+    roots = record_store.known_folders(kind, owner, (folder,), document=record_store.local_document(parent))
+    stores = DecisionStores(owner, members, strict=False)
+    paths: dict[Path, tuple[Path, staff.StaffRow | None, bool]] = {}
+
+    def scan(root: Path, row: staff.StaffRow | None, *, local: bool) -> None:
+        for path in record_store.stored_paths((root,), strict=reads is not None):
+            _ = paths.setdefault(path, (root, row, local))
+
+    for root in sorted(roots):
+        scan(root, parent, local=True)
+    if parent is not None and members.find(kind="unit", parent=owner):
+        for identity, former in sorted(stores.production_folders.items()):
+            if identity != owner:
+                for root in sorted(set(former).difference(roots)):
+                    scan(root, members.by_id(identity), local=False)
+
+    if reads is not None:
+        for path, (root, row, _) in paths.items():
+            document = row.doc if row is not None else None
+            if not isinstance(document, (staff.LiveDoc, staff.WrappedDoc)):
+                raise Refusal(f"{path}: no production document for the proposal store")
+            reads.append(style_next_adapter.DecisionInput(path, root, document.path))
+        return ()
+
+    owned = style_proposals.owned_decision_rules(unit)
+    approved: list[Issue] = []
+    for path, (_, _, local) in sorted(paths.items(), key=lambda entry: (not entry[1][2], entry[0])):
+        issue = Issue(path, record_store.read_header(path))
+        if (issue.value("status") == "open" and style_proposals.is_decision(issue)
+                and (parent is None or stores.owns(issue, local=local)) and isinstance(decision_answer(issue), ApprovedDecision)
+                and issue.value("style_rule").removesuffix("#uncovered") in owned):
+            approved.append(issue)
+    return tuple(sorted(approved, key=lambda issue: (issue.value("date_created"), issue.path.name)))
 
 
 def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capacity: bool) -> NextPhase:
@@ -4251,9 +4274,15 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
     phase_files: dict[Path, bytes] = {}
     with ledger.selection_write():
         live = style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch)
-        reads = reply.get("decisions_read")
-        if reads is None or not style_next_adapter.decisions_match(
-                reads, decision_paths(ledger, style_config.proposals_folder(refill.doc))):
+        reported = reply.get("decisions_read")
+        if reported is None:
+            raise _DecisionReadsDiffer
+        reads: list[style_next_adapter.DecisionInput] = []
+        try:
+            _ = _refill_decisions(style_config.proposals_folder(refill.doc), ledger.unit_name(str(row.staff_id)), reads=reads)
+        except (OSError, Refusal, UnicodeError) as error:
+            raise _DecisionReadsDiffer from error
+        if not style_next_adapter.decisions_match(reported, reads):
             raise _DecisionReadsDiffer
         style_next_adapter.check_current(observed, live)
         style_next_adapter.apply_effects(context, style_next_adapter.reply_list(reply, "effects"))

@@ -217,23 +217,36 @@ def check_current(observed: Observation, live: Observation) -> None:
             raise StaleSelection(f"stale selection: the {name} changed after cargo style read it")
 
 
-def decisions_match(value: object, paths: set[Path]) -> bool:
-    """Check the decision paths and bytes against the current Python inputs."""
-    reported: dict[str, str] = {}
+@dataclass(frozen=True)
+class DecisionInput:
+    path: Path
+    store: Path
+    production: Path
+
+
+def _absolute_path(path: Path) -> str:
+    return "/" + os.path.abspath(path).lstrip("/")
+
+
+def decisions_match(value: object, inputs: Sequence[DecisionInput]) -> bool:
+    """Check the decision paths, owners, and bytes against the current Python inputs."""
+    reported: dict[str, tuple[str, str, str]] = {}
     try:
         for item in json_list(value):
             fields = json_object(item)
             path = json_text(fields["path"])
             if path in reported:
                 return False
-            reported[path] = json_text(fields["sha256"])
-        # Use one leading slash. Keep the original path for the file read.
-        expected = [("/" + os.path.abspath(path).lstrip("/"), path) for path in paths]
-        if reported.keys() != {name for name, _ in expected}:
+            reported[path] = (json_text(fields["store"]), json_text(fields["production"]), json_text(fields["sha256"]))
+        expected = [(_absolute_path(item.path), item) for item in inputs]
+        if reported.keys() != {path for path, _ in expected}:
             return False
-        for name, path in expected:
-            with path.open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != reported[name]:
+        for path, item in expected:
+            store, production, sha256 = reported[path]
+            if store != _absolute_path(item.store) or production != _absolute_path(item.production):
+                return False
+            with item.path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:
                     return False
     except (KeyError, OSError, ReaderError):
         return False
