@@ -33,6 +33,7 @@ from scripts.style.ledger_test_support import (remove_generation_schema, LedgerT
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.direct import phase_reservation, recorder_state
 from scripts.lib import berth_board
+from scripts.lib.berth_board import read_board as read_berth_board
 from scripts.production import staff
 from scripts.style.style_plan_test_support import StylePlanFixture
 
@@ -2254,7 +2255,8 @@ class MergedBerthReservationTests(StylePlanFixture):
         _ = path.write_text(json.dumps(document))
         return owner
 
-    def director_edit(self, owner: staff.StaffRow, path: str, reservation: str) -> subprocess.CompletedProcess[str]:
+    def director_edit(self, owner: staff.StaffRow, path: str, reservation: str, *,
+                      mapped: bool = True) -> subprocess.CompletedProcess[str]:
         berth = self.repo / ".git" / phase_reservation.LEDGER_DIRECTORY
         berth.mkdir(exist_ok=True)
         session_map = berth / phase_reservation.SESSION_MAP_FILE
@@ -2265,9 +2267,10 @@ from pathlib import Path
 assert sys.argv[1:] == ['hook', 'pre-tool-use']
 event = json.load(sys.stdin)
 assert event['session_id'] == {str(owner.current_session)!r}
-Path({str(session_map)!r}).write_text(json.dumps({{'identities': {{
-    event['session_id']: {{'reservation_id': {reservation!r}, 'coordination_run_id': 'run'}}
-}}}}))
+if {mapped!r}:
+    Path({str(session_map)!r}).write_text(json.dumps({{'identities': {{
+        event['session_id']: {{'reservation_id': {reservation!r}, 'coordination_run_id': 'run'}}
+    }}}}))
 print(' {{ "systemMessage": "Native hook message" }} ')
 """)
         executable.chmod(0o755)
@@ -2278,6 +2281,7 @@ print(' {{ "systemMessage": "Native hook message" }} ')
                               cwd=self.unit, check=False, timeout=TEST_HANG_GUARD_SECS)
 
     def phase_edit(self, owner: staff.StaffRow, ticket: str, reservation: str, path: str) -> Path:
+        (self.repo / ".git" / phase_reservation.LEDGER_DIRECTORY).mkdir(exist_ok=True)
         run = self.root / ("ticket-run-" + ticket)
         directory = phase_reservation.phase_directory(run, "7")
         _ = phase_reservation.enroll(directory, "7", "board_ready")
@@ -2315,25 +2319,56 @@ print({json.dumps(answer)!r})
             _ = self.git("merge", "-q", "--ff-only", self.tip, cwd=self.style)
             ledger.set_tip(self.tip, "style/main")
 
-    def fake_berth_release(self, settled: str = "", retry: str = "") -> Path:
+    def fake_berth_release(self, settled: str = "", retry: str = "", *,
+                           directors: tuple[str, ...] = ()) -> Path:
         calls = self.root / "berth-release-calls"
+        ledger = self.repo / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir(exist_ok=True)
+        (ledger / phase_reservation.JOURNAL_FILE).touch()
         executable = self.root / "bin/cargo-berth"
+        snapshot = {
+            "target": "refs/heads/style/main",
+            "holder": {"worktree_root": str(self.unit), "branch": "refs/heads/demo-style-names"},
+            "lifecycle": "active", "edit_blocking_status": "blocking", "source": {"kind": "plan_shrink"},
+            "scopes": list(self.sources[:2]),
+            "merge_extent": {"status": "not_derived", "protection": [{"kind": "file", "path": self.sources[0]}]},
+        }
+        foreign = {**snapshot, "reservation_id": "foreign",
+                   "holder": {"worktree_root": str(self.style), "branch": "refs/heads/style/main"}}
         _ = executable.write_text(f"""#!{sys.executable}
-import json, sys
+import json, subprocess, sys
 from pathlib import Path
-if sys.argv[1] == 'board':
-    assert Path.cwd() == Path({str(self.repo)!r})
+log = Path({str(calls)!r})
+previous = log.read_text().splitlines() if log.exists() else []
+def released(reservation):
+    return previous.count(reservation) > int(reservation == {retry!r})
+if sys.argv[1:] == ['board', '--json']:
+    entries = [{foreign!r}]
+    for reservation in {directors!r}:
+        if not released(reservation):
+            status = 'outstanding' if reservation in previous else 'active'
+            entries.append({{**{snapshot!r}, 'reservation_id': reservation, 'lifecycle': status}})
+    sections = {{name: {{'journal_position': {{}}, 'entries': []}} for name in (
+        'ready_now', 'waiting', 'unresolved_overlaps', 'unconstrained_reservations', 'resolved')}}
+    sections['ready_now']['entries'] = entries
+    print(json.dumps({{'output_contract_version': 6, 'verb': 'board', 'status': 'board_ready',
+                      'payload': {{'kind': 'board', 'data': {{'targets': [], **sections}}}}}}))
+elif sys.argv[1] == 'board':
+    assert Path.cwd() in (Path({str(self.repo)!r}), Path({str(self.unit)!r}))
     flag, reservation, output = sys.argv[2:]
     assert (flag, output) == ('--reservation', '--json')
-    assert reservation in ({settled!r}, {retry!r})
-    status = 'released_without_checkpoint' if reservation == {settled!r} else 'outstanding'
-    print(json.dumps({{'payload': {{'data': {{'lifecycle': {{'status': status}}}}}}}}))
+    status = 'released_without_checkpoint' if reservation == {settled!r} else (
+        'released_after_checkpoint' if released(reservation) else 'active')
+    tip = subprocess.check_output(['git', '-C', {str(self.unit)!r}, 'rev-parse', 'HEAD'], text=True).strip()
+    print(json.dumps({{'payload': {{'data': {{'lifecycle': {{'status': status, 'protected_tip': tip}}}}}}}}))
 else:
     assert Path.cwd() == Path({str(self.unit)!r})
-    verb, *args, reservation = sys.argv[1:]
-    assert (verb, args) == ('release', ['--json', '--'])
-    log = Path({str(calls)!r})
-    previous = log.read_text().splitlines() if log.exists() else []
+    if len(sys.argv) == 4:
+        verb, reservation, output = sys.argv[1:]
+        assert (verb, output) == ('release', '--json')
+    else:
+        verb, *args, reservation = sys.argv[1:]
+        assert (verb, args) == ('release', ['--json', '--'])
     with log.open('a') as file:
         file.write(reservation + '\\n')
     if reservation == {retry!r} and reservation not in previous:
@@ -2347,13 +2382,18 @@ else:
         executable.chmod(0o755)
         return calls
 
+    def merge_ticket(self, ticket: str) -> None:
+        with mock.patch.object(sys, "argv", ["style_ledger.py", "ticket", "merge", "--repo", str(self.repo), "--id", ticket]), redirect_stdout(io.StringIO()):
+            style_ledger.main()
+
     def released(self, calls: Path) -> list[str]:
         return calls.read_text().splitlines() if calls.exists() else []
 
-    def test_ticket_merge_releases_recorded_phase_and_director_claims(self) -> None:
+    def test_ticket_merge_releases_phase_and_director_claims(self) -> None:
         self.sync()
         owner = self.style_director()
         ledger = self.ledger()
+        _ = self.enterContext(mock.patch.object(berth_board, "read_board", side_effect=read_berth_board))
         for ticket, path, claims in (("1583", self.sources[0], ("director", "phase-1583")),
                                      ("1589", self.sources[1], ("phase-1589",))):
             rule = self.assign_ticket(ticket, path)
@@ -2363,13 +2403,12 @@ else:
                 self.assertEqual(result.stdout, ' { "systemMessage": "Native hook message" } \n')
                 self.assertEqual(result.stderr, "")
             directory = self.phase_edit(owner, ticket, claims[-1], path)
-            journal = self.fake_berth_release()
+            journal = self.fake_berth_release(directors=("director",))
             self.checkpoint_ticket(ticket, path, rule, directory)
-            with mock.patch.object(sys, "argv", ["style_ledger.py", "ticket", "merge", "--repo", str(self.repo), "--id", ticket]), redirect_stdout(io.StringIO()):
-                style_ledger.main()
+            self.merge_ticket(ticket)
             self.assertEqual(ledger.ticket_get(ticket)["state"], "merged")
             self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
-        self.assertEqual(self.released(journal), ["director", "phase-1583", "phase-1589"])
+        self.assertEqual(self.released(journal), ["phase-1583", "director", "phase-1589"])
         self.assertEqual(ledger.release_merged_reservations(), ())
 
     def test_director_hook_records_no_claim_without_an_assignment(self) -> None:
@@ -2382,22 +2421,63 @@ else:
             stored = connection.execute("SELECT 1 FROM sqlite_schema WHERE name='ticket_berth_claims'").fetchall()
         self.assertEqual(stored, [])
 
-    def test_director_hook_logs_record_failure_and_keeps_the_edit_response(self) -> None:
+    def test_failed_phase_claim_record_does_not_hide_the_saved_phase_reference(self) -> None:
         self.sync()
         owner = self.style_director()
         path = self.sources[0]
-        _ = self.assign_ticket("1583", path)
+        rule = self.assign_ticket("1583", path)
         with self.ledger() as ledger:
             ledger.record_berth_claim("1583", "previous-claim", self.unit)
             with closing(sqlite3.connect(ledger.database)) as connection, connection:
                 _ = connection.execute("CREATE TRIGGER broken_claim_record BEFORE INSERT ON ticket_berth_claims "
                                        + "BEGIN SELECT RAISE(ABORT,'test disk is full'); END")
-        result = self.director_edit(owner, path, "failed-claim")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, ' { "systemMessage": "Native hook message" } \n')
-        self.assertIn("test disk is full", result.stderr)
+        errors = io.StringIO()
+        with mock.patch.object(sys, "stderr", errors):
+            directory = self.phase_edit(owner, "1583", "saved-phase", path)
+        self.assertIn("test disk is full", errors.getvalue())
         log = self.repo / ".git" / phase_reservation.LEDGER_DIRECTORY / "style-claim-errors.log"
         self.assertIn("test disk is full", log.read_text())
+
+        calls = self.fake_berth_release(directors=("director",))
+        self.checkpoint_ticket("1583", path, rule, directory)
+        with mock.patch.object(berth_board, "read_board", side_effect=read_berth_board):
+            self.merge_ticket("1583")
+        self.assertEqual(self.released(calls), ["previous-claim", "saved-phase", "director"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_first_merge_preserves_a_director_claim_that_two_tickets_share(self) -> None:
+        self.sync()
+        owner = self.style_director()
+        first, second = self.sources[:2]
+        first_rule = self.assign_ticket("1583", first)
+        result = self.director_edit(owner, first, "shared")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.checkpoint_ticket("1583", first, first_rule)
+        second_rule = self.assign_ticket("1589", second)
+        result = self.director_edit(owner, second, "shared")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.fake_berth_release(directors=("shared",))
+        with mock.patch.object(berth_board, "read_board", side_effect=read_berth_board) as board:
+            self.merge_ticket("1583")
+            self.assertEqual(self.released(calls), [])
+            board.assert_not_called()
+            self.checkpoint_ticket("1589", second, second_rule)
+            self.merge_ticket("1589")
+        self.assertEqual(self.released(calls), ["shared"])
+
+    def test_idle_holder_releases_an_unmapped_claim(self) -> None:
+        self.sync()
+        owner = self.style_director()
+        path = self.sources[0]
+        rule = self.assign_ticket("1583", path)
+        result = self.director_edit(owner, path, "left-unmapped", mapped=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(phase_reservation.session_reservation(self.unit, owner.current_session))
+        calls = self.fake_berth_release(directors=("left-unmapped",))
+        self.checkpoint_ticket("1583", path, rule)
+        with mock.patch.object(berth_board, "read_board", side_effect=read_berth_board):
+            self.merge_ticket("1583")
+        self.assertEqual(self.released(calls), ["left-unmapped"])
 
     def test_release_does_not_use_a_live_tickets_claim_on_an_overlapping_path(self) -> None:
         self.sync()
@@ -2452,6 +2532,30 @@ else:
         self.assertEqual(code, 0, output + errors)
         self.assertEqual(self.released(journal), ["phase-1589", "phase-1589"])
         self.assertEqual(ledger.ticket_get("1603")["state"], "assigned")
+
+    def test_refill_retries_an_idle_holder_before_selection(self) -> None:
+        self.sync()
+        calls = self.fake_berth_release(retry="director", directors=("director",))
+        path = self.sources[0]
+        rule = self.assign_ticket("1583", path)
+        self.checkpoint_ticket("1583", path, rule)
+        with mock.patch.object(berth_board, "read_board", side_effect=read_berth_board):
+            with mock.patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit) as failure:
+                self.merge_ticket("1583")
+            self.assertEqual(failure.exception.code, 2)
+        self.assertEqual(self.released(calls), ["director"])
+
+        with self.ledger() as ledger:
+            ledger.ticket_add("1589", ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
+
+            def board(repo: Path) -> berth_board.Board | berth_board.BoardUnavailable:
+                return self.board() if self.released(calls) == ["director", "director"] else read_berth_board(repo)
+
+            with mock.patch.object(berth_board, "read_board", side_effect=board):
+                code, output, errors = self.run_next()
+            self.assertEqual(code, 0, output + errors)
+            self.assertEqual(self.released(calls), ["director", "director"])
+            self.assertEqual(ledger.ticket_get("1589")["state"], "assigned")
 
 
 if __name__ == "__main__":

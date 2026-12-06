@@ -338,61 +338,6 @@ def _record_style_phase_claim(root: Path, phase: OpenPhase, acquisition: Acquisi
         log_style_claim_error(root, f"phase {phase.phase}, reservation {acquisition.reservation_id}: {error}")
 
 
-class _DirectorEdit(NamedTuple):
-    root: Path
-    path: str
-    director: staff.StaffRow
-
-
-def _director_edit(payload: bytes) -> _DirectorEdit | None:
-    fields = _object(cast(object, json.loads(payload)))
-    session = _string(fields.get("session_id"))
-    if not session or PHASE_SESSION_SUFFIX in session:
-        return None
-    edit = _object(fields.get("tool_input"))
-    name = _string(fields.get("tool_name"))
-    if name not in ("Edit", "Write", "NotebookEdit"):
-        return None
-    path = Path(_string(edit.get("notebook_path" if name == "NotebookEdit" else "file_path")))
-    if not path.is_absolute():
-        return None
-    root = repository_root(Path(_string(fields.get("cwd")) or "."))
-    if root is None:
-        return None
-    root = root.resolve()
-    path = path.resolve()
-    if not path.is_relative_to(root) or path == root:
-        return None
-    director = _style_director(session)
-    if (director is None or not isinstance(director.worktree, staff.PresentWorktree)
-            or director.worktree.path.resolve() != root):
-        return None
-    return _DirectorEdit(root, path.relative_to(root).as_posix(), director)
-
-
-def _director_edit_hook() -> int:
-    """Return the native hook response and record any new style ticket claim."""
-    payload = sys.stdin.buffer.read()
-    command = ["cargo-berth", "hook", "pre-tool-use"]
-    try:
-        edit = _director_edit(payload)
-    except (ValueError, UnicodeError):
-        edit = None  # The native hook reports invalid input.
-    except Exception as error:
-        print(f"phase reservation: could not inspect the style ticket edit: {error}", file=sys.stderr)
-        edit = None
-    if edit is not None:
-        try:
-            ledger = import_module("scripts.style.style_ledger")
-            record = cast(Callable[[Path, str, staff.StaffRow, list[str], bytes], int],
-                          ledger.run_director_berth_hook)
-        except Exception as error:
-            log_style_claim_error(edit.root, str(error))
-        else:
-            return record(edit.root, edit.path, edit.director, command, payload)
-    return subprocess.run(command, input=payload, check=False).returncode
-
-
 def _record_own_acquisition_locked(answer: CheckAnswer, root: Path, phases: list[OpenPhase], session_id: str,
                                    phase: OpenPhase) -> Acquisition | _UnownedAcquisition | None:
     """Take the run lock after the phase lock for `left_unmapped` answers."""
@@ -1103,6 +1048,19 @@ def _held_commit(worktree: Path, role: str, name: str, reservation: str) -> str:
         raise StateRefused(f"{role} {refused}; reservation {reservation} stays held") from None
 
 
+def _pending_ticket_release(phase_dir: Path, ticket: str) -> dict[str, object]:
+    state = read_state(phase_dir)
+    pending = _object(state.get(PENDING_FIELD))
+    if _string(state.get("kind")) == PENDING and _string(pending.get(HELD_FOR_TICKET)) == ticket:
+        return pending
+    return {}
+
+
+def saved_ticket_claim(phase_dir: Path, ticket: str) -> str:
+    """Return the reservation in this ticket's pending phase record."""
+    return _string(_pending_ticket_release(phase_dir, ticket).get("reservation_id"))
+
+
 def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
     """Release the reservation the phase's checkpoint kept for this ticket's merge, and clear the record.
 
@@ -1112,9 +1070,8 @@ def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
     later commit that `merged` contains. Only an `active` reservation is released. berth's
     release snapshots its worktree's HEAD, so a worktree that moved off the checkpoint keeps the
     reservation held, as does a board that shows another lifecycle or does not confirm the release."""
-    state = read_state(phase_dir)
-    pending = _object(state.get(PENDING_FIELD))
-    if _string(state.get("kind")) != PENDING or _string(pending.get(HELD_FOR_TICKET)) != ticket:
+    pending = _pending_ticket_release(phase_dir, ticket)
+    if not pending:
         return ""
     reservation = _string(pending.get("reservation_id"))
     commit = _string(pending.get("checkpoint_commit"))
@@ -1629,7 +1586,6 @@ def _claim_files_locked(session_dir: Path, directory: Path, root: Path) -> int:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0] if __doc__ else None)
     commands = parser.add_subparsers(dest="command", required=True)
-    _ = commands.add_parser("director-edit-hook", help="record claims after the native edit hook runs")
     record = commands.add_parser("record-active", help="write Active for a first touch the hook did not see")
     _ = record.add_argument("--session-dir", required=True)
     _ = record.add_argument("--phase", required=True)
@@ -1662,9 +1618,6 @@ def main(argv: list[str]) -> int:
         _ = each.add_argument("--phase", required=True)
     args = parser.parse_args(argv)
     command = cast(str, args.command)
-    if command == "director-edit-hook":
-        code = _director_edit_hook()
-        return code if code >= 0 else 128 - code
     if command in ("enroll", "committed", "clear", "release-held"):
         return _state_command(command, args)
     try:

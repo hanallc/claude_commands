@@ -24,7 +24,7 @@ import tomllib
 import uuid
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -36,7 +36,7 @@ from types import TracebackType
 from typing import Concatenate, Literal, TypedDict, cast
 
 from scripts.production.issues import Issue, frontmatter
-from scripts.lib import build_folders, conf
+from scripts.lib import berth_board, build_folders, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_blob import git_blob_id
 from scripts.lib.user_zone import user_zone
@@ -5815,7 +5815,7 @@ class Ledger:
 
     @_ticket_operation("record berth claim")
     def record_berth_claim(self, id: str, reservation: str, worktree: Path) -> None:
-        """Save the exact claim from the caller that acquired it."""
+        """Save the exact claim that the phase acquired."""
         root = worktree.resolve()
         if not reservation or self.git_common_directory(root) != self.git_common_directory(self.repo):
             raise LedgerError(f"ticket {id}: berth claim needs an id and a worktree in this repository")
@@ -5842,18 +5842,23 @@ class Ledger:
                 (reservation, id, str(root)))
 
     def release_merged_reservations(self, id: str = "") -> tuple[HeldReservationRelease, ...]:
-        """Release recorded claims for merged tickets and keep failures for retry."""
+        """Release phase claims and idle holder claims. Keep failures for retry."""
+        from scripts.direct import phase_reservation
+
         has_claims = self._connection.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ticket_berth_claims'").fetchone() is not None
         releases: list[HeldReservationRelease] = []
+        phase_claims: set[str] = set()
         if has_claims:
             rows = cast(list[tuple[str, str, str, str, str]], self._connection.execute(
                 "SELECT c.ticket,c.reservation,c.worktree,t.reservation_session_dir,t.reservation_phase "
                 + "FROM ticket_berth_claims c JOIN tickets t ON t.id=c.ticket "
-                + "WHERE t.state='merged' AND c.released=0 AND (?='' OR c.ticket=?) ORDER BY c.ticket,c.reservation",
-                (id, id)).fetchall())
+                + "WHERE t.state='merged' AND c.released=0 ORDER BY c.ticket,c.reservation").fetchall())
             for ticket, reservation, worktree, session, phase in rows:
-                release = self._release_recorded_berth_claim(ticket, reservation, Path(worktree))
+                phase_claims.add(reservation)
+                if id and ticket != id:
+                    continue
+                release = self._release_berth_claim(f"ticket {ticket}", reservation, Path(worktree))
                 if not release.still_held:
                     try:
                         cleared = self._clear_released_berth_claim(ticket, reservation, Path(worktree), session, phase)
@@ -5869,16 +5874,66 @@ class Ledger:
                                     + "AND reservation_session_dir=? AND reservation_phase=?", (ticket, session, phase))
                 releases.append(release)
 
-        # Preserve releases for older tickets with an explicit checkpoint record.
-        legacy = (" AND NOT EXISTS(SELECT 1 FROM ticket_berth_claims c WHERE c.ticket=t.id)" if has_claims else "")
-        saved = cast(list[tuple[str]], self._connection.execute(
-            "SELECT t.id FROM tickets t WHERE t.state='merged' AND t.reservation_session_dir!='' "
-            + "AND (?='' OR t.id=?)" + legacy + " ORDER BY t.id", (id, id)).fetchall())
-        releases.extend(release for (ticket,) in saved if (release := self.release_held_reservation(ticket)) is not None)
+        saved = cast(list[tuple[str, str, str]], self._connection.execute(
+            "SELECT id,reservation_session_dir,reservation_phase FROM tickets WHERE state='merged' "
+            + "AND reservation_session_dir!='' ORDER BY id").fetchall())
+        for ticket, session, phase in saved:
+            directory = phase_reservation.phase_directory(Path(session), phase)
+            phase_claims.add(phase_reservation.saved_ticket_claim(directory, ticket))
+            if id and ticket != id:
+                continue
+            release = self.release_held_reservation(ticket)
+            if release is not None:
+                releases.append(release)
+        # Keep phase claims on their own release path, including claims of other merged tickets.
+        releases.extend(self._release_idle_berth_holders(id, phase_claims))
         return tuple(releases)
 
+    def _idle_merged_worktrees(self, id: str) -> dict[Path, str]:
+        from scripts.worktree import worktree_records
+
+        branches = {branch.removeprefix("refs/heads/") for (branch,) in cast(list[tuple[str]], self._connection.execute(
+            "SELECT DISTINCT t.branch FROM tickets t WHERE t.state='merged' AND (?='' OR t.id=?) "
+            + "AND NOT EXISTS (SELECT 1 FROM tickets live WHERE live.branch=t.branch "
+            + "AND live.state IN ('assigned','checkpointed'))", (id, id)).fetchall())}
+        if not branches:
+            return {}
+        return {worktree: branch for worktree, branch in worktree_records.worktree_branches(self.repo).items()
+                if branch in branches}
+
+    def _release_idle_berth_holders(self, id: str, phase_claims: set[str]) -> tuple[HeldReservationRelease, ...]:
+        from scripts.direct import phase_reservation
+
+        # A repository without a Berth journal has no holder claims.
+        journal = self.git_common_directory(self.repo) / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE
+        try:
+            _ = journal.stat()
+        except FileNotFoundError:
+            return ()
+        except OSError as error:
+            return (HeldReservationRelease(f"berth holder claims stay held: {error}", True),)
+        worktrees = self._idle_merged_worktrees(id)
+        if not worktrees:
+            return ()
+        board = berth_board.read_board(self.repo)
+        if isinstance(board, berth_board.BoardUnavailable):
+            if board.ledger_missing:
+                return ()
+            return (HeldReservationRelease(f"berth holder claims stay held: {board.reason}", True),)
+        claims = [(claim, claim.holder_worktree_root.resolve()) for claim in board.reservations()
+                  if claim.lifecycle in ("active", "outstanding") and claim.reservation_id not in phase_claims]
+        candidates = [(claim, worktree) for claim, worktree in claims if worktree in worktrees]
+        if not candidates:
+            return ()
+        with self._connection:
+            # Prevent an assignment between the live-ticket check and release.
+            _ = self._connection.execute("BEGIN IMMEDIATE")
+            idle = self._idle_merged_worktrees(id)
+            return tuple(self._release_berth_claim(f"holder {worktree}", claim.reservation_id, worktree)
+                         for claim, worktree in candidates if idle.get(worktree) == worktrees[worktree])
+
     def retry_merged_berth_releases(self) -> None:
-        """Stop selection if a merged ticket still holds a recorded claim."""
+        """Stop selection if Berth cannot confirm a release."""
         pending = tuple(release.line for release in self.release_merged_reservations() if release.still_held)
         if pending:
             raise LedgerError("\n".join(pending))
@@ -5891,13 +5946,13 @@ class Ledger:
         directory = phase_reservation.phase_directory(Path(session), phase)
         return phase_reservation.clear(directory, repo=worktree, ticket_claim=(id, reservation))
 
-    def _release_recorded_berth_claim(self, id: str, reservation: str, worktree: Path) -> HeldReservationRelease:
+    def _release_berth_claim(self, holder: str, reservation: str, worktree: Path) -> HeldReservationRelease:
         from scripts.direct import phase_reservation
 
-        prefix = f"ticket {id}: reservation {reservation}"
+        prefix = f"{holder}: reservation {reservation}"
         try:
             if self.git_common_directory(worktree) != self.git_common_directory(self.repo):
-                raise LedgerError("the worktree changed repositories")
+                return HeldReservationRelease(f"{prefix} stays held: the worktree changed repositories", True)
             result = subprocess.run(["cargo-berth", "release", "--json", "--", reservation], cwd=worktree,
                                     capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
                                     timeout=phase_reservation.CHECK_TIMEOUT_SECONDS)
@@ -10238,61 +10293,6 @@ def record_phase_berth_claim(root: Path, owner: staff.StaffId, ticket_id: str, r
         if ledger.ticket_get(ticket_id)["unit"] != owner:
             raise LedgerError(f"ticket {ticket_id} belongs to another unit")
         ledger.record_berth_claim(ticket_id, reservation, root)
-
-
-def _director_berth_tickets(ledger: Ledger, director: staff.StaffId, branch: str, path: str) -> tuple[str, ...]:
-    """Select the ticket that owns the edit when the unit has several assigned tickets."""
-    assigned = tuple(ticket for ticket in ledger.ticket_open(str(director))
-                     if ticket["state"] == "assigned" and ticket["branch"] == branch)
-    if len(assigned) < 2:
-        return tuple(ticket["id"] for ticket in assigned)
-    matching = tuple(ticket["id"] for ticket in assigned if ledger.open_ticket_reservation(ticket).blocks(path))
-    return matching or tuple(ticket["id"] for ticket in assigned)
-
-
-def run_director_berth_hook(root: Path, path: str, director: staff.StaffRow, command: list[str], payload: bytes) -> int:
-    """Run Berth once and record a new claim from its session map."""
-    from scripts.direct import phase_reservation
-    from scripts.agents import worker_lifecycle
-
-    resources = ExitStack()
-    try:
-        previous: tuple[str, str] | None = None
-        ledger: Ledger | None = None
-        tickets: tuple[str, ...] = ()
-        try:
-            location = ledger_location(root)
-            if location.database.is_file():
-                lock = resources.enter_context(publication_path(root, "director-claim.lock").open("a"))
-                worker_lifecycle.acquire_flock(lock)
-                ledger = resources.enter_context(open_ledger(root))
-                branch = subprocess.run(["git", "-C", str(root), "symbolic-ref", "-q", "HEAD"],
-                                        capture_output=True, text=True, check=False).stdout.strip()
-                tickets = _director_berth_tickets(ledger, director.id, branch, path)
-                if tickets:
-                    previous = phase_reservation.session_reservation(root, director.current_session)
-        except Exception as error:
-            phase_reservation.log_style_claim_error(root, str(error))
-            tickets = ()
-
-        code = subprocess.run(command, input=payload, check=False).returncode
-        if code == 0 and ledger is not None and tickets:
-            try:
-                current = phase_reservation.session_reservation(root, director.current_session)
-                if current is not None and current != previous:
-                    reservation, _ = current
-                    if len(tickets) != 1:
-                        raise LedgerError(
-                            f"reservation {reservation}: several tickets can own {path}: {', '.join(tickets)}")
-                    ledger.record_berth_claim(tickets[0], reservation, root)
-            except Exception as error:
-                phase_reservation.log_style_claim_error(root, str(error))
-        return code
-    finally:
-        try:
-            resources.close()
-        except Exception as error:
-            phase_reservation.log_style_claim_error(root, str(error))
 
 
 def record_refill(repo: Path, unit: str, outcome: str) -> None:
