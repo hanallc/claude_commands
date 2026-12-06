@@ -1800,6 +1800,14 @@ class UnrestrictedTicketOwner:
 _UNRESTRICTED_TICKET_OWNER = UnrestrictedTicketOwner()
 
 
+@dataclass(frozen=True)
+class AnyAllowedTicketState:
+    """The transition can start from any state that it allows."""
+
+
+_ANY_ALLOWED_TICKET_STATE = AnyAllowedTicketState()
+
+
 class TicketBatchMismatch(LedgerError):
     def __init__(self, ticket: str, owner: BatchOwner | UnbatchedTicket) -> None:
         description = f"batch {owner.batch}" if isinstance(owner, BatchOwner) else "no batch owner"
@@ -5376,7 +5384,7 @@ class Ledger:
     def _ticket_transition(self, id: str, target: TicketState, commit: str = "", branch: str = "",
                            reservation: tuple[str, str] = ("", ""), *,
                            required_owner: BatchOwner | UnrestrictedTicketOwner = _UNRESTRICTED_TICKET_OWNER,
-                           required_state: TicketState | None = None,
+                           required_state: TicketState | AnyAllowedTicketState = _ANY_ALLOWED_TICKET_STATE,
                            ) -> tuple[FindingNotBuilt, ...]:
         """Move the ticket to target. A proposal merge returns each of its findings that stays filed.
 
@@ -5389,7 +5397,7 @@ class Ledger:
         def arrived(ticket: TicketRecord) -> bool:
             """Whether the ticket is already at target; refuses a move its state does not allow."""
             nonlocal assignment_tip
-            if required_state is not None and ticket["state"] != required_state:
+            if isinstance(required_state, str) and ticket["state"] != required_state:
                 raise LedgerError(f"{id}: expected a {required_state} ticket, found {ticket['state']}")
             if target in ("dropped", "merged"):
                 self._check_publication_mutation(id)
@@ -5956,6 +5964,16 @@ class Ledger:
         ).fetchall())
         return tuple(dict.fromkeys(ticket for ticket, proposal in rows if proposal and Path(proposal) == issue))
 
+    def selection_decision_paths(self) -> set[Path]:
+        """Find decision files that the ledger can name outside the proposal stores."""
+        rows = cast(list[tuple[str]], self._connection.execute(
+            "SELECT proposal FROM held_findings WHERE state<>'withdrawn' AND proposal<>'' "
+            + "UNION SELECT proposal FROM tickets WHERE kind='proposal' AND state IN ('queued','assigned','checkpointed') AND proposal<>'' "
+            + "UNION SELECT p.proposal FROM ticket_proposals p JOIN tickets t ON t.id=p.ticket "
+            + "WHERE t.state IN ('queued','assigned','checkpointed') AND p.proposal<>''",
+        ).fetchall())
+        return {Path(path) for path, in rows}
+
     def unsynced_merges(self, proposal: Path) -> tuple[TicketRecord, ...]:
         """The merged tickets of the proposal whose checkpoint the synced commit does not hold."""
         commit = self.synced_commit()
@@ -5965,7 +5983,7 @@ class Ledger:
 
     @_ticket_operation("drop")
     def ticket_drop(self, id: str, *, queued_only: bool = False) -> None:
-        _ = self._ticket_transition(id, "dropped", required_state="queued" if queued_only else None)
+        _ = self._ticket_transition(id, "dropped", required_state="queued" if queued_only else _ANY_ALLOWED_TICKET_STATE)
 
     @_ticket_operation("recover")
     def ticket_drop_batch(self, id: str, owner: BatchOwner) -> None:
@@ -10458,17 +10476,6 @@ def preview_ledger(repo: Path, *, git_cache: GitReadCache | NoGitReadCache = _NO
             backup_ledger(location.database, database)
         with Ledger(location.repo, database, git_cache=git_cache, common_directory=location.common_directory) as ledger:
             yield ledger
-
-
-def follow_proposal_paths(database: Path) -> tuple[str, ...]:
-    """Read the decisions of filed findings and built renames from the selector's ledger."""
-    uri = database.resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_SECONDS)) as connection:
-        rows = cast(list[tuple[str]], connection.execute(
-            "SELECT DISTINCT proposal FROM held_findings "
-            + "WHERE state IN ('filed','built') AND proposal<>'' ORDER BY proposal",
-        ).fetchall())
-    return tuple(path for path, in rows)
 
 
 class LedgerArguments(argparse.Namespace):

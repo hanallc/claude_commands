@@ -12,7 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -218,33 +218,19 @@ def check_current(observed: Observation, live: Observation) -> None:
 
 def run_cargo_style(command: str, repo: Path, ledger: Path, unit: str, state: SelectionState,
                     binary: Path | None = None) -> dict[str, object]:
-    """Return a selection reply that used the current approvals."""
+    """Return the selection reply from cargo style."""
     with tempfile.TemporaryDirectory(prefix="style-selection-") as folder:
         path = Path(folder) / "state.json"
         _ = path.write_text(json.dumps(state.value()), encoding="utf-8")
         arguments = [str(binary or reader_binary()), command, "--repo", str(repo), "--ledger", str(ledger),
                      "--unit", unit, "--state", str(path)]
         times = next_stage_times.get() if command == "next" else None
-        for _ in range(2):
-            # Rust can omit the follow effect when it predicts no writes.
-            proposals = style_ledger.follow_proposal_paths(ledger) if command == "next" and ledger.is_file() else ()
-            approvals = _approval_answers(proposals)
-            if times is None:
-                result = subprocess.run(arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-            else:
-                result = times.call("cargo_style", subprocess.run, arguments, stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, check=False)
-            reply = _selection_reply(command, result)
-            if _approval_answers(proposals) == approvals:
-                if approvals:
-                    reply["effects"] = [{"kind": "check_follow_approvals", "approvals": approvals},
-                                        *reply_list(reply, "effects")]
-                return reply
-    raise StaleSelection("stale selection: decision approvals changed during cargo style selection")
-
-
-def _approval_answers(paths: Iterable[str]) -> dict[str, bool]:
-    return {path: style_proposals.approved_decision(Path(path)) for path in paths}
+        if times is None:
+            result = subprocess.run(arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        else:
+            result = times.call("cargo_style", subprocess.run, arguments, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=False)
+        return _selection_reply(command, result)
 
 
 def _selection_reply(command: str, result: subprocess.CompletedProcess[str]) -> dict[str, object]:
@@ -386,10 +372,6 @@ def _follow_matches(claim: Mapping[str, object], outcome: style_ledger.Declarati
             return False
 
 
-class _FollowApprovalChanged(Exception):
-    """The follow effect needs a new reading of all candidates."""
-
-
 def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str, ...], tip: str,
                               claims: Sequence[Mapping[str, object]]) -> None:
     if (tuple(json_text(claim["finding_id"]) for claim in claims) != identities
@@ -398,25 +380,10 @@ def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str
     if ledger.synced_commit() != tip:
         raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
     mutations = {json_text(claim["finding_id"]): claim for claim in claims if _follow_mutates_finding(claim)}
-    if any(json_object(claim["declaration"])["status"] == "approval_unobserved" for claim in claims):
-        raise _FollowApprovalChanged
-    approvals = tuple(dict.fromkeys(
-        (Path(json_text(approval["path"])), json_text(approval["answer"]))
-        for claim in claims for approval in reply_list(claim, "approvals")
-    ))
-    approved = style_proposals.approved_decision
-
-    def check_approvals() -> None:
-        for issue, answer in approvals:
-            if answer not in ("approved", "unanswered") or approved(issue) != (answer == "approved"):
-                raise _FollowApprovalChanged
-
-    check_approvals()
     if not mutations:
         return
 
     def validate(reading: style_ledger.DeclarationReading) -> None:
-        check_approvals()
         if reading.tip != tip or tuple(outcome.finding.finding_id for outcome in reading.outcomes) != tuple(mutations):
             raise StaleSelection("stale selection: the ledger read different follow candidates or a different tip")
         for outcome in reading.outcomes:
@@ -434,18 +401,15 @@ def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str
                     except (style_ledger.LedgerError, Refusal) as error:
                         raise StaleSelection(f"stale selection: {error}") from error
 
-    _ = ledger.follow_declarations(mutations, tip, approved, validate=validate)
+    _ = ledger.follow_declarations(mutations, tip, style_proposals.approved_decision, validate=validate)
 
 
 def _follow_declarations(ledger: style_ledger.Ledger, effect: Mapping[str, object]) -> None:
     identities = _texts(effect["finding_ids"])
     tip = json_text(effect["tip"])
     if "outcomes" in effect:
-        try:
-            _follow_claimed_mutations(ledger, identities, tip, reply_list(effect, "outcomes"))
-            return
-        except _FollowApprovalChanged:
-            pass
+        _follow_claimed_mutations(ledger, identities, tip, reply_list(effect, "outcomes"))
+        return
     if ledger.synced_commit() != tip:
         raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
     findings = {finding.finding_id: finding for finding in ledger.named_held(identities)}
@@ -489,10 +453,6 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
     ledger = context.ledger
     pending = style_ledger.publication_path(context.worktree, "pending-sync")
     match json_text(effect["kind"]):
-        case "check_follow_approvals":
-            approvals = json_object(effect["approvals"])
-            if _approval_answers(approvals) != approvals:
-                raise StaleSelection("stale selection: decision approvals changed before publication")
         case "advance_ticket_counter":
             value = json_integer(effect["value"])
             if (taken := ledger.next_ticket_id()) != str(value):
