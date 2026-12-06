@@ -104,13 +104,16 @@ When a relay owner exits with a pending delivery, the next release scans the dir
 At the saved limit, the release scans the transcripts for every pending claim, including claims that have not started writing.
 The scan reads plain and compressed files and checks user records and queued prompts from peers.
 The scan skips damaged transcript lines.
-A matching receipt confirms delivery and settles the group.
+A matching receipt confirms delivery and settles the group, even if the match finishes after the deadline.
 At the saved limit, a scan timeout or a decode that finishes after the deadline counts as no receipt.
-The release uses the existing immediate lock checks after the scan, independent of the operation deadline.
+After the scan at the saved limit, the release completes the current group on the same thread with the existing immediate lock checks.
+The release restores the caller's deadline before routing a message or reserving the next group.
 The release saves the expired group and its report mark in one durable archive write.
 The first archive write permits one report to the message log, standard error, and the timer's standard output.
+The log append and each sender notice get a fresh delivery deadline.
 The release attempts each notice with one key per sender staff ID.
-The mailbox skips expired groups while the release removes their rows.
+The mailbox skips a row when its archive marks the group as expired or the archive read fails.
+The drain continues with the other rows.
 The release settles the group after queue cleanup succeeds.
 A later timer retries cleanup or settlement when either step fails.
 The timer skips the report for an existing archive.
