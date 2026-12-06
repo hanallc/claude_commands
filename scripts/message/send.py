@@ -2429,36 +2429,48 @@ def _director_receipt_in_record(record: dict[str, object], text: str) -> bool:
             return False
 
 
-def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
-    """Find a peer receipt in the plain or compressed Claude transcripts."""
+def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool | Exception:
+    """Return a match, a complete miss, or the first scan error."""
     from scripts.production import worker_admission
 
+    first_error: Exception | None = None
     seen: set[Path] = set()
-    for config in sessions.config_dirs():
-        try:
-            candidates = list(transcripts.claude_transcript_candidates(config, receipt["session"]))
-        except (OSError, ValueError):
-            continue
-        for candidate in candidates:
-            for source in (candidate, candidate.with_suffix(".jsonl.zst")):
-                try:
-                    resolved = source.resolve(strict=True)
-                    if resolved in seen or not resolved.is_file():
-                        continue
-                    seen.add(resolved)
-                    timeout = operation_deadline.remaining()
-                    with closing(worker_admission.transcript_records(
-                            resolved, decode_timeout=None if timeout == math.inf else timeout)) as records:
-                        for record in records:
-                            operation_deadline.check()
-                            if isinstance(record, dict) and _director_receipt_in_record(record, receipt["text"]):
-                                return True
+    try:
+        operation_deadline.check()
+        for config in sessions.config_dirs():
+            operation_deadline.check()
+            try:
+                candidates = list(transcripts.claude_transcript_candidates(config, receipt["session"]))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as error:
+                first_error = first_error or error
+                continue
+            for candidate in candidates:
+                for source in (candidate, candidate.with_suffix(".jsonl.zst")):
                     operation_deadline.check()
-                except TimeoutError:
-                    raise
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    continue
-    return False
+                    try:
+                        resolved = source.resolve(strict=True)
+                        if resolved in seen or not resolved.is_file():
+                            continue
+                        seen.add(resolved)
+                        timeout = operation_deadline.remaining()
+                        with closing(worker_admission.transcript_records(
+                                resolved, decode_timeout=None if timeout == math.inf else timeout)) as records:
+                            for record in records:
+                                operation_deadline.check()
+                                if isinstance(record, dict) and _director_receipt_in_record(record, receipt["text"]):
+                                    return True
+                    except FileNotFoundError:
+                        continue
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        first_error = first_error or error
+        operation_deadline.check()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        first_error = first_error or error
+    return first_error if first_error is not None else False
 
 
 def relay_refusal_path(entry_id: str) -> Path:
@@ -6704,7 +6716,7 @@ def director_completion_deadline() -> Generator[None]:
 def once_relay_status(key: str, *, require_readable: bool = False, receipt_query: bool = False,
                       director: tuple[str, KeyState] | None = None,
                       completion: ExitStack | None = None) -> ClaimGranted | RepeatAccepted | RepeatPending:
-    scanned: dict[str, tuple[PendingDelivery, bool | TimeoutError]] = {}
+    scanned: dict[str, tuple[PendingDelivery, bool | Exception]] = {}
     scan_timeout: float | None = None
     scan_deadline = math.inf
     if director is not None and not director[1].get("director_relay_expired"):
@@ -6725,26 +6737,27 @@ def once_relay_status(key: str, *, require_readable: bool = False, receipt_query
                 relay_claim = DirectRelayClaim(key, address, claim["entry_id"])
                 receipt = RelayTranscriptReceipt(session=conversation, text=relay_batch_receipt_text(relay_claim))
             if at_limit or (claim["stage"] == "relay-unconfirmed" and _owner_released(claim)):
-                result: bool | TimeoutError
                 caller_deadline = worker_lifecycle.effective_deadline()
                 if at_limit and scan_timeout is None:
                     scan_timeout = delivery_timeout()
                     scan_deadline = time.monotonic() + scan_timeout
-                try:
-                    with operation_deadline.within(scan_deadline if at_limit else scan_started + seconds_left):
-                        result = receipt is not None and director_relay_transcript_received(receipt)
-                except TimeoutError as error:
-                    result = False if at_limit and caller_deadline >= scan_deadline else error
-                if scan_timeout is None and isinstance(result, bool) and director_relay_limit_reached(attempt):
+                own_deadline = scan_deadline if at_limit else scan_started + seconds_left
+                with operation_deadline.within(own_deadline):
+                    result = receipt is not None and director_relay_transcript_received(receipt)
+                seconds_left = director_relay_seconds_left(attempt)
+                if scan_timeout is None and seconds_left <= 0:
                     scan_timeout = delivery_timeout()
                     scan_deadline = time.monotonic() + scan_timeout
+                if (isinstance(result, Exception) and caller_deadline >= own_deadline
+                        and scan_timeout is not None and seconds_left <= -scan_timeout):
+                    result = False
                 scanned[address] = (attempt, result)
     with ExitStack() as check_scope:
         scope = completion if completion is not None else check_scope
         settling = scan_timeout is not None or any(result is True for _, result in scanned.values())
         if settling:
             _ = scope.enter_context(director_completion_deadline())
-        revalidate = not settling and any(isinstance(result, TimeoutError) for _, result in scanned.values())
+        revalidate = not settling and any(isinstance(result, Exception) for _, result in scanned.values())
         with director_completion_deadline() if revalidate else nullcontext():
             status = check_once_relay_status(key, scanned, require_readable=require_readable, director=director is not None,
                                             director_timeout=scan_timeout, receipt_query=receipt_query)
@@ -6753,7 +6766,7 @@ def once_relay_status(key: str, *, require_readable: bool = False, receipt_query
         return status
 
 
-def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, bool | TimeoutError]], *,
+def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, bool | Exception]], *,
                            require_readable: bool, director: bool, director_timeout: float | None, receipt_query: bool
                            ) -> ClaimGranted | RepeatAccepted | RepeatPending:
     status: ClaimGranted | RepeatPending = ClaimGranted()
@@ -6773,8 +6786,8 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
         due = {address for address, attempt in pending.items() if director and attempt.get("once_per_key")
                and "postmaster" in attempt and director_relay_limit_reached(attempt)}
         due_scans = {address for address in due if isinstance(current_scans.get(address), bool)}
-        early_timeout = next((result for address, result in current_scans.items()
-                              if address not in due and isinstance(result, TimeoutError)), None)
+        early_error = next((result for address, result in current_scans.items()
+                            if address not in due and isinstance(result, Exception)), None)
         # Check matches, then due claims without a result, then completed scans of due claims.
         addresses = sorted(pending, key=lambda address: (current_scans.get(address) is not True,
                                                          address not in due,
@@ -6789,9 +6802,9 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
                 return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
             scan = current_scans.get(address)
             if address in due and address not in due_scans:
-                return RepeatPending(str(scan) if isinstance(scan, TimeoutError) else POSTMASTER_UNCONFIRMED)
-            if early_timeout is not None and scan is not True and address not in due_scans:
-                raise early_timeout
+                return RepeatPending(str(scan) if isinstance(scan, Exception) else POSTMASTER_UNCONFIRMED)
+            if early_error is not None and scan is not True and address not in due_scans:
+                return RepeatPending(str(early_error))
             receipt_found = None
             if scan is True or address in due_scans:
                 receipt_found = scan is True

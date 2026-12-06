@@ -108,13 +108,16 @@ The scan reads each resolved file once and uses its suffix to select the decoder
 The scan skips damaged transcript lines.
 Before the saved limit, each scan uses the earlier of the caller's deadline and the claim's saved limit.
 At the saved limit, the scan uses the delivery timeout, subject to the caller's deadline.
-If the caller's shorter deadline ends the scan, the release leaves the claim, saved limit, and queue in place.
-The release also keeps the claim, saved limit, and queue if a scan starts before the saved limit and times out.
-The next release scans again.
+The scan keeps the first read error and checks the remaining paths within its deadline.
+A missing file or folder counts as a miss.
+If the scan finds no receipt, a read error or an expired deadline makes the result incomplete.
 The release checks each scan result against the current claim under the message lock.
 A matching receipt settles the group, even if the match finishes after the deadline.
 A complete miss ends a due group, even if the scan starts before the saved limit.
-A timeout ends a group only if the scan starts at or after the saved limit and uses its full delivery timeout.
+An incomplete scan can end a group only after one delivery timeout has passed since the saved limit.
+A shorter caller deadline prevents an incomplete scan from ending the group.
+While the group stays pending, the claim, saved limit, and queue stay in place.
+The next release scans again.
 Receipt queries leave pending director claims for the release to check.
 Before the saved limit, a queue row or pause marker can confirm acceptance.
 The release completes the group on the same thread with the existing immediate lock checks.

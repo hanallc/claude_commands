@@ -3088,8 +3088,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
         with (mock.patch.object(Path, "open", autospec=True, side_effect=open_plain),
               mock.patch.object(transcripts, "decompress_transcript", side_effect=decode)):
-            self.assertFalse(send.director_relay_transcript_received(
-                {"session": "recipient", "text": "Missing peer receipt."}))
+            self.assertIs(send.director_relay_transcript_received(
+                {"session": "recipient", "text": "Missing peer receipt."}), False)
         self.assertCountEqual(opened, [plain.resolve(), compressed.resolve()])
 
     def test_director_group_reads_a_compressed_receipt_through_a_plain_symlink(self) -> None:
@@ -3288,15 +3288,154 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
     def test_director_group_ends_when_the_receipt_scan_times_out_at_the_limit(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at)
-        with mock.patch.object(send, "director_relay_transcript_received", side_effect=TimeoutError("Scan deadline passed")):
-            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=39)):
-                before = send.release_director_batch("recipient", force=True)
+        elapsed = 39.0
+
+        def scan(_receipt: send.RelayTranscriptReceipt) -> TimeoutError:
+            nonlocal elapsed
+            elapsed += operation_deadline.remaining()
+            return TimeoutError("Scan deadline passed")
+
+        with (mock.patch.object(send, "director_relay_transcript_received", side_effect=scan),
+              mock.patch.object(send, "now", side_effect=lambda: at + timedelta(seconds=elapsed)),
+              mock.patch.object(time, "monotonic", side_effect=lambda: elapsed)):
+            before = send.release_director_batch("recipient", force=True)
             self.assertIn("Scan deadline passed", before.detail)
             self.assertEqual(review_hold.reserved_batch(key), batch)
-            with mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)):
-                result = send.release_director_batch("recipient", force=True)
+            self.assertEqual(elapsed, 40)
+            result = send.release_director_batch("recipient", force=True)
+        self.assertEqual(elapsed, 80)
         self.assertIn("The transcript did not confirm delivery within the saved limit.", result.detail)
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+
+    def test_director_timer_finds_a_receipt_after_another_transcript_times_out(self) -> None:
+        self.check_director_timer_transcript_timeout(receipt_in_second_file=True)
+
+    def test_director_timer_waits_one_delivery_timeout_after_the_saved_limit(self) -> None:
+        self.check_director_timer_transcript_timeout(receipt_in_second_file=False)
+
+    def check_director_timer_transcript_timeout(self, *, receipt_in_second_file: bool) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        address = send.staff_queue_key(self.staff_rows["recipient"].id)
+        entry = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
+                             sent_header="", once_per_key=True, review_batch=True)
+        send.enqueue(entry, "Fixture queue entry", at, director_group=True)
+        queue = send.queue_path(address)
+        keys = send.STATE / "keys.json"
+        queued, saved = queue.read_bytes(), keys.read_bytes()
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        first, second = self.root / ".claude2", self.root / ".claude3"
+        unreadable = first / "projects/original/recipient.jsonl"
+        readable = second / "projects/original/recipient.jsonl"
+        unreadable.parent.mkdir(parents=True)
+        unreadable.touch()
+        configs = [first]
+        if receipt_in_second_file:
+            readable.parent.mkdir(parents=True)
+            _ = readable.write_text(stream({"type": "user", "origin": {"kind": "peer"},
+                                            "message": {"role": "user", "content": receipt}}))
+            configs.append(second)
+        open_file = Path.open
+        reads: list[Path] = []
+        elapsed = 40.0
+
+        def read(path: Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
+                 errors: str | None = None, newline: str | None = None) -> object:
+            if path == unreadable:
+                reads.append(path)
+                self.assertEqual(operation_deadline.remaining(), 40)
+                raise TimeoutError(errno.ETIMEDOUT, "Fixture transcript read timed out")
+            if path == readable:
+                reads.append(path)
+            return open_file(path, mode, buffering, encoding, errors, newline)
+
+        with (mock.patch.object(sessions, "config_dirs", return_value=configs),
+              mock.patch.object(send, "now", side_effect=lambda: at + timedelta(seconds=elapsed)),
+              mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(Path, "open", autospec=True, side_effect=read),
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+            if receipt_in_second_file:
+                self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
+                self.assertEqual(reads, [unreadable, readable])
+                self.assertTrue(send.once_accepted(batch.receipt))
+                self.assertFalse(review_hold.has_producer_batch(key))
+                self.assertFalse(archive.exists())
+                self.assertEqual(errors.getvalue(), "")
+                self.assertEqual(self.relayed, [])
+                self.assertFalse(any(entry.get("key") == batch.receipt for entry in self.log()))
+                return
+            self.assertEqual(result.outcome, "pending", result.detail)
+            self.assertIn("Fixture transcript read timed out", result.detail)
+            self.assertEqual(reads, [unreadable])
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            self.assertEqual(keys.read_bytes(), saved)
+            self.assertEqual(queue.read_bytes(), queued)
+            self.assertFalse(archive.exists())
+            self.assertEqual(errors.getvalue(), "")
+            self.assertEqual(self.relayed, [])
+            elapsed = 40 + send.delivery_timeout()
+            report = send.release_director_batch("recipient", force=True)
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+        self.assertEqual(reads, [unreadable, unreadable])
+        self.assertEqual(report.outcome, "failed")
+        self.assertTrue(archive.is_file())
+        self.assertFalse(queue.exists())
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertEqual(errors.getvalue().splitlines(), [report.detail])
+        self.assertEqual([notice.key for notice in self.relayed], [f"{batch.receipt}:undeliverable:staff:fixture"])
+        self.assertEqual([entry["detail"] for entry in self.log() if entry.get("key") == batch.receipt], [report.detail])
+
+    def test_a_short_caller_deadline_keeps_a_claim_after_a_project_folder_timeout(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        address = send.staff_queue_key(self.staff_rows["recipient"].id)
+        entry = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
+                             sent_header="", once_per_key=True, review_batch=True)
+        send.enqueue(entry, "Fixture queue entry", at, director_group=True)
+        queue = send.queue_path(address)
+        keys = send.STATE / "keys.json"
+        queued, saved = queue.read_bytes(), keys.read_bytes()
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        first, last = self.root / ".claude2", self.root / ".claude3"
+        (first / "projects").mkdir(parents=True)
+        source = last / "projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(stream({"type": "user", "origin": {"kind": "peer"},
+                                      "message": {"role": "user", "content": receipt}}))
+        elapsed = 80.0
+        iterdir = Path.iterdir
+
+        def list_projects(path: Path) -> Iterator[Path]:
+            nonlocal elapsed
+            if path == last / "projects":
+                self.assertAlmostEqual(operation_deadline.remaining(), 0.1)
+                elapsed = 80.1
+                raise TimeoutError(errno.ETIMEDOUT, "Fixture project folder read timed out")
+            return iterdir(path)
+
+        with (mock.patch.object(sessions, "config_dirs", return_value=[first, last]),
+              mock.patch.object(send, "now", side_effect=lambda: at + timedelta(seconds=elapsed)),
+              mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              redirect_stderr(io.StringIO()) as errors):
+            with (operation_deadline.within(80.1),
+                  mock.patch.object(Path, "iterdir", autospec=True, side_effect=list_projects)):
+                result = send.release_director_batch("recipient", force=True)
+            self.assertEqual(result.outcome, "pending", result.detail)
+            self.assertIn("Fixture project folder read timed out", result.detail)
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            self.assertEqual(keys.read_bytes(), saved)
+            self.assertEqual(queue.read_bytes(), queued)
+            self.assertFalse(archive.exists())
+            self.assertEqual(errors.getvalue(), "")
+            self.assertEqual(self.relayed, [])
+            retry = send.release_director_batch("recipient", force=True)
+        self.assertEqual(retry, send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertFalse(archive.exists())
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+        self.assertFalse(any(entry.get("key") == batch.receipt for entry in self.log()))
 
     def test_a_short_caller_deadline_keeps_a_due_director_claim_for_the_next_scan(self) -> None:
         at = self.director_batch()
@@ -3311,12 +3450,11 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
         clock = 100.0
 
-        def scan(_receipt: send.RelayTranscriptReceipt) -> bool:
+        def scan(_receipt: send.RelayTranscriptReceipt) -> TimeoutError:
             nonlocal clock
             self.assertEqual(operation_deadline.remaining(), 2)
             clock += 2
-            operation_deadline.check()
-            return False
+            return TimeoutError("Scan deadline passed")
 
         with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
               mock.patch.object(time, "monotonic", side_effect=lambda: clock),
@@ -3416,13 +3554,12 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         real_monotonic = time.monotonic
         elapsed = 0.0
 
-        def scan(_receipt: send.RelayTranscriptReceipt) -> bool:
+        def scan(_receipt: send.RelayTranscriptReceipt) -> TimeoutError:
             nonlocal elapsed
             elapsed += operation_deadline.remaining() + 0.01
-            operation_deadline.check()
-            return False
+            return TimeoutError("Scan deadline passed")
 
-        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+        with (mock.patch.object(send, "now", side_effect=lambda: at + timedelta(seconds=40 + elapsed)),
               mock.patch.object(time, "monotonic", side_effect=lambda: real_monotonic() + elapsed),
               mock.patch.object(send, "director_relay_transcript_received", side_effect=scan) as scanned,
               operation_deadline.within(real_monotonic() + 80), redirect_stderr(io.StringIO()) as errors):
@@ -3452,7 +3589,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 return subprocess.CompletedProcess(command, 0, b"", b"")
             return cast(object, mock.DEFAULT)
 
-        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+        with (mock.patch.object(send, "now", side_effect=lambda: at + timedelta(seconds=40 + elapsed)),
               mock.patch.object(time, "monotonic", side_effect=lambda: real_monotonic() + elapsed),
               mock.patch.object(subprocess, "run", wraps=subprocess.run, side_effect=decode),
               operation_deadline.within(real_monotonic() + 80), redirect_stderr(io.StringIO()) as errors):
@@ -3516,7 +3653,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         elapsed = 0.0
         scan_order: list[str] = []
 
-        def scan(receipt: send.RelayTranscriptReceipt) -> bool:
+        def scan(receipt: send.RelayTranscriptReceipt) -> bool | TimeoutError:
             nonlocal elapsed
             scan_order.append(receipt["text"])
             if receipt["text"] == text:
@@ -3528,7 +3665,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     }
                 return False
             elapsed = 2.0
-            raise TimeoutError("The scan timed out before its saved limit")
+            return TimeoutError("The scan timed out before its saved limit")
 
         with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
               mock.patch.object(send, "director_relay_transcript_received", side_effect=scan),
@@ -3598,11 +3735,11 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         real_monotonic = time.monotonic
         second = 39
 
-        def scan(_receipt: send.RelayTranscriptReceipt) -> bool:
+        def scan(_receipt: send.RelayTranscriptReceipt) -> bool | TimeoutError:
             nonlocal second
             second = end
             if outcome == "timeout":
-                raise TimeoutError("Scan deadline passed")
+                return TimeoutError("Scan deadline passed")
             return outcome == "match"
 
         with (mock.patch.object(send, "now", side_effect=lambda: at + timedelta(seconds=second)),
@@ -3660,7 +3797,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 elapsed = 41
             return found
 
-        def check(receipt_key: str, scanned: dict[str, tuple[send.PendingDelivery, bool | TimeoutError]], *,
+        def check(receipt_key: str, scanned: dict[str, tuple[send.PendingDelivery, bool | Exception]], *,
                   require_readable: bool, director: bool, director_timeout: float | None, receipt_query: bool
                   ) -> send.ClaimGranted | send.RepeatAccepted | send.RepeatPending:
             nonlocal elapsed
