@@ -1057,8 +1057,12 @@ def _pending_ticket_release(phase_dir: Path, ticket: str) -> dict[str, object]:
     fields = _object(state)
     if not fields:
         raise StateRefused(f"{path}: the phase reservation record is unreadable")
+    if _string(fields.get("kind")) != PENDING:
+        return {}
     pending = _object(fields.get(PENDING_FIELD))
-    if _string(fields.get("kind")) == PENDING and _string(pending.get(HELD_FOR_TICKET)) == ticket:
+    if not _string(pending.get("reservation_id")).strip():
+        raise StateRefused(f"{path}: the pending phase record has no reservation_id")
+    if _string(pending.get(HELD_FOR_TICKET)) == ticket:
         return pending
     return {}
 

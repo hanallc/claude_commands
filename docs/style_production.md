@@ -609,7 +609,10 @@ If no assigned or checkpointed ticket uses that worktree, the merge saves its cu
 This includes claims without a session mapping.
 The merge saves the IDs in the same transaction that marks the ticket merged.
 A lookup failure reports a pending release and leaves the ticket checkpointed.
+A pending phase record without a reservation ID causes a lookup failure.
+Reconcile records the pending result and continues with the tickets that can merge independently.
 Refill retries saved IDs. This preserves claims acquired after the merge.
+If an assigned or checkpointed ticket uses the worktree, the retry deletes the saved holder release and keeps the claim.
 After the merge, run `style_ledger.py ticket merge --repo <checkout> --id <ticket>` to release claims and wake units waiting for sync.
 Send the owning director `ticket <id> merged; refill.`
 For each `has no applied check` line that merge prints, check the change in the

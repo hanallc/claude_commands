@@ -5916,6 +5916,10 @@ class Ledger:
 
         id, unit = ticket["id"], ticket["unit"]
         try:
+            session, phase = self._ticket_reservation(id)
+            if session:
+                directory = phase_reservation.phase_directory(Path(session), phase)
+                _ = phase_reservation.saved_ticket_claim(directory, id)
             journal = self.git_common_directory(self.repo) / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE
             try:
                 _ = journal.stat()
@@ -5998,16 +6002,30 @@ class Ledger:
             if release is not None:
                 releases.append(release)
         if self._has_berth_table("ticket_berth_releases"):
-            holders = cast(list[tuple[str, str, str]], self._connection.execute(
-                "SELECT r.ticket,r.reservation,r.worktree FROM ticket_berth_releases r "
+            holders = cast(list[tuple[str, str, str, str]], self._connection.execute(
+                "SELECT r.ticket,r.reservation,r.worktree,t.unit FROM ticket_berth_releases r "
                 + "JOIN tickets t ON t.id=r.ticket WHERE t.state='merged' AND (?='' OR r.ticket=?) "
                 + "ORDER BY r.ticket,r.reservation", (id, id)).fetchall())
-            for ticket, reservation, worktree in holders:
-                release = self._release_berth_claim(f"ticket {ticket}, holder {worktree}", reservation, Path(worktree))
-                if not release.still_held:
-                    with self._connection:
+            for ticket, reservation, worktree, unit in holders:
+                with self._connection:
+                    # Keep assignment from changing the result until Berth answers.
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                    if self._connection.execute(
+                        "SELECT 1 FROM ticket_berth_releases WHERE reservation=? AND ticket=?",
+                        (reservation, ticket)).fetchone() is None:
+                        continue
+                    try:
+                        needed = self._holder_has_live_ticket(ticket, unit, Path(worktree))
+                    except (OSError, ValueError, staff.StaffRefused) as error:
+                        releases.append(HeldReservationRelease(f"ticket {ticket}: berth holder release stays pending: {error}", True))
+                        continue
+                    if needed:
                         _ = self._connection.execute("DELETE FROM ticket_berth_releases WHERE reservation=?", (reservation,))
-                releases.append(release)
+                        continue
+                    release = self._release_berth_claim(f"ticket {ticket}, holder {worktree}", reservation, Path(worktree))
+                    if not release.still_held:
+                        _ = self._connection.execute("DELETE FROM ticket_berth_releases WHERE reservation=?", (reservation,))
+                    releases.append(release)
         return tuple(releases)
 
     def retry_merged_berth_releases(self) -> None:
@@ -9461,15 +9479,21 @@ class Ledger:
             + "ORDER BY state,unit,length(id),id",
         ).fetchall())
         with self.git_operation(f"reconcile {style_branch}"):
-            tickets.sort(key=lambda row: len(self._ticket_merge_predecessors(self._ticket(row[0]))))
+            predecessors = {id: self._ticket_merge_predecessors(self._ticket(id)) for id, _, _, _ in tickets}
+            tickets.sort(key=lambda row: len(predecessors[row[0]]))
+        pending_merges: set[str] = set()
         for id, branch, state, checkpoint in tickets:
             with self.git_operation(f"ticket {id} reconcile"):
                 contained = state == "checkpointed" and self._is_ancestor(checkpoint, style_tip)
                 if contained:
+                    if not pending_merges.isdisjoint(predecessors[id]):
+                        pending_merges.add(id)
+                        continue
                     not_built = self.ticket_merge(id)
                     if isinstance(not_built, HeldReservationRelease):
+                        pending_merges.add(id)
                         changes.append(not_built.line)
-                        break
+                        continue
                     changes.append(f"ticket {id}: checkpointed -> merged")
                     changes.extend(not_built_line(self.repo, item) for item in not_built)
                 elif state == "assigned":
