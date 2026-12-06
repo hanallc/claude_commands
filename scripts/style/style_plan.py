@@ -4281,14 +4281,6 @@ def _rust_queue_lines(ledger: style_ledger.Ledger, row: UnitWorktree, doc: Path,
     return tuple(lines)
 
 
-def _follow_declaration(value: object) -> declarations.Declaration:
-    item = style_reader.json_object(value)
-    owner = style_reader.json_object(item["owner"])
-    scope = (declarations.ImplOrTraitItem(style_reader.json_text(owner["name"]))
-             if owner["kind"] == "impl_or_trait_item" else declarations.ModuleItem())
-    return declarations.Declaration(style_reader.json_text(item["keyword"]), style_reader.json_text(item["name"]), scope)
-
-
 def _follow_outside_refusal(value: object) -> style_ledger.OutsideRenameNotProven | style_ledger.NoOutsideEvidence:
     refusal = style_reader.json_object(value)
     if refusal["status"] == "none":
@@ -4300,7 +4292,7 @@ def _follow_outside_refusal(value: object) -> style_ledger.OutsideRenameNotProve
     match mapped["kind"]:
         case "mapped_declaration":
             site = declarations.MappedDeclaration(text(mapped["path"]), number(mapped["line"]),
-                                                  _follow_declaration(mapped["declaration"]))
+                                                  style_next_adapter.reply_declaration(mapped["declaration"]))
         case "mapped_no_declaration":
             site = declarations.MappedNoDeclaration(text(mapped["path"]), number(mapped["line"]))
         case "unmapped_site":
@@ -4311,7 +4303,7 @@ def _follow_outside_refusal(value: object) -> style_ledger.OutsideRenameNotProve
     examined: style_ledger.OutsideCandidates | style_ledger.NoOutsideCandidates
     if candidates["kind"] == "examined_candidates":
         examined = style_ledger.OutsideCandidates(tuple(
-            style_ledger.OutsideCandidate(text(item["path"]), _follow_declaration(item["declaration"]),
+            style_ledger.OutsideCandidate(text(item["path"]), style_next_adapter.reply_declaration(item["declaration"]),
                                           number(item["line"]), number(item["unchanged"]),
                                           number(item["old_nonblank_count"]),
                                           tuple(style_ledger.OutsideFailure(text(check))
@@ -4344,11 +4336,13 @@ def _follow_note_line(note: Mapping[str, object]) -> str:
                 return render(message.NEEDS_JUDGMENT, reason=text(evidence["reason"]))
             case "filing_eligible_without_history":
                 return render(message.FILING_ELIGIBLE_WITHOUT_HISTORY)
+            case _:
+                pass
     if status == "kept_for_open_build":
         return render(message.KEPT_FOR_OPEN_BUILD, ticket=text(outcome["ticket"]))
     if "declaration" not in outcome:
         return f"follow {finding_id} {path}:{line}: {json.dumps(answer, sort_keys=True)}"
-    declaration = _follow_declaration(outcome["declaration"])
+    declaration = style_next_adapter.reply_declaration(outcome["declaration"])
     evidence = (_follow_outside_refusal(note["outside_refusal"])
                 if status == "outside_rename_unresolved" or outcome.get("evidence") == "outside_rename_not_proven"
                 else style_ledger.NoOutsideEvidence())
@@ -4376,7 +4370,7 @@ def _follow_note_line(note: Mapping[str, object]) -> str:
             return render(message.REMOVED, declaration=declaration,
                           reason=style_ledger.DeclarationGone(text(note["tip"])), outside=evidence)
         case "declaration_renamed":
-            renamed = _follow_declaration(outcome["renamed"])
+            renamed = style_next_adapter.reply_declaration(outcome["renamed"])
             return render(message.RENAMED, declaration=declaration, name=renamed.name,
                           path=text(outcome["path"]), line=number(outcome["line"]))
         case _:

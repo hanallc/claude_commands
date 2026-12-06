@@ -21,10 +21,11 @@ from typing import cast
 from unittest import mock
 
 from scripts.lib import berth_board
+from scripts.production.issues import Issue
 from scripts.production import staff
 from scripts.style import unit_files
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
-from scripts.style.ledger_test_support import LedgerTestCase, ticket_owner_id
+from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.style_next_adapter import NoLedgerRevision, Observation, PresentLedgerRevision, StaleSelection
 from scripts.style.style_selection_compare_support import SelectionEffects, differences, effect_files, ledger_rows
@@ -272,6 +273,150 @@ class EffectTests(LedgerTestCase):
         context = style_next_adapter.EffectContext(self.ledger(), self.repo)
         with self.assertRaisesRegex(style_ledger.LedgerError, "unknown effect 'later'"):
             style_next_adapter.apply_effect(context, {"kind": "later"})
+
+    def test_refreshes_share_writer_inputs_until_the_folder_or_effect_changes(self) -> None:
+        ledger = self.ledger()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        first = self.root / "first"
+        second = self.root / "second"
+        first.mkdir()
+        second.mkdir()
+
+        def refresh(folder: Path, name: str) -> dict[str, object]:
+            issue = folder / (name + ".md")
+            _ = issue.write_text("---\nstatus: open\n---\n")
+            return {"kind": "refresh", "issue": str(issue), "parent": name}
+
+        effects = [refresh(first, "a"), refresh(first, "b"), refresh(second, "c"),
+                   {"kind": "wait_for_sync", "unit": ticket_owner_id("names")}, refresh(second, "d")]
+        with (mock.patch.object(style_proposals, "decision_writer", wraps=style_proposals.decision_writer) as writer,
+              mock.patch.object(style_proposals.DecisionWriter, "refresh", autospec=True) as write,
+              ledger.selection_write()):
+            style_next_adapter.apply_effects(context, effects)
+        self.assertEqual([cast(tuple[style_ledger.Ledger, Path, str], call.args)[1] for call in writer.call_args_list],
+                         [first, second, second])
+        calls = [cast(tuple[style_proposals.DecisionWriter, Issue], call.args) for call in write.call_args_list]
+        self.assertEqual([(item.parent, issue.path.stem) for item, issue in calls], [(name, name) for name in "abcd"])
+
+
+class FollowEffectTests(LedgerTestCase):
+    def mixed_follow(self) -> tuple[style_ledger.Ledger, dict[str, object], tuple[str, ...]]:
+        moved_from = "crates/alpha/src/b.rs"
+        moved_to = self.sources[1]
+        removed_from = "crates/alpha/src/c.rs"
+        renamed_at = "crates/alpha/src/rename.rs"
+        kept_at = self.sources[0]
+        moved = "pub struct Moving;\n"
+        removed = "pub enum Removed { One, Two }\n"
+        renamed = "pub fn old_name() {}\n"
+        self.write(moved_from, moved)
+        self.write(removed_from, removed)
+        self.write("crates/alpha/src/removal_twin.rs", removed)
+        self.write(renamed_at, renamed)
+        ledger, rule, site = self.site_fixture()
+        read = ledger.synced_commit()
+        blob = self.blob(rule)
+
+        def hold(path: str, source: str, kind: style_ledger.FindingKind, before: str, after: str) -> str:
+            ticket = ledger.next_ticket_id()
+            ledger.ticket_add(ticket, ticket_owner_id("judge"), "read", "names", "crates/alpha", [path], [rule])
+            ledger.ticket_assign(ticket, "main")
+            _ = ledger.ticket_base(ticket)
+            finding = ledger.hold(rule, path, 1, source.strip(), kind, before, after, blob, ticket)
+            ledger.ticket_drop(ticket)
+            return finding.finding_id
+
+        move_id = hold(moved_from, moved, "restructure", "move the declaration", "use another file")
+        remove_id = hold(removed_from, removed, "restructure", "change the cases", "use a type")
+        rename_id = hold(renamed_at, renamed, "rename", "old_name", "new_name")
+        keep_id = hold(kept_at, "pub fn value() -> u32 { 1 }", "rename", "value", "new_value")
+        issue = self.root / "decision.md"
+        ledger.file_held(rename_id, issue)
+        _ = issue.write_text("---\nstatus: open\ntags: [proposal, style]\nunit: names\n"
+                             + f"style_rule: {rule}\nstyle_crate: crates/alpha\nstyle_rule_blob: {self.blob(rule)}\n---\n"
+                             + "<!-- style-decision:start -->\nParent: style\n<!-- style-decision:end -->\n")
+        site_before = (self.repo / PARENT_FILE).read_text()
+        tip = self.commit_tip(ledger, {moved_from: None, moved_to: moved, removed_from: None,
+                                       renamed_at: renamed.replace("old_name", "new_name"),
+                                       PARENT_FILE: "// Lead comment.\n" + site_before})
+
+        def declaration(keyword: str, name: str) -> dict[str, object]:
+            return {"keyword": keyword, "name": name, "owner": {"kind": "module_item"}}
+
+        def anchor(path: str, line: int) -> dict[str, object]:
+            return {"commit": read, "path": path, "line": line}
+
+        claims: list[dict[str, object]] = [
+            {"finding_id": move_id, "anchor": {"status": "anchored", **anchor(moved_from, 1)},
+             "declaration": {"status": "declaration_moved", "declaration": declaration("struct", "Moving"),
+                             "path": moved_to, "line": 1}},
+            {"finding_id": keep_id, "declaration": {"status": "declaration_in_place"}},
+            {"finding_id": rename_id, "anchor": {"status": "anchored", **anchor(renamed_at, 1)},
+             "approvals": [{"path": str(issue), "answer": "approved"}],
+             "declaration": {"status": "declaration_renamed", "declaration": declaration("fn", "old_name"),
+                             "renamed": declaration("fn", "new_name"), "path": renamed_at, "line": 1}},
+            {"finding_id": remove_id, "anchor": {"status": "anchored", **anchor(removed_from, 1)},
+             "declaration": {"status": "declaration_removed", "declaration": declaration("enum", "Removed")}},
+            {"finding_id": site.finding_id, "anchor": {"status": "anchored", **anchor(PARENT_FILE, 2)},
+             "declaration": {"status": "finding_site"},
+             "site_evidence": {"status": "unchanged", "site": {"path": PARENT_FILE, "line": 3},
+                               "anchor": anchor(PARENT_FILE, 2)}},
+        ]
+        effect: dict[str, object] = {"kind": "follow_declarations", "tip": tip, "outcomes": claims,
+                                     "finding_ids": [row["finding_id"] for row in claims]}
+        return ledger, effect, (move_id, rename_id, remove_id, site.finding_id)
+
+    def test_a_mixed_reply_rechecks_only_mutations_and_matches_the_python_writer(self) -> None:
+        ledger, effect, mutations = self.mixed_follow()
+        baseline = self.root / "python.sqlite"
+        style_ledger.backup_ledger(ledger.database, baseline)
+        identities = tuple(map(style_reader.json_text, style_reader.json_list(effect["finding_ids"])))
+        tip = style_reader.json_text(effect["tip"])
+        with mock.patch.object(style_ledger, "_now", return_value="2026-12-05T15:00:00+00:00"):
+            with style_ledger.Ledger(self.repo, baseline) as python:
+                reading = python.follow_declarations(identities, tip, style_proposals.approved_decision)
+            self.assertEqual(tuple(type(item) for item in reading.outcomes),
+                             (style_ledger.DeclarationMoved, style_ledger.DeclarationInPlace, style_ledger.DeclarationRenamed,
+                              style_ledger.DeclarationRemoved, style_ledger.FindingSite))
+            context = style_next_adapter.EffectContext(ledger, self.repo)
+            follow = ledger.follow_declarations
+            with mock.patch.object(ledger, "follow_declarations", wraps=follow) as writer, ledger.selection_write():
+                style_next_adapter.apply_effects(context, [effect])
+            writer.assert_called_once()
+            args = cast(tuple[dict[str, object], str, object], writer.call_args.args)
+            self.assertEqual(tuple(args[0]), mutations)
+        self.assertEqual(self.held_rows(ledger.database), self.held_rows(baseline))
+
+    def test_follow_refuses_a_stale_approval_or_finding_without_writing(self) -> None:
+        ledger, effect, (move_id, _, _, _) = self.mixed_follow()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        issue = self.root / "decision.md"
+        approved = issue.read_text()
+        _ = issue.write_text(approved.replace("unit: names\n", ""))
+        before = self.held_rows(ledger.database)
+        with self.assertRaisesRegex(StaleSelection, "approval .* changed"), ledger.selection_write():
+            style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(self.held_rows(ledger.database), before)
+        _ = issue.write_text(approved)
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("UPDATE held_findings SET anchor_commit=? WHERE finding_id=?",
+                                   (self.initial_tip, move_id))
+        before = self.held_rows(ledger.database)
+        with self.assertRaisesRegex(StaleSelection, f"follow proof for {move_id} changed"), ledger.selection_write():
+            style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(self.held_rows(ledger.database), before)
+
+    def test_follow_validates_candidate_ids_and_keeps_the_legacy_read(self) -> None:
+        ledger, effect, mutations = self.mixed_follow()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        with self.assertRaisesRegex(StaleSelection, "candidate IDs"), ledger.selection_write():
+            style_next_adapter.apply_effects(context, [{**effect, "finding_ids": list(mutations)}])
+        legacy = {key: value for key, value in effect.items() if key != "outcomes"}
+        follow = ledger.follow_declarations
+        with mock.patch.object(ledger, "follow_declarations", wraps=follow) as writer, ledger.selection_write():
+            style_next_adapter.apply_effects(context, [legacy])
+        writer.assert_called_once_with(tuple(style_reader.json_list(effect["finding_ids"])), effect["tip"],
+                                       style_proposals.approved_decision)
 
 
 INSTALLED_CARGO_STYLE = shutil.which("cargo-style")

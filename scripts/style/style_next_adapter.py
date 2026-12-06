@@ -11,16 +11,19 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
 from contextvars import ContextVar
-from dataclasses import dataclass
-from typing import cast
+from dataclasses import dataclass, replace
+from functools import cache
+from itertools import groupby
+from typing import Literal, cast
 from pathlib import Path
 
 from scripts.lib import berth_board
 from scripts.production.issues import Issue, frontmatter
-from scripts.style import rules, style_ledger, style_proposals, style_stage_times
+from scripts.production.proposal_issue import Refusal, require_generated_body
+from scripts.style import declarations, rules, style_ledger, style_proposals, style_stage_times
 from scripts.style.unit_plans import PilotCrates, PilotScope
 from scripts.style.style_reader import json_integer, json_list, json_object, json_text, reader_binary
 
@@ -297,6 +300,142 @@ def add_ticket(ledger: style_ledger.Ledger, row: Mapping[str, object]) -> None:
         raise StaleSelection(f"stale selection: ticket {identity} pinned {pinned}, but cargo style read {expected}")
 
 
+def reply_declaration(value: object) -> declarations.Declaration:
+    item = json_object(value)
+    owner = json_object(item["owner"])
+    scope: declarations.Owner
+    match owner["kind"]:
+        case "module_item":
+            scope = declarations.ModuleItem()
+        case "impl_or_trait_item":
+            scope = declarations.ImplOrTraitItem(json_text(owner["name"]))
+        case kind:
+            raise style_ledger.LedgerError(f"cargo style next replied with an unknown declaration owner {kind!r}")
+    return declarations.Declaration(json_text(item["keyword"]), json_text(item["name"]), scope)
+
+
+def _follow_mutates_finding(claim: Mapping[str, object]) -> bool:
+    match json_object(claim["declaration"])["status"]:
+        case "declaration_moved" | "declaration_renamed" | "declaration_removed":
+            return True
+        case "finding_site":
+            return json_object(claim["site_evidence"])["status"] == "unchanged"
+        case ("declaration_not_read" | "declaration_in_place" | "declared_in_several_files" |
+              "declared_in_another_crate" | "rename_awaiting_approval" | "declaration_gone_from_file" |
+              "kept_for_open_build" | "trait_identity_uncertain" | "outside_rename_unresolved" |
+              "statement_not_followed" | "approval_unobserved"):
+            return False
+        case status:
+            raise style_ledger.LedgerError(f"cargo style next replied with an unknown follow outcome {status!r}")
+
+
+def _follow_anchor(value: object) -> style_ledger.FindingAnchor:
+    fields = json_object(value)
+    if fields["status"] != "anchored":
+        raise StaleSelection("stale selection: the follow outcome has no proved source anchor")
+    return _source_anchor(fields)
+
+
+def _source_anchor(fields: Mapping[str, object]) -> style_ledger.FindingAnchor:
+    return style_ledger.FindingAnchor(json_text(fields["commit"]), json_text(fields["path"]),
+                                      json_integer(fields["line"]))
+
+
+def _follow_matches(claim: Mapping[str, object], outcome: style_ledger.DeclarationOutcome) -> bool:
+    declaration = json_object(claim["declaration"])
+    status = declaration["status"]
+    match outcome:
+        case style_ledger.DeclarationMoved() | style_ledger.DeclarationRenamed():
+            if isinstance(outcome, style_ledger.DeclarationRenamed):
+                if status != "declaration_renamed" or reply_declaration(declaration["renamed"]) != outcome.renamed:
+                    return False
+            elif status != "declaration_moved":
+                return False
+            return (reply_declaration(declaration["declaration"]) == outcome.declaration
+                    and (json_text(declaration["path"]), json_integer(declaration["line"])) == (outcome.path, outcome.line))
+        case style_ledger.DeclarationRemoved():
+            return (status == "declaration_removed"
+                    and reply_declaration(declaration["declaration"]) == outcome.declaration)
+        case style_ledger.FindingSite(evidence=style_ledger.UnchangedSite() as evidence):
+            if status != "finding_site":
+                return False
+            site = json_object(claim["site_evidence"])
+            target = json_object(site["site"])
+            return ((json_text(target["path"]), json_integer(target["line"])) == (evidence.path, evidence.line)
+                    and _source_anchor(json_object(site["anchor"])) == evidence.anchor)
+        case _:
+            return False
+
+
+def _follow_declarations(ledger: style_ledger.Ledger, effect: Mapping[str, object]) -> None:
+    identities = _texts(effect["finding_ids"])
+    tip = json_text(effect["tip"])
+    approved = style_proposals.approved_decision
+    if "outcomes" not in effect:
+        reading = ledger.follow_declarations(identities, tip, approved)
+        followed = tuple(outcome.finding.finding_id for outcome in reading.outcomes)
+        if reading.tip != tip or followed != identities:
+            raise StaleSelection(f"stale selection: follow read {followed} at {reading.tip}, "
+                                 + f"but cargo style read {identities} at {tip}")
+        return
+
+    claims = reply_list(effect, "outcomes")
+    if (tuple(json_text(claim["finding_id"]) for claim in claims) != identities
+            or len(set(identities)) != len(identities)):
+        raise StaleSelection("stale selection: the follow outcomes do not match the candidate IDs")
+    if ledger.synced_commit() != tip:
+        raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
+    mutations = {json_text(claim["finding_id"]): claim for claim in claims if _follow_mutates_finding(claim)}
+    if not mutations:
+        return
+
+    def validate(reading: style_ledger.DeclarationReading) -> None:
+        if reading.tip != tip or tuple(outcome.finding.finding_id for outcome in reading.outcomes) != tuple(mutations):
+            raise StaleSelection("stale selection: the ledger read different follow candidates or a different tip")
+        for outcome in reading.outcomes:
+            finding = outcome.finding
+            identity = finding.finding_id
+            claim = mutations[identity]
+            for approval in reply_list(claim, "approvals"):
+                issue = Path(json_text(approval["path"]))
+                answer = approval["answer"]
+                if answer not in ("approved", "unanswered") or approved(issue) != (answer == "approved"):
+                    raise StaleSelection(f"stale selection: the approval for {issue} changed before follow")
+            if ledger.finding_anchor(finding) != _follow_anchor(claim["anchor"]) or not _follow_matches(claim, outcome):
+                raise StaleSelection(f"stale selection: the follow proof for {identity} changed")
+            if isinstance(finding.state, style_ledger.Filed) and not isinstance(outcome, style_ledger.DeclarationRenamed):
+                issue = finding.state.proposal
+                if style_proposals.open_decision(issue):
+                    try:
+                        require_generated_body(issue)
+                        _ = style_proposals.decision_parent(issue)
+                    except (style_ledger.LedgerError, Refusal) as error:
+                        raise StaleSelection(f"stale selection: {error}") from error
+
+    _ = ledger.follow_declarations(mutations, tip, approved, validate=validate)
+
+
+def _refresh_decision(writer: style_proposals.DecisionWriter, effect: Mapping[str, object]) -> None:
+    issue = Path(json_text(effect["issue"]))
+    # Refresh notices go to stderr, as in the Python follow step.
+    with redirect_stdout(sys.stderr):
+        writer.refresh(Issue(issue, frontmatter(issue)))
+
+
+def _refresh_folder(effect: Mapping[str, object]) -> Path | Literal["other_effect"]:
+    return Path(json_text(effect["issue"])).parent if effect["kind"] == "refresh" else "other_effect"
+
+
+def _refresh_group(context: EffectContext, folder: Path, effects: Iterator[Mapping[str, object]]) -> None:
+    @cache
+    def writer() -> style_proposals.DecisionWriter:
+        return style_proposals.decision_writer(context.ledger, folder, "")
+
+    for effect in effects:
+        with context.ledger.selection_effect():
+            _refresh_decision(replace(writer(), parent=json_text(effect["parent"])), effect)
+
+
 def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
     """Write one reply effect with the Python writer that the Python selection uses for it."""
     ledger = context.ledger
@@ -323,13 +462,7 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
         case "delete_pending_sync":
             pending.unlink(missing_ok=True)
         case "follow_declarations":
-            identities = _texts(effect["finding_ids"])
-            tip = json_text(effect["tip"])
-            reading = ledger.follow_declarations(identities, tip, style_proposals.approved_decision)
-            followed = tuple(outcome.finding.finding_id for outcome in reading.outcomes)
-            if reading.tip != tip or followed != identities:
-                raise StaleSelection(f"stale selection: follow read {followed} at {reading.tip}, "
-                                     + f"but cargo style read {identities} at {tip}")
+            _follow_declarations(ledger, effect)
         case "waive":
             _ = ledger.decline_findings(_texts(effect["finding_ids"]), json_text(effect["reason"]),
                                         style_ledger.WaiveByLedger())
@@ -339,9 +472,7 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
         case "refresh":
             issue = Path(json_text(effect["issue"]))
             writer = style_proposals.decision_writer(ledger, issue.parent, json_text(effect["parent"]))
-            # As in the Python follow step, the notices of a refresh go to stderr.
-            with redirect_stdout(sys.stderr):
-                writer.refresh(Issue(issue, frontmatter(issue)))
+            _refresh_decision(writer, effect)
         case "start":
             issue = Path(json_text(effect["issue"])).expanduser()
             style_proposals.proposal_command("start", str(issue))
@@ -352,6 +483,11 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
 
 
 def apply_effects(context: EffectContext, effects: Sequence[Mapping[str, object]]) -> None:
-    for effect in effects:
-        with context.ledger.selection_effect():
-            apply_effect(context, effect)
+    # Use fresh writer inputs after a different effect or a change of proposal folder.
+    for folder, group in groupby(effects, _refresh_folder):
+        if isinstance(folder, Path):
+            _refresh_group(context, folder, group)
+        else:
+            for effect in group:
+                with context.ledger.selection_effect():
+                    apply_effect(context, effect)

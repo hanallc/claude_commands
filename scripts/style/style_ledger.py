@@ -3979,7 +3979,7 @@ class Ledger:
                 if set(files) != {finding.path for finding in findings} or set(rules) != {finding.rule for finding in findings}:
                     raise LedgerError(f"{id}: proposal files and rules must match its filed findings")
                 if len(decisions) > 1:
-                    snapshot = self._tip(self.synced_commit())
+                    snapshot = self._tip(self.synced_commit(), facts=TipFacts.ON_DEMAND)
                     if any(snapshot.crate(finding.path) != crate or self._component_rule(finding.rule).family != family
                            for finding in findings):
                         raise LedgerError(f"{id}: combined decisions must share one family and crate")
@@ -8945,7 +8945,8 @@ class Ledger:
         anchor = self.finding_anchor(finding)
         return anchor.commit if isinstance(anchor, FindingAnchor) else ""
 
-    def follow_declarations(self, finding_ids: Iterable[str], at: str, approved: Callable[[Path], bool]) -> DeclarationReading:
+    def follow_declarations(self, finding_ids: Iterable[str], at: str, approved: Callable[[Path], bool], *,
+                            validate: Callable[[DeclarationReading], None] = lambda _: None) -> DeclarationReading:
         """Move each finding whose declaration moved to one other file, or whose item a built rename renamed, there,
         build each filed rename whose new name is declared and whose decision is approved, and withdraw each finding
         whose declaration is gone when it is unfiled or its file is gone.
@@ -8954,6 +8955,8 @@ class Ledger:
         finding whose item is gone from its file stays filed. approved tells whether the user approved the decision
         at a path, and it is read again under the write lock. The plan comes before the write lock; if a row it read
         changes before the lock, the step starts again. A git failure stops before any write.
+
+        validate checks the plan against a selection reply before each write attempt.
         """
         ids = tuple(finding_ids)
 
@@ -8965,6 +8968,7 @@ class Ledger:
                 raise moved_tip()
             tip = self._tip(at)
             plan = self._declaration_reading(ids, tip, approved)
+            validate(plan)
             moves = [item for item in plan.outcomes if isinstance(item, DeclarationMoved)]
             sites = [item for item in plan.outcomes if isinstance(item, FindingSite)]
             follows = [(item.finding, item.evidence) for item in sites if isinstance(item.evidence, UnchangedSite)]
@@ -8975,7 +8979,9 @@ class Ledger:
             with self._write_transaction(immediate=True):
                 if self.synced_commit() != at:
                     raise moved_tip()
-                if self._declaration_reading(ids, tip, approved) != plan:
+                current = self._declaration_reading(ids, tip, approved)
+                validate(current)
+                if current != plan:
                     raise ChangedBeforeLock("the findings or their decisions changed while their declarations were read; rerun")
                 affected = {finding.build_ticket.ticket
                             for finding in (*(item.finding for item in moves), *(finding for finding, _ in follows))
