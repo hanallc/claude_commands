@@ -25,6 +25,7 @@ from scripts.aws_target import cloud_gate, config as aws_config, console_help, l
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import read_step_names
+from scripts.lib.file_lock import exclusive
 from scripts.review_links import console_theme, page_frame, record_table, review_link
 
 PAGE_NAME = 'aws_prices.html'
@@ -209,6 +210,7 @@ def classify_launch_row(
 
 class CloudGatesOff(TypedDict):
     kind: Literal['off']
+    reason: str
 
 
 class InvalidCloudGateSetting(TypedDict):
@@ -294,7 +296,7 @@ class PageData(TypedDict):
     # A Spend line for each day that a late bill change put over the daily limit.
     limit_notes: list[str]
     late_bill: LateBillData
-    # Every region a table shows, for the region filter.
+    # The configured regions for both filter rows.
     regions: list[str]
     region_names: dict[str, str]
     # The request amounts the user saved on the page, by type group and region.
@@ -318,6 +320,23 @@ def table_rows_data(table: spot_table.Table) -> TableRowsData:
 
 def table_data(table: spot_table.Table) -> TableData:
     return {'title': table.title, **table_rows_data(table)}
+
+
+def _table_in_regions(table: spot_table.Table, regions: Set[str]) -> spot_table.Table:
+    columns = [index for index, label in enumerate(table.headers)
+               if table.region_axis != 'columns' or index == 0 or label in regions]
+    region_column = 1 if table.region_axis == 'type-region-rows' else 0
+    rows = [index for index, row in enumerate(table.rows)
+            if table.region_axis == 'columns' or row[region_column] in regions]
+    row_indexes = {old: new for new, old in enumerate(rows)}
+    column_indexes = {old: new for new, old in enumerate(columns)}
+    return replace(table, headers=tuple(table.headers[index] for index in columns),
+                   right=frozenset(column_indexes[index] for index in table.right if index in column_indexes),
+                   rows=tuple(tuple(table.rows[row][column] for column in columns) for row in rows),
+                   values=tuple(tuple(table.values[row][column] for column in columns) for row in rows)
+                   if table.values else (),
+                   not_sold=frozenset((row_indexes[row], column_indexes[column]) for row, column in table.not_sold
+                                      if row in row_indexes and column in column_indexes))
 
 
 def hours_row_data(row: spot_table.MachineHoursRow) -> ComparedHoursRowData | UnbilledHoursRowData:
@@ -487,10 +506,12 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
     return {'unavailable': '', 'tiles': tiles, 'forecast': forecast}
 
 
-def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_config.AwsSwitch) -> LaunchState:
+def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_config.CloudGateSwitch) -> LaunchState:
     """Show the switch state or the latest launch evidence."""
-    if isinstance(gate_switch, aws_config.AwsOff):
-        return {'kind': 'off'}
+    if isinstance(gate_switch, aws_config.CloudGateDisabled):
+        return {'kind': 'off', 'reason': f'{gate_switch.setting} in build_targets.conf'}
+    if isinstance(gate_switch, aws_config.CloudGateLaneMissing):
+        return {'kind': 'off', 'reason': f'no lane set for {gate_switch.key} in build_targets.conf'}
     if isinstance(gate_switch, aws_config.AwsSwitchUnusable):
         return {'kind': 'invalid'}
     return launch_evidence(records)
@@ -602,7 +623,7 @@ def quota_request_columns(reading: quota_requests.QuotaRequestReading,
     return unavailable
 
 
-def quota_history_data(tables: spot_table.SpotTables, now: int) -> QuotaHistoryData:
+def quota_history_data(tables: spot_table.SpotTables, now: int, regions: Set[str]) -> QuotaHistoryData:
     standard, gpu = (
         {row[0]: value if isinstance(value := numbers[1], Decimal) else AppliedQuotaUnavailable.NOT_MEASURED
          for row, numbers in zip(table.rows, table.values, strict=True)}
@@ -613,6 +634,8 @@ def quota_history_data(tables: spot_table.SpotTables, now: int) -> QuotaHistoryD
                              'gpu_summary': {'target_vcpus': tables.gpu_quota_needed, 'open_regions': open_regions}}
     for history in tables.quota_requests:
         region = history.region
+        if region not in regions:
+            continue
         request = history.gpu
         data['standard'][region] = quota_request_columns(history.standard, standard[region], now)
         data['gpu'][region] = quota_request_columns(request, gpu[region], now)
@@ -628,19 +651,20 @@ GATE_SWITCH_ON = aws_config.AwsOn()
 
 def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
+              configured_regions: Set[str],
               launch_records: Sequence[Mapping[str, object]] = (), limit_notes: Sequence[str] = (),
               late_bill: LateBillData = NO_LATE_BILL,
-              gate_switch: aws_config.AwsSwitch = GATE_SWITCH_ON,
+              gate_switch: aws_config.CloudGateSwitch = GATE_SWITCH_ON,
               saved_amounts: quota_amounts.Amounts | None = None) -> PageData:
-    # The billed hours table can add a region that is no longer a candidate.
-    placement = placement_score_table(tuple(read.region for read in tables.regions), placement_readings, now)
-    regions = {row[0] for row in placement.rows} | tables.hours.checked_regions
+    region_order = sorted(configured_regions, key=region_filter_key)
+    placement = placement_score_table(region_order, placement_readings, now)
     hours: HoursComparisonData | HoursComparisonUnavailableData
     if isinstance(tables.hours, spot_table.HoursComparison):
         percent = format(tables.hours.max_gap_ratio, '%').removesuffix('%')
         if '.' in percent:
             percent = percent.rstrip('0').rstrip('.')
-        hours = {'kind': 'comparison', 'rows': [hours_row_data(row) for row in tables.hours.rows],
+        hours = {'kind': 'comparison',
+                 'rows': [hours_row_data(row) for row in tables.hours.rows if row.region in configured_regions],
                  'limit_percent': f'{percent}%'}
     else:
         hours = {'kind': 'unavailable', 'reason': tables.hours.reason}
@@ -651,23 +675,26 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
         'spend': spend,
         'limit_notes': list(limit_notes),
         'late_bill': late_bill,
-        'regions': sorted(regions, key=region_filter_key),
-        'region_names': {region: AWS_REGION_NAMES[region] for region in regions if region in AWS_REGION_NAMES},
+        'regions': region_order,
+        'region_names': {region: AWS_REGION_NAMES[region] for region in region_order if region in AWS_REGION_NAMES},
         'quota_amounts': saved_amounts or quota_amounts.empty(),
-        'snapshot': [{'region': region, 'text': text} for region, text in tables.snapshot_rows],
-        'prices': [table_rows_data(table) for table in tables.prices],
-        'placement_scores': table_data(placement),
-        'quotas': [table_rows_data(table) for table in tables.quotas],
-        'quota_history': quota_history_data(tables, now),
+        'snapshot': [{'region': region, 'text': text} for region, text in tables.snapshot_rows
+                     if not region or region in configured_regions],
+        'prices': [table_rows_data(_table_in_regions(table, configured_regions)) for table in tables.prices],
+        'placement_scores': table_data(_table_in_regions(placement, configured_regions)),
+        'quotas': [table_rows_data(_table_in_regions(table, configured_regions)) for table in tables.quotas],
+        'quota_history': quota_history_data(tables, now, configured_regions),
         'cached_spot_status': {read.region: 'read failed' if read.failure else 'old'
-                               for read in tables.regions if read.failure or read.stale},
+                               for read in tables.regions if read.region in configured_regions and (read.failure or read.stale)},
         'runs': [{'scope': costs.scope.name, 'label': costs.scope.label, 'noun': costs.scope.noun,
                   'explanation': costs.explanation,
-                  'tables': [table_data(without_prices(table)) for table in costs.tables],
-                  'prices': [table_rows_data(costs.gate_prices)],
-                  'estimates': [{'region': entry.region, 'summary': costs.summary_of(entry)} for entry in costs.estimates],
+                  'tables': [table_data(_table_in_regions(without_prices(table), configured_regions)) for table in costs.tables],
+                  'prices': [table_rows_data(_table_in_regions(costs.gate_prices, configured_regions))],
+                  'estimates': [{'region': entry.region, 'summary': costs.summary_of(entry)}
+                                for entry in costs.estimates if entry.region in configured_regions],
                   'no_estimate': costs.summary_of(None),
-                  'refused': table_data(costs.refused), 'launched': table_data(costs.launched)}
+                  'refused': table_data(_table_in_regions(costs.refused, configured_regions)),
+                  'launched': table_data(_table_in_regions(costs.launched, configured_regions))}
                  for costs in tables.runs],
         'hours': hours,
     }
@@ -714,15 +741,17 @@ def late_limit_notes(watched: Sequence[ledger.WatchedChargeDay], limit: Decimal)
             for day, change in changed_days(watched) if change.settled_usd <= limit < change.newest_usd]
 
 
-def waiting_quota_requests(directory: Path) -> str:
+def waiting_quota_requests(directory: Path, *, configured_regions: Set[str]) -> str:
     """Render the saved requests without calling AWS."""
     try:
         snapshot = quota_requests.read(directory)
-        if not snapshot.requests:
+        requests = [request for request in snapshot.requests
+                    if request.region in configured_regions]
+        if not requests:
             return ''
         as_of = quota_requests.shown_time(snapshot.read_at)
         rows: list[str] = []
-        for request in snapshot.requests:
+        for request in requests:
             quota_url = escape(console_help.quota_page_url(request.region, request.quota_code))
             updated = escape(quota_requests.shown_time(request.updated_at))
             rows.append(
@@ -767,24 +796,27 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     except (OSError, ValueError, KeyError) as error:
         print(f'aws_page: Spot placement scores unavailable: {type(error).__name__}', file=sys.stderr)
         placement = ()
-    values = cloud_gate.settings()
-    gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, values, configuration)
-    tables = spot_table.spot_tables(directory, now, settings_path=settings_path, gate_pricing=gate_pricing)
+    gate_configuration = cloud_gate.settings()
+    region_list = tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
+    configured_regions = frozenset(region_list)
+    gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, gate_configuration, configuration)
+    tables = spot_table.spot_tables(directory, now, gate_configuration, configured_regions=region_list,
+                                   settings_path=settings_path, gate_pricing=gate_pricing)
     try:
         saved_amounts = quota_amounts.read(directory)
     except (OSError, ValueError) as error:
         print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
         saved_amounts = None
-    data = page_data(tables, spend, now, placement, launch_records=gate_pricing.launch_records,
+    data = page_data(tables, spend, now, placement, configured_regions=configured_regions,
+                     launch_records=gate_pricing.launch_records,
                      limit_notes=limit_notes, late_bill=late_bill_data(watched),
-                     gate_switch=aws_config.aws_switch(values),
+                     gate_switch=aws_config.cloud_gate_launch_switch(),
                      saved_amounts=saved_amounts)
-    comparisons = run_cost.gate_comparisons(directory, now, values, configuration, gate_pricing=gate_pricing)
-    gate_time_price = table_data(gate_time_price_table(comparisons))
-    regions = sorted(set(data['regions']).union(row[0] for row in gate_time_price['rows']), key=region_filter_key)
-    gate_time_data = {'table': gate_time_price, 'regions': regions}
+    comparisons = run_cost.gate_comparisons(directory, now, gate_configuration, configuration, gate_pricing=gate_pricing)
+    gate_time_price = table_data(_table_in_regions(gate_time_price_table(comparisons), configured_regions))
+    gate_time_data = {'table': gate_time_price, 'regions': data['regions']}
     source = console_theme.with_theme(Path(__file__).with_name(PAGE_NAME).read_text(encoding='utf-8'))
-    requests = waiting_quota_requests(directory)
+    requests = waiting_quota_requests(directory, configured_regions=configured_regions)
     source = record_table.with_empty_result(source)
     # A '</' in a cell must not end the script element.
     data['render_seconds'] = time.perf_counter() - started
@@ -800,10 +832,13 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
 
 
 def publish_configured() -> int:
-    """Publish the page from the AWS target state folder; the hourly job calls this."""
+    """Publish the page from saved AWS readings and live configuration."""
     from scripts.build_targets.target_config import ssh_target_state_directory
 
-    _ = publish(ssh_target_state_directory('aws'), int(time.time()), output_folder(), settings_path=conf.path('aws_target'))
+    folder = output_folder()
+    folder.mkdir(parents=True, exist_ok=True)
+    with exclusive(folder / '.aws-page.lock'):
+        _ = publish(ssh_target_state_directory('aws'), int(time.time()), folder, settings_path=conf.path('aws_target'))
     return 0
 
 
@@ -818,13 +853,18 @@ def page_url() -> str:
 
 class Arguments(argparse.Namespace):
     command: str = 'link'
+    quiet: bool = False
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Publish the AWS page, or print its link.')
     _ = parser.add_argument('command', choices=('publish', 'link'))
-    if parser.parse_args(argv, namespace=Arguments()).command == 'publish':
-        _ = publish_configured()
+    _ = parser.add_argument('--quiet', action='store_true', help='Publish without printing the link.')
+    args = parser.parse_args(argv, namespace=Arguments())
+    if args.command == 'publish':
+        status = publish_configured()
+        if status or args.quiet:
+            return status
     print(page_url())
     return 0
 

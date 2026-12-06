@@ -632,6 +632,28 @@ def _mapped_producer(member: staff.StaffRow, members: staff.StaffSnapshot) -> pr
     return mapped
 
 
+def file_bug(assignee: staff.StaffId, words: str, *, request_key: str) -> str:
+    """File one Bug for a stable request key and return its receipt."""
+    members = staff.snapshot()
+    member, mapped = _assignment(assignee, members)
+    address = console_address()
+    options = read_options(address)
+    recipient = recipient_for(mapped.producer, options)
+    if isinstance(recipient, Refusal):
+        raise record_store.SubmissionError(recipient.reason)
+    request_id = "r6-" + hashlib.sha256(request_key.encode()).hexdigest()[:32]
+    draft = PendingListDraft(request_id, recipient.id, new_item_dialog.PageRecipient.PRODUCER, member.id, assignee)
+    reply = post_item(address, options, ItemType.BUG, draft, words)
+    if reply.status == 200 or (reply.status == 409 and reply.fields.get("code") == "already_filed"):
+        number = reply.fields.get("list_number")
+        if type(number) is int and number > 0:
+            return filing_number_label(number, label="Bug")
+        identity = reply.fields.get("id")
+        if isinstance(identity, str) and identity:
+            return f"Bug {identity}"
+    raise record_store.SubmissionError(_server_error(reply))
+
+
 def _checked_schedule(words: str) -> Scheduled:
     try:
         return read_schedule(words, now=the_list.now(), zone=user_zone())
@@ -781,6 +803,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
                     else the_list.NoScheduledAssigneeCopy.ABSENT)
 
             def save(claim_number: Callable[[int], None]) -> str:
+                new_item_dialog.log_page_send(request.page, request.request_id.value)
                 return filing.save(new_item_draft_id=draft, assignee_copy=copy, before_save=claim_number).id
 
             yield claim, save

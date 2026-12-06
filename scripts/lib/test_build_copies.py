@@ -1,10 +1,11 @@
 """Numbered copies retain work, reuse files, and enforce their locks."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import fcntl
+from inspect import signature
 import io
 import json
 import os
@@ -21,15 +22,50 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.agents.remote import local_machine
+from scripts.build_queue.admission_test_support import caller_admission
+from scripts.buildlog import store
 from scripts.copies import copies
-from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, file_lock, git_files, git_rescue, scratch, session_folder
-from scripts.lib.build_copies_test_support import fixed_registration_snapshot, private_copy_config
+from scripts.lib import (
+    build_copies, build_folder_lock, build_folders, conf, copy_record, file_lock, finished_output,
+    git_files, git_rescue, scratch, session_folder,
+)
+from scripts.lib.build_copies_test_support import (
+    fixed_registration_snapshot, interrupt_copy_after_staging, private_copy_config,
+)
 from scripts.lib.descendants import adopt_descendants
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.git_test_support import commit_repository
+from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
+from scripts.lint import sweep
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint import tmp_sweep
 from scripts.production import staff
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+
+
+class PrivateCopyEnvironmentTests(unittest.TestCase):
+    def test_child_uses_the_fixture_owner_when_the_caller_has_a_staff_id(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        with mock.patch.dict(os.environ, {
+            "BUILDLOG_OWNER_STAFF_ID": "outside-fixture", "CLAUDE_SESSION_NAME": "",
+        }):
+            private = private_copy_config(root)
+            environment = {**os.environ, **private.environment, "BUILDLOG_DIR": str(root / "buildlog")}
+        _ = caller_admission(self, root, environment)
+        program = """\
+import os
+
+print(os.getenv("BUILDLOG_OWNER_STAFF_ID", ""))
+print(os.getenv("CLAUDE_SESSION_NAME", ""))
+"""
+        child = subprocess.run(
+            [sys.executable, "-I", "-c", program],
+            env=environment, capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS,
+        )
+        self.assertEqual(child.stdout.splitlines(), ["", FIXTURE_OWNER])
 
 
 class BuildCopiesTests(unittest.TestCase):
@@ -41,7 +77,12 @@ class BuildCopiesTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         configuration = private_copy_config(self.root)
-        self.enterContext(mock.patch.dict(os.environ, configuration.environment))
+        self.enterContext(mock.patch.dict(os.environ, {
+            **configuration.environment, "BUILDLOG_DIR": str(self.root / "buildlog"),
+        }))
+        uses = tmp_sweep.ProcessUsesKnown([])
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "process_paths", return_value=uses))
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "lsof_paths", return_value=uses))
         self.source = self.root / "source-folder"
         self.source.mkdir()
         _ = self.git(self.source, "init", "-q", "-b", "trunk")
@@ -320,7 +361,8 @@ class BuildCopiesTests(unittest.TestCase):
         self.addCleanup(os.close, descriptor)
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         self.assertIn(path, self.record_paths())
-        self.assertFalse(build_folders.remove_copy_pair(path))
+        with build_folders.authorized_removal_parent(path) as parent:
+            self.assertFalse(build_folders.remove_copy_pair(path, parent=parent))
         self.assertTrue(build_folders.lease_path(path).exists())
 
     def test_remove_numbered_copy_removes_a_free_copy_and_its_worktree_entry(self) -> None:
@@ -354,6 +396,115 @@ class BuildCopiesTests(unittest.TestCase):
         self.assertFalse(parent.exists())
         self.assertFalse(parent.parent.exists())
         self.assertTrue(parent.parent.parent.is_dir())
+
+    def test_remove_numbered_copy_prunes_parents_after_git_registration_cleanup_recovers(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        parent = build_folders.test_runs_parent(path, placement=build_folders.TestRunPlacement.GATE)
+        parent.mkdir(parents=True)
+        failure = build_copies.CopyGitFailure("Git cleanup failed")
+
+        with (mock.patch.object(build_copies, "_remove_worktree_entry", side_effect=failure) as cleanup,
+              self.assertRaises(build_copies.CopyGitFailure) as raised):
+            _ = build_copies.remove_numbered_copy(path)
+        cleanup.assert_called_once()
+        self.assertIs(raised.exception, failure)
+        self.assertFalse(path.exists())
+        self.assertTrue(parent.is_dir())
+        self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+        self.assertEqual(build_copies.remove_numbered_copy(path),
+                         build_copies.CopyRemoval("saved removal of a removed copy", (parent, parent.parent)))
+        self.assertFalse(parent.exists())
+        self.assertFalse(parent.parent.exists())
+        self.assertTrue(parent.parent.parent.is_dir())
+
+    def test_saved_copy_recovery_checks_the_owner_and_original_name_before_deleting_the_stage(self) -> None:
+        removal_lease = build_folders.folder_removal_lease
+        for registration_removed in (False, True):
+            for change in ("owner", "occupied"):
+                with self.subTest(registration_removed=registration_removed, change=change), ExitStack() as cleanup:
+                    with build_copies.take_copy(self.source, self.base, showrunner="builds",
+                                                unit=f"recovery-{registration_removed}-{change}",
+                                                work="recovery", purpose="test") as copy:
+                        path = copy.path
+                    record = build_folders.numbered_copy_record(path)
+                    assert isinstance(record, build_folders.NumberedCopySource)
+                    _ = cleanup.callback(shutil.rmtree, path.parent)
+                    _ = cleanup.callback(shutil.rmtree, record.git_directory, ignore_errors=True)
+                    info = path.stat()
+                    stage = build_folders.StagedRemoval(".removing-1-0123456789abcdef", info.st_dev, info.st_ino)
+                    staged = path.with_name(stage.name)
+                    with build_folders.authorized_removal_parent(path) as parent, removal_lease(path, parent=parent):
+                        build_folders.mark_numbered_copy_removal(record, parent=parent, stage=stage)
+                        _ = path.rename(staged)
+                        fields = build_folders.folder_lease_fields(path, parent=parent)
+                        fields["owner"] = "original"
+                        build_folders.write_checked_removal_text(parent, build_folders.lease_path(path).name,
+                                                                json.dumps(fields))
+                        if registration_removed:
+                            shutil.rmtree(record.git_directory)
+                            build_folders.save_numbered_registration_removal(
+                                record, parent, build_folders.NumberedRegistrationRemoval.REMOVED)
+                        with removal_lease(staged, parent=parent, create=True):
+                            build_folders.write_checked_removal_text(parent, build_folders.lease_path(staged).name,
+                                                                    json.dumps({"device": info.st_dev, "inode": info.st_ino}))
+
+                    @contextmanager
+                    def change_after_lock(target: Path, *, wait: bool, create: bool, transient_lock: bool,
+                                          parent: build_folders.AuthorizedRemovalParent
+                                          ) -> Generator[build_folders.FolderRemovalLease]:
+                        with removal_lease(target, wait=wait, create=create, transient_lock=transient_lock,
+                                           parent=parent) as lease:
+                            if change == "owner":
+                                fields = build_folders.folder_lease_fields(target, parent=parent)
+                                fields["owner"] = "replacement"
+                                build_folders.write_checked_removal_text(parent, build_folders.lease_path(target).name,
+                                                                        json.dumps(fields))
+                            else:
+                                target.mkdir()
+                            yield lease
+
+                    def require_owner(fields: dict[str, object]) -> None:
+                        if fields["owner"] != "original":
+                            raise build_copies.BuildFolderInUse("owner changed")
+
+                    with (mock.patch.object(build_folders, "folder_removal_lease", change_after_lock),
+                          self.assertRaises(build_copies.BuildFolderInUse) as refusal):
+                        _ = build_copies.remove_numbered_copy(path, require_owner=require_owner)
+                    self.assertTrue(staged.is_dir(), "recovery deleted the stage before refusing")
+                    self.assertIn("owner changed" if change == "owner" else "original copy path",
+                                  str(refusal.exception))
+                    self.assertEqual(record.git_directory.is_dir(), not registration_removed)
+                    self.assertIsInstance(build_folders.numbered_copy_record(path),
+                                          build_folders.NumberedCopyRemovalPending)
+
+    def test_registration_cleanup_holds_the_claim_and_keeps_a_replacement_git_directory(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        moved = self.root / "original-source"
+        replacement = self.root / "replacement-source"
+        replacement.mkdir()
+        _ = self.git(replacement, "init", "-q")
+        remove_entry = build_copies._remove_worktree_entry  # pyright: ignore[reportPrivateUsage]
+
+        def swap_source(copy: build_folders.NumberedCopySource, parent: build_folders.AuthorizedRemovalParent,
+                        registration: build_folders.AuthorizedRemovalParent, known_missing: frozenset[Path]) -> None:
+            with (self.assertRaises(build_folders.BuildFolderClaimHeld),
+                  build_folders.build_folder_claim_lock(path, build_folders.build_root(), exclusive=True)):
+                self.fail("Git registration cleanup did not hold the copy claim")
+            self.assertEqual(registration.path, record.git_directory)
+            _ = self.source.rename(moved)
+            _ = replacement.rename(self.source)
+            remove_entry(copy, parent, registration, known_missing)
+
+        with (mock.patch.object(build_copies, "_remove_worktree_entry", side_effect=swap_source) as cleanup,
+              self.assertRaises(build_copies.CopyGitFailure)):
+            _ = build_copies.remove_numbered_copy(path)
+        cleanup.assert_called_once()
+        self.assertTrue((moved / record.git_directory.relative_to(self.source)).exists())
+        self.assertTrue((self.source / ".git/HEAD").is_file())
 
     def test_remove_numbered_copy_clears_the_pair_of_a_removed_folder(self) -> None:
         with self.take_queue_copy() as copy:
@@ -393,6 +544,231 @@ class BuildCopiesTests(unittest.TestCase):
             self.assertFalse(os.path.lexists(entry), entry)
         self.assertNotIn(str(path), self.git(self.source, "worktree", "list", "--porcelain"))
 
+    @contextmanager
+    def process_in_copy(self, path: Path) -> Generator[None]:
+        with subprocess.Popen([sys.executable, "-I", "-S", "-c", "import sys; sys.stdin.read()"],
+                              cwd=path, stdin=subprocess.PIPE) as child:
+            uses = tmp_sweep.ProcessUsesKnown([(str(path), child.pid, tmp_sweep.WORKS_IN)])
+            try:
+                with (mock.patch.object(tmp_sweep, "process_paths", return_value=uses),
+                      mock.patch.object(tmp_sweep, "lsof_paths", return_value=uses)):
+                    yield
+            finally:
+                _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+
+    def saved_numbered_copy(self) -> Path:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        with build_folders.folder_removal_lease(path):
+            build_folders.mark_numbered_copy_removal(record)
+        return path
+
+    def test_explicit_remove_keeps_fresh_copy_with_live_process(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        before = build_folders.numbered_copy_record(path)
+        with self.process_in_copy(path):
+            self.assertRaisesRegex(build_copies.BuildFolderInUse, "pid .* works in", build_copies.remove_numbered_copy, path)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(build_folders.numbered_copy_record(path), before)
+
+    def test_explicit_remove_keeps_fresh_staff_home(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        home = self.root / "staff-home"
+        home.mkdir()
+        (home / "target").symlink_to(path / "target")
+        showrunner = fixture_member("showrunner", name="builds")
+        member = fixture_member("unit", name="other", parent=showrunner.id,
+                                worktree=staff.PresentWorktree(local_machine(), home))
+        before = build_folders.numbered_copy_record(path)
+        self.assertEqual(member.worktree, staff.PresentWorktree(local_machine(), home))
+        self.assertRaisesRegex(build_copies.BuildFolderInUse, "an active staff home uses this output",
+                               build_copies.remove_numbered_copy, path)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(build_folders.numbered_copy_record(path), before)
+
+    def test_unit_release_keeps_copy_with_live_process(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        with self.process_in_copy(path):
+            result, = build_copies.release_unit_copies(path.parent)
+        assert isinstance(result, build_copies.KeptCopy)
+        self.assertRegex(result.reason, "pid .* works in")
+        self.assertTrue(path.is_dir())
+
+    def test_nextest_in_one_copy_allows_release_of_its_idle_sibling(self) -> None:
+        with self.take_queue_copy() as first, self.take_queue_copy() as second:
+            idle, active = first.path, second.path
+        _ = (active / "Cargo.toml").write_text("[workspace]\n")
+        process = self.root / "proc/42"
+        process.mkdir(parents=True)
+        (process / "cwd").symlink_to(active)
+        _ = (process / "cmdline").write_bytes(b"cargo-nextest\0nextest\0run\0")
+        _ = (process / "environ").write_bytes(b"")
+
+        def scan(prefix: str, *, read_runner_uses: Callable[[str, int], None] | None = None,
+                 **options: object) -> tmp_sweep.ProcessUsesKnown:
+            self.assertIn(Path(prefix), (idle, active))
+            self.assertIn("ignored_self_fds", options)
+            if read_runner_uses is not None:
+                read_runner_uses(str(process), 42)
+            return tmp_sweep.ProcessUsesKnown([])
+
+        with mock.patch.object(tmp_sweep, "removal_process_paths", side_effect=scan):
+            released, kept = build_copies.release_unit_copies(idle.parent)
+        self.assertIsInstance(released, build_copies.ReleasedCopy)
+        self.assertIsInstance(kept, build_copies.KeptCopy)
+        assert isinstance(kept, build_copies.KeptCopy)
+        self.assertIn("pid 42 runs cargo-nextest", kept.reason)
+        self.assertFalse(idle.exists())
+        self.assertTrue(active.is_dir())
+
+    def test_unit_release_uses_one_process_scan_through_git_cleanup(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+
+        def scan(prefix: str, **options: object) -> tmp_sweep.ProcessUsesKnown | tmp_sweep.ProcessUsesIncomplete:
+            self.assertEqual(Path(prefix), path)
+            self.assertIn("ignored_self_fds", options)
+            return tmp_sweep.ProcessUsesKnown([]) if path.is_dir() else tmp_sweep.ProcessUsesIncomplete()
+
+        with mock.patch.object(tmp_sweep, "removal_process_paths", side_effect=scan) as read:
+            result, = build_copies.release_unit_copies(path.parent)
+        self.assertIsInstance(result, build_copies.ReleasedCopy)
+        read.assert_called_once()
+        self.assertFalse(path.exists())
+        self.assertFalse(record.git_directory.exists())
+        self.assertFalse(build_folders.lease_path(path).exists())
+
+    def test_saved_removal_keeps_stage_with_live_process(self) -> None:
+        path = self.saved_numbered_copy()
+        stage = interrupt_copy_after_staging(path)
+        before = build_folders.numbered_copy_record(path)
+        with self.process_in_copy(stage):
+            kept, = build_copies.release_unit_copies(path.parent)
+        assert isinstance(kept, build_copies.KeptCopy)
+        self.assertIn(str(stage), kept.reason)
+
+        # The same late assessment must read both names after it checks the stage leases.
+        scans: list[str] = []
+        uses = tmp_sweep.ProcessUsesKnown([(str(path), 42, tmp_sweep.WORKS_IN)])
+
+        def scan(prefix: str, **options: object) -> tmp_sweep.ProcessUsesKnown:
+            self.assertIn("ignored_self_fds", options)
+            scans.append(prefix)
+            return uses
+
+        with mock.patch.object(tmp_sweep, "removal_process_paths", side_effect=scan):
+            self.assertRaisesRegex(build_copies.BuildFolderInUse, "pid 42 works in", build_copies.remove_numbered_copy, path)
+        self.assertEqual(scans, [str(path.parent) + os.sep])
+        self.assertTrue(stage.is_dir())
+        self.assertFalse(path.exists())
+        self.assertEqual(build_folders.numbered_copy_record(path), before)
+
+    def test_saved_removal_keeps_stage_with_git_busy_mark(self) -> None:
+        path = self.saved_numbered_copy()
+        stage = interrupt_copy_after_staging(path)
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopyRemovalPending)
+        with build_folders.git_directory_lock(record.copy.git_directory, exclusive=False):
+            result, = build_copies.release_unit_copies(path.parent)
+        assert isinstance(result, build_copies.KeptCopy)
+        self.assertTrue(stage.is_dir())
+        self.assertIn("busy mark is held", result.reason)
+        self.assertEqual(build_folders.numbered_copy_record(path), record)
+
+    def test_explicit_remove_releases_idle_copy(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        seen: list[Path] = []
+
+        def scan(prefix: str, **options: object) -> tmp_sweep.ProcessUsesKnown:
+            self.assertIn("ignored_self_fds", options)
+            location = Path(prefix)
+            if location.is_dir():
+                seen.append(location)
+            return tmp_sweep.ProcessUsesKnown([])
+
+        with mock.patch.object(tmp_sweep, "removal_process_paths", side_effect=scan):
+            result = build_copies.remove_numbered_copy(path)
+        self.assertEqual(result.description, "numbered copy")
+        self.assertEqual(seen, [path])
+        self.assertFalse(path.exists())
+
+    def test_unit_release_removes_idle_copy_and_recovers_saved_stage(self) -> None:
+        with self.take_queue_copy() as first, self.take_queue_copy() as second:
+            present, pending = first.path, second.path
+        stage = interrupt_copy_after_staging(pending)
+        seen: list[Path] = []
+
+        def scan(prefix: str, **options: object) -> tmp_sweep.ProcessUsesKnown:
+            self.assertIn("ignored_self_fds", options)
+            seen.append(Path(prefix))
+            return tmp_sweep.ProcessUsesKnown([])
+
+        with mock.patch.object(tmp_sweep, "removal_process_paths", side_effect=scan):
+            results = build_copies.release_unit_copies(present.parent)
+        self.assertEqual([result.path for result in results], [present, pending])
+        self.assertTrue(all(isinstance(result, build_copies.ReleasedCopy) for result in results))
+        self.assertIn(present, seen)
+        self.assertIn(stage.parent, seen)
+        for path in (present, pending, stage):
+            self.assertFalse(path.exists())
+
+    def test_saved_removal_keeps_a_copy_with_a_live_process(self) -> None:
+        path = self.saved_numbered_copy()
+        before = build_folders.numbered_copy_record(path)
+        with self.process_in_copy(path), self.assertRaisesRegex(build_copies.BuildFolderInUse, "pid .* works in"):
+            _ = build_copies.remove_numbered_copy(path, unused_before=0)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(build_folders.numbered_copy_record(path), before)
+
+    def test_saved_removal_keeps_output_adopted_by_a_staff_home(self) -> None:
+        for staged in (False, True):
+            staff_file = self.root / f"staff-{staged}.json"
+            _ = staff_file.write_text(staff.StaffSnapshot(()).encode())
+            with self.subTest(staged=staged), isolated_staff_file(staff_file, {}):
+                path = self.saved_numbered_copy()
+                location = path
+                if staged:
+                    location = interrupt_copy_after_staging(path)
+                before = build_folders.numbered_copy_record(path)
+                home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root)))
+                (home / "target").symlink_to(location / "target")
+                showrunner = fixture_member("showrunner", name="builds")
+                _ = fixture_member("unit", name="other", parent=showrunner.id,
+                                   worktree=staff.PresentWorktree(local_machine(), home))
+                with self.assertRaisesRegex(build_copies.BuildFolderInUse, "an active staff home uses this output"):
+                    _ = build_copies.remove_numbered_copy(path, unused_before=0)
+                self.assertTrue(location.is_dir())
+                self.assertEqual(build_folders.numbered_copy_record(path), before)
+
+    def test_expired_copy_checks_processes_after_child_leases(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        os.utime(path / build_folders.COPY_USE_STAMP, (0, 0))
+        before = build_folders.numbered_copy_record(path)
+        staging_identity = cast(Callable[[os.stat_result], dict[str, object]],
+                                getattr(build_folders, "_staging_identity"))
+        with ExitStack() as holder:
+            def start_process(info: os.stat_result) -> dict[str, object]:
+                holder.enter_context(self.process_in_copy(path))
+                return staging_identity(info)
+
+            with (mock.patch.object(tmp_sweep, "process_paths", return_value=tmp_sweep.ProcessUsesKnown([])),
+                  mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([])),
+                  mock.patch.object(build_folders, "_staging_identity", start_process),
+                  self.assertRaisesRegex(build_copies.BuildFolderInUse, "pid .* works in")):
+                _ = build_copies.remove_numbered_copy(path, unused_before=0)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(build_folders.numbered_copy_record(path), before)
+        self.assertEqual(list(path.parent.glob(".removing-*")), [])
+
     def test_numbered_copy_retry_removes_the_checkout_left_by_sigkill_after_staging(self) -> None:
         for release_unit in (False, True):
             with self.subTest(release_unit=release_unit):
@@ -400,36 +776,21 @@ class BuildCopiesTests(unittest.TestCase):
                     path = copy.path
                     _ = (copy.cargo_dir / "artifact").write_text("build output\n")
                 git_directory = git_files.at(path).git_dir
-                old_stages = set(path.parent.glob(".removing-*"))
-                command = """
-import os
-from pathlib import Path
-import signal
-import sys
-from unittest.mock import patch
-
-from scripts.lib import build_copies, build_folders
-
-path = Path(sys.argv[1])
-rename = build_folders._rename_without_replacing
-
-def stop_after_staging(directory, source, destination):
-    rename(directory, source, destination)
-    if source == path.name and destination.startswith(".removing-"):
-        os.kill(os.getpid(), signal.SIGKILL)
-
-with patch.object(build_folders, "_rename_without_replacing", stop_after_staging):
-    build_copies.remove_numbered_copy(path)
-"""
-                checkout = Path(__file__).resolve().parents[2]
-                stopped = subprocess.run([sys.executable, "-c", command, str(path)], cwd=checkout,
-                                         env={**os.environ, "PYTHONPATH": str(checkout)}, capture_output=True,
-                                         text=True, timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
+                stage = interrupt_copy_after_staging(path)
                 self.assertFalse(path.exists())
-                stage, = (folder for folder in set(path.parent.glob(".removing-*")) - old_stages if folder.is_dir())
                 self.assertEqual((stage / "target/artifact").read_text(), "build output\n")
                 self.assertTrue(git_directory.is_dir())
+
+                before = build_folders.numbered_copy_record(path)
+                with self.process_in_copy(stage):
+                    if release_unit:
+                        kept, = build_copies.release_unit_copies(path.parent)
+                        self.assertIsInstance(kept, build_copies.KeptCopy)
+                    else:
+                        with self.assertRaisesRegex(build_copies.BuildFolderInUse, "pid .* works in"):
+                            _ = build_copies.remove_numbered_copy(path)
+                self.assertTrue(stage.is_dir())
+                self.assertEqual(build_folders.numbered_copy_record(path), before)
 
                 if release_unit:
                     self.assertEqual(build_copies.release_unit_copies(path.parent),
@@ -473,11 +834,120 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         self.assertEqual(self.git(moved, "rev-parse", "HEAD"), self.base)
         self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
 
+    def test_saved_copy_removal_keeps_the_intent_when_the_common_directory_moves(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        with build_folders.folder_removal_lease(path):
+            build_folders.mark_numbered_copy_removal(record)
+            shutil.rmtree(path)
+        moved = record.common_directory.with_name("moved-git")
+        _ = record.common_directory.rename(moved)
+
+        result, = build_copies.release_unit_copies(path.parent)
+
+        self.assertIsInstance(result, build_copies.KeptCopy)
+        self.assertTrue((moved / record.git_directory.relative_to(record.common_directory)).is_dir())
+        self.assertEqual(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending(record))
+        self.assertTrue(path.with_suffix(".lock").exists())
+
+    def test_saved_copy_removal_finishes_after_the_registration_is_unlinked(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        delete = build_folders.CheckedRemovalTree.remove
+
+        def stop_after_unlink(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False) -> None:
+            delete(tree, repair_access=repair_access)
+            if tree.source == record.git_directory:
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        def interrupted_removal() -> int:
+            with mock.patch.object(build_folders.CheckedRemovalTree, "remove", stop_after_unlink):
+                _ = build_copies.release_unit_copies(path.parent)
+            return 0
+
+        with ForkChildren() as children:
+            result = children.start(interrupted_removal).result()
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+        self.assertFalse(path.exists())
+        self.assertFalse(record.git_directory.exists())
+        self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+
+        worktrees = record.git_directory.parent
+        moved = worktrees.with_name("worktrees-moved")
+        _ = worktrees.rename(moved)
+        worktrees.mkdir()
+        kept, = build_copies.release_unit_copies(path.parent)
+        self.assertIsInstance(kept, build_copies.KeptCopy)
+        self.assertTrue(build_folders.lease_path(path).is_file())
+        worktrees.rmdir()
+        _ = moved.rename(worktrees)
+
+        self.assertEqual(build_copies.release_unit_copies(path.parent), [build_copies.ReleasedCopy(path, 0)])
+        for entry in (build_folders.lease_path(path), path.with_suffix(".lock"),
+                      record.git_directory.with_suffix(".lock"), *worktrees.glob(".removing-*")):
+            self.assertFalse(os.path.lexists(entry), entry)
+
     def test_remove_numbered_copy_refuses_a_held_copy(self) -> None:
         with self.take_queue_copy() as copy:
             with self.assertRaises(build_copies.BuildFolderInUse):
                 _ = build_copies.remove_numbered_copy(copy.path)
             self.assertTrue(copy.path.is_dir())
+
+    def test_manual_copy_removal_retains_the_refusal_when_a_lock_arrives_after_the_claim(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        claim = build_copies.claim_unused_build_folder
+
+        @contextmanager
+        def claim_then_lock(candidate: Path, **_keywords: object) -> Generator[build_copies.ClaimedBuildFolder]:
+            with claim(candidate) as held, build_folders.folder_removal_lease(candidate) as lease:
+                self.assertIsInstance(lease, build_folders.HeldFolderRemovalLease)
+                yield held
+
+        with (mock.patch.object(build_copies, "claim_unused_build_folder", claim_then_lock),
+              self.assertRaises(build_copies.BuildFolderInUse) as refusal):
+            _ = build_copies.remove_numbered_copy(path)
+        self.assertEqual(str(refusal.exception), f"{path}: the guarded removal kept the copy")
+        self.assertTrue(path.is_dir())
+
+    def test_sweep_notices_distinguish_copy_guard_refusals_from_a_held_lease(self) -> None:
+        cases = (
+            ("protected mount", "may_remove_folder_tree", "the folder or a mount is protected"),
+            ("guarded removal", "_remove_build_folder", "the guarded removal kept the copy"),
+            ("held lease", None, "a lease lock is active"),
+        )
+        for number, (case, check, reason) in enumerate(cases, 1):
+            with (self.subTest(case=case), mock.patch.dict(os.environ, {"HOME": str(self.root)}),
+                  ExitStack() as stack):
+                with build_copies.take_copy(self.source, self.base, showrunner="builds", unit="queue",
+                                            work="sweep", purpose="test",
+                                            selection=build_copies.ExactCopyRequest(number)) as copy:
+                    path = copy.path
+                cutoff = (path / build_folders.COPY_USE_STAMP).stat().st_mtime + 1
+                if check is not None:
+                    result = build_folders.FolderRemovalResult.PROTECTED if check == "_remove_build_folder" else False
+                    _ = stack.enter_context(mock.patch.object(build_folders, check, return_value=result))
+                else:
+                    _ = stack.enter_context(build_folders.folder_removal_lease(path))
+                send = stack.enter_context(mock.patch.object(sweep, "send_sweep_keep"))
+                for expected in (0, int(check is not None)):
+                    notices = sweep.SweepNotices(observed={path})
+                    with redirect_stdout(io.StringIO()) as printed:
+                        self.assertEqual(finished_output.remove_finished_numbered_copy(
+                            finished_output.FinishedNumberedCopy(path), cutoff=cutoff,
+                            on_failure=notices.record_failure), 1)
+                    self.assertIn(reason, printed.getvalue())
+                    notices.publish()
+                    self.assertEqual(send.call_count, expected)
+                if check is not None:
+                    assert send.call_args is not None
+                    self.assertEqual(send.call_args.args[0], path)
+                    self.assertEqual(send.call_args.args[2], f"{path}: {reason}")
+                self.assertTrue(path.is_dir())
 
     def test_copies_remove_copy_refuses_another_units_copy(self) -> None:
         with self.take_queue_copy() as copy:
@@ -488,11 +958,40 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
                 with self.assertRaisesRegex(copies.CopyError, "belongs to unit 'queue'"):
                     copies.remove_numbered_copy(path)
         self.assertTrue(path.is_dir())
-        with (mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover("builds", frozenset())),
+        delete = build_folders.CheckedRemovalTree.remove
+
+        def check_row(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False) -> None:
+            [log] = store.root().glob("*/*.jsonl")
+            row = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))
+            self.assertEqual((row["folder"], row["outcome"]), (str(path), "intent"))
+            delete(tree, repair_access=repair_access)
+
+        with (mock.patch.object(build_folders.CheckedRemovalTree, "remove", check_row),
+              mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover("builds", frozenset())),
               redirect_stdout(io.StringIO()) as printed):
             copies.remove_numbered_copy(path)
         self.assertEqual(printed.getvalue(), f"removed {path}: numbered copy\n")
         self.assertFalse(path.exists())
+
+    def test_numbered_removal_keeps_a_replacement_unit_parent_after_review(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        parent = path.parent
+        original = parent.with_name("original")
+        remove = build_folders.remove_build_folder_result
+
+        def replace_parent(target: Path, **_kwargs: object) -> object:
+            if target == path:
+                _ = parent.rename(original)
+                path.mkdir(parents=True)
+                _ = (path / "canary").write_text("keep")
+            return cast(object, mock.DEFAULT)
+
+        with mock.patch.object(build_folders, "remove_build_folder_result", wraps=remove, side_effect=replace_parent):
+            with self.assertRaises(copies.CopyError):
+                _ = self.remove_as_queue(path)
+        self.assertTrue((original / path.name).is_dir())
+        self.assertEqual((path / "canary").read_text(), "keep")
 
     def leftover(self, path: Path, *, lease: dict[str, object] | None, folder: bool = False) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -529,6 +1028,49 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         self.assertFalse(test_run.parent.exists())
         self.assertFalse(test_run.parent.parent.exists())
         self.assertTrue(test_run.parent.parent.parent.is_dir())
+
+    def test_removal_checks_the_test_run_owner_under_its_lease(self) -> None:
+        build = build_folders.build_root()
+        folder = self.leftover(build / "test-runs/claude/queue/1/t-ended", folder=True, lease={"pid": 1})
+        lock = folder.with_name(folder.name + ".lock")
+
+        def read_owner(path: Path, directory: int, *, allow_released: bool = False,
+                       authorized: build_folders.AuthorizedRemovalParent | None = None) -> build_folders.LeaseOwnerState:
+            self.assertIsNotNone(authorized)
+            self.assertFalse(allow_released)
+            self.assertEqual(path, folder)
+            self.assertTrue(os.path.samestat(os.fstat(directory), folder.parent.stat()))
+            with lock.open("rb") as probe, self.assertRaises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return build_folders.LeaseOwnerState.ENDED
+
+        with mock.patch.object(build_folders, "_lease_owner_state", read_owner):
+            self.assertIn("test run folder of an ended process", self.remove_as_queue(folder))
+        self.assertFalse(folder.exists())
+
+    def test_ended_run_writes_its_intent_when_only_sidecars_remain_at_removal(self) -> None:
+        path = self.leftover(build_folders.build_root() / "test-runs/claude/queue/1/t-ended",
+                             folder=True, lease={"unit": "", "pid": 1})
+        lease_name = build_folders.lease_path(path).name
+        unlink = os.unlink
+        calls: list[str] = []
+
+        def disappear(*_args: object, **_kwargs: object) -> build_folders.LeaseOwnerState:
+            shutil.rmtree(path)
+            return build_folders.LeaseOwnerState.ENDED
+
+        def check_intent(name: str, *, dir_fd: int | None = None) -> None:
+            if name in (lease_name, path.name + ".lock"):
+                [log] = store.root().glob("*/*.jsonl")
+                row = cast(dict[str, object], json.loads(log.read_text().splitlines()[-1]))
+                self.assertEqual((row["folder"], row["outcome"]), (str(path), "intent"))
+                calls.append(name)
+            unlink(name, dir_fd=dir_fd)
+
+        with (mock.patch.object(build_folders, "_lease_owner_state", disappear),
+              mock.patch.object(os, "unlink", check_intent)):
+            _ = self.remove_as_queue(path)
+        self.assertCountEqual(calls, [lease_name, path.name + ".lock"])
 
     def test_copies_remove_copy_prunes_parents_on_a_test_run_removal_retry(self) -> None:
         with subprocess.Popen(["true"]) as owner:
@@ -831,6 +1373,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         temporary = self.make_temporary()
         rules = build_folders.FixedFolderRemovalRules.read()
         settings = conf.read_or_repository("build_folders")
+        effective_root = build_folders.build_root()
         with (
             mock.patch.object(build_folders, "_settings", return_value=settings),
             mock.patch.object(os, "open", side_effect=PermissionError("build root unreadable")),
@@ -838,7 +1381,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
             mock.patch.object(os, "stat", wraps=os.stat) as status,
         ):
             with self.assertRaisesRegex(build_folders.RemovalTreeChanged, "cannot open the build root"):
-                _ = build_folders.FixedFolderRemovalRules.read()
+                _ = build_folders.FixedFolderRemovalRules.read(effective_root=effective_root)
             status.assert_not_called()
             link_status.assert_not_called()
 
@@ -1116,7 +1659,8 @@ with folders.temporary_build_folder(request) as path:
 
         def restore_before_pointer_read(path: str | bytes | Path, flags: int, mode: int = 0o777, *,
                                         dir_fd: int | None = None) -> int:
-            if path == record.git_directory / "gitdir" and not missing.exists():
+            if (path == "gitdir" and dir_fd is not None and not missing.exists()
+                    and os.path.samestat(os.fstat(dir_fd), record.git_directory.stat())):
                 self.restore_registration_alternate(record, missing)
             return open_file(path, flags, mode, dir_fd=dir_fd)
 
@@ -1382,6 +1926,16 @@ with folders.temporary_build_folder(request) as path:
         with build_copies.claim_unused_build_folder(path):
             self.assertTrue(checkout.is_dir())
 
+    def test_busy_mark_check_refuses_conflicting_git_evidence(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        source = build_folders.numbered_copy_record(path)
+        assert isinstance(source, build_folders.NumberedCopySource)
+        check = signature(build_copies._busy_mark_check)  # pyright: ignore[reportPrivateUsage]
+        with build_folders.hold_numbered_copy_git(source) as held, ExitStack() as locks:
+            with self.assertRaises(TypeError):
+                _ = check.bind(path, None, locks, copy_git=held)
+
     def test_repository_with_p_prefix_still_lists_numbered_copies(self) -> None:
         _ = self.git(self.source, "remote", "set-url", "origin", "git@example.invalid:group/p-abcd1234.git")
         with self.take_queue_copy() as copy:
@@ -1396,7 +1950,8 @@ with folders.temporary_build_folder(request) as path:
         assert isinstance(record, build_folders.NumberedCopySource)
         borrower = copy_record.copies_root() / "widget-legacy" / "borrower"
         borrower.mkdir(parents=True)
-        with mock.patch.object(scratch, "borrower_index", wraps=scratch.borrower_index) as index:
+        with (mock.patch.object(scratch, "borrower_index", wraps=scratch.borrower_index) as index,
+              mock.patch.object(build_copies, "_current_unit_names", return_value={"queue"})):
             first = self.unused_build_folders()
             self.assertEqual([entry.path for entry in first], [path])
             _ = (borrower / copy_record.RECORD).write_text(json.dumps({
@@ -2050,6 +2605,8 @@ with folders.temporary_build_folder(request) as path:
         self.assertTrue(path.is_relative_to(build_root))
         self.assertTrue(path.resolve().is_relative_to(real_root))
 
+        info = self.root.stat()
+        self.enterContext(build_folders.verified_guest_removal_root(self.root, (info.st_dev, info.st_ino)))
         lock_path = path / "target.lock"
         with lock_path.open("r+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

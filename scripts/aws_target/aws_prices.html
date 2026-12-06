@@ -98,7 +98,7 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .regions ~ section[id], .regions ~ section [id] { scroll-margin-top: var(--region-filter-height, 0px); }
 .regions, #prices-quotas { margin-inline: min(0px, calc((1124px - 100cqw) / 2)); }
 .regions-label { color: var(--ink-2); font-size: 0.86rem; font-weight: 600; }
-/* All, the 19 regions and None fit one row at a 1920 px window. */
+/* All, the 11 regions and None fit one row at a 1920 px window. */
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .chips button { font: inherit; font-size: 0.84rem; color: var(--ink-2); background: var(--card); border: 1px solid var(--line);
   border-radius: 999px; padding: 3px 5px; cursor: pointer; }
@@ -433,12 +433,12 @@ function drawLaunchState() {
   if (section.hidden) return;
   if (state.kind === "off") {
     section.querySelector("p").replaceChildren(
-      element("strong", "Cloud gates are off"), " (cloud_gate.conf enabled=off). Gates run on natedev.");
+      element("strong", "Cloud gates are off"), ` (${state.reason}). Gates run on natedev.`);
     return;
   }
   if (state.kind === "invalid") {
     section.querySelector("p").replaceChildren(
-      element("strong", "cloud_gate.conf enabled is not valid."), " Gates run on natedev.");
+      element("strong", "The cloud gate switch in build_targets.conf is invalid."), " Gates run on natedev.");
     return;
   }
   const last = state.last_good_at === undefined ? "" : launchTime.format(state.last_good_at * 1000);
@@ -646,9 +646,12 @@ function editAmounts() {
 }
 
 async function saveAmounts() {
-  const group = {};
+  const group = {...data.quota_amounts?.[types]};
   for (const [region, text] of amountDrafts) {
-    if (!text) continue;
+    if (!text) {
+      delete group[region];
+      continue;
+    }
     const vcpus = Number(text);
     if (!Number.isInteger(vcpus) || vcpus < 1) {
       showAmountStatus(`Use a whole number of 1 or more for ${region}.`);
@@ -1076,6 +1079,12 @@ async function loadAws(supersede = false, current = () => true) {
   const regionsChanged = next.regions.join() !== data.regions.join();
   data = next;
   if (regionsChanged) {
+    for (const region of amountDrafts?.keys() ?? []) {
+      if (!data.regions.includes(region)) {
+        amountDrafts.delete(region);
+        showAmountStatus("");
+      }
+    }
     shown = new Set(allShown ? data.regions : data.regions.filter(region => shown.has(region)));
     markRegions = configureRegionFilter();
     markRegions();

@@ -879,9 +879,8 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         raise ValueError("producer publication does not match the current process")
     expected = observed_launch.copy()
     expected["session_id"] = owner.id
-    expected["kind"] = models_registry.launch_settings(
-        "producers", owner.name, configuration=_producer_publication_configuration.get(),
-    ).kind
+    expected["kind"] = models_registry.producer_launch_settings(
+        configuration=_producer_publication_configuration.get()).kind
     if isinstance(request, ProducerLaunchRequest):
         if request.member != owner.id or request.session != owner.current_session:
             raise ValueError("producer start expectation names another conversation")

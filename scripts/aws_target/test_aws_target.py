@@ -14,8 +14,10 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
+from scripts.alerts import switch
 from scripts.aws_target import aws_target, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
+from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
@@ -57,8 +59,7 @@ class AwsErrorCodeTests(unittest.TestCase):
 class HanaGpuSnapshotTests(CostFixture):
     def test_snapshot_reads_and_displays_hana_gpu_prices(self) -> None:
         self.configure_gate('spot_candidate_regions=us-east-1\n'
-                                  + 'gpu_instance_types=g6.2xlarge\n'
-                                  + 'hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge')
+                                  + 'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8')
         now = 1768478400
         reads: list[str] = []
 
@@ -82,7 +83,8 @@ class HanaGpuSnapshotTests(CostFixture):
         self.assertEqual(reads.count('g4dn.2xlarge'), 1)
         prices = ledger.read_spot_prices(self.state)
         self.assertEqual({price.usd_per_hour for price in prices if price.instance_type == 'g4dn.2xlarge'}, {Decimal('.52')})
-        _, gpu = spot_table.spot_tables(self.state, now, settings_path=self.settings).prices
+        _, gpu = spot_table.spot_tables(self.state, now, conf.read_or_repository('cloud_gate'),
+            settings_path=self.settings).prices
         self.assertEqual(gpu.rows[0][gpu.headers.index('g4dn.2xlarge')], '0.5200')
 
 
@@ -128,7 +130,7 @@ class HoursGapPolicyTests(CostFixture):
     def setUp(self) -> None:
         super().setUp()
         self.configure('region=us-east-2\ncost_explorer_interval_seconds=1\n')
-        self.configure_gate('instance_types.default=m7a.8xlarge\n')
+        self.configure_gate('machines=m7a.8xlarge cpu 32\n')
         end = instant('2026-01-15T00:00:00Z')
         book = ledger.CostLedger(self.state)
         with book.transaction():
@@ -152,6 +154,17 @@ class HoursGapPolicyTests(CostFixture):
             self.replace('cost_explorer_unchanged_reads', '2')
             self.assertEqual(aws_target.hours_gap_notices(self.settings, self.state, clock=lambda: self.now), 0)
             notice.assert_called_once()
+
+    def test_a_notice_kept_for_the_next_batch_counts_as_sent(self) -> None:
+        # List 2249: send.py keeps a message for bob's next batch; the hourly service failed and sent it again each hour.
+        for header, code, accepted in (('SENT: delivered', 0, True), ('KEPT: saved for the next batch to bob', 0, True),
+                                       ('QUEUED: queued for bob', 1, True), ('FAILED: no route', 3, False),
+                                       ('HELD: waits for review', 4, False)):
+            with self.subTest(header=header):
+                answer = subprocess.CompletedProcess(['send.py'], code, header + '\n', '')
+                with (mock.patch.object(switch, 'allowed', return_value=True),
+                      mock.patch.object(subprocess, 'run', return_value=answer)):
+                    self.assertEqual(aws_target.send_hours_gap('fixture notice', 5), accepted)
 
     def test_unreadable_settlement_policy_sends_no_gap_notice(self) -> None:
         self.remove('cost_explorer_unchanged_reads')
@@ -268,8 +281,8 @@ class SpotPlacementTests(CostFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        self.configure_gate('regions=' + ' '.join(self.regions) + '\ninstance_types.default='
-                                 + ' '.join(self.types))
+        self.configure_gate('regions=' + ' '.join(self.regions) + '\nmachines='
+                                 + machine_entries(self.types))
         self.credential_file = self.root / '.config/aws-build/credentials'
         self.credential_file.parent.mkdir(parents=True)
         self.credential_file.touch()
@@ -467,7 +480,7 @@ class TurnOnPriceReadTests(CostFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        self.configure_gate('enabled=on\nspot_candidate_regions=us-east-1')
+        self.configure_gate('spot_candidate_regions=us-east-1')
         self.reads = []
         self.starts = []
         _ = self.enterContext(mock.patch.object(plan_identity, 'plan_credentials',
@@ -492,6 +505,13 @@ class TurnOnPriceReadTests(CostFixture):
     def test_the_tick_starts_one_read_when_no_quota_row_is_current(self) -> None:
         self.tick()
         self.assertEqual(self.starts, [(self.settings, self.state)])
+
+    def test_the_tick_refreshes_the_account_with_only_hana_gpu_on(self) -> None:
+        self.configure_targets('enabled.claude-aws=off\nenabled.hana-aws=off\nenabled.hana-gpu=on')
+        with mock.patch.object(aws_target.AccountRefresh, 'refresh_charges') as charges:
+            self.tick()
+        self.assertEqual(self.starts, [(self.settings, self.state)])
+        charges.assert_called_once()
 
     def test_the_tick_starts_no_read_while_a_quota_row_is_current(self) -> None:
         _ = (self.state / 'spot-prices.json').write_text(json.dumps({'prices': [], 'regions': [

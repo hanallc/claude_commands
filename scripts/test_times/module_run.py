@@ -30,7 +30,6 @@ from inspect import currentframe, getsource, signature
 from pathlib import Path
 import resource
 import select
-import shutil
 import signal
 import stat
 import struct
@@ -1076,6 +1075,9 @@ class TimedRunner(unittest.TextTestRunner):
 class GateModuleLease:
     root: Path
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "root", self.root.resolve())
+
 
 @dataclass(frozen=True)
 class UnleasedGateJob:
@@ -1116,20 +1118,21 @@ def runner_folder(owner: RunnerFolderOwner, name: str) -> Generator[Path]:
     if isinstance(owner, GateModuleLease):
         folder = owner.root / name
         creator = os.getpid()
-        folder.mkdir(mode=0o700)
-        try:
-            yield folder
-        finally:
-            # The supervisor reaps all descendants before it removes the folders.
-            if os.getpid() == creator:
-                try:
-                    shutil.rmtree(folder)
-                except FileNotFoundError:
-                    pass
-                except PermissionError:
-                    from scripts.lib import build_folders
+        from scripts.lib import build_folders, conf_reads
 
-                    build_folders.remove_folder(folder)
+        with build_folders.authorized_removal_parent(folder, root=owner.root) as parent:
+            os.mkdir(folder.name, mode=0o700, dir_fd=parent.directory)
+            allocated = parent.check_entry(folder.name)
+            try:
+                yield folder
+            finally:
+                # The supervisor reaps all descendants before it removes the folders.
+                if os.getpid() == creator:
+                    with conf_reads.without_recording():
+                        removed = build_folders.remove_build_folder(
+                            folder, parent=parent, expected=allocated, repair_access=True)
+                    if not removed:
+                        print(f"kept {folder}: the gate module folder could not be removed", file=sys.stderr)
     elif isinstance(owner, DirectModuleRun):
         from scripts.lib import build_folders
 
@@ -1196,7 +1199,7 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
                 TimedRunner.read_contents = set()
                 sys.addaudithook(RepositoryReadAudit(Path(__file__).absolute().parents[2], TimedRunner.scanned_folders,
                                                     TimedRunner.read_contents))
-            used_log = os.environ.get(USED_READS_LOG, "")
+            used_log = os.environ.pop(USED_READS_LOG, "")
             roots = record_roots(Path(__file__).absolute().parents[2],
                                             Path(os.environ.get("TMPDIR", "/tmp")))
             if used_log:
@@ -1363,6 +1366,11 @@ if __name__ == "__main__":
     if len(sys.argv) < 3:
         print("usage: module_run.py <start_dir> <pattern> [<class>.<test> ...]", file=sys.stderr)
         sys.exit(2)
-    folder_owner = runner_folder_owner(Path(sys.argv[1]).resolve())
     with ExitStack() as runner_cleanup:
+        from scripts.lib import build_folders
+
+        guest_root = build_folders.GuestRemovalRoot.from_environment()
+        if isinstance(guest_root, build_folders.GuestRemovalRoot):
+            _ = runner_cleanup.enter_context(build_folders.use_guest_removal_root(guest_root))
+        folder_owner = runner_folder_owner(Path(sys.argv[1]).resolve())
         run_with_descendant_cleanup(folder_owner, runner_cleanup)

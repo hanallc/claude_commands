@@ -6,6 +6,7 @@ try:
 except FileNotFoundError:
     pass
 
+import argparse
 import json
 import math
 import os
@@ -15,8 +16,11 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Sequence
+import tempfile
+import time
+from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import Future
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -25,15 +29,16 @@ from functools import cache
 from importlib import import_module
 from pathlib import Path
 from threading import Thread
-from typing import Literal, TypedDict, cast, final
+from typing import Literal, Protocol, TypedDict, cast, final
 
 from scripts.copies import shell_syntax as shell
-from scripts.hooks import showrunner_guard_writes
+from scripts.hooks import showrunner_guard_deadline, showrunner_guard_writes
+from scripts.hooks.showrunner_guard_deadline import CODEX_TOOLS as CODEX_TOOLS, CodexEnrollmentProbe, Unknown as Unknown
+from scripts.hooks.showrunner_guard_writes import SESSION_ID
 from scripts.lib import git_files
 
 CLAUDE_MATCHER = "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"
 CLAUDE_TOOLS = frozenset(CLAUDE_MATCHER.split("|"))
-CODEX_TOOLS = frozenset(("Bash", "apply_patch"))
 PUBLICATION = frozenset(("merge_checkpoint.py", "land_main.py", "main_publish.py"))
 READ_ONLY_GIT = frozenset(("status", "log", "diff", "show", "rev-parse", "grep", "ls-files", "cat-file",
                           "ls-tree", "ls-remote", "rev-list", "describe", "show-ref", "for-each-ref",
@@ -43,7 +48,6 @@ GIT_ENV_PATHS = frozenset(("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_IN
 GIT_WORKTREE_WRITES = frozenset(("checkout", "switch", "reset", "restore", "clean", "merge", "pull", "rebase",
                                 "cherry-pick", "revert", "am", "stash", "apply", "mv", "rm"))
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
-SESSION_ID = re.compile(r"[A-Za-z0-9_-]+")
 SHELL_BUILTINS = frozenset(("cd", "pushd", "popd", "dirs", "export", "declare", "typeset", "unset", "command", "builtin", "exec"))
 TARGET_ENV = GIT_ENV_PATHS | {"PATH"}
 AGENT_REFUSAL = (
@@ -69,12 +73,6 @@ class Allow:
 
 @dataclass(frozen=True)
 class Deny:
-    reason: str
-
-
-@dataclass(frozen=True)
-class Unknown:
-    scope: Literal["identity", "target"]
     reason: str
 
 
@@ -171,11 +169,17 @@ class DirectPublication:
 
 
 @dataclass(frozen=True)
+class MoveFiles:
+    script: Path
+    arguments: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class AgentLaunch:
     """The tool launches a built-in agent."""
 
 
-Operation = FileWrite | GitChange | DirectPublication | AgentLaunch
+Operation = FileWrite | GitChange | DirectPublication | MoveFiles | AgentLaunch
 TargetCandidate = Operation | GitRepositoryWrite | Unknown
 Policy = Callable[[Enrolled, tuple[Operation, ...]], Decision]
 
@@ -196,15 +200,23 @@ def _items(value: object) -> list[object]:
     return cast(list[object], value) if isinstance(value, list) else []
 
 
-def policy_timeout() -> float:
+def policy_timeout(*, repository_default: bool = False) -> float:
     from scripts.lib import conf
 
     with conf.diagnostics(report=False):
-        config = conf.read_or_repository("showrunner_write_guard")
+        config = (conf.read(Path(__file__).resolve().parents[2] / "config/showrunner_write_guard.conf")
+                  if repository_default else conf.read_or_repository("showrunner_write_guard"))
         timeout = config.value("policy_timeout_seconds", float, recover_invalid=False)
     if not math.isfinite(timeout) or timeout < 0.001:
         raise ValueError("invalid showrunner guard policy timeout")
     return timeout
+
+
+def fault_scope_timeout() -> float:
+    try:
+        return policy_timeout()
+    except (OSError, ValueError):
+        return policy_timeout(repository_default=True)
 
 
 def _max_shell_target_scopes() -> int:
@@ -217,18 +229,15 @@ def _max_shell_target_scopes() -> int:
 
 def hook_timeout() -> float:
     """Reserve time to resolve scope and render the policy decision."""
-    try:
-        policy_seconds = policy_timeout()
-    except (OSError, ValueError):
-        policy_seconds = 2
-    return policy_seconds + post_hook_timeout()
+    return fault_scope_timeout() + post_hook_timeout()
 
 
 def post_hook_timeout() -> float:
+    overhead = showrunner_guard_deadline.hook_io_overhead()
     try:
-        return showrunner_guard_writes.report_budget() + 5
+        return showrunner_guard_writes.report_budget() + overhead
     except (OSError, ValueError):
-        return 5
+        return overhead
 
 
 def resolve_production_paths(doc: Path) -> EnrolledPaths | NotEnrolled:
@@ -282,14 +291,50 @@ def _transcript(payload: dict[str, object], session: str, home: Path) -> Path | 
     return NoTranscript()
 
 
-def _enrollment(payload: dict[str, object], resolver: Resolver) -> Enrolled | UnusableEnrollment | NotEnrolled | Unknown:
-    from scripts.production import staff
+def _staff_read_phase(local_first: bool, probe: CodexEnrollmentProbe | None) -> Callable[[], AbstractContextManager[None]]:
+    if not local_first:
+        return nullcontext
+    deadline = probe.deadline if probe is not None else time.monotonic() + showrunner_guard_deadline.hook_io_overhead()
 
+    @contextmanager
+    def read() -> Generator[None]:
+        with showrunner_guard_deadline.enrollment_read_limit(deadline):
+            with showrunner_guard_deadline.retain_local_staff_read():
+                yield
+
+    return read
+
+
+def _enrollment(
+    payload: dict[str, object], resolver: Resolver, *, local_first: bool = False,
+    probe: CodexEnrollmentProbe | None = None,
+) -> Enrolled | UnusableEnrollment | NotEnrolled | Unknown:
     session = payload.get("session_id")
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         return Unknown("identity", "the payload has no valid session ID")
     try:
-        row = staff.by_current_session(session)
+        member: showrunner_guard_deadline.MatchingShowrunner | showrunner_guard_deadline.GuardMembership | Unknown
+        member = showrunner_guard_deadline.GuardMembership.NEEDS_AUTHORITY
+        if probe is not None:
+            member = probe.member
+            probe.retain_staff_text()
+        elif local_first:
+            try:
+                member = showrunner_guard_deadline.local_guard_candidate(session)
+            except Exception:
+                pass
+        if member is showrunner_guard_deadline.GuardMembership.UNENROLLED:
+            return NotEnrolled()
+        if isinstance(member, Unknown):
+            return member
+
+        from scripts.production import staff
+
+        if not staff.is_owner():
+            return NotEnrolled()
+        row = (staff.StaffRow.from_json(member.fields)
+               if isinstance(member, showrunner_guard_deadline.MatchingShowrunner)
+               else staff.by_current_session(session))
     except Exception as error:
         return Unknown("identity", str(error))
     if row is None or row.kind != "showrunner" or not isinstance(row.doc, staff.LiveDoc):
@@ -308,24 +353,27 @@ def _enrollment(payload: dict[str, object], resolver: Resolver) -> Enrolled | Un
 
 def _protected_roots(
     enrollment: Enrolled | UnusableEnrollment, resolver: Resolver,
+    read_staff: Callable[[], AbstractContextManager[None]],
 ) -> tuple[set[Path], tuple[Unknown, ...]]:
-    from scripts.production import staff
-
     roots = {enrollment.paths.main} if isinstance(enrollment, Enrolled) else set[Path]()
     unread: list[Unknown] = []
     try:
-        rows = staff.find(kind="showrunner")
+        with read_staff():
+            from scripts.production import staff
+
+            for row in staff.find(kind="showrunner"):
+                if row.current_session == enrollment.session_id or not isinstance(row.doc, staff.LiveDoc):
+                    continue
+                try:
+                    paths = resolver(row.doc.path)
+                    if not isinstance(paths, NotEnrolled):
+                        roots.add(paths.main)
+                except Exception as error:
+                    unread.append(Unknown("target", str(error)))
+    except showrunner_guard_deadline.EnrollmentDeadline:
+        unread.append(Unknown("target", "Protected checkout discovery exceeded its deadline."))
     except Exception as error:
-        return roots, (Unknown("target", str(error)),)
-    for row in rows:
-        if row.current_session == enrollment.session_id or not isinstance(row.doc, staff.LiveDoc):
-            continue
-        try:
-            paths = resolver(row.doc.path)
-            if not isinstance(paths, NotEnrolled):
-                roots.add(paths.main)
-        except Exception as error:
-            unread.append(Unknown("target", str(error)))
+        unread.append(Unknown("target", str(error)))
     return roots, tuple(unread)
 
 
@@ -454,8 +502,37 @@ def _refusal(operation: Operation) -> Deny:
             return Deny(f"Git {command} changes a protected checkout at {targets[0]}.\n{PERMITTED_ROUTES}")
         case DirectPublication(command):
             return Deny(f"Run publication through the serving merge unit. Command: {command}.")
+        case MoveFiles():
+            return Deny("Cannot run move-files without proof of an open approval for this executor and both destinations.")
         case AgentLaunch():
             return Deny(f"{AGENT_REFUSAL}\n\n{PERMITTED_ROUTES}")
+
+
+def _approved_move(enrolled: Enrolled, call: MoveFiles) -> Allow | Deny:
+    from scripts.production import production_doc, production_lifecycle as lifecycle
+
+    try:
+        if call.script != Path(lifecycle.__file__).resolve():
+            return Deny("Use the installed production_lifecycle.py for move-files.")
+        options = list(call.arguments)
+        options.remove("move-files")
+        reverse = "--reverse" in options
+        if reverse:
+            options.remove("--reverse")
+        match options:
+            case ["--production", reference]:
+                pass
+            case [option] if option.startswith("--production="):
+                reference = option.removeprefix("--production=")
+            case _:
+                return Deny("Use move-files with one --production value.")
+
+        production = production_doc.read_production(reference)
+        plan = lifecycle.move_plan(production, lifecycle.doc_lines(production))
+        _ = lifecycle.approved_move(production, enrolled.staff_id, plan, reverse=reverse)
+    except (production_doc.Refusal, OSError, ValueError) as error:
+        return Deny(f"Cannot run move-files. {error}")
+    return Allow()
 
 
 def decide(enrolled: Enrolled, operations: tuple[Operation, ...]) -> Allow | Deny:
@@ -467,6 +544,11 @@ def decide(enrolled: Enrolled, operations: tuple[Operation, ...]) -> Allow | Den
             if (operation.permitted_runtime_file or path in (paths.live_doc, paths.log)
                     or path != paths.notes and path.is_relative_to(paths.notes)):
                 continue
+        if isinstance(operation, MoveFiles):
+            approval = _approved_move(enrolled, operation)
+            if isinstance(approval, Allow):
+                continue
+            return approval
         return _refusal(operation)
     return Allow()
 
@@ -876,21 +958,21 @@ def _canonical_program(program: str, scope: ShellScope) -> str:
     return invoked if invoked in WRAPPERS and invoked not in SHELL_BUILTINS and resolved not in PUBLICATION else resolved
 
 
-def _publication_script(arguments: list[str], cwd: Path | Unknown) -> str:
+def _python_script_index(arguments: list[str]) -> int:
     index = 0
     while index < len(arguments):
         word = arguments[index]
         if word == "-m":
-            return arguments[index + 1].rsplit(".", 1)[-1] + ".py" if index + 1 < len(arguments) else ""
+            break
         if word == "-c" or word == "-":
-            return ""
+            return len(arguments)
         if word == "--":
             index += 1
             break
         if not word.startswith("-"):
             break
         index += 2 if word in {"-W", "-X", "--check-hash-based-pycs"} else 1
-    return _path(arguments[index], cwd).name if index < len(arguments) else ""
+    return index
 
 
 def _set_directory(scope: ShellScope, cwd: Path | Unknown) -> None:
@@ -1186,7 +1268,7 @@ class ShellTargets:
                             raise TargetError("the builtin name depends on a shell expansion")
                         return
                     continue
-                self._inspect(name, arguments, local, local if "/" in program else destination)
+                self._inspect(program, name, arguments, local, local if "/" in program else destination)
             except shell.ShellWorkLimit:
                 raise
             except Exception as error:
@@ -1195,7 +1277,7 @@ class ShellTargets:
         if not wrapped:
             scope.variables.update(local.variables)
 
-    def _inspect(self, name: str, args: list[str], local: ShellScope, scope: ShellScope) -> None:
+    def _inspect(self, program: str, name: str, args: list[str], local: ShellScope, scope: ShellScope) -> None:
         if name in {"cd", "pushd", "popd"}:
             _directory_builtin(name, args, scope)
         elif name == "dirs":
@@ -1207,15 +1289,31 @@ class ShellTargets:
             self.operations.extend(_git_operation(args, local.cwd, local.variables))
         elif name in PUBLICATION:
             self.operations.append(DirectPublication(name))
+        elif name == "production_lifecycle.py" and "move-files" in args:
+            entry = shutil.which(program, path=local.variables.get("PATH")) if "/" not in program else program
+            self.operations.append(MoveFiles(_path(entry or program, local.cwd), tuple(args)))
         elif re.fullmatch(r"python(?:[23][0-9.]*)?|py", name):
-            script = _publication_script(args, local.cwd)
-            if script in PUBLICATION:
-                self.operations.append(DirectPublication(script))
+            self._inspect_python(args[_python_script_index(args):], local.cwd)
         elif name in {"bash", "sh", "zsh", "dash"}:
             for index, arg in enumerate(args[:-1]):
                 if re.fullmatch(r"-[A-Za-z]*c", arg):
                     self._scan(args[index + 1], local)
                     break
+
+    def _inspect_python(self, args: list[str], cwd: Path | Unknown) -> None:
+        if not args or args == ["-m"]:
+            return
+        script, *options = args
+        if script == "-m":
+            module, *options = options
+            name = module.rsplit(".", 1)[-1] + ".py"
+            script = module.replace(".", "/") + ".py"
+        else:
+            name = _path(script, cwd).name
+        if name in PUBLICATION:
+            self.operations.append(DirectPublication(name))
+        elif name == "production_lifecycle.py" and "move-files" in options:
+            self.operations.append(MoveFiles(_path(script, cwd), tuple(options)))
 
     def _scan(self, command: str, scope: ShellScope) -> None:
         if command == shell.UNKNOWN_VALUE:
@@ -1524,6 +1622,8 @@ def evaluate(
     policy_timeout_seconds: float | ConfiguredBudget = ConfiguredBudget.READ_CONFIG,
     tools: frozenset[str] = CLAUDE_TOOLS | CODEX_TOOLS,
     record_writes: bool = False,
+    check_local_enrollment: bool = False,
+    probe: CodexEnrollmentProbe | None = None,
 ) -> Decision:
     try:
         payload = _object(cast(object, json.loads(raw)))
@@ -1535,14 +1635,22 @@ def evaluate(
     if tool not in tools:
         return Allow()
     try:
-        enrollment = _enrollment(payload, resolver)
+        read_staff = _staff_read_phase(check_local_enrollment, probe)
+        with read_staff():
+            enrollment = _enrollment(payload, resolver, local_first=check_local_enrollment, probe=probe)
+    except showrunner_guard_deadline.EnrollmentDeadline as error:
+        return after_child_fault(raw, str(error), tools=tools, resolver=resolver)
     except Exception as error:
         return Unknown("identity", str(error))
     if isinstance(enrollment, NotEnrolled):
         return Allow()
     if isinstance(enrollment, Unknown):
         return enrollment
-    protected = cache(lambda: _protected_roots(enrollment, resolver))
+
+    @cache
+    def protected() -> tuple[set[Path], tuple[Unknown, ...]]:
+        return _protected_roots(enrollment, resolver, read_staff)
+
     decision = _evaluate_tool(tool, payload, enrollment, protected, policy, policy_timeout_seconds)
     if record_writes and isinstance(enrollment, Enrolled) and not isinstance(decision, Deny):
         def report_roots() -> list[Path]:
@@ -1551,8 +1659,8 @@ def evaluate(
                 raise ValueError(unread[0].reason)
             return sorted(roots)
 
-        showrunner_guard_writes.capture(payload, enrollment.session_id, enrollment.staff_id, enrollment.claude_home,
-                                        report_roots)
+        showrunner_guard_writes.capture(payload, enrollment.session_id, enrollment.staff_id,
+                                        enrollment.claude_home, report_roots)
     return decision
 
 
@@ -1577,6 +1685,11 @@ def _evaluate_tool(
             return Deny(f"{_refusal(operations[0]).reason}\n{enrollment.reason}")
         return Unknown("target", enrollment.reason)
     if operations:
+        if policy is decide and any(isinstance(operation, MoveFiles) for operation in operations):
+            try:
+                _ = import_module("scripts.production.production_lifecycle")
+            except (Exception, SystemExit) as error:
+                return Deny(f"Cannot load the move approval reader. {error}")
         decision = _bounded_policy(policy, enrollment, operations, policy_timeout_seconds)
         if isinstance(decision, Deny):
             return decision
@@ -1593,30 +1706,59 @@ def claude_front(
                     tools=CLAUDE_TOOLS, record_writes=True)
 
 
+def after_child_fault(
+    raw: str, detail: str, *, tools: frozenset[str] = CLAUDE_TOOLS, resolver: Resolver = resolve_production_paths,
+) -> Decision:
+    """Check the call again within the configured policy timeout."""
+    result: Future[Decision] = Future()
+    refusal = Deny(f"The showrunner guard hook failed for a protected call. {detail}")
+
+    def check_scope() -> None:
+        try:
+            decision = evaluate(raw, tools=tools, resolver=resolver, policy=lambda enrolled, operations: refusal,
+                                policy_timeout_seconds=timeout)
+            result.set_result(decision)
+        except BaseException as error:
+            result.set_exception(error)
+
+    try:
+        timeout = fault_scope_timeout()
+        Thread(target=check_scope, daemon=True).start()
+        return result.result(timeout=timeout)
+    except TimeoutError:
+        return Unknown("target", "The guard scope check exceeded the policy timeout.")
+    except (Exception, SystemExit) as error:
+        return Unknown("target", str(error))
+
+
 def codex_front(
     raw: str, *,
     resolver: Resolver = resolve_production_paths,
     policy: Policy = decide,
     policy_timeout_seconds: float | ConfiguredBudget = ConfiguredBudget.READ_CONFIG,
+    probe: CodexEnrollmentProbe | None = None,
 ) -> Decision:
     return evaluate(raw, resolver=resolver, policy=policy, policy_timeout_seconds=policy_timeout_seconds,
-                    tools=CODEX_TOOLS, record_writes=True)
+                    tools=CODEX_TOOLS, record_writes=True, check_local_enrollment=True, probe=probe)
 
 
 def post_tool_front(
     raw: str, *, resolver: Resolver = resolve_production_paths, tools: frozenset[str] = CLAUDE_TOOLS,
+    check_local_enrollment: bool = False,
+    probe: CodexEnrollmentProbe | None = None,
 ) -> int:
     try:
         payload = _object(cast(object, json.loads(raw)))
         tool = payload.get("tool_name")
         if isinstance(tool, str) and tool in tools:
-            enrollment = _enrollment(payload, resolver)
+            with _staff_read_phase(check_local_enrollment, probe)():
+                enrollment = _enrollment(payload, resolver, local_first=check_local_enrollment, probe=probe)
             if isinstance(enrollment, Enrolled):
                 showrunner_guard_writes.compare(payload, enrollment.session_id, enrollment.staff_id,
                                                 enrollment.claude_home)
             elif isinstance(enrollment, (Unknown, UnusableEnrollment)):
                 raise ValueError(enrollment.reason)
-    except Exception as error:
+    except (showrunner_guard_deadline.EnrollmentDeadline, Exception) as error:
         showrunner_guard_writes.report_fault(error)
     return 0
 
@@ -1633,8 +1775,7 @@ class HookResponse(TypedDict):
 
 def emit(decision: Decision) -> None:
     if isinstance(decision, Unknown):
-        reason = " ".join(decision.reason.splitlines())
-        print(f"showrunner guard: unknown {decision.scope}: {reason}", file=sys.stderr)
+        print(decision.diagnostic(), file=sys.stderr)
     elif isinstance(decision, Deny):
         response: HookResponse = {"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": decision.reason}}
@@ -1769,9 +1910,11 @@ def _codex_registrations(
 GUARD_FILES = (
     "scripts/hooks/showrunner_guard.py",
     "scripts/hooks/showrunner_guard_writes.py",
+    "scripts/hooks/showrunner_guard_deadline.py",
     "scripts/hooks/pre-tool-use-showrunner-guard-codex.py",
     "scripts/hooks/post-tool-use-showrunner-guard-codex.py",
     "scripts/hooks/hook_dispatch.py",
+    "scripts/agents/staff_record.py",
     "config/showrunner_write_guard.conf",
 )
 
@@ -1874,6 +2017,174 @@ def _record_installed_guard() -> int:
                         home / ".local/state/showrunner/guard-ready.json")
 
 
+CLAUDE_RECOVERY_FILES = ("settings.json", "scripts/hooks/hook_dispatch.py")
+
+
+class GuardRegistrationMissing(ValueError):
+    """The checkout history has no commit that registers the guard."""
+
+
+def _pre_guard_revision(checkout: Path) -> str:
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(checkout), *args], env=_git_environment(), text=True, timeout=10,
+        ).strip()
+
+    registration = git("log", "--reverse", "--format=%H", "-G", "^ *SHOWRUNNER_GUARD,$", "HEAD",
+                       "--", CLAUDE_RECOVERY_FILES[1]).splitlines()
+    if not registration:
+        raise GuardRegistrationMissing(f"{checkout}: cannot find the commit that registered the guard")
+    return git("rev-parse", f"{registration[0]}^")
+
+
+def _account_homes(*, check: bool) -> list[Path]:
+    from scripts.accounts import accounts
+    from scripts.accounts.role_map import stored_role_map
+    from scripts.whoami import agent_accounts
+
+    home = accounts.accounts_home()
+    numbered = sorted(accounts.codex_setup_home(path.name[1:]) for path in home.glob(".codex*")
+                      if re.fullmatch(r"\.codex[1-9][0-9]*", path.name) and path.is_dir())
+    with stored_role_map() if check else nullcontext():
+        workers = agent_accounts.observe_workers_home()
+    return list(dict.fromkeys((home / ".codex", *numbered, agent_accounts.codex_home().absolute(),
+                               *((workers,) if isinstance(workers, Path) else ()))))
+
+
+def recover(checkout: Path, sessions: Sequence[str], *, check: bool) -> int:
+    """Recover both hook registrations and reload the selected managed sessions."""
+    from scripts.lib.atomic_file import write_text_atomic
+    from scripts.lib.showrunner_state import state_root
+
+    def git(env: dict[str, str], *args: str) -> bytes:
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(checkout), *args],
+            env=env, timeout=30,
+        )
+
+    proof = state_root() / "guard-ready.json"
+    if not sessions or any(not session or session.startswith("-") for session in sessions):
+        raise ValueError("Name each managed session to stop and resume.")
+    try:
+        revision = _pre_guard_revision(checkout)
+    except GuardRegistrationMissing:
+        source = Path(__file__).resolve().parents[2]
+        if not check or source == checkout.resolve():
+            raise
+        # The source worktree can check an installed checkout before the guard lands.
+        revision = _pre_guard_revision(source)
+    env = _git_environment()
+    _ = git(env, "cat-file", "-e", f"{revision}^{{commit}}")
+    for path in CLAUDE_RECOVERY_FILES:
+        _ = git(env, "cat-file", "-e", f"{revision}:{path}")
+    diff_options = ("--binary", "--no-ext-diff", "--no-textconv")
+    working_env = showrunner_guard_writes.git_without_filters(checkout, env, time.monotonic() + 30) if check else env
+    working = git(working_env, "diff", *diff_options, "--", *CLAUDE_RECOVERY_FILES)
+    staged = git(env, "diff", *diff_options, "--cached", "--", *CLAUDE_RECOVERY_FILES)
+    homes = _account_homes(check=check)
+    print(f"Invalidate {proof}.")
+    print(f"Save worktree.patch and index.patch ({len(working)} and {len(staged)} bytes).")
+    print(f"Restore {', '.join(CLAUDE_RECOVERY_FILES)} from {revision}.")
+    for home in homes:
+        print(f"Remove the Codex guard entries from {home}.")
+    for session in sessions:
+        print(f"Stop and resume {session}.")
+    if check:
+        return 0
+
+    from scripts.production import staff
+
+    if staff.caller_identity() or os.environ.get("CLAUDECODE"):
+        raise ValueError("Run recovery from a regular terminal outside an agent session.")
+    agents = shutil.which("agents")
+    if agents is None:
+        raise FileNotFoundError("Cannot find the agents command.")
+    write_text_atomic(proof, "{}\n")
+    backup = Path(tempfile.mkdtemp(prefix="showrunner-guard-recovery-"))
+    _ = (backup / "worktree.patch").write_bytes(working)
+    _ = (backup / "index.patch").write_bytes(staged)
+    print(f"Saved patches in {backup}.", flush=True)
+    _ = git(env, "restore", f"--source={revision}", "--worktree", "--", *CLAUDE_RECOVERY_FILES)
+    installer = vars(import_module("scripts.hooks.codex_hooks"))
+    remove = cast(Callable[[Sequence[Path]], int], installer["remove_showrunner_guard"])
+    if remove(homes):
+        return 1
+    for session in sessions:
+        _ = subprocess.run([agents, "stop", session], check=True)
+        _ = subprocess.run([agents, "resume", session, "--why", "item 154: temporary guard recovery"], check=True)
+    return 0
+
+
+def restore_sdlc(backup: Path, live_doc: Path, session: str) -> None:
+    """Restore the saved sdlc binding and its pane entry."""
+    from scripts.agents import pane_record
+    from scripts.herdr import pane_launch
+    from scripts.lib.atomic_file import write_text_atomic
+    from scripts.production import staff
+
+    if not SESSION_ID.fullmatch(session) or not live_doc.is_absolute():
+        raise ValueError("Supply an absolute live document path and a Herdr session name.")
+    saved = _read_object(backup)
+    owner = staff.StaffRow.from_json(saved["staff"])
+    if owner.kind != "showrunner" or owner.name != "sdlc" or not isinstance(owner.doc, staff.LiveDoc):
+        raise ValueError("The backup must contain the sdlc showrunner and its original live document.")
+    pane = _object(saved["pane"])
+    pane_id = pane.get("pane_id")
+    if not isinstance(pane_id, str) or not pane_id:
+        raise ValueError("The backup must contain a pane ID.")
+    if "herdr_session" in saved:
+        saved_session = saved["herdr_session"]
+    else:
+        from scripts.herdr import herdr
+
+        saved_session = herdr.shared_session()
+    if session != saved_session or pane_launch.reference_id(pane) not in (owner.id, owner.current_session):
+        raise ValueError("The backup does not name this Herdr session and sdlc pane.")
+    path = pane_record.record_path(session)
+    with pane_launch.locked(path):
+        entries = pane_launch.read_entries(path)
+        if pane_id in entries:
+            current = _object(entries[pane_id])
+            if current.get("pane_id") != pane_id or pane_launch.reference_id(current) not in (owner.id, owner.current_session):
+                raise ValueError("The Herdr session pane belongs to another member.")
+        try:
+            _ = staff.set_doc(owner.id, owner.doc, expected=staff.LiveDoc(owner.doc.machine, live_doc))
+        except staff.StaffRefused as error:
+            raise ValueError(str(error)) from error
+        entries[pane_id] = pane
+        write_text_atomic(path, json.dumps(entries, indent=2, sort_keys=True) + "\n")
+
+
+class RecoveryOptions(Protocol):
+    action: str
+    check: bool
+    sessions: list[str]
+    backup: Path
+    live_doc: Path
+    session: str
+
+
+def _recovery_command(arguments: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="showrunner_guard.py")
+    commands = parser.add_subparsers(dest="action", required=True)
+    recovery = commands.add_parser("recover")
+    _ = recovery.add_argument("--check", action="store_true")
+    _ = recovery.add_argument("sessions", nargs="*")
+    restore = commands.add_parser("restore-sdlc")
+    _ = restore.add_argument("backup", type=Path)
+    _ = restore.add_argument("live_doc", type=Path)
+    _ = restore.add_argument("session")
+    options = cast(RecoveryOptions, cast(object, parser.parse_args(arguments)))
+    try:
+        if options.action == "recover":
+            return recover(Path.home() / ".claude", options.sessions, check=options.check)
+        restore_sdlc(options.backup, options.live_doc, options.session)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"showrunner guard: {options.action}: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(
     *,
     resolver: Resolver = resolve_production_paths,
@@ -1882,6 +2193,8 @@ def main(
 ) -> int:
     if sys.argv[1:] == ["record-ready"]:
         return _record_installed_guard()
+    if sys.argv[1:2] in (["recover"], ["restore-sdlc"]):
+        return _recovery_command(sys.argv[1:])
     emit(claude_front(sys.stdin.read(), resolver=resolver, policy=policy,
                       policy_timeout_seconds=policy_timeout_seconds))
     return 0

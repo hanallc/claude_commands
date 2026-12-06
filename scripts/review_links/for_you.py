@@ -1,24 +1,33 @@
-"""Read user actions and rebuild requirements without changing either store."""
+"""Read user actions and rebuild requirements for the console and status line."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
+import stat
 import subprocess
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from enum import StrEnum
 from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Lock
 from typing import Literal, cast
+from urllib.parse import urlencode
 
-from scripts.for_you.action import ActionStore, UserAction
+from scripts.for_you.action import (
+    PRICE_READ_REQUESTER, REVIEW_PATH, ActionClearCheck, ActionStore, ActionStoreError, UserAction, WordDecision, action_id,
+)
 from scripts.direct import recorder_state
-from scripts.lib import conf, tailscale
-from scripts.production import staff
+from scripts.lib import atomic_file, conf, file_lock, tailscale
+from scripts.production import record_store, staff, update_registration
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
+from scripts.whoami import github_unlock
 
 
 @dataclass(frozen=True)
@@ -32,6 +41,29 @@ class RebuildRequest:
     created_at: str
     waits: str
     requester_reference: str
+
+
+@dataclass(frozen=True)
+class CardKind:
+    """Define how one kind of card closes and where the user acts."""
+
+    check: str = ""
+    direction: str = ""
+
+    def close_line(self, machine: str) -> str:
+        if not self.check:
+            return "You clear this card when it is done."
+        return "Closes by itself when " + self.check.format(where=machine_location(machine)) + "."
+
+
+MANUAL_CARD = CardKind()
+GITHUB_ACCESS_CARD = CardKind("GitHub access works {where}")
+AWS_PRICE_CARD = CardKind("AWS price reads work {where}")
+REBUILD_CARD = CardKind("the new build runs {where}")
+
+
+def machine_location(machine: str) -> str:
+    return "on the Mac" if machine == "mac" else f"on {machine}"
 
 
 @dataclass(frozen=True)
@@ -55,6 +87,15 @@ class ForYouRow:
     updated_at: str = ""
     requester_reference: str = ""
     running_revision: str = ""
+    card_kind: CardKind = MANUAL_CARD
+    occurrence: str = ""
+    decision: WordDecision | None = None
+    tab: str = ""
+    question_href: str = ""
+
+    @property
+    def clear_id(self) -> str:
+        return self.occurrence or self.key
 
 
 @dataclass(frozen=True)
@@ -75,6 +116,7 @@ class KnownOpenCount:
 
 class ForYouCountPart(StrEnum):
     ACTIONS = "actions"
+    REFUSAL_QUESTIONS = "refusal questions"
     REBUILD_REQUESTS = "rebuild requests"
     REBUILD_COMPARISON = "rebuild comparison"
 
@@ -180,12 +222,17 @@ class ForYouSnapshot:
     rebuild_reasons: Mapping[str, str] = field(default_factory=dict[str, str])
     count: ForYouOpenCount | CountFromRows = CountFromRows()
     members: staff.StaffSnapshot = staff.StaffSnapshot(())
+    uses_retained_store_count: bool = False
+
+    @property
+    def open_rows(self) -> tuple[ForYouRow, ...]:
+        return tuple(row for row in self.rows if row.status == "open")
 
     @property
     def open_count(self) -> ForYouOpenCount:
         if not isinstance(self.count, CountFromRows):
             return self.count
-        value = sum(row.status == "open" for row in self.rows)
+        value = len(self.open_rows)
         if not self.unavailable:
             return KnownOpenCount(value)
         # Skipped records leave the readable rows countable; any other failure leaves no count.
@@ -193,14 +240,16 @@ class ForYouSnapshot:
             return PartialOpenCount(value, (ForYouCountPart.ACTIONS,))
         return UnavailableOpenCount()
 
-    def count_with_current_stores(self) -> KnownOpenCount | UnavailableOpenCount:
-        """Return the count when the action and request stores supplied current counts."""
+    def count_with_current_stores(self, *, allow_partial: bool = False) -> KnownOpenCount | UnavailableOpenCount:
+        """Return the count if both stores supply current data. Allow skipped records on request."""
         count = self.open_count
         if isinstance(count, KnownOpenCount):
             return count
         comparison_only = (ForYouCountPart.REBUILD_COMPARISON,)
-        if (isinstance(count, StaleOpenCount) and count.kept_parts == comparison_only
-                or isinstance(count, PartialOpenCount) and count.affected_parts == comparison_only):
+        if isinstance(count, StaleOpenCount) and count.kept_parts == comparison_only:
+            return KnownOpenCount(count.value)
+        if isinstance(count, PartialOpenCount) and (count.affected_parts == comparison_only
+                                                    or allow_partial and not self.uses_retained_store_count):
             return KnownOpenCount(count.value)
         return UnavailableOpenCount()
 
@@ -244,11 +293,79 @@ def _watch_completed_requests(watch: need.SourceWatch) -> None:
 
 
 def action_row(record: UserAction, requester: str) -> ForYouRow:
-    """Project one stored action for Review and the notifier."""
+    """Show the stored action with the close line for its kind."""
+    kind = action_card_kind(record)
+    service = bool(kind.check)
     return ForYouRow(record.key, "action", record.title, record.command, record.machine, record.cwd,
                      requester, record.reason, record.waits, record.created_at, record.status, record.completion,
                      record.evidence or record.withdraw_reason, updated_at=record.updated_at,
-                     requester_reference=record.requested_by)
+                     requester_reference=record.requested_by, card_kind=kind,
+                     occurrence=f"{record.key}/{record.clear_revision()}",
+                     decision=None if service else record.decision, tab="" if service else record.tab)
+
+
+def action_card_kind(record: UserAction) -> CardKind:
+    """Use the stored action identity to select its kind."""
+    if record.requested_by == PRICE_READ_REQUESTER and record.dedupe_key == "aws-price-read":
+        return AWS_PRICE_CARD
+    if record.dedupe_key == "github-access":
+        return GITHUB_ACCESS_CARD
+    words = re.search(r" \(type in the ([^()\n]+) tab\)$", record.command)
+    if words is not None and record.dedupe_key.startswith(f"{words[1]}-word-"):
+        return CardKind(direction=f"Type in the {words[1]} tab.")
+    return MANUAL_CARD
+
+
+def rebuild_clear_path(card_id: str) -> Path | None:
+    """Return the receipt path for a rebuild occurrence ID."""
+    match = re.fullmatch(r"rebuild/([a-z0-9_-]+)/([a-f0-9]{64})", card_id)
+    if match is not None and match[1] in rebuild_row.MACHINES:
+        return ActionStore().folder / "cleared-rebuilds" / f"{match[1]}-{match[2]}"
+    return None
+
+
+def action_clear_parts(card_id: str) -> tuple[str, str | ActionClearCheck]:
+    """Read the action key and the revision supplied by the Clear form."""
+    identifier, separator, revision = card_id.removeprefix("action/").partition("/")
+    if separator and re.fullmatch(r"[a-f0-9]{64}", revision) is None:
+        raise ValueError("Choose a For you card to clear.")
+    return action_id(identifier), revision if separator else ActionClearCheck.UNCHANGED_SINCE_CREATION
+
+
+def validate_clear_id(card_id: str) -> None:
+    if card_id.startswith(("question/", "list-go/")):
+        raise ValueError("Answer the question to close it.")
+    if card_id.startswith("action/"):
+        _ = action_clear_parts(card_id)
+    elif rebuild_clear_path(card_id) is None:
+        raise ValueError("Choose a For you card to clear.")
+
+
+def clear_card(card_id: str) -> None:
+    """Record a clear for one occurrence."""
+    validate_clear_id(card_id)
+    if card_id.startswith("action/"):
+        key, revision = action_clear_parts(card_id)
+        store = ActionStore()
+        try:
+            _ = store.mark_done(key, evidence="Cleared in For you.", clear_revision=revision)
+        except (OSError, ActionStoreError) as error:
+            try:
+                if store.get(key).status != "open":
+                    return
+            except ActionStoreError:
+                pass
+            raise error
+        return
+    receipt = rebuild_clear_path(card_id)
+    assert receipt is not None
+    if receipt.is_file():
+        return
+    snapshot = read(include_running_revision=False, skipped_action=lambda _path, _error: None)
+    if not any(row.clear_id == card_id for row in snapshot.open_rows):
+        raise ValueError("This rebuild card changed. Refresh For you.")
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    atomic_file.write_text_atomic(receipt, card_id + "\n", new_file_mode=0o600)
 
 
 def action_source_paths() -> tuple[Path, Path, Path]:
@@ -256,10 +373,63 @@ def action_source_paths() -> tuple[Path, Path, Path]:
     return ActionStore().folder, needs, needs / "done"
 
 
+def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSource]) -> list[Path]:
+    paths: list[Path] = []
+    root = record_store.state_root()
+    sources.append(root)
+    try:
+        owners = list(root.iterdir())
+    except FileNotFoundError:
+        return paths
+    except OSError as error:
+        unavailable.append(UnavailableSource("refusal questions", str(error), partial=True))
+        return paths
+    for owner in owners:
+        try:
+            if not stat.S_ISDIR(owner.stat().st_mode):
+                continue
+            folder = owner / "questions"
+            sources.append(folder)
+            paths.extend(sorted(path for path in folder.iterdir() if path.match("question-*-refusal-*.md")))
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            unavailable.append(UnavailableSource(f"refusal questions for {owner.name}", str(error), partial=True))
+    sources.extend(paths)
+    return paths
+
+
+def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
+                           unavailable: list[UnavailableSource]) -> list[ForYouRow]:
+    rows: list[ForYouRow] = []
+    for path in _refusal_question_paths(sources, unavailable):
+        try:
+            question = update_registration.read_question_record(path, path.parent.parent.name)
+        except (OSError, ValueError, update_registration.RegistrationFailure) as error:
+            unavailable.append(UnavailableSource(f"refusal question {path.name}", str(error), partial=True))
+            continue
+        if question.status != "open" or "permission_refusals" not in question.item:
+            continue
+        key = f"question/{question.owner}/{path.name}"
+        href = REVIEW_PATH + "?" + urlencode({"body": key, "view": "card"})
+        rows.append(ForYouRow(key, "action", question.item["text"], href, "", "",
+                              names.get(question.asker, question.asker), question.item.get("question", ""),
+                              "", question.item["since"], "open", "automatic", "",
+                              requester_reference=question.asker, card_kind=CardKind(direction="Open the question in Review."),
+                              question_href=href))
+    return rows
+
+
 def source_paths(config: Path | None = None) -> tuple[Path, ...]:
     """Watch the native action sources and the rebuild comparison."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
-    paths = (*action_source_paths(), config)
+    actions, needs, completed = action_source_paths()
+    questions: list[Path] = []
+    try:
+        _ = _refusal_question_paths(questions, [])
+    except OSError:
+        pass
+    paths = (actions, actions / "cleared-rebuilds", needs, completed, config, *questions)
     try:
         cache = rebuild_row.cache_path(config)
         return (*paths, cache, rebuild_row.changes_path(cache))
@@ -302,8 +472,25 @@ _requests_lock = Lock()
 _confirmed_requests: dict[Path, rebuild_row.OpenRebuildNeeds] = {}
 
 
+def complete_github_actions(store: ActionStore, records: tuple[UserAction, ...]) -> tuple[UserAction, ...]:
+    """Close GitHub cards with a warm observation taken after filing."""
+    now = datetime.now(timezone.utc)
+    completed: dict[str, UserAction] = {}
+    for record in records:
+        if record.status != "open" or action_card_kind(record) is not GITHUB_ACCESS_CARD:
+            continue
+        filed = datetime.fromisoformat(record.created_at)
+        if not github_unlock.has_warm_observation_after(record.machine, filed, now=now):
+            continue
+        try:
+            completed[record.key] = store.mark_done(record.key, evidence="The GitHub access check passed.")
+        except (OSError, ActionStoreError) as error:
+            print(f"review-links GitHub action {record.key}: {error}", file=sys.stderr)
+    return tuple(completed.get(record.key, record) for record in records)
+
+
 def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableSource],
-                  skipped_action: Callable[[Path, Exception], None] | None = None
+                  skipped_action: Callable[[Path, Exception], None] | None = None, *, check_github: bool = False
                   ) -> tuple[tuple[UserAction, ...], CountPartRead[int]]:
     try:
         store = ActionStore()
@@ -331,6 +518,9 @@ def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableS
             if folder in _confirmed_open_actions:
                 return (), KeptCountPart(_confirmed_open_actions[folder])
             return (), MissingCountPart()
+        if check_github:
+            records = complete_github_actions(store, records)
+        records = tuple(record for record in records if not record.dedupe_key.startswith("permission-refusals:"))
         count = sum(record.status == "open" for record in records)
         if skipped:
             # A skipped action file can hold an open action, so the count is a partial count.
@@ -387,12 +577,45 @@ def _compared_machines(answer: rebuild_row.RebuildAnswer) -> AvailableCountPart[
     return CurrentCountPart(compared)
 
 
+def rebuild_occurrence(machine: str, records: tuple[need.NeedRecord, ...]) -> str:
+    """Identify the rebuild card from the native request records."""
+    facts = json.dumps(sorted((record["id"], record["created_at"]) for record in records))
+    return f"rebuild/{machine}/{hashlib.sha256(facts.encode()).hexdigest()}"
+
+
+def comparison_occurrence(machine: str, expected_path: str, *, closed: bool,
+                          watch: need.SourceWatch | None = None) -> str:
+    """Keep the comparison card ID until a probe confirms closure."""
+    initial = rebuild_occurrence(machine, ())
+    folder = ActionStore().folder / "cleared-rebuilds"
+    generation = folder / f"{machine}-occurrence"
+
+    def current() -> str:
+        try:
+            return generation.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return initial
+
+    if watch is not None:
+        watch.watch(generation)
+    stamp = current()
+    digest = hashlib.sha256(json.dumps((stamp, expected_path)).encode()).hexdigest()
+    card_id = f"rebuild/{machine}/{digest}"
+    receipt = rebuild_clear_path(card_id)
+    if closed and receipt is not None and receipt.is_file():
+        with file_lock.exclusive(generation.with_suffix(".lock")):
+            if current() == stamp:
+                atomic_file.write_text_atomic(generation, card_id + "\n", new_file_mode=0o600)
+    return card_id
+
+
 def read(config: Path | None = None, *,
          rebuild: rebuild_row.RebuildAnswer | None = None, members: staff.StaffSnapshot | None = None,
          include_running_revision: bool = True, include_status_reasons: bool = False,
          watch: need.SourceWatch | None = None,
-         skipped_action: Callable[[Path, Exception], None] | None = None) -> ForYouSnapshot:
-    """Project both stores and the comparison cache without running a rebuild or a refresh."""
+         skipped_action: Callable[[Path, Exception], None] | None = None, check_github: bool = False
+         ) -> ForYouSnapshot:
+    """Read both stores and the comparison cache."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
     unavailable: list[UnavailableSource] = []
     names: dict[str, str] = {}
@@ -432,8 +655,16 @@ def read(config: Path | None = None, *,
         work_by_reference[reference] = f"{name}: {work}"
         return work_by_reference[reference]
 
-    records, actions_count = _read_actions(watch, unavailable, skipped_action)
+    records, actions_count = _read_actions(watch, unavailable, skipped_action, check_github=check_github)
     rows = [action_row(record, names.get(record.requested_by, record.requested_by)) for record in records]
+    sources: list[Path] = []
+    refusal_failures: list[UnavailableSource] = []
+    refusal_rows = _refusal_question_rows(names, sources, refusal_failures)
+    unavailable.extend(refusal_failures)
+    if watch is not None:
+        for path in sources:
+            watch.watch(path)
+    rows.extend(refusal_rows)
 
     with _requests_lock:
         try:
@@ -461,6 +692,38 @@ def read(config: Path | None = None, *,
 
     machines = {request.machine for request in pending} | compared
     records_by_machine = {summary.newest["machine"]: summary.records for summary in needs}
+    occurrences: dict[str, str] = {}
+    cleared: set[str] = set()
+    for machine in rebuild_row.MACHINES:
+        if machine in records_by_machine:
+            occurrences[machine] = rebuild_occurrence(machine, records_by_machine[machine])
+        else:
+            comparison = rebuild_row.machine_rebuild_need(answer, machine)
+            closed = (isinstance(requests_count, CurrentCountPart)
+                      and comparison.evidence is rebuild_row.ComparisonEvidence.CURRENT and not comparison.needed)
+            if machine not in machines and not closed:
+                continue
+            expected_path = answer.current_expected_path(machine)
+            if not expected_path and (saved := answer.evaluated_system_paths.get(machine)) is not None:
+                expected_path = saved.path
+            try:
+                occurrences[machine] = comparison_occurrence(machine, expected_path, closed=closed, watch=watch)
+            except (OSError, ValueError) as error:
+                unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
+                continue
+        try:
+            receipt = rebuild_clear_path(occurrences[machine])
+        except (OSError, ValueError) as error:
+            unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
+            continue
+        if receipt is not None:
+            if watch is not None:
+                watch.watch(receipt)
+            if receipt.is_file():
+                cleared.add(machine)
+    cleared &= machines
+    machines -= cleared
+    compared = compared - cleared
     changes: dict[str, rebuild_row.ComparedChanges] = {}
     if (include_running_revision and machines) or (include_status_reasons and compared):
         try:
@@ -469,7 +732,8 @@ def read(config: Path | None = None, *,
             unavailable.append(UnavailableSource("rebuild results", str(error), partial=True))
     visible_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in machines)
     compared_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in compared)
-    visible_answer = replace(answer, compared=compared_machines, needs=needs)
+    visible_needs = tuple(summary for summary in needs if summary.newest["machine"] in machines)
+    visible_answer = replace(answer, compared=compared_machines, needs=visible_needs)
     rebuild_reasons = status_rebuild_reasons(visible_answer, changes) if include_status_reasons else {}
     for machine in sorted(machines):
         active = tuple(sorted((request for request in pending if request.machine == machine),
@@ -487,10 +751,25 @@ def read(config: Path | None = None, *,
             reason, "; ".join(dict.fromkeys(request.waits for request in active)) or "Not recorded",
             active[0].created_at if active else "", "open", "automatic", "", active,
             requester_reference=next(iter(requesters)) if len(requesters) == 1 else "",
-            running_revision=running_revision))
+            running_revision=running_revision, card_kind=REBUILD_CARD,
+            occurrence=occurrences.get(machine, "")))
+    uses_retained_store_count = isinstance(actions_count, KeptCountPart) or isinstance(requests_count, KeptCountPart)
+    count = _open_count(actions_count, requests_count, compared_count)
+    if not isinstance(count, UnavailableOpenCount):
+        count = replace(count, value=count.value - len(cleared) + len(refusal_rows))
+        if refusal_failures:
+            parts = count.affected_parts if isinstance(count, PartialOpenCount) else (
+                count.kept_parts if isinstance(count, StaleOpenCount) else ())
+            count = PartialOpenCount(count.value, (*parts, ForYouCountPart.REFUSAL_QUESTIONS))
     return ForYouSnapshot(tuple(rows), tuple(unavailable), visible_machines, answer.refresh_due,
-                          answer.comparison_deadline, rebuild_reasons,
-                          _open_count(actions_count, requests_count, compared_count), members=members)
+                          answer.comparison_deadline, rebuild_reasons, count, members=members,
+                          uses_retained_store_count=uses_retained_store_count)
+
+
+def read_for_console(*, include_running_revision: bool = False) -> ForYouSnapshot:
+    """Read the cards and count for the console. Skip unreadable action records."""
+    return read(include_running_revision=include_running_revision, skipped_action=lambda _path, _error: None,
+                check_github=True)
 
 
 def read_for_status_line(config: Path | None = None, *,

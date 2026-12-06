@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
 from importlib import import_module
+import json
 import math
 import os
 from pathlib import Path
@@ -32,6 +33,8 @@ if TYPE_CHECKING:
 
 _LIMIT_PREFIXES = ("# whole:", "# range:", "# one of:", "# agent:")
 _CONF_WHITESPACE = " \t\n\v\f\r"
+RECOVERY_COMMITS_ENV = "CLAUDE_CONFIG_RECOVERY_COMMITS"
+RECOVERY_REPOSITORY_FALLBACK_ENV = "CLAUDE_CONFIG_RECOVERY_REPOSITORY_FALLBACK"
 
 
 _warning_sink: ContextVar[Callable[[str, bool], None] | None] = ContextVar("configuration_warning_sink", default=None)
@@ -441,7 +444,7 @@ def read(file: str | Path, *, load: Callable[[Path], ConfigurationBytes] | None 
 
 def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], ConfigurationBytes] | None = None,
                fixture_stem: str | None = None) -> ConfigRead:
-    repository_allowed = "CONF_DIR" not in os.environ
+    repository_allowed = not _uses_directory_override()
     stamp: ConfigurationStamp | UnstampedConfiguration = UnstampedConfiguration.UNSTAMPED
     try:
         if fixture_stem is not None:
@@ -477,9 +480,14 @@ def read_or_repository(stem: str, *, missing_keys_from_repository: bool = False)
 
 
 def _repository_override(stem: str) -> str | Path:
-    if "CONF_DIR" in os.environ and not path(stem).exists():
+    if _uses_directory_override() and not path(stem).exists():
         return _repository_path(stem)
     return stem
+
+
+def _uses_directory_override() -> bool:
+    # A snapshot can set CONF_DIR and keep the default directory's recovery rules.
+    return "CONF_DIR" in os.environ and os.environ.get(RECOVERY_REPOSITORY_FALLBACK_ENV) != "1"
 
 
 def directory() -> Path:
@@ -710,6 +718,23 @@ def _git(folder: Path, *arguments: str) -> CompletedProcess[str]:
         return subprocess.CompletedProcess(["git", *arguments], 1, "", str(error))
 
 
+def capture_recovery_commits(directories: tuple[Path, ...]) -> dict[str, str]:
+    """Read one recovery commit per configuration checkout."""
+    commits: dict[str, str] = {}
+    for directory in directories:
+        root = _git(directory, "rev-parse", "--show-toplevel")
+        if root.returncode:
+            continue
+        checkout = Path(root.stdout.strip())
+        key = str(checkout.resolve())
+        if key in commits:
+            continue
+        head = _git(checkout, "rev-parse", "--verify", "HEAD^{commit}")
+        if head.returncode == 0:
+            commits[key] = head.stdout.strip()
+    return commits
+
+
 def _committed_files(source: Path) -> Iterator[str]:
     root = _git(source.parent, "rev-parse", "--show-toplevel")
     if root.returncode:
@@ -719,7 +744,13 @@ def _committed_files(source: Path) -> Iterator[str]:
         relative = source.resolve().relative_to(checkout.resolve()).as_posix()
     except ValueError:
         return
-    history = _git(checkout, "log", "--format=%H", "--", relative)
+    revisions: tuple[str, ...] = ()
+    if recovery := os.environ.get(RECOVERY_COMMITS_ENV):
+        commits = cast(dict[str, str], json.loads(recovery))
+        if not (commit := commits.get(str(checkout.resolve()))):
+            return
+        revisions = (commit,)
+    history = _git(checkout, "log", "--format=%H", *revisions, "--", relative)
     for revision in history.stdout.splitlines() if history.returncode == 0 else ():
         committed = _git(checkout, "show", f"{revision}:{relative}")
         if committed.returncode == 0:
@@ -792,16 +823,14 @@ def full_model_color_key(file: str | Path, key: str) -> bool:
     ) is not None
 
 
-def host_override(file: str | Path, settings: dict[str, Setting], key: str) -> str | None:
-    """Find an override. Require a known host suffix for full model color keys."""
+def host_override(settings: dict[str, Setting], key: str) -> str | None:
+    """Find a child key whose suffix names a known host."""
     prefix = f"{key}."
     candidates = [candidate for candidate in settings if candidate.startswith(prefix)]
     if not candidates:
         return None
-    if not full_model_color_key(file, key):
-        return candidates[0]
     names = known_host_names()
-    return next((candidate for candidate in candidates if host_suffix(candidate, names) == candidate[len(prefix):]), None)
+    return next((candidate for candidate in candidates if candidate[len(prefix):].casefold() in names), None)
 
 
 def editable_line(file: str | Path, key: str) -> tuple[int, str]:
@@ -813,7 +842,7 @@ def editable_line(file: str | Path, key: str) -> tuple[int, str]:
         if key not in settings:
             raise ValueError("exact stored key is missing")
         setting = settings[key]
-        if (candidate := host_override(source, settings, key)) is not None:
+        if (candidate := host_override(settings, key)) is not None:
             raise ValueError(
                 f"{key} at line {setting.line + 1} has host override "
                 + f"{candidate} at line {settings[candidate].line + 1}"

@@ -8,7 +8,7 @@ import runpy
 import signal
 import shutil
 import subprocess
-from subprocess import run as run_git
+from subprocess import run as run_process
 import tempfile
 import time
 import unittest
@@ -34,7 +34,10 @@ from scripts.accounts import test_refusal_watch as fixtures
 from scripts.production import fake_unit_host, showrunners, staff
 from scripts.message import sessions as reader_sessions
 from scripts.agents.remote import local_machine
-from scripts.production.staff_test_support import isolated_staff_file, showrunner_relationship, recorded_unit
+from scripts.production.staff_test_support import (
+    isolated_staff_file, showrunner_relationship, recorded_unit, write_staff_launch_accounts,
+)
+from scripts.lib.test_models_registry import write_registry
 from scripts.agents import stop_resume
 from scripts.notify.push_texts import RenderedPush
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
@@ -95,6 +98,8 @@ class UnitWatchdogTests(unittest.TestCase):
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/shutdown.conf",
                                      Path(os.environ["CONF_DIR"]) / "shutdown.conf")
         self.home = self.fixture.home
+        write_staff_launch_accounts(self.home, claude="claude1")
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
         _ = self.enterContext(isolated_staff_file(self.home / "staff.json", {}))
         _ = showrunner_relationship("fixture")
         self.doc = self.home / "fixture-production.md"
@@ -153,7 +158,7 @@ class UnitWatchdogTests(unittest.TestCase):
             if name in self.retired:
                 _ = staff.set_worktree(member.id, staff.RemovedWorktree(local_machine(), tree), expected=member.worktree)
             tree.mkdir(exist_ok=True)
-            _ = run_git([GIT, "init", "-b", "fixture", str(tree)], check=True, capture_output=True)
+            _ = run_process([GIT, "init", "-b", "fixture", str(tree)], check=True, capture_output=True)
             events: list[dict[str, object]] = [{"event_type": "run_started", "owner_staff_id": member.id,
                                               "working_dir": str(tree), "run_started_at": 1}]
             if name in self.finished:
@@ -213,7 +218,10 @@ class UnitWatchdogTests(unittest.TestCase):
 
     def command(self, argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
         if argv[0] == "git":
-            return run_git([GIT, *argv[1:]], capture_output=True, text=True, check=False)
+            return run_process([GIT, *argv[1:]], capture_output=True, text=True, check=False)
+        if argv[:2] == ["bash", "-c"] and argv[3:4] == ["launch-settings"]:
+            return run_process(argv, input=cast(str, options["input"]), env=cast(dict[str, str], options["env"]),
+                               capture_output=True, text=True, check=False)
         self.assertIn("--recover", argv)
         self.assertLessEqual(cast(float, options["timeout"]), 5)
         self.assertIn("--no-block", argv)

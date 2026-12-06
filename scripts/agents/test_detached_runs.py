@@ -191,6 +191,7 @@ class DetachedRunsTests(unittest.TestCase):
         self.unit = staff.set_worktree(self.unit.id, staff.PresentWorktree("natedev", self.root), expected=self.unit.worktree)
         self.stack.enter_context(patch.dict(os.environ, {
             "DESIGN_ROLES_STATE": str(self.root / "astra/design-roles"),
+            "AGENT_NOTES_DIR": str(self.root / "notes"),
         }))
         write_text_atomic(self.session / unit_runs.STATE_FILE, json.dumps({"owner_staff_id": self.unit.id}))
         _ = self.stack.enter_context(patch("scripts.herdr.worker_panes.worker_run", return_value=self.session))
@@ -10565,7 +10566,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def test_unreadable_transcript_keeps_the_result_pending_without_input(self) -> None:
         row = self.fixture.worker(family="codex")
         self.fixture.world.add(row, "w1:p1", family="codex")
-        source = worker_admission.transcript_source(row, staff.CodexBackend(self.fixture.root / "codex"))
+        source = worker_admission.transcript_source(row, staff.CodexBackend(Path(os.environ["CODEX_HOME"])))
         transcript = source.read_text()
         source.unlink()
         record = self.record(row)
@@ -10582,7 +10583,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         row = self.fixture.worker(family="codex")
         pane = "w1:p1"
         self.fixture.world.add(row, pane, family="codex")
-        source = worker_admission.transcript_source(row, staff.CodexBackend(self.fixture.root / "codex"))
+        source = worker_admission.transcript_source(row, staff.CodexBackend(Path(os.environ["CODEX_HOME"])))
         transcript = source.read_text()
         source.unlink()
         record = self.record(row)

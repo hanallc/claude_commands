@@ -332,7 +332,7 @@ def record_outcome(identity: str, state: str, applied: str, ledger: Path, *, wai
 
     A final outcome also closes the line's List item. Returns whether the line changed, and the line.
     """
-    changed, line = _write_outcome(identity, state, applied, ledger, waiting_why=waiting_why)
+    changed, line = record_ledger_outcome(identity, state, applied, ledger, waiting_why=waiting_why)
     if state != "deferred":
         close_line = cast(Callable[[Path, int, str], None], import_module(DECISION_ITEMS).close_ledger_line)
         found = EFFICIENCY_ID.match(identity)
@@ -341,7 +341,9 @@ def record_outcome(identity: str, state: str, applied: str, ledger: Path, *, wai
     return changed, line
 
 
-def _write_outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_why: str = "") -> tuple[bool, str]:
+def record_ledger_outcome(identity: str, state: str, applied: str, ledger: Path, *,
+                          waiting_why: str = "") -> tuple[bool, str]:
+    """Save the ledger outcome and return whether the line changed, and the line."""
     reason = review_events.require_waiting_why(waiting_why) if state == "deferred" else ""
     found = EFFICIENCY_ID.match(identity)
     assert found is not None

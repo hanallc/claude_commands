@@ -15,7 +15,6 @@ from scripts.accounts import accounts
 from scripts.agents import pane_record, producer_transfer, remote, restart, shutdown
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import models_registry
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
@@ -46,9 +45,6 @@ class TransferFixture:
     def state(self) -> tuple[bytes, bytes]:
         """The staff record and the registry: a refused or repeated transfer leaves both unchanged."""
         return (self.staff_file.read_bytes() if self.staff_file.exists() else b"", self.registry.read_bytes())
-
-    def settings(self) -> str:
-        return models_registry.parse_registry(self.registry.read_text())["producers"]["dwight"]
 
     def row_panes(self, rows: list[staff.StaffRow], client: herdr.Herdr) -> list[tuple[staff.StaffRow, str]]:
         del client
@@ -84,10 +80,10 @@ class TransferFixture:
         return fixture_member("producer", name="dwight", runtime_id=session,
                               doc=staff.LiveDoc(remote.local_machine(), self.world.folder / "current.md"))
 
-    def transfer(self, model: str = "", effort: str = "") -> str:
+    def transfer(self) -> str:
         output = io.StringIO()
         with redirect_stdout(output):
-            code = producer_transfer.transfer("dwight", model=model, effort=effort)
+            code = producer_transfer.transfer("dwight")
         assert code == 0
         return output.getvalue()
 
@@ -97,7 +93,7 @@ def transfer_fixture(kind: Literal["claude", "codex"], settings: str) -> Generat
     with producer_first_fixture(kind) as world, ExitStack() as scope:
         case = world.case
         fixture = TransferFixture(world)
-        _ = write_registry(fixture.registry, {"producers": {"dwight": settings}}, update=True)
+        _ = write_registry(fixture.registry, {"producer_defaults": {"model": settings}}, update=True)
         world.active = True
         world.environment = {"HERDR_SESSION": "agents", "HERDR_PANE_ID": world.pane,
                              "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME": str(world.home)}
@@ -119,10 +115,10 @@ def transfer_fixture(kind: Literal["claude", "codex"], settings: str) -> Generat
 
 
 class ProducerTransferTests(unittest.TestCase):
-    def test_a_codex_producer_moves_to_a_claude_session_and_back(self) -> None:
-        cases: tuple[tuple[Literal["claude", "codex"], str, str, str], ...] = (
-            ("claude", "codex:gpt-test:high", "opus", "high"), ("codex", "claude:opus:high", "gpt-test", "medium"))
-        for kind, settings, model, effort in cases:
+    def test_a_producer_moves_to_a_session_of_the_profile_family(self) -> None:
+        cases: tuple[tuple[Literal["claude", "codex"], str], ...] = (
+            ("claude", "claude:opus:high"), ("codex", "codex:gpt-test:medium"))
+        for kind, settings in cases:
             with self.subTest(to=kind), transfer_fixture(kind, settings) as fixture:
                 world = fixture.world
                 if kind == "claude":
@@ -132,14 +128,13 @@ class ProducerTransferTests(unittest.TestCase):
                     row = staff.transfer_producer(fixture.producer(world.identity).id, OLD_SESSION,
                         staff.SessionHome(world.case.root / ".claude9"),
                         staff.PresentWorktree(remote.local_machine(), world.case.root))
-                output = fixture.transfer(model, effort)
+                output = fixture.transfer()
                 moved = replace(row, current_session=staff.native_id(world.identity), home=staff.SessionHome(world.home),
                                 worktree=staff.PresentWorktree(remote.local_machine(), world.folder))
                 self.assertEqual(staff.initial_snapshot().by_id(row.id), moved)
                 self.assertEqual(fixture.steps, ["panes", f"stop {OLD_SESSION}", f"close {OLD_PANE}", "title dwight",
                                                  f"restart {world.identity}"])
                 self.assertFalse(fixture.locked_at_restart)
-                self.assertEqual(fixture.settings(), f"{kind}:{model}:{effort}")
                 binding = pane_record.read("agents")[world.pane]
                 self.assertEqual((binding.get("staff_id"), binding.get("producer_binding", False)), (row.id, True))
                 resumed = restart.producer_resume(moved, binding)[2]
@@ -151,7 +146,7 @@ class ProducerTransferTests(unittest.TestCase):
                                   for tab in space["tabs"]], [row.id])
                 self.assertEqual(output, "dwight: the old conversation stopped; read it with: "
                                  + f"~/.claude/scripts/lib/py ~/.claude/scripts/agents/catch_up.py {OLD_SESSION}\n"
-                                 + f"dwight: session {world.identity} holds the role; {kind}:{model}:{effort}, folder {world.folder}\n")
+                                 + f"dwight: session {world.identity} holds the role; {settings}, folder {world.folder}\n")
                 before = fixture.state()
                 fixture.steps.clear()
                 _ = fixture.transfer()
@@ -160,18 +155,18 @@ class ProducerTransferTests(unittest.TestCase):
 
     def test_a_refused_transfer_changes_nothing(self) -> None:
         other = accounts.NamedAccount("claude9", Path("/fixture/.claude9"))
-        cases: tuple[tuple[str, str, str, str, list[str]], ...] = (
-            ("member", "opus", "high", "a staff member cannot take a producer role", []),
-            ("absent", "opus", "high", "no producer row", []),
-            ("family", "", "", "give --model and --effort for claude", []),
-            ("one option", "opus", "", "give --model and --effort together", []),
-            ("model", "missing-agent", "high", "missing-agent", []),
-            ("account", "opus", "high", "agents move", []),
-            ("stop", "opus", "high", "did not stop", ["panes", f"stop {OLD_SESSION}"]),
-            ("close", "opus", "high", "did not close", ["panes", f"stop {OLD_SESSION}", f"close {OLD_PANE}"]),
+        cases: tuple[tuple[str, str, list[str]], ...] = (
+            ("member", "a staff member cannot take a producer role", []),
+            ("absent", "no producer row", []),
+            ("family", "producers use codex; this conversation uses claude", []),
+            ("profile", "missing-agent", []),
+            ("account", "agents move", []),
+            ("stop", "did not stop", ["panes", f"stop {OLD_SESSION}"]),
+            ("close", "did not close", ["panes", f"stop {OLD_SESSION}", f"close {OLD_PANE}"]),
         )
-        for case, model, effort, reason, steps in cases:
-            with self.subTest(case=case), transfer_fixture("claude", "codex:gpt-test:high") as fixture:
+        for case, reason, steps in cases:
+            profile = {"family": "codex:gpt-test:high", "profile": "claude:missing-agent:high"}.get(case, "claude:opus:high")
+            with self.subTest(case=case), transfer_fixture("claude", profile) as fixture:
                 world = fixture.world
                 if case != "absent":
                     _ = fixture.producer()
@@ -183,19 +178,18 @@ class ProducerTransferTests(unittest.TestCase):
                     if case == "account":
                         _ = scope.enter_context(patch.object(accounts, "role_account", return_value=other))
                     with self.assertRaisesRegex(ValueError, reason):
-                        _ = fixture.transfer(model, effort)
+                        _ = fixture.transfer()
                 self.assertEqual(fixture.steps, steps)
                 self.assertEqual(fixture.state(), before)
                 self.assertNotIn(world.pane, pane_record.read("agents"))
 
     def test_transfer_refuses_the_reserved_suffix_before_stopping_the_producer(self) -> None:
-        with transfer_fixture("claude", "codex:gpt-test:high") as fixture:
+        with transfer_fixture("claude", "claude:opus:high") as fixture:
             name = "dwight-unit"
             _ = staff.rename(fixture.producer().id, name)
-            _ = write_registry(fixture.registry, {"producers": {name: "codex:gpt-test:high"}}, update=True)
             before = fixture.state()
             with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error:
-                code = shutdown.main(["transfer", name, "--model", "opus", "--effort", "high"])
+                code = shutdown.main(["transfer", name])
             self.assertEqual((code, output.getvalue(), error.getvalue()),
                              (2, "", "shutdown: StaffRefused: unit name 'dwight-unit' must not end in -unit\n"))
             self.assertEqual(fixture.state(), before)
@@ -203,7 +197,7 @@ class ProducerTransferTests(unittest.TestCase):
 
     def test_a_failed_transfer_completes_when_it_runs_again(self) -> None:
         for stage in ("close", "staff", "publication"):
-            with self.subTest(stage=stage), transfer_fixture("claude", "codex:gpt-test:high") as fixture:
+            with self.subTest(stage=stage), transfer_fixture("claude", "claude:opus:high") as fixture:
                 world = fixture.world
                 row = fixture.producer()
                 if stage == "close":
@@ -214,12 +208,12 @@ class ProducerTransferTests(unittest.TestCase):
                 else:
                     boundary = patch.object(pane_launch, "write", side_effect=ValueError("fixture publication failure"))
                 with boundary, self.assertRaises((ValueError, staff.StaffUnreadable)):
-                    _ = fixture.transfer("opus", "high")
+                    _ = fixture.transfer()
                 self.assertNotIn(f"restart {world.identity}", fixture.steps)
                 first = list(fixture.steps)
                 fixture.steps.clear()
                 fixture.closes = True
-                _ = fixture.transfer("opus", "high")
+                _ = fixture.transfer()
                 self.assertEqual(first + fixture.steps, {
                     "close": ["panes", f"stop {OLD_SESSION}", f"close {OLD_PANE}",
                               "panes", f"stop {OLD_SESSION}", f"close {OLD_PANE}", "title dwight", f"restart {world.identity}"],
@@ -229,7 +223,7 @@ class ProducerTransferTests(unittest.TestCase):
                 }[stage])
                 moved = staff.initial_snapshot().by_id(row.id)
                 assert moved is not None
-                self.assertEqual((moved.current_session, fixture.settings()), (world.identity, "claude:opus:high"))
+                self.assertEqual(moved.current_session, world.identity)
                 self.assertTrue(pane_record.read("agents")[world.pane].get("producer_binding", False))
 
 

@@ -1,17 +1,25 @@
 """Land commits and retry hooks against a private local origin."""
 from __future__ import annotations
 
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, redirect_stderr
 from datetime import datetime, timezone
+import io
+import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from typing import cast, override
 from unittest import mock
+import unittest
 
-from scripts.lib import land_main, main_push_lock, unit_runs
+from scripts.lib import finished_output, land_main, main_push_lock, unit_runs
 from scripts.lib.rerun_test_support import SCRIPTS, ScriptRepositoryTestCase
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import behavior_check
+from scripts.worktree import worktree_records
 
 
 class LandMainTests(ScriptRepositoryTestCase):
@@ -92,6 +100,164 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
                 expected.append(f"{self.repo}|{commit}|{branch}")
                 self.assertEqual(self.hook_runs(), expected)
                 self.assertEqual(self.completion().read_text(), commit + "\n")
+
+        with self.subTest(branch="main", public_item="waiting for approval"):
+            main = self.git("--git-dir", str(self.remote), "rev-parse", "refs/heads/main").stdout.strip()
+            _ = self.write(self.repo / "crates/sample/Cargo.toml", '[package]\nname = "sample"\n')
+            _ = self.write(self.repo / "crates/sample/src/lib.rs", "pub fn waiting() {}\n")
+            _ = self.git("add", "crates/sample")
+            commit = self.next_commit("add a public name\n")
+            _ = self.git("remote", "set-url", "origin", "ssh://git@github.com/hanallc/hana.git")
+            ssh = self.stub("hana-ssh", f'''import os, shlex, sys
+host, command = sys.argv[1:]
+program, repository = shlex.split(command)
+if host != "git@github.com" or repository != "/hanallc/hana.git" or program not in (
+    "git-upload-pack", "git-receive-pack",
+):
+    raise SystemExit("unexpected SSH command")
+os.execvp(program, [program, {str(self.remote)!r}])
+''')
+            review_root = self.root / "reviews"
+            with mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": shlex.quote(str(ssh)), "GIT_SSH_VARIANT": "simple",
+                                              "REVIEW_LINKS_ROOT": str(review_root)}):
+                with self.assertRaisesRegex(land_main.LandError, "sample crates/sample/src/lib.rs fn waiting"):
+                    _ = land_main.land(self.repo, commit, install_checkout=lambda: self.fail("checkout installed"))
+            self.assertEqual(self.git("--git-dir", str(self.remote), "rev-parse", "refs/heads/main").stdout.strip(), main)
+            self.assertEqual(self.hook_runs(), expected)
+
+    @contextmanager
+    def capture_sweep_submissions(self, *, exit_status: int = 0) -> Generator[list[list[str]]]:
+        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        submissions: list[list[str]] = []
+
+        def submit_or_run(argv: list[str], **keywords: object) -> subprocess.CompletedProcess[str]:
+            if argv[0] != "systemd-run":
+                return run(argv, **keywords)
+            submissions.append(argv)
+            if exit_status:
+                raise subprocess.CalledProcessError(exit_status, argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(subprocess, "run", side_effect=submit_or_run)):
+            yield submissions
+
+    def test_a_main_push_from_a_linked_worktree_submits_the_sweep(self) -> None:
+        commit = self.next_commit()
+        linked = self.root / "linked"
+        _ = self.git("worktree", "add", "--detach", str(linked), commit)
+        with (mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
+              self.capture_sweep_submissions(exit_status=1) as submissions,
+              redirect_stderr(io.StringIO()) as errors):
+            result = land_main.land(linked, commit, retry_source=self.repo)
+            self.assertIsInstance(land_main.land(linked, commit).push, land_main.AlreadyLanded)
+        self.assertIsInstance(result.push, land_main.Pushed)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
+        command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
+                   sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
+        self.assertEqual(submissions, [command])
+        self.assertIn("lint sweep: submission failed:", errors.getvalue())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires systemd submission")
+    def test_a_direct_main_push_from_a_clone_submits_to_the_configured_checkout(self) -> None:
+        clone = self.root / "clone"
+        _ = self.git("push", "origin", "HEAD:refs/heads/trunk")
+        _ = self.git("clone", "--branch", "trunk", str(self.remote), str(clone))
+        config = config_environment(self.root / "config")
+        _ = write_config_fixture(Path(config["CONF_DIR"]) / "build_folders.conf",
+                                 f"main_checkout.remote={self.repo}\n")
+        log = self.root / "submissions"
+        _ = self.stub("systemd-run", f"""
+import json, sys
+from pathlib import Path
+with Path({str(log)!r}).open("a") as out:
+    out.write(json.dumps(sys.argv[1:]) + "\\n")
+""")
+        env = {**self.environment, **config, "PUSH_TARGET_BRANCH": "main"}
+        _ = subprocess.run(["git", "-C", str(clone), "symbolic-ref", "refs/remotes/origin/HEAD",
+                            "refs/remotes/origin/trunk"], env=env, check=True, timeout=30)
+        _ = subprocess.run(["git", "-C", str(clone), "commit", "--allow-empty", "-m", "Publish main"],
+                           env=env, check=True, capture_output=True, timeout=30)
+        commit = subprocess.check_output(["git", "-C", str(clone), "rev-parse", "HEAD"], env=env, text=True,
+                                         timeout=30).strip()
+        command = ["bash", str(SCRIPTS / "validate_and_push/push_direct.sh"), "--publish-only", commit]
+        result = subprocess.run(command, cwd=clone, env=env, capture_output=True, text=True, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
+        self.assertTrue(log.exists(), result.stderr)
+        submissions = log.read_text().splitlines()
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(cast(list[str], json.loads(submissions[0]))[-3:], ["--unused-folders", "--repo", str(self.repo)])
+
+        fork = self.root / "fork" / self.remote.name
+        fork.parent.mkdir()
+        _ = self.git("clone", "--bare", str(self.remote), str(fork))
+        _ = subprocess.run(["git", "-C", str(clone), "remote", "set-url", "--push", "origin", str(fork)],
+                           env=env, check=True, timeout=30)
+        result = subprocess.run(command, cwd=clone, env=env, capture_output=True, text=True, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(log.read_text().splitlines(), submissions)
+
+    def test_a_main_push_uses_the_push_url_to_select_the_sweep_repository(self) -> None:
+        clone = self.root / "clone"
+        _ = self.git("clone", str(self.remote), str(clone))
+        fork = self.root / "renamed-fork.git"
+        _ = self.git("clone", "--bare", str(self.remote), str(fork))
+        _ = self.git("-C", str(clone), "remote", "set-url", "--push", "origin", str(self.remote))
+        _ = self.git("-C", str(clone), "remote", "set-url", "origin", str(fork))
+        commit = self.next_commit()
+        _ = self.git("-C", str(clone), "fetch", str(self.repo), commit)
+        config = config_environment(self.root / "config")
+        _ = write_config_fixture(Path(config["CONF_DIR"]) / "build_folders.conf",
+                                 f"main_checkout.remote={self.repo}\n")
+        with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
+            _ = land_main.push_to_origin(clone, f"{commit}:refs/heads/main", land_main.checked_git)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+
+    def test_retirement_submits_the_same_repository_sweep_as_a_main_push(self) -> None:
+        commit = self.next_commit()
+        with (mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
+              self.capture_sweep_submissions() as submissions):
+            _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
+            finished_output.submit_unused_folder_sweep(self.repo)
+
+        command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
+                   sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
+        self.assertEqual(submissions, [command, command])
+
+    def test_a_relative_ssh_push_path_does_not_match_an_absolute_origin(self) -> None:
+        relative = "git@example.invalid:group/remote.git"
+        absolute = "ssh://git@example.invalid/group/remote.git"
+        _ = self.git("remote", "set-url", "origin", absolute)
+        _ = self.git("remote", "set-url", "--push", "origin", relative)
+        config = config_environment(self.root / "config")
+        _ = write_config_fixture(Path(config["CONF_DIR"]) / "build_folders.conf",
+                                 f"main_checkout.remote={self.repo}\n")
+
+        with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
+            finished_output.submit_unused_folder_sweep(self.repo)
+            self.assertEqual(submissions, [])
+            _ = self.git("remote", "set-url", "origin", relative)
+            finished_output.submit_unused_folder_sweep(self.repo)
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+
+    def test_a_local_push_uses_the_origin_symlink_name_for_the_checkout(self) -> None:
+        alias = self.root / "alias.git"
+        alias.symlink_to(self.remote, target_is_directory=True)
+        _ = self.git("remote", "set-url", "origin", str(alias))
+        config = config_environment(self.root / "config")
+        _ = write_config_fixture(Path(config["CONF_DIR"]) / "build_folders.conf",
+                                 f"main_checkout.alias={self.repo}\n")
+        commit = self.next_commit()
+
+        with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
+            _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
 
     def test_an_unchanged_tip_with_a_completion_record_skips_the_push_and_hook(self) -> None:
         self.install_hook()

@@ -1,0 +1,62 @@
+"""Test the lane settings used by build targets."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import os
+import unittest
+from unittest.mock import patch
+
+from scripts.build_targets import target_config
+from scripts.lib import conf
+
+
+class LaneConfigurationTests(unittest.TestCase):
+    def test_missing_guest_switch_cannot_recover_an_on_value(self) -> None:
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {"CONF_DIR": folder}):
+            _ = (Path(folder) / "build_targets.conf").write_text("lanes.mac-linux.claude_commands=1\n")
+            registry = conf.read_or_repository("build_targets", missing_keys_from_repository=True)
+            self.assertFalse(target_config.target_enabled(registry, "mac-linux"))
+
+    def test_required_guest_switch_does_not_read_history(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "build_targets.conf"
+            _ = path.write_text("lanes.mac-linux.claude_commands=1\n")
+            registry = conf.read(path)
+            with (patch.object(conf, "_committed_settings", side_effect=AssertionError("Read committed settings")),
+                  self.assertRaisesRegex(conf.Unusable, "enabled.mac-linux")):
+                _ = target_config.enabled_lane_limit(registry, "mac-linux", "claude", required=True)
+
+    def test_lane_values(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "build_targets.conf"
+            _ = path.write_text(
+                "lanes.natedev.disabled=0\n"
+                + "lanes.natedev.unlimited=unlimited\n"
+                + "lanes.natedev.hana=1\n"
+                + "lanes.natedev.hana.gpu_tests=4\n"
+                + "lanes.mac.hana=2\n"
+                + "lanes.mac-linux.claude_commands=unlimited\n"
+                + "lanes.hana-aws.hana=2\n")
+            registry = conf.read(path)
+            for repository, expected in (("missing", target_config.ClosedLane()), ("disabled", target_config.ClosedLane()),
+                                         ("unlimited", target_config.UnlimitedLane()), ("hana", target_config.CappedLane(1))):
+                with self.subTest(repository=repository):
+                    self.assertEqual(target_config.lane_limit(registry, "natedev", repository), expected)
+            self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True), target_config.CappedLane(4))
+            for target, repo in (("mac", "hana"), ("mac-linux", "claude_commands"), ("hana-aws", "hana")):
+                with self.subTest(target=target), self.assertRaisesRegex(conf.Unusable, "expected 0 or 1"):
+                    _ = target_config.lane_limit(registry, target, repo)
+
+    def test_native_mac_and_guest_use_independent_claude_lanes(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "build_targets.conf"
+            _ = path.write_text("enabled.mac=off\nenabled.mac-linux=on\n"
+                                + "lanes.mac.claude_commands=1\nlanes.mac-linux.claude_commands=1\n")
+            registry = conf.read(path)
+            self.assertEqual(target_config.enabled_lane_limit(registry, "mac", ".claude"), target_config.ClosedLane())
+            self.assertEqual(target_config.enabled_lane_limit(registry, "mac-linux", "claude"), target_config.CappedLane(1))
+            _ = path.write_text("enabled.mac=on\nenabled.mac-linux=on\n"
+                                + "lanes.mac.claude_commands=1\nlanes.mac-linux.claude_commands=0\n")
+            registry = conf.read(path)
+            self.assertEqual(target_config.enabled_lane_limit(registry, "mac", ".claude"), target_config.CappedLane(1))
+            self.assertEqual(target_config.enabled_lane_limit(registry, "mac-linux", "claude"), target_config.ClosedLane())

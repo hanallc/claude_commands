@@ -37,7 +37,7 @@ class ClaimProcessStartTests(unittest.TestCase):
                                 "commit", "-qm", "Fixture", "--allow-empty"], check=True)
             alias = root / "checkout"
             alias.symlink_to(repository, target_is_directory=True)
-            _ = write_config_fixture(root / "mac_test.conf", "offload=on\nlinux_only.hana=\n", template="mac_test")
+            _ = write_config_fixture(root / "mac_test.conf", "linux_only.hana=\n", template="mac_test")
             request = placement_request(fixture, since=fixture.clock.now())
             fixture.clock.advance(3600)
             _ = publish_candidate(fixture, request)
@@ -263,10 +263,11 @@ class ClaimProcessStartTests(unittest.TestCase):
         for provider, first_scope, second_scope, expected, expected_authorizations in cases:
             with self.subTest(provider=provider, first=first_scope, second=second_scope), PlacementFixture() as fixture:
                 target = "mac" if provider == "mac" else "box"
-                _ = (fixture.root / "build_targets.conf").write_text(
+                _ = write_config_fixture(fixture.root / "build_targets.conf",
                     "targets=mac,box\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
-                    + "kind.box=ssh\nplatform.box=linux\nsettings.box=box.conf\n" + UNREACHABLE_WAIT_FIXTURE)
-                _ = write_config_fixture(fixture.root / "box.conf", "offload=on\n", template="mac_test")
+                    + "kind.box=ssh\nplatform.box=linux\nsettings.box=box.conf\n"
+                    + "enabled.box=on\nlanes.box.repo-key=unlimited\n" + UNREACHABLE_WAIT_FIXTURE)
+                _ = write_config_fixture(fixture.root / "box.conf", "", template="mac_test")
                 _ = write_config_fixture(fixture.root / "machines.conf", "mac.hosts=fixture-mac\n")
                 paths = mac_test.StatePaths(fixture.root / "provider", target,
                     platform="macos" if provider == "mac" else "linux")
@@ -426,6 +427,42 @@ class ClaimProcessStartTests(unittest.TestCase):
                 self.assertEqual(saved["proc_start"], new_start if expected in (0, 13) else old_start)
                 self.assertEqual((saved["claim_id"], saved["episode"], saved["attempt"]),
                                  ("claim-a", "episode-a", "attempt-a"))
+
+    def test_cleanup_runner_gives_back_the_claim_when_it_cannot_run_on_the_mac(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = mac_test.StatePaths(root, "mac", platform="macos")
+            record: mac_test.RemoteJobClaim = {
+                "claim_id": "kept", "episode": "old-step", "attempt": "old-attempt", "submitting_session": "old-session",
+                "pid": 41, "proc_start": "original-start", "what": "nextest hana", "worktree": str(root),
+                "since": "2026-11-04T00:00:00+00:00", "remote_host": "fixture-mac",
+            }
+            mac_test.write_json(paths.run, record)
+            owner = mac_test.CliArguments()
+            owner.pid, owner.worktree = 42, str(root)
+            runner = mac_test.CliArguments()
+            runner.pid, runner.from_pid, runner.worktree, runner.remote = 43, owner.pid, str(root), "fixture-mac"
+            runner.claim_id, runner.episode, runner.attempt = record["claim_id"], record["episode"], record["attempt"]
+            session = OwningSession("new-session")
+
+            def read_start(pid: int) -> identity.ProcessStart:
+                return identity.Started(str(pid)) if pid in (owner.pid, runner.pid) else identity.Gone()
+
+            diagnostics = io.StringIO()
+            with (mock.patch.object(identity, "process_start", side_effect=read_start),
+                  redirect_stdout(io.StringIO()), redirect_stderr(diagnostics)):
+                self.assertEqual(mac_test.command_claim(owner, paths, watch_claim=False, session=session), 13)
+                self.assertEqual(mac_test.command_claim(runner, paths, watch_claim=False, session=session), 13)
+                taken = paths.run.read_bytes()
+                with mock.patch.object(identity, "process_start", return_value=identity.Unreadable("fixture")):
+                    self.assertEqual(mac_test.command_give_back(runner, paths), 12)
+                    self.assertIn("start is unreadable", diagnostics.getvalue())
+                    self.assertEqual(paths.run.read_bytes(), taken)
+                self.assertEqual(mac_test.command_give_back(runner, paths), 0, diagnostics.getvalue())
+                given, = mac_test.read_claims(paths)
+                self.assertTrue(mac_test.recoverable_kept_claim(given.record))
+            self.assertEqual((given.record["pid"], given.record["proc_start"]), (41, "original-start"))
+            self.assertEqual(claim_state.claim_identity(given.record), claim_state.claim_identity(record))
 
     def test_pid_reuse_and_unreadable_start_never_allow_a_signal(self) -> None:
         claim: mac_test.ProcessBoundClaim = {"claim_id": "claim-a", "episode": "episode-a", "attempt": "attempt-a",
