@@ -2617,9 +2617,14 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
     with outstanding_lock(path), retained_history:
         now = datetime.now(zone)
         if isinstance(selected, QuestionRecord):
-            with _question_number_lock(selected.owner):
+            followup_check: AbstractContextManager[Callable[[OutstandingItem], bool] | None] = nullcontext(None)
+            if protect_followup:
+                locked_followup = cast(Callable[[str], AbstractContextManager[Callable[[OutstandingItem], bool]]],
+                                       import_module("scripts.production.the_list").locked_staff_question_followup_check)
+                followup_check = locked_followup(f"question/{selected.owner}/{selected.path.name}")
+            with followup_check as waits_for_followup, _question_number_lock(selected.owner):
                 current = current_open_question(selected, action)
-                if protect_followup and "followup" in current.item:
+                if waits_for_followup is not None and waits_for_followup(current.item):
                     raise RegistrationFailure(action, "You cannot close this question while nate waits for a follow-up answer.")
                 change(current.item, now)
                 if close and closed_by:
@@ -2665,7 +2670,7 @@ _FOLLOWUP_TO_ASKER = FollowupToAsker()
 def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, action: QuestionMutation,
                     identities: QuestionStaff, *, words: str = "", only_open: bool = False,
                     adopt: bool = False, followup_recipient: staff.StaffId | FollowupToAsker = _FOLLOWUP_TO_ASKER,
-                    from_review: bool = False, closer: staff.StaffRow | None = None
+                    from_review: bool = False, closer_name: str | None = None
                     ) -> AnswerRelay:
     """Apply an action only after resolving and checking its selected item."""
     with select_question(production, selector, action, identities, only_open=only_open) as selected:
@@ -2699,7 +2704,7 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
                 scope = production if selected.owner == production.owner.id else question_scope(selected.owner, identities.record)
                 item["asked_by"] = question_member(scope, item, identities).id
 
-        closed_by = "nate" if from_review else (closer or production.owner).name
+        closed_by = "nate" if from_review else production.owner.name if closer_name is None else closer_name
         if action == "withdraw":
             _withdraw_selected_item(selected, production.zone, record_asker, closed_by=closed_by)
             adopt_state()
@@ -3430,15 +3435,20 @@ def main() -> int:
                 raise RegistrationFailure(action, "the reply is empty")
             if action == "reply":
                 words = new_item_answer.checked_text(words, cast(str, args.new_item))
-            closer = None
-            if action in ("answer", "withdraw") and (source := cast(str | None, args.source)):
-                closer = identities.record.by_id(staff.StaffId(source))
-                if closer is None:
-                    matches = [row for row in identities.record.rows if row.name == source]
-                    if len(matches) != 1:
-                        raise RegistrationFailure(action, "The source must name one staff member.")
-                    closer = matches[0]
-            _ = act_on_question(scope, selector, action, identities, words=words, adopt=key is None, closer=closer)
+            closer_name = None
+            if action in ("answer", "withdraw"):
+                if source := cast(str | None, args.source):
+                    closer = identities.record.by_id(staff.StaffId(source))
+                    if closer is None:
+                        matches = [row for row in identities.record.rows if row.name == source]
+                        if len(matches) != 1:
+                            raise RegistrationFailure(action, "The source must name one staff member.")
+                        closer = matches[0]
+                else:
+                    session = staff.caller_identity()
+                    closer = identities.record.by_current_session(session) if session else None
+                closer_name = closer.name if closer is not None else ""
+            _ = act_on_question(scope, selector, action, identities, words=words, adopt=key is None, closer_name=closer_name)
             return 0
         if action == "questions-table":
             assert identities is not None

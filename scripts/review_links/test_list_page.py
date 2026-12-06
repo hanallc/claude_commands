@@ -5217,6 +5217,33 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual(detail.count("Will the controls fit?"), 1)
         self.assertEqual(detail.count("Yes, with the new spacing."), 1)
 
+    def test_followup_keeps_nates_heading_and_time_after_answer(self) -> None:
+        item = self.answered_team_question()
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        words = "Does the layout fit?"
+        with (patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True),
+              patch.object(change_page, "send_question", return_value=question_outcome())):
+            _, fields = self.cut_question_form(item, status)
+            _ = fields.pop("change_read", None)
+            list_page.deliver(list_page.submit(status.root, urlencode({
+                **fields, "action": "question", "words": words, "until": "",
+            }), status))
+        item = the_list.load(MORTY.id, item.id)
+        question, = item.questions
+        time = datetime.fromisoformat(question.asked_at).isoformat()
+        for answered in (False, True):
+            with self.subTest(answered=answered):
+                if answered:
+                    with patch.object(staff, "caller_identity", return_value=OWNER.current_session), redirect_stdout(io.StringIO()):
+                        self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id, "--question",
+                                                       question.question_id, "--text", "Yes, it fits."]), 0)
+                current = the_list.load(MORTY.id, item.id)
+                detail = list_page.render_item_detail(status.root, list_page.ListRecord(MORTY.id, current),
+                                                     status=status, review_records={}).decode()
+                card = detail.split(f'data-question="{question.question_id}">', 1)[1].split("</section>", 1)[0]
+                self.assertIn(f'<h3>Question from nate · <time datetime="{time}">', card)
+                self.assertEqual(detail.count(f'<time datetime="{time}">'), 1)
+
     def test_followup_button_stays_in_the_row_after_mark_read(self) -> None:
         item = self.answered_team_question()
         status = change_page.DeliveryStatus(self.root / "reviews")

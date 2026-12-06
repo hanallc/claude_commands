@@ -154,9 +154,12 @@ A Question that waits for nate offers **Mark read** when either source has an un
 The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
 
-The command to answer or withdraw a staff question refuses while that question has a pending follow-up.
+The command to answer or withdraw a staff question checks for a pending follow-up on the source and its linked List row.
+A saved reply clears only its own follow-up. The command checks both records for that reply.
+Studio saves its follow-ups and their replies on the List row.
+The command refuses while the selected question has a pending follow-up.
 Studio actions can still save while a follow-up is pending.
-A close saves its caller. The command can take a staff name or ID in `--source`.
+A command close saves the name of the registered caller. Use `--source` to give a staff name or ID.
 A reopen clears the closing words, time, and caller.
 A closed question to nate reopens as **Answered** if it has a saved answer.
 Without a saved answer, it reopens as **New**.

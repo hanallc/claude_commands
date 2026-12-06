@@ -3538,6 +3538,7 @@ An **Answered** Question offers **Mark read** after its unread mark clears.
 It names the available item owner or the List keeper.
 **Mark read** with words and **Tell** use the same recipient.
 Studio shows each saved question time and answer time once.
+The follow-up heading shows “Question from nate” and the time before and after the reply.
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
 When the action closes the question, its tooltip says “Mark read closes this question.”
 Studio refuses **Mark read** with words if the owner changed after the form opened.

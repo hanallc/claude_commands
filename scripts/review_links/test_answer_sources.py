@@ -24,6 +24,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.console_text import check as console_text
+from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import atomic_file
 from scripts.lib.file_lock import exclusive
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -466,6 +467,127 @@ class AnswerSourceTests(unittest.TestCase):
         item = the_list.load(KEEPER.id, row.id)
         self.assertIs(item.state, the_list.ItemState.CLOSED)
         self.assertEqual((item.closed_by, item.log[-1].source), (ASKER.name, ASKER.name))
+
+    def test_command_close_checks_the_pending_studio_followup_on_its_row(self) -> None:
+        scope = update_registration.ProducerQuestions(OWNER)
+        for close in (update_registration.answer, update_registration.withdraw):
+            with self.subTest(action=close.__name__):
+                record = self.cut_native_question(close.__name__, answered=True)
+                answer_sources.file_saved_question(record, MEMBERS)
+                key = review_items.question_record_key(record)
+                item, = (item for item in the_list.records(KEEPER.id)
+                         if item.native_question == the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
+                status = change_page.DeliveryStatus(self.review)
+                _ = the_list.ask_question(KEEPER.id, item.id,
+                    the_list.PageRequest(f"studio-{close.__name__}", "question", "Which layout fits?"), status)
+                waiting = the_list.load(KEEPER.id, item.id)
+                self.assertTrue(the_list.has_open_followup(waiting))
+                self.assertNotIn("followup", update_registration.read_question_record(record.path).item)
+                before = record.path.read_bytes()
+                with (patch.object(the_list, "scan_list_records", wraps=the_list.scan_list_records) as scan,
+                      self.assertRaisesRegex(update_registration.RegistrationFailure, "waits for a follow-up answer")):
+                    _ = close(scope, record.item["text"])
+                scan.assert_not_called()
+                self.assertEqual(record.path.read_bytes(), before)
+                self.assertEqual(the_list.load(KEEPER.id, item.id), waiting)
+
+                other = self.cut_native_question(f"other-{close.__name__}")
+                with redirect_stdout(io.StringIO()):
+                    _ = close(scope, other.item["text"])
+                self.assertEqual(update_registration.read_question_record(other.path).status, "closed")
+
+    def test_close_command_uses_the_calling_session_without_source(self) -> None:
+        for action in ("answer", "withdraw"):
+            with self.subTest(action=action):
+                record = self.cut_native_question(f"caller-{action}")
+                answer_sources.file_saved_question(record, MEMBERS)
+                args = ["update_registration.py", action, "--production", OWNER.name, "--item", record.item["text"]]
+                with (patch.object(staff, "caller_identity", return_value=KEEPER.current_session),
+                      patch.object(sys, "argv", args), redirect_stdout(io.StringIO())):
+                    self.assertEqual(update_registration.main(), 0)
+                self.assertEqual(update_registration.read_question_record(record.path).item.get("closed_by"), KEEPER.name)
+                key = review_items.question_record_key(record)
+                item, = (item for item in the_list.records(KEEPER.id, include_closed=True)
+                         if item.native_question == the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
+                self.assertEqual((item.closed_by, item.log[-1].source), (KEEPER.name, KEEPER.name))
+
+    def test_command_close_accepts_a_saved_reply_before_the_list_refreshes(self) -> None:
+        scope = update_registration.ProducerQuestions(OWNER)
+        cases = ((close, newer_ask) for close in (update_registration.answer, update_registration.withdraw)
+                 for newer_ask in (False, True))
+        for close, newer_ask in cases:
+            with self.subTest(action=close.__name__, newer_ask=newer_ask):
+                record = self.cut_native_question(f"stale-{close.__name__}-{newer_ask}", waiting=True, answered=True)
+                answer_sources.file_saved_question(record, MEMBERS)
+                key = review_items.question_record_key(record)
+                item, = (item for item in the_list.records(KEEPER.id)
+                         if item.native_question == the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
+                self.assertTrue(the_list.has_open_followup(item))
+                with (patch.object(update_registration, "review_console_reply", return_value=None),
+                      patch.object(update_registration, "_file_list_exchange"), redirect_stdout(io.StringIO())):
+                    update_registration.reply(scope, record.item["text"], "Two minutes.")
+                saved = update_registration.read_question_record(record.path)
+                self.assertNotIn("followup", saved.item)
+                assert "followups" in saved.item and "answered_at" in saved.item
+                self.assertEqual(saved.item["followups"][-1]["reply"], "Two minutes.")
+                self.assertEqual(the_list.load(KEEPER.id, item.id), item)
+
+                if newer_ask:
+                    status = change_page.DeliveryStatus(self.review)
+                    _ = the_list.ask_question(KEEPER.id, item.id,
+                        the_list.PageRequest(f"newer-{close.__name__}", "question", "What should we test next?"), status)
+                    current = the_list.load(KEEPER.id, item.id)
+                    followup, = (question for question in current.questions if question.answer is None)
+                    self.assertGreater(datetime.fromisoformat(followup.asked_at),
+                                       datetime.fromisoformat(saved.item["answered_at"]))
+                    with self.assertRaisesRegex(update_registration.RegistrationFailure, "waits for a follow-up answer"):
+                        _ = close(scope, record.item["text"])
+                    self.assertEqual(update_registration.read_question_record(record.path).status, "open")
+                else:
+                    with redirect_stdout(io.StringIO()):
+                        _ = close(scope, record.item["text"])
+                    self.assertEqual(update_registration.read_question_record(record.path).status, "closed")
+
+    def test_command_close_checks_the_reply_for_each_followup(self) -> None:
+        scope = update_registration.ProducerQuestions(OWNER)
+        status = change_page.DeliveryStatus(self.review)
+        for close in (update_registration.answer, update_registration.withdraw):
+            with self.subTest(action=close.__name__):
+                title = f"Two follow-ups for {close.__name__}"
+                record = self.cut_native_question(title, waiting=True, answered=True)
+                answer_sources.file_saved_question(record, MEMBERS)
+                key = review_items.question_record_key(record)
+                item, = (item for item in the_list.records(KEEPER.id)
+                         if item.native_question == the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
+                _ = the_list.ask_question(KEEPER.id, item.id,
+                    the_list.PageRequest(f"studio-{close.__name__}", "question", "How long?"), status)
+                with patch.object(update_registration, "review_console_reply", return_value=None), redirect_stdout(io.StringIO()):
+                    update_registration.reply(scope, title, "Two minutes.")
+
+                saved = update_registration.read_question_record(record.path)
+                self.assertNotIn("followup", saved.item)
+                waiting = the_list.load(KEEPER.id, item.id)
+                second, = waiting.questions
+                self.assertIsNone(second.answer)
+                first, = (exchange for exchange in waiting.filed_exchanges if exchange.exchange_id == "followup:1")
+                self.assertIsInstance(first.answer, list_exchange.ExchangeAnswer)
+                assert isinstance(first.answer, list_exchange.ExchangeAnswer) and isinstance(first.answer.time, datetime)
+                self.assertGreater(first.answer.time, datetime.fromisoformat(second.asked_at))
+                before = record.path.read_bytes()
+                with self.assertRaisesRegex(update_registration.RegistrationFailure, "waits for a follow-up answer"):
+                    _ = close(scope, title)
+                self.assertEqual(record.path.read_bytes(), before)
+                self.assertEqual(the_list.load(KEEPER.id, item.id), waiting)
+
+                with (accepting_console_text(),
+                      patch.object(staff, "caller_identity", return_value=KEEPER.current_session),
+                      redirect_stdout(io.StringIO())):
+                    self.assertEqual(the_list.main(["answer", item.id, "--question", second.question_id,
+                                                    "--text", "Four minutes."]), 0)
+                    # The List still has the first reply if the source copy is old.
+                    update_registration.write_question_record(record)
+                    _ = close(scope, title)
+                self.assertEqual(update_registration.read_question_record(record.path).status, "closed")
 
     def test_reopen_restores_answered_or_new_and_clears_the_closer(self) -> None:
         for answered, expected in ((False, the_list.ItemState.NEW), (True, the_list.ItemState.ANSWERED)):

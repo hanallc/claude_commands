@@ -1454,8 +1454,13 @@ def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: fr
         pending = answer is None and question.question_id not in failed
         waiting = " — waiting for an answer" if pending else ""
         words = question_text_html(question.words, answer_links)
-        body = (f'<section class="page-question" data-question="{identity}"><h3>Question {identity}{waiting}</h3>'
-                + question_time_html(question.asked_at, today) + f'<p>{words}</p>')
+        if item.question_kind is the_list.QuestionItemKind.TO_NATE:
+            heading = nate_question_heading(question.asked_at, today)
+            if pending:
+                heading += '<p>waiting for an answer</p>'
+        else:
+            heading = f'<h3>Question {identity}{waiting}</h3>' + question_time_html(question.asked_at, today)
+        body = f'<section class="page-question" data-question="{identity}">' + heading + f'<p>{words}</p>'
         if answer is not None:
             marker = ' <span class="question-unread">Unread</span>' if unread else ''
             body += (f'<h3>Answer{marker}</h3>'

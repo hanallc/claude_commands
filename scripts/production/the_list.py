@@ -9627,19 +9627,62 @@ def _native_answer_pending(item: ListItem) -> bool:
         and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in question_item_exchanges(item))
 
 
+def _pending_question_followups(item: ListItem) -> Iterator[list_exchange.FiledExchange | question_record.Question]:
+    if item.question_kind is QuestionItemKind.TO_NATE:
+        yield from (exchange for exchange in question_item_exchanges(item)
+                    if exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+                    and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN)
+    followup_ids = {entry.what.question_id for entry in item.log
+                    if isinstance(entry.what, QuestionRequestReceipt) and entry.what.followup}
+    yield from (question for question in item.questions
+                if question.answer is None and question.question_id in followup_ids)
+
+
 def _waits_for_question_followup(item: ListItem) -> bool:
-    if item.question_kind is QuestionItemKind.TO_NATE and any(
-            exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
-            and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN for exchange in question_item_exchanges(item)):
-        return True
-    pending = {question.question_id for question in item.questions if question.answer is None}
-    return any(isinstance(entry.what, QuestionRequestReceipt)
-               and entry.what.followup and entry.what.question_id in pending for entry in item.log)
+    return next(_pending_question_followups(item), None) is not None
 
 
 def has_open_followup(item: ListItem) -> bool:
     return (item.state is ItemState.WORKING and item.question_kind is not NoQuestionItem.ORDINARY
             and _waits_for_question_followup(item))
+
+
+def _staff_question_followup_waits(item: ListItem | None, source: update_registration.OutstandingItem) -> bool:
+    pending = source.get("followup")
+    if item is None:
+        return pending is not None
+    # The List files native follow-ups in the order of the source pairs.
+    replies = {f"followup:{index}": pair["followup"].split()
+               for index, pair in enumerate(source.get("followups", []), 1)}
+    if pending is not None:
+        identity = f"followup:{len(replies) + 1}"
+        words = pending["text"].split()
+        if not any(exchange.exchange_id == identity and exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+                   and exchange.question.split() == words and isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+                   for exchange in question_item_exchanges(item)):
+            return True
+    # Studio saves its own follow-ups and their replies on the List row.
+    return any(isinstance(ask, question_record.Question) or replies.get(ask.exchange_id) != ask.question.split()
+               for ask in _pending_question_followups(item))
+
+
+@contextmanager
+def locked_staff_question_followup_check(source_key: str) -> Generator[Callable[[update_registration.OutstandingItem], bool]]:
+    """Check follow-ups under the lock for the saved List row."""
+    reserved = exchange_reservation(source_key)
+    if not isinstance(reserved, ExchangeDestination):
+        yield partial(_staff_question_followup_waits, None)
+        return
+    keeper = reserved.destination.keeper
+    identity = f"L{reserved.destination.number}"
+    store = _store(keeper)
+    with store.locked():
+        item = None
+        if record_store.saved_path_exists(store.path(identity)):
+            saved = load(keeper, identity)
+            if saved.native_question == NativeQuestionItem(QuestionItemKind.TO_NATE, source_key):
+                item = saved
+        yield partial(_staff_question_followup_waits, item)
 
 
 def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:

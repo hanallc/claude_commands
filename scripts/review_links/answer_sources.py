@@ -28,7 +28,7 @@ from scripts.review_links import (
     image_store, new_item_dialog, question_path, question_record,
     review_events, review_items, review_submissions,
 )
-from scripts.review_links.review_events import ReviewLog
+from scripts.review_links.review_events import ReviewLog, is_staff_reply as _answer_event
 
 
 @dataclass(frozen=True)
@@ -149,10 +149,6 @@ def event_digest(event: ReviewLog) -> str:
 
 def _reply_origin(position: int, event: ReviewLog) -> TaggedReply | LoggedReply:
     return TaggedReply(event.feedback_request_id) if event.feedback_request_id else LoggedReply(position, event_digest(event))
-
-
-def _answer_event(event: ReviewLog) -> bool:
-    return event.who != Nate.USER and event.words.startswith("Answer: ") and bool(event.words[8:].strip())
 
 
 def _event_position(reply: ReplyOrigin, log: tuple[ReviewLog, ...]) -> int | None:
