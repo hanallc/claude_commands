@@ -12,14 +12,10 @@ import cost again.
 `scripts/hooks/hook_dispatch.py <event>` starts one Python interpreter for the event.
 The events are `pre_tool_use`, `post_tool_use` and `stop`.
 The dispatcher reads stdin once and starts the matching hooks in table order.
-It checks the local staff record without importing `staff.py`.
-It skips the showrunner guard when it confirms that the session has no enrollment.
-Each remaining hook runs in a child process.
-The registration marks which hooks can report guard diagnostics.
-The PreToolUse guard registration treats a missing report as a fault and runs the scope check.
+Each hook runs in a child process.
 The dispatcher reports an invalid deadline or result frame as a hook error.
-A blank line is an invalid frame. End of stream without a frame uses the missing report rule.
-The other hooks still treat a timeout as no result.
+A blank line is an invalid frame. End of stream without a frame keeps the child's exit code and no output.
+A timeout counts as no result.
 
 ## The tables
 
@@ -40,26 +36,21 @@ git-guard (`scripts/hooks/git_guard.py`) has two checks:
 | --- | --- | --- |
 | `pre_tool_use` | heredoc-guard, tool-output-read, procfd-guard (5 s), showrunner-move-guard, change-review-gate, checkpoint-doc-gate, git-guard (10 s) | `Bash` |
 | | copy and scratch policy (`scripts/copies/copy_guard.py`, `guard_timeout_seconds` in `config/copies.conf`) | `Bash\|Write\|NotebookEdit` |
-| | `showrunner_guard.py` (policy budget, report budget, and hook I/O allowance) | `Bash\|Edit\|Write\|NotebookEdit\|MultiEdit\|Agent` |
 | `post_tool_use` | basedpyright, fn-length | `Edit\|MultiEdit\|Write` |
 | | context-usage (message off in `config/context_usage.conf`) | all tools |
 | | push-delivered | `PushNotification` |
 | | sendmessage-miss | `SendMessage` |
-| | `showrunner_guard_writes.py` (report budget and hook I/O allowance) | `Bash\|Edit\|Write\|NotebookEdit\|MultiEdit\|Agent` |
 | `stop` | compaction-marker-clear, conversation-pause, context-deferral (10 s), herdr_tab_title | — |
 
 `settings.json` has one dispatcher entry per event:
 
-- PreToolUse uses `Bash|Edit|Write|NotebookEdit|MultiEdit|Agent` and a 3060 s timeout.
+- PreToolUse uses `Bash|Write|NotebookEdit` and a 3050 s timeout.
 - PostToolUse: no matcher, timeout 2430 s.
 - Stop: no matcher, timeout 1850 s.
 
 Each outer timeout covers the largest sum of hook budgets that match one tool.
 It also covers 30 s of dispatcher overhead.
-PreToolUse reserves one policy timeout for the scope check after a guard child fault.
-The PostToolUse timeout uses part of a retired hook budget for the showrunner report.
-The guard reads the hook I/O allowance from `config/showrunner_write_guard.conf`.
-The Stop timeout retains 600 s from a retired hook.
+The PostToolUse and Stop timeouts each retain 600 s from a retired hook.
 
 `scripts/hooks/test_hook_dispatch.py` checks that the tables match
 `settings.json`: a dispatched hook file must no longer appear as an entry of
@@ -98,7 +89,7 @@ that turns it on again.
 
 ## How a hook runs
 
-- The copy policy and the showrunner write report call their entry points directly.
+- The copy policy calls its entry point directly.
   Each other child loads its hook as a fresh `__main__` module through importlib's bytecode cache.
   The child has its own input, output, argv, environment, working directory, import path and signal state.
 - The child reports its exit code, stdout and stderr to the dispatcher through a pipe.
@@ -111,8 +102,6 @@ that turns it on again.
   The preload worker waits for approval before it starts a hook.
   The worker checks its connection before each hook. If the dispatcher exits, the worker stops scheduling hooks.
 - Each hook with a configured budget has 10 seconds to read its budget.
-- The dispatcher checks the call's scope again if the showrunner PreToolUse child fails.
-  It refuses an enrolled call with protected scope and reports an unknown identity or target.
 - The preload worker pauses garbage collection during shared imports and restores the previous setting.
   The process that forks hooks freezes its objects to reduce page copying during child garbage collection.
   Imports made in one hook child end with that child.
