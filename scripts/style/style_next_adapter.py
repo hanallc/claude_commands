@@ -217,11 +217,15 @@ def check_current(observed: Observation, live: Observation) -> None:
             raise StaleSelection(f"stale selection: the {name} changed after cargo style read it")
 
 
+DecisionSource = Literal["scan", "direct"]
+
+
 @dataclass(frozen=True)
 class DecisionInput:
     path: Path
     store: Path | None
     production: Path | None
+    source: DecisionSource
 
 
 def _absolute_path(path: Path) -> str:
@@ -229,8 +233,8 @@ def _absolute_path(path: Path) -> str:
 
 
 def decisions_match(value: object, inputs: Sequence[DecisionInput]) -> bool:
-    """Check the decision paths, owners, and bytes against the current Python inputs."""
-    reported: dict[str, tuple[str | None, str | None, str]] = {}
+    """Compare the decision paths, owners, sources, and bytes with the Python inputs."""
+    reported: dict[str, tuple[str | None, str | None, str, str]] = {}
     try:
         for item in json_list(value):
             fields = json_object(item)
@@ -240,15 +244,16 @@ def decisions_match(value: object, inputs: Sequence[DecisionInput]) -> bool:
             store = fields["store"]
             production = fields["production"]
             reported[path] = (None if store is None else json_text(store),
-                              None if production is None else json_text(production), json_text(fields["sha256"]))
+                              None if production is None else json_text(production),
+                              json_text(fields["source"]), json_text(fields["sha256"]))
         expected = [(_absolute_path(item.path), item) for item in inputs]
         if reported.keys() != {path for path, _ in expected}:
             return False
         for path, item in expected:
-            store, production, sha256 = reported[path]
+            store, production, source, sha256 = reported[path]
             expected_store = None if item.store is None else _absolute_path(item.store)
             expected_production = None if item.production is None else _absolute_path(item.production)
-            if store != expected_store or production != expected_production:
+            if (store, production, source) != (expected_store, expected_production, item.source):
                 return False
             with item.path.open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:

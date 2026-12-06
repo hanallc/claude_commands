@@ -498,10 +498,11 @@ def without_approval(source: str) -> str:
     return "".join(line for line in source.splitlines(keepends=True) if not line.startswith("unit: "))
 
 
-def decision_reads(store: Path | None, production: Path | None, *paths: Path) -> list[dict[str, str | None]]:
+def decision_reads(store: Path | None, production: Path | None, *paths: Path,
+                   source: style_next_adapter.DecisionSource = "scan") -> list[dict[str, str | None]]:
     return [{"path": str(path), "store": None if store is None else str(store),
              "production": None if production is None else str(production),
-             "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+             "source": source, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
             for path in sorted(paths)]
 
 
@@ -516,7 +517,7 @@ class DecisionReadTests(unittest.TestCase):
             subfolder = root / "subfolder"
             subfolder.mkdir()
             production = root / "production.md"
-            inputs = [style_next_adapter.DecisionInput(subfolder / ".." / link.name, root, production)]
+            inputs = [style_next_adapter.DecisionInput(subfolder / ".." / link.name, root, production, "scan")]
             self.assertTrue(style_next_adapter.decisions_match(decision_reads(root, production, link), inputs))
             self.assertFalse(style_next_adapter.decisions_match(decision_reads(root, production, target), inputs))
 
@@ -843,6 +844,24 @@ class InstalledBinaryTests(StylePlanFixture):
 
         self.check_decision_reply({"decisions_read": decision_reads(issue.parent, self.doc, issue)}, change=change)
 
+    def test_a_direct_read_cannot_replace_a_store_scan(self) -> None:
+        rule = self.rule("read")
+        proposal = self.approved_decision(rule, (), "rename")
+        issue = proposal.rename(proposal.with_name(".md"))
+        path = self.sources[0]
+        finding = self.tracked_finding(rule, path, "rename", "value", "fresh")
+        self.sync()
+        with self.ledger() as ledger:
+            ledger.file_held(finding, issue)
+            ticket = ledger.next_ticket_id()
+            ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha", [path], [rule],
+                              proposal=str(issue), finding_ids=(finding,))
+
+        direct = decision_reads(issue.parent, self.doc, issue, source="direct")
+        self.check_decision_reply({"decisions_read": direct})
+        scanned = decision_reads(issue.parent, self.doc, issue)
+        self.check_decision_reply({"decisions_read": scanned}, matches=True)
+
     def test_a_store_without_a_production_document_accepts_null(self) -> None:
         rule = self.rule("read")
         local = self.approved_decision(rule, (), "rename")
@@ -878,8 +897,8 @@ class InstalledBinaryTests(StylePlanFixture):
             _ = issue.write_bytes(issue.read_bytes() + b"\n")
 
         self.check_decision_reply({"decisions_read": []})
-        self.check_decision_reply({"decisions_read": decision_reads(None, None, issue)}, change=change)
-        self.check_decision_reply({"decisions_read": decision_reads(None, None, issue)}, matches=True)
+        self.check_decision_reply({"decisions_read": decision_reads(None, None, issue, source="direct")}, change=change)
+        self.check_decision_reply({"decisions_read": decision_reads(None, None, issue, source="direct")}, matches=True)
 
     def test_the_observation_and_effects_share_the_ledger_write_lock(self) -> None:
         self.proposals_field(self.root / "proposals")

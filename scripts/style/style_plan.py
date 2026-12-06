@@ -4221,20 +4221,21 @@ def _refill_decisions(folder: Path, unit: str, *, reads: list[style_next_adapter
                     scan(root, members.by_id(identity), local=False)
 
     if reads is not None:
-        def record(path: Path, root: Path | None, row: staff.StaffRow | None) -> None:
+        def record(path: Path, root: Path | None, row: staff.StaffRow | None,
+                   source: style_next_adapter.DecisionSource) -> None:
             document = row.doc if row is not None else None
             production = document.path if isinstance(document, (staff.LiveDoc, staff.WrappedDoc)) else None
-            reads.append(style_next_adapter.DecisionInput(path, root, production))
+            reads.append(style_next_adapter.DecisionInput(path, root, production, source))
 
         for path, (root, row, _) in paths.items():
-            record(path, root, row)
+            record(path, root, row, "scan")
         for path in set(direct).difference(paths):
             if not path.is_file():
                 continue
             absolute = Path(os.path.abspath(path))
             root = next((root for root in store_rows if absolute.parent == root or any(
                 absolute.is_relative_to(archive) for archive in record_store.archive_folders((root,)))), None)
-            record(path, root, store_rows[root] if root is not None else None)
+            record(path, root, store_rows[root] if root is not None else None, "direct")
         return ()
 
     owned = style_proposals.owned_decision_rules(unit)
