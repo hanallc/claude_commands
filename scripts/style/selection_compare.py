@@ -25,7 +25,7 @@ from enum import Enum
 from functools import partial
 from io import BufferedReader
 from pathlib import Path
-from typing import cast
+from typing import cast, overload
 
 from scripts.copies import copies
 from scripts.copies.copies import CapturedMount
@@ -60,10 +60,26 @@ class SelectionRun:
     def summary(self) -> ComparisonTrial:
         kind = reply_kind(self.effects.output, self.effects.status)
         paths: list[ComparisonPath] = ["new-work"] if kind == "assigned" else []
-        if self.effects.status == 0 and any(line.startswith("resume ") for line in self.effects.output.splitlines()):
+        # An assignment can list existing tickets without a resume call.
+        if self.effects.status == 0 and kind == "resume":
             paths.append("resume")
         return {"seconds": self.seconds, "memory_peak_bytes": self.memory_peak_bytes,
                 "reply_kind": kind, "refill_paths": paths}
+
+
+@dataclass(frozen=True)
+class FailedSelectionRun:
+    exit_code: int
+    diagnostic: str
+    seconds: float
+    memory_peak_bytes: int | None
+
+    def summary(self) -> ComparisonTrial:
+        return {"seconds": self.seconds, "memory_peak_bytes": self.memory_peak_bytes, "reply_kind": "failed",
+                "refill_paths": [], "failure": {"exit_code": self.exit_code, "diagnostic": self.diagnostic}}
+
+
+type SelectionTrial = SelectionRun | FailedSelectionRun
 
 
 class CaptureStart(Enum):
@@ -446,8 +462,18 @@ def prepare_new_work(saved: SelectionSnapshot, folder: Path) -> None:
     shutil.rmtree(private)
 
 
+@overload
 def run_selection(saved: SelectionSnapshot, folder: Path, source: style_config.ReaderSource, bwrap: str, *,
-                  trial_scope: TrialScope | None = None) -> SelectionRun:
+                  trial_scope: None = None) -> SelectionRun: ...
+
+
+@overload
+def run_selection(saved: SelectionSnapshot, folder: Path, source: style_config.ReaderSource, bwrap: str, *,
+                  trial_scope: TrialScope) -> SelectionTrial: ...
+
+
+def run_selection(saved: SelectionSnapshot, folder: Path, source: style_config.ReaderSource, bwrap: str, *,
+                  trial_scope: TrialScope | None = None) -> SelectionTrial:
     private = folder / source.value
     prepare_copy(saved, folder, private)
     view = selection_view(saved, folder, private, source, bwrap)
@@ -459,21 +485,24 @@ def run_selection(saved: SelectionSnapshot, folder: Path, source: style_config.R
               + "sys.argv[split + 1:]))")
     command = python_runner(runner, str(report), *(str(path) for path in saved.effect_paths), "--", *view.entrypoint)
     command = [*view.mounts, *command]
+    started = time.monotonic()
     memory_peak = None
     if trial_scope is None:
-        started = time.monotonic()
         result = selection_process(command, view.environment)
         seconds = time.monotonic() - started
+        if result.returncode not in SELECTION_EXIT_CODES:
+            raise style_ledger.LedgerError(f"{source} selection: {failure_detail(result)}")
     else:
         metrics = private / "scope.json"
         result = trial_scope(command, view.environment, metrics)
         if not metrics.is_file():
-            raise ValueError(f"comparison scope: {failure_detail(result)}")
+            diagnostic = f"the comparison scope did not record measurements ({failure_detail(result)})"
+            return FailedSelectionRun(result.returncode, diagnostic, time.monotonic() - started, None)
         measurement = read_scope_measurement(metrics)
         seconds = measurement["seconds"]
         memory_peak = measurement["memory_peak_bytes"]
-    if result.returncode not in SELECTION_EXIT_CODES:
-        raise style_ledger.LedgerError(f"{source} selection: {failure_detail(result)}")
+        if result.returncode not in SELECTION_EXIT_CODES:
+            return FailedSelectionRun(result.returncode, failure_detail(result), seconds, memory_peak)
     effects = SelectionEffects(result.returncode, normalize_reply(result.stdout),
                                saved.private_path(private, saved.plan).read_text(encoding="utf-8"),
                                ledger_rows(private / saved.ledger_relative), read_effect_files(report))
@@ -493,7 +522,7 @@ def _bubblewrap() -> str:
     return bwrap
 
 
-type SelectionRunner = Callable[[SelectionSnapshot, Path, style_config.ReaderSource, str], SelectionRun]
+type SelectionRunner = Callable[[SelectionSnapshot, Path, style_config.ReaderSource, str], SelectionTrial]
 COMPARISON_PATHS: tuple[tuple[ComparisonPath, CaptureStart], ...] = (
     ("new-work", CaptureStart.NEW_WORK),
     ("resume", CaptureStart.CURRENT),
@@ -509,12 +538,15 @@ def compare_trials(repo: Path, unit: str, start: CaptureStart, run: SelectionRun
             prepare_new_work(saved, folder)
         python = run(saved, folder, style_config.ReaderSource.PYTHON, bwrap)
         rust = run(saved, folder, style_config.ReaderSource.RUST, bwrap)
-        if reject_queued_sync and start is CaptureStart.NEW_WORK and any(
-                trial.effects.output.rstrip().endswith("queued main sync") for trial in (python, rust)):
-            raise style_ledger.LedgerError("new-work capture: queued main sync blocked selection")
-        changes = tuple(differences(python.effects, rust.effects))
-        staff_changed = record.changed()
-    status: ComparisonStatus = ("staff changed" if staff_changed else "differ") if changes else "same"
+        changes: tuple[str, ...] = ()
+        status: ComparisonStatus = "reader failed"
+        if isinstance(python, SelectionRun) and isinstance(rust, SelectionRun):
+            if reject_queued_sync and start is CaptureStart.NEW_WORK and any(
+                    trial.effects.output.rstrip().endswith("queued main sync") for trial in (python, rust)):
+                raise style_ledger.LedgerError("new-work capture: queued main sync blocked selection")
+            changes = tuple(differences(python.effects, rust.effects))
+            staff_changed = record.changed()
+            status = ("staff changed" if staff_changed else "differ") if changes else "same"
     stamp = datetime.now(user_zone()).isoformat(timespec="seconds")
     label = f"{stamp} tip {saved.tip}"
     if changes:
@@ -555,6 +587,8 @@ def compare_batch(repo: Path, unit: str, count: int, staff_retries: int, report_
                             totals["differ"] += 1
                             report["status"] = "differ"
                             return 1
+                        elif result["status"] == "reader failed":
+                            reason = "reader failed"
                         elif path in result["python"]["refill_paths"] and path in result["rust"]["refill_paths"]:
                             totals["same"] += 1
                             break

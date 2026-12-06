@@ -114,7 +114,12 @@ type TrialReply = BlockedReply | Literal["assigned", "resume", "merge_wait", "sy
                                         "style_branch_wait", "failed", "unknown"]
 type Scenario = Literal["cold", "no_change", "one_commit", "assign"]
 type ComparisonPath = Literal["new-work", "resume"]
-type ComparisonStatus = Literal["same", "differ", "staff changed"]
+type ComparisonStatus = Literal["same", "differ", "staff changed", "reader failed"]
+
+
+class ReaderFailure(TypedDict):
+    exit_code: int
+    diagnostic: str
 
 
 class ComparisonTrial(TypedDict):
@@ -122,6 +127,7 @@ class ComparisonTrial(TypedDict):
     memory_peak_bytes: int | None
     reply_kind: TrialReply
     refill_paths: list[ComparisonPath]
+    failure: NotRequired[ReaderFailure]
 
 
 class ComparisonResult(TypedDict):
@@ -146,7 +152,7 @@ class ComparisonTotals(TypedDict):
 class UnresolvedComparison(TypedDict):
     path: ComparisonPath
     number: int
-    reason: Literal["path not reached", "staff retry limit"]
+    reason: Literal["path not reached", "staff retry limit", "reader failed"]
 
 
 class ComparisonReport(TypedDict):

@@ -173,11 +173,16 @@ class SelectionBatchTests(unittest.TestCase):
         self.assertEqual(report["totals"]["new-work"]["same"], 10)
         self.assertEqual(report["totals"]["resume"]["same"], 10)
 
-    def test_trial_reports_both_paths_when_the_reply_contains_both(self) -> None:
+    def test_assignment_with_existing_tickets_does_not_prove_resume(self) -> None:
         trial = selection_compare.SelectionRun(
             SelectionEffects(0, "resume 13\nphase written: 14\n", "", {}, {}), 0.5, 100)
         self.assertEqual(trial.summary(), {"seconds": 0.5, "memory_peak_bytes": 100, "reply_kind": "assigned",
-                                           "refill_paths": ["new-work", "resume"]})
+                                           "refill_paths": ["new-work"]})
+
+    def test_trial_counts_an_explicit_resume_reply(self) -> None:
+        trial = selection_compare.SelectionRun(SelectionEffects(0, "resume 13\n", "", {}, {}), 0.5, 100)
+        self.assertEqual(trial.summary(), {"seconds": 0.5, "memory_peak_bytes": 100, "reply_kind": "resume",
+                                           "refill_paths": ["resume"]})
 
 
 class SelectionCompareFixture(StylePlanFixture):
@@ -455,6 +460,43 @@ class SelectionCompareTests(SelectionCompareFixture):
                                             "refill_paths": ["new-work"]})
         self.assertEqual(current["path"], "resume")
         self.assertEqual(batch["unresolved"], [{"path": "resume", "number": 1, "reason": "path not reached"}])
+
+    def test_batch_keeps_both_scope_measurements_when_a_reader_fails(self) -> None:
+        _ = self.approved_decision("global:rust/read.md", (self.sources[0],), "type")
+        report = self.root / "batch.json"
+        measured: list[str] = []
+
+        def scope(command: list[str], environment: dict[str, str], metrics: Path) -> subprocess.CompletedProcess[str]:
+            measured.append(environment["STYLE_TEST_SELECTION_SOURCE"])
+            number = len(measured)
+            readings: ScopeReadings = {"seconds": number / 4, "memory_peak": str(number * 100), "pids_peak": "10"}
+            _ = metrics.write_text(json.dumps(readings))
+            if number in (1, 4):
+                return subprocess.CompletedProcess(command, 137, "", "trial scope killed a process\n")
+            return selection_compare.selection_process(command, environment)
+
+        code = selection_compare.main(["batch", "--repo", str(self.repo), "--unit", "names", "--trials", "1",
+                                       "--report", str(report)], comparison_scope=scope)
+        self.assertEqual(code, 2, report.read_text())
+        batch = cast(ComparisonReport, json.loads(report.read_text()))
+        new_work, current = batch["runs"]
+        self.assertEqual(measured, ["python", "rust", "python", "rust"])
+        self.assertEqual(batch["status"], "unresolved")
+        self.assertEqual([new_work["status"], current["status"]], ["reader failed", "reader failed"])
+        self.assertEqual(batch["unresolved"], [
+            {"path": "new-work", "number": 1, "reason": "reader failed"},
+            {"path": "resume", "number": 1, "reason": "reader failed"},
+        ])
+        self.assertEqual(batch["totals"], {
+            "new-work": {"same": 0, "differ": 0, "unresolved": 1},
+            "resume": {"same": 0, "differ": 0, "unresolved": 1},
+        })
+        for number, reader in enumerate((new_work["python"], new_work["rust"], current["python"], current["rust"]), 1):
+            self.assertEqual(reader["seconds"], number / 4)
+            self.assertEqual(reader["memory_peak_bytes"], number * 100)
+        for reader in (new_work["python"], current["rust"]):
+            self.assertEqual(reader["refill_paths"], [])
+            self.assertEqual(reader.get("failure"), {"exit_code": 137, "diagnostic": "stderr: trial scope killed a process"})
 
 
 
