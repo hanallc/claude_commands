@@ -4281,6 +4281,38 @@ try {
             assert.ok(Math.abs(line.width - line.longest) <= 1,
               'The running tooltip must be as wide as its longest line. ' + JSON.stringify(line));
           }
+          // nate, 12-06 (List 2472): a tooltip with machine run times keeps each line on one line (List 875),
+          // stays inside the window at each row position, and shows each value in full.
+          // The run of nate's picture had no folder and no program memory, so no other rule sized its tooltip.
+          const bump = "natemerge (the user's bump: natemerge merge tests first while AWS holds the account)";
+          const {run_folder:_folder, program_memory:_memory, ...plainRun} = run;
+          servedReading = {...base, waiters:[], held_places:[], walk:[{...plainRun,
+            priority_entries:[{unit:'natemerge', why:"the user's bump: natemerge merge tests first while AWS holds the account"}],
+            priority_lines:[bump],
+            machine_runs:[{started_at:run.started_at, ended_at:run.started_at + 240, aws_ended:true, ended_text:'17:41 EST'},
+              {started_at:run.started_at + 300}]}]};
+          for (const width of [1440, 600]) {
+            await call('Emulation.setDeviceMetricsOverride',{width,height:1400,deviceScaleFactor:1,mobile:false});
+            await navigate('memory_live.html');
+            const placed = await evaluate(`(() => {
+              const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+              const right = document.documentElement.clientWidth;
+              return [20, right / 2, right - 20].map(x => {
+                showTip('${key}', x, row.bottom + 8);
+                const tip = document.querySelector('#tip'), card = tip.firstElementChild, box = tip.getBoundingClientRect();
+                return {width:${width}, x:Math.round(x), inside:box.left >= 0 && box.right <= right,
+                  full:card.scrollWidth <= card.clientWidth + 1,
+                  bump:[...card.querySelectorAll(':scope > dd')].some(cell => cell.textContent === ${JSON.stringify(bump)}),
+                  oneLine:[...card.querySelectorAll(':scope > dd.machine-run')].every(cell => {
+                    const range = document.createRange();
+                    range.selectNodeContents(cell);
+                    return new Set([...range.getClientRects()].map(line => Math.round(line.top))).size === 1;
+                  })};
+              });
+            })()`);
+            assert.ok(placed.every(place => place.inside && place.full && place.bump && place.oneLine),
+              'The machine run tooltip must stay inside the window and show each value in full. ' + JSON.stringify(placed));
+          }
           servedReading = {...base, walk:[run], waiters:[], held_places:[]};
           // The 1440 tooltip is about 643 px tall, so a 540 px window is shorter than the tooltip.
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:540,deviceScaleFactor:1,mobile:false});

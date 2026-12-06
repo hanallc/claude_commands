@@ -243,7 +243,6 @@ __PAGE_FRAME_STYLE__
 .tip dt { max-width: min(13rem, 51vw); }
 .tip dd { min-width: 0; }
 /* The user, 11-30 (List 875): a tooltip with machine run times keeps each line on one line. */
-#tip > .tip:has(dd.machine-run) { max-width: min(40rem, var(--tip-width, 40rem)); }
 .tip:has(dd.machine-run) :is(dt, dd) { max-width: none; white-space: nowrap; overflow-wrap: normal; }
 #tip[data-running] > .tip:not(.call-tip) {
   grid-template-columns: max-content minmax(min-content, 1fr) max-content; max-width: min(36rem, var(--tip-width, 36rem));
@@ -255,6 +254,10 @@ __PAGE_FRAME_STYLE__
 }
 #tip[data-running] > .tip:not(.call-tip) > dd.title { grid-column: 3; white-space: nowrap; }
 #tip[data-running] > .tip:not(.call-tip) > :is(.caption, .long, .program-memory) { grid-column: 1 / -1; }
+/* nate, 12-06 (List 2472): the tooltip stays inside the window and shows each value in full.
+   So a tooltip with machine run times is as wide as its longest line, up to the window width.
+   placeTipAt makes it smaller when the window is narrower than that line. */
+#tip > .tip:not(.call-tip, :has(.program-memory)):has(dd.machine-run) { min-width: min-content; max-width: var(--tip-width); }
 /* Targets show the Machine column icons, with a gap that leaves room for each badge. */
 .tip dt.target-icons { align-self: center; }
 .tip dd.target-icons { display: flex; justify-content: flex-end; align-items: center; gap: 12px; }
@@ -2629,7 +2632,7 @@ function placeTipAt(tip, x, y, fit, anchor, rows) {
   tip.style.setProperty("--tip-width", `${Math.max(0, clientWidth - 2 * inset)}px`);
   tip.style.setProperty("--tip-height", `${maxHeight}px`);
   fit?.(tip, maxHeight);
-  const wideTip = tip.querySelector(':scope > .tip:has(dd.folder, dd.path, .program-memory)');
+  const wideTip = tip.querySelector(':scope > .tip:has(dd.folder, dd.path, .program-memory, dd.machine-run)');
   if (wideTip) {
     tip.style.left = "0px";
     wideTip.style.zoom = "";
