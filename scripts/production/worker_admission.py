@@ -13,7 +13,7 @@ import re
 import sys
 from enum import Enum
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
 from scripts.agents import worker_lifecycle
 from scripts.herdr import pane_launch
@@ -293,19 +293,26 @@ def transcript_records(source: Path, *, offset: int = 0,
                        ) -> Generator[dict[str, object] | TornTranscriptRecord]:
     """Read transcript records from the supplied byte boundary."""
     with open_transcript(source, decode_timeout=decode_timeout) as stream:
-        _ = stream.seek(offset)
-        for line in stream:
-            if boundary is not TranscriptRecordBoundary.ALL_RECORDS and not line.endswith(b"\n"):
-                if boundary is TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL:
-                    yield IncompleteTranscriptTail()
-                break
-            try:
-                fields = cast(object, json.loads(line))
-            except (ValueError, RecursionError):
-                yield TornTranscriptRecord()
-                continue
-            if isinstance(fields, dict):
-                yield cast(dict[str, object], fields)
+        yield from transcript_stream_records(stream, offset=offset, boundary=boundary)
+
+
+def transcript_stream_records(stream: BinaryIO, *, offset: int = 0,
+                              boundary: TranscriptRecordBoundary = TranscriptRecordBoundary.ALL_RECORDS
+                              ) -> Generator[dict[str, object] | TornTranscriptRecord]:
+    """Read records from the supplied byte boundary in an open transcript."""
+    _ = stream.seek(offset)
+    for line in stream:
+        if boundary is not TranscriptRecordBoundary.ALL_RECORDS and not line.endswith(b"\n"):
+            if boundary is TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL:
+                yield IncompleteTranscriptTail()
+            break
+        try:
+            fields = cast(object, json.loads(line))
+        except (ValueError, RecursionError):
+            yield TornTranscriptRecord()
+            continue
+        if isinstance(fields, dict):
+            yield cast(dict[str, object], fields)
 
 
 def transcript_entries(source: Path, changed: set[str]) -> Generator[str | TornTranscriptRecord]:

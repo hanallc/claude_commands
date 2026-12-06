@@ -89,6 +89,16 @@ class TranscriptTests(unittest.TestCase):
                         with open_transcript(root / name):
                             self.fail("The reader opened a missing transcript.")
 
+    def test_missing_plain_transcript_with_a_looping_archive_reports_eloop(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            plain = Path(directory) / "session.jsonl"
+            archive = plain.with_suffix(".jsonl.zst")
+            archive.symlink_to(archive.name)
+            with self.assertRaises(OSError) as failure:
+                with open_transcript(plain):
+                    self.fail("The reader opened a looping archive.")
+            self.assertEqual(failure.exception.errno, errno.ELOOP)
+
     def test_plain_and_compressed_streams_keep_bytes_offsets_and_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

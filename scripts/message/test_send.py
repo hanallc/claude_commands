@@ -3335,7 +3335,6 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
               mock.patch.object(review_hold, "_review_root", return_value=review_root),
               mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
               mock.patch.object(os, "scandir", side_effect=scan),
-              mock.patch.object(cast(object, getattr(Path, "_globber")), "scandir", side_effect=scan),
               redirect_stderr(io.StringIO()) as errors):
             result = send.release_director_batch("recipient", force=True)
             self.assertEqual(result.outcome, "pending", result.detail)
@@ -3375,6 +3374,164 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
               redirect_stderr(io.StringIO()) as errors):
             result = send.release_director_batch("recipient", force=True)
         checked.assert_any_call(unreadable)
+        self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertTrue(send.once_accepted(batch.receipt))
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+
+    def test_director_timer_checks_later_accounts_after_a_transcript_symlink_loop(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        loop = self.root / ".claude2/projects/original/recipient.jsonl"
+        loop.parent.mkdir(parents=True)
+        loop.symlink_to(loop.name)
+        resolve = Path.resolve
+
+        def resolve_on_python312(path: Path, strict: bool = False) -> Path:
+            if path == loop:
+                raise RuntimeError("Fixture transcript symlink loop")
+            return resolve(path, strict=strict)
+
+        with (mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve_on_python312),
+              mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+            self.assertEqual(result.outcome, "pending", result.detail)
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            readable = self.root / ".claude3/projects/original/recipient.jsonl"
+            readable.parent.mkdir(parents=True)
+            _ = readable.write_text(stream({"type": "user", "origin": {"kind": "peer"},
+                                            "message": {"role": "user", "content": receipt}}))
+            retry = send.release_director_batch("recipient", force=True)
+        self.assertEqual(retry, send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertTrue(send.once_accepted(batch.receipt))
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+
+    def test_director_timer_keeps_the_group_when_the_plain_transcript_check_reports_eloop(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        source = self.root / ".claude2/projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(stream({"type": "user", "origin": {"kind": "peer"},
+                                      "message": {"role": "user", "content": receipt}}))
+        compressed = subprocess.run(["zstd", "-q", "-c"], input=b'{"type":"assistant"}\n',
+                                    capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = source.with_suffix(".jsonl.zst").write_bytes(compressed.stdout)
+        plain = source.resolve(strict=True)
+        stat = Path.stat
+        checks = 0
+
+        def read_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            nonlocal checks
+            if path == plain:
+                checks += 1
+                if checks == 2:
+                    raise OSError(errno.ELOOP, "Fixture transcript source check failed")
+            return stat(path, follow_symlinks=follow_symlinks)
+
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(Path, "stat", autospec=True, side_effect=read_stat),
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+        self.assertEqual(checks, 2)
+        self.assertEqual(result.outcome, "pending", result.detail)
+        self.assertIn("Fixture transcript source check failed", result.detail)
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        self.assertFalse(archive.exists())
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+
+    def test_director_timer_keeps_the_group_when_an_open_transcript_reports_enoent(self) -> None:
+        self.check_director_timer_transcript_stream_fault("read")
+
+    def test_director_timer_accepts_the_receipt_when_closing_the_transcript_fails(self) -> None:
+        self.check_director_timer_transcript_stream_fault("close")
+
+    def check_director_timer_transcript_stream_fault(self, fault: Literal["read", "close"]) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        source = self.root / ".claude2/projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        content = stream({"type": "user", "origin": {"kind": "peer"},
+                          "message": {"role": "user", "content": receipt}}).encode()
+        _ = source.write_bytes(content)
+        resolved = source.resolve(strict=True)
+        address = send.staff_queue_key(self.staff_rows["recipient"].id)
+        entry = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
+                             sent_header="", once_per_key=True, review_batch=True)
+        send.enqueue(entry, "Fixture queue entry", at, director_group=True)
+        queue = send.queue_path(address)
+        keys = send.STATE / "keys.json"
+        queued, saved = queue.read_bytes(), keys.read_bytes()
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        open_file = Path.open
+
+        class FaultyTranscript(io.BytesIO):
+            @override
+            def __next__(self) -> bytes:
+                if fault == "read":
+                    raise FileNotFoundError(errno.ENOENT, "Fixture open transcript read failed")
+                return super().__next__()
+
+            @override
+            def close(self) -> None:
+                if self.closed:
+                    return
+                super().close()
+                if fault == "close":
+                    raise OSError(errno.EIO, "Fixture transcript close failed")
+
+        def read(path: Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
+                 errors: str | None = None, newline: str | None = None) -> object:
+            if path == resolved and mode == "rb":
+                return FaultyTranscript(content)
+            return open_file(path, mode, buffering, encoding, errors, newline)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(Path, "open", autospec=True, side_effect=read),
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+        if fault == "read":
+            self.assertEqual(result.outcome, "pending", result.detail)
+            self.assertIn("Fixture open transcript read failed", result.detail)
+            self.assertEqual(keys.read_bytes(), saved)
+            self.assertEqual(queue.read_bytes(), queued)
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+        else:
+            self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
+            self.assertTrue(send.once_accepted(batch.receipt))
+            self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertFalse(archive.exists())
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+
+    def test_director_timer_finds_the_receipt_with_an_invalid_override(self) -> None:
+        self.check_director_timer_receipt_after_a_home_lookup_error("override")
+
+    def test_director_timer_finds_the_receipt_in_an_absolute_override_after_home_lookup_fails(self) -> None:
+        self.check_director_timer_receipt_after_a_home_lookup_error("home")
+
+    def check_director_timer_receipt_after_a_home_lookup_error(self, fault: Literal["home", "override"]) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        config = self.root / ("override" if fault == "home" else ".claude2")
+        source = config / "projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(stream({"type": "user", "origin": {"kind": "peer"},
+                                      "message": {"role": "user", "content": receipt}}))
+        review_root = key.state_path.parent.parent
+        override = str(config) if fault == "home" else "~fixture-missing-claude-account/.claude"
+        with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": override}),
+              mock.patch.object(review_hold, "_review_root", return_value=review_root),
+              mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              redirect_stderr(io.StringIO()) as errors, ExitStack() as stack):
+            if fault == "home":
+                _ = stack.enter_context(mock.patch.object(Path, "home", side_effect=RuntimeError("Fixture home lookup failed")))
+            result = send.release_director_batch("recipient", force=True)
         self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
         self.assertTrue(send.once_accepted(batch.receipt))
         self.assertFalse(review_hold.has_producer_batch(key))
@@ -3455,18 +3612,27 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.relayed, [])
 
     def test_director_timer_reads_the_project_returned_before_a_listing_error(self) -> None:
+        self.check_director_timer_partial_project_listing(receipt_found=True)
+
+    def test_director_timer_keeps_the_group_when_an_open_project_listing_reports_enoent(self) -> None:
+        self.check_director_timer_partial_project_listing(receipt_found=False)
+
+    def check_director_timer_partial_project_listing(self, *, receipt_found: bool) -> None:
         at = self.director_batch()
         key, batch, receipt = self.pending_director_group(at)
         projects = self.root / ".claude2/projects"
         source = projects / "original/recipient.jsonl"
         source.parent.mkdir(parents=True)
-        _ = source.write_text(stream({"type": "user", "origin": {"kind": "peer"},
-                                      "message": {"role": "user", "content": receipt}}))
+        if receipt_found:
+            _ = source.write_text(stream({"type": "user", "origin": {"kind": "peer"},
+                                          "message": {"role": "user", "content": receipt}}))
         scandir = os.scandir
 
         def project_entries(entries: Iterator[os.DirEntry[str]]) -> Iterator[os.DirEntry[str]]:
             yield next(entries)
-            raise OSError(errno.EIO, "Fixture project listing failed")
+            if receipt_found:
+                raise OSError(errno.EIO, "Fixture project listing failed")
+            raise FileNotFoundError(errno.ENOENT, "Fixture open project listing failed")
 
         @contextmanager
         def list_projects(path: str | os.PathLike[str]) -> Generator[Iterator[os.DirEntry[str]]]:
@@ -3477,9 +3643,15 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
               mock.patch.object(os, "scandir", side_effect=list_projects),
               redirect_stderr(io.StringIO()) as errors):
             result = send.release_director_batch("recipient", force=True)
-        self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
-        self.assertTrue(send.once_accepted(batch.receipt))
-        self.assertFalse(review_hold.has_producer_batch(key))
+        if receipt_found:
+            self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
+            self.assertTrue(send.once_accepted(batch.receipt))
+            self.assertFalse(review_hold.has_producer_batch(key))
+        else:
+            self.assertEqual(result.outcome, "pending", result.detail)
+            self.assertIn("Fixture open project listing failed", result.detail)
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            self.assertFalse(key.state_path.with_suffix(".undeliverable").exists())
         self.assertEqual(errors.getvalue(), "")
         self.assertEqual(self.relayed, [])
 
@@ -3580,10 +3752,18 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertFalse(archive.exists())
             self.assertEqual(errors.getvalue(), "")
             self.assertEqual(self.relayed, [])
-            elapsed = 40 + send.delivery_timeout()
+            elapsed = 40 + send.delivery_timeout() - 1
+            before_expiry = send.release_director_batch("recipient", force=True)
+            self.assertEqual(before_expiry.outcome, "pending", before_expiry.detail)
+            self.assertEqual(keys.read_bytes(), saved)
+            self.assertEqual(queue.read_bytes(), queued)
+            self.assertFalse(archive.exists())
+            self.assertEqual(errors.getvalue(), "")
+            self.assertEqual(self.relayed, [])
+            elapsed += 1
             report = send.release_director_batch("recipient", force=True)
             self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
-        self.assertEqual(reads, [unreadable, unreadable])
+        self.assertEqual(reads, [unreadable, unreadable, unreadable])
         self.assertEqual(report.outcome, "failed")
         self.assertTrue(archive.is_file())
         self.assertFalse(queue.exists())

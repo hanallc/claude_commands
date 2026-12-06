@@ -2436,6 +2436,7 @@ def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool 
 
     first_error: Exception | None = None
     seen: set[Path] = set()
+    matched = False
     try:
         operation_deadline.check()
         configs, first_error = transcripts.discover_claude_config_dirs(check_deadline=operation_deadline.check)
@@ -2447,28 +2448,39 @@ def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool 
                         for source in (candidate, candidate.with_suffix(".jsonl.zst")):
                             operation_deadline.check()
                             try:
-                                resolved = source.resolve(strict=True)
+                                resolved = Path(os.path.realpath(source, strict=True))
                                 if resolved in seen or not S_ISREG(resolved.stat().st_mode):
                                     continue
-                                seen.add(resolved)
-                                timeout = operation_deadline.remaining()
-                                with closing(worker_admission.transcript_records(
-                                        resolved, decode_timeout=None if timeout == math.inf else timeout)) as records:
-                                    for record in records:
-                                        operation_deadline.check()
-                                        if isinstance(record, dict) and _director_receipt_in_record(record, receipt["text"]):
-                                            return True
                             except FileNotFoundError:
                                 continue
+                            except (OSError, ValueError) as error:
+                                first_error = first_error or error
+                                continue
+                            seen.add(resolved)
+                            timeout = operation_deadline.remaining()
+                            try:
+                                with ExitStack() as resources:
+                                    try:
+                                        stream = resources.enter_context(transcripts.open_transcript(
+                                            resolved, decode_timeout=None if timeout == math.inf else timeout))
+                                    except FileNotFoundError:
+                                        continue
+                                    for record in worker_admission.transcript_stream_records(stream):
+                                        operation_deadline.check()
+                                        if isinstance(record, dict) and _director_receipt_in_record(record, receipt["text"]):
+                                            matched = True
+                                            return True
                             except (OSError, ValueError, subprocess.SubprocessError) as error:
+                                if matched:
+                                    return True
                                 first_error = first_error or error
             except FileNotFoundError:
                 continue
             except (OSError, ValueError) as error:
+                if matched:
+                    return True
                 first_error = first_error or error
         operation_deadline.check()
-    except FileNotFoundError:
-        pass
     except OSError as error:
         first_error = first_error or error
     return first_error if first_error is not None else False

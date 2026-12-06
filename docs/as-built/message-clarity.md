@@ -112,10 +112,12 @@ The scan keeps the first error from account discovery, project listing, file che
 It checks each project as the folder listing returns it.
 The scan continues with readable paths within its deadline.
 A decoder that cannot start counts as a scan error.
-A missing file or folder counts as a miss.
+A missing path during lookup or open counts as a miss.
+An error after a file or folder opens counts as a scan error.
 If the scan finds no receipt, a read error or an expired deadline makes the result incomplete.
 The release checks each scan result against the current claim under the message lock.
 A matching receipt settles the group, even if the match finishes after the deadline.
+A matching receipt remains valid if closing the transcript fails.
 A complete miss ends a due group, even if the scan starts before the saved limit.
 An incomplete scan can end a group only after one delivery timeout has passed since the saved limit.
 A shorter caller deadline prevents an incomplete scan from ending the group.

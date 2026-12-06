@@ -73,10 +73,10 @@ def config_dirs() -> list[Path]:
 
 
 def discover_claude_config_dirs(*, check_deadline: Callable[[], None] | None = None
-                               ) -> tuple[list[Path], OSError | None]:
+                               ) -> tuple[list[Path], OSError | RuntimeError | None]:
     """Return the readable Claude config folders and the first discovery error."""
     directories: set[Path] = set()
-    first_error: OSError | None = None
+    first_error: OSError | RuntimeError | None = None
     try:
         with os.scandir(Path.home()) as entries:
             for entry in entries:
@@ -94,11 +94,14 @@ def discover_claude_config_dirs(*, check_deadline: Callable[[], None] | None = N
                     first_error = first_error or error
     except FileNotFoundError:
         pass
-    except OSError as error:
+    except (OSError, RuntimeError) as error:
         first_error = first_error or error
     override = os.environ.get("CLAUDE_CONFIG_DIR")
     if override:
-        directories.add(Path(override).expanduser())
+        try:
+            directories.add(Path(override).expanduser())
+        except RuntimeError as error:
+            first_error = first_error or error
     return sorted(directories), first_error
 
 
@@ -135,9 +138,16 @@ def claude_transcript_candidates(config_dir: Path, session_id: str) -> Generator
     """Yield one logical path per project. Report directory read errors to the caller."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
         raise ValueError("invalid Claude session ID")
-    with os.scandir(config_dir / "projects") as projects:
-        for project in projects:
-            yield Path(project.path) / f"{session_id}.jsonl"
+    opened = False
+    try:
+        with os.scandir(config_dir / "projects") as projects:
+            opened = True
+            for project in projects:
+                yield Path(project.path) / f"{session_id}.jsonl"
+    except FileNotFoundError as error:
+        if not opened:
+            raise
+        raise OSError(f"Cannot read the projects folder for {config_dir}. {error}") from error
 
 
 def transcript_stems(root: Path) -> list[str]:
@@ -164,11 +174,19 @@ def in_account_projects(source: Path) -> bool:
 
 
 def transcript_source(path: Path) -> Path:
-    if path.suffix != ".zst" and not path.exists():
-        compressed = path.with_suffix(path.suffix + ".zst")
-        if compressed.exists():
-            return compressed
-    return path
+    if path.suffix == ".zst":
+        return path
+    try:
+        _ = path.stat()
+        return path
+    except FileNotFoundError:
+        pass
+    compressed = path.with_suffix(path.suffix + ".zst")
+    try:
+        _ = compressed.stat()
+        return compressed
+    except FileNotFoundError:
+        return path
 
 
 def _decoder_command(source: Path) -> list[str]:
@@ -231,7 +249,10 @@ def open_transcript(path: Path, *, decode_timeout: float | None = None) -> Gener
         except subprocess.CalledProcessError:
             _ = source.stat()
             raise
-        _ = stream.seek(0)
+        try:
+            _ = stream.seek(0)
+        except FileNotFoundError as error:
+            raise OSError(f"Cannot rewind the decoded transcript {source}. {error}") from error
         yield stream
 
 
