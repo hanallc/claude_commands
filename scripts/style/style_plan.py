@@ -3270,12 +3270,16 @@ def waiting_checkpoint(ledger: style_ledger.Ledger, ticket: style_ledger.TicketR
     original = EditedFiles(ledger.repo, ledger, UnitBranchTip(ticket["base"]), FootprintRole.TICKET_BASE)
     if not ticket["base"] or original.uncertain_of_ticket(ticket):
         raise style_ledger.LedgerError("waiting base footprint cannot be proved")
-    files = frozenset((*edits.of_ticket(ticket), *original.of_ticket(ticket)))
+    commits = edits.commits()
+    reserved: frozenset[str] = frozenset()
+    if isinstance(origin, style_ledger.ApprovedProposal):
+        reserved = ledger.pipeline_footprint(ticket, frozenset((*commits, ticket["base"])))
+    files = reserved.union(edits.of_ticket(ticket), original.of_ticket(ticket))
     if not files:
         raise style_ledger.LedgerError("empty waiting footprint")
     from scripts.style import coverage_report
 
-    crates = tuple(sorted({member.directory for commit in edits.commits()
+    crates = tuple(sorted({member.directory for commit in commits
                            for member in coverage_report.workspace(ledger, commit)}, key=len, reverse=True))
     work = WaitingCheckpoint(ticket["id"], checkpoint, files, crates)
     _ = work.protected(files)
