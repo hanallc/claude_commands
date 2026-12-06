@@ -3473,6 +3473,114 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertFalse(review_hold.has_producer_batch(key))
         self.assertTrue(send.once_accepted(batch.receipt))
 
+    @contextmanager
+    def unreadable_relay_refusal(self, entry_id: str, *, unreadable: Callable[[], bool] = lambda: True
+                                 ) -> Generator[None]:
+        refusal = send.relay_refusal_path(entry_id)
+        read_text = Path.read_text
+
+        def read(path: Path, encoding: str | None = None, errors: str | None = None,
+                 newline: str | None = None) -> str:
+            if path == refusal and unreadable():
+                raise PermissionError(errno.EACCES, "Refusal read failed")
+            return read_text(path, encoding=encoding, errors=errors, newline=newline)
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=read):
+            yield
+
+    def assert_director_receipt_settled(self, key: review_hold.BatchRecipientKey,
+                                        batch: review_hold.ReservedMessageBatch) -> None:
+        self.assertTrue(send.once_accepted(batch.receipt))
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertFalse(key.state_path.with_suffix(".undeliverable").exists())
+        self.assertEqual(self.relayed, [])
+
+    def test_director_release_uses_saved_acceptance_when_the_refusal_is_unreadable(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at, owner_alive=True)
+        send.record_once(batch.receipt)
+        self.assertTrue(send.pending_deliveries(send.read_key_states()[batch.receipt]))
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              self.unreadable_relay_refusal(receipt.removeprefix("Batch receipt: "))):
+            self.assertEqual(send.release_director_batch("recipient"), send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assert_director_receipt_settled(key, batch)
+
+    def test_director_release_scans_a_transcript_when_the_refusal_is_unreadable(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        source = self.root / ".claude2/projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(stream({"type": "user", "origin": {"kind": "peer"},
+                                      "message": {"role": "user", "content": receipt}}))
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=39)),
+              self.unreadable_relay_refusal(receipt.removeprefix("Batch receipt: "))):
+            self.assertEqual(send.release_director_batch("recipient"), send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assert_director_receipt_settled(key, batch)
+
+    def test_director_release_uses_current_acceptance_before_rechecking_refusals(self) -> None:
+        at = self.director_batch()
+        for proof in ("transcript", "resolved"):
+            with self.subTest(proof=proof):
+                key, batch, receipt = self.pending_director_group(at)
+                scanned = False
+
+                def scan(_receipt: send.RelayTranscriptReceipt) -> bool:
+                    nonlocal scanned
+                    scanned = True
+                    if proof == "resolved":
+                        with send.key_states() as states:
+                            pending = states[batch.receipt].setdefault("pending", {})
+                            original = pending["session:recipient"]
+                            assert not isinstance(original, str)
+                            pending["session:former"] = {**original, "postmaster": {
+                                "stage": "resolved", "outcome": "queued", "entry_id": "f" * 32,
+                                "owner_pid": 987654, "owner_start": "saved owner lifetime",
+                            }}
+                    return proof == "transcript"
+
+                with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=39)),
+                      mock.patch.object(send, "director_relay_transcript_received", side_effect=scan),
+                      self.unreadable_relay_refusal(receipt.removeprefix("Batch receipt: "),
+                                                   unreadable=lambda: scanned)):
+                    result = send.release_director_batch("recipient")
+                self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
+                self.assertTrue(scanned)
+                self.assert_director_receipt_settled(key, batch)
+
+    def test_director_release_retries_a_stopped_ready_claim_when_the_refusal_is_unreadable(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at, ready=True)
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=39)),
+              self.unreadable_relay_refusal(receipt.removeprefix("Batch receipt: "))):
+            result = send.release_director_batch("recipient")
+            self.assertEqual(result.outcome, "sent", result.detail)
+            self.assertEqual(send.release_director_batch("recipient").outcome, "skipped")
+        self.assertEqual([message.key for message in self.relayed], [batch.receipt])
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertTrue(send.once_accepted(batch.receipt))
+
+    def test_a_due_retryable_claim_allows_the_release_to_check_a_younger_receipt(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        receipt = "Batch receipt: " + "f" * 32
+        with send.key_states() as states:
+            state = states[batch.receipt]
+            state["once_delivery_interrupted"] = True
+            pending = state.setdefault("pending", {})
+            original = pending["session:recipient"]
+            assert not isinstance(original, str)
+            pending["session:younger"] = {**original, "started": (at + timedelta(seconds=2)).isoformat(),
+                "postmaster": {"stage": "relay-unconfirmed", "entry_id": "f" * 32, "owner_pid": 987654,
+                               "owner_start": "saved owner lifetime",
+                               "transcript_receipt": {"session": "younger", "text": receipt}}}
+        source = self.root / ".claude2/projects/original/younger.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(stream({"type": "user", "origin": {"kind": "peer"},
+                                      "message": {"role": "user", "content": receipt}}))
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)):
+            self.assertEqual(send.release_director_batch("recipient"), send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assert_director_receipt_settled(key, batch)
+
     def test_director_release_queues_an_unwritten_claim_after_the_limit(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at, ready=True)
