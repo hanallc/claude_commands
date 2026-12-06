@@ -1,7 +1,7 @@
 """Real-Git acceptance tests for the standing gate checkout contract."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 import io
@@ -1581,21 +1581,22 @@ source_check_seconds=1
         self.assertFalse(capture.root.exists())
         self.assertEqual(tracked.read_text(), "new live change\n")
 
-    def test_live_capture_refuses_a_vanished_required_registration(self) -> None:
+    def test_live_capture_propagates_a_registration_copy_error(self) -> None:
         linked = self.base / "linked"
         _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(linked))
         registration = git_files.at(linked).git_dir
-        copy_file = shutil.copy2
+        scan = os.scandir
 
-        def copy_then_remove(source: str | Path, target: str | Path, *, follow_symlinks: bool = True) -> str | Path:
-            copied = copy_file(source, target, follow_symlinks=follow_symlinks)
-            if source == linked / ".git":
-                shutil.rmtree(registration)
-            return copied
+        def scan_with_error(
+            path: str | os.PathLike[str] | int | None = None,
+        ) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+            if path == registration:
+                raise PermissionError(f"{registration}: cannot read")
+            return scan(path)
 
         with (copies.live_worktree_capture() as capture,
-              mock.patch.object(shutil, "copy2", new=copy_then_remove),
-              self.assertRaisesRegex(FileNotFoundError, re.escape(str(registration)))):
+              mock.patch.object(os, "scandir", new=scan_with_error),
+              self.assertRaisesRegex(PermissionError, re.escape(str(registration)))):
             _ = capture.save_checkouts({linked}, set(), self.base / "staff.json")
 
     def test_live_capture_releases_its_lease_on_term(self) -> None:

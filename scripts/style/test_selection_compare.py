@@ -248,6 +248,20 @@ class SelectionCaptureTests(StylePlanFixture):
             for tree in (self.style, self.unit):
                 self.assertTrue((metadata / "worktrees" / tree.name / "HEAD").is_file())
 
+    def test_capture_keeps_a_worktree_registration_outside_staff(self) -> None:
+        self.proposals_field(self.style / "proposals")
+        self.sync()
+        unlisted = self.root / "unlisted"
+        _ = self.git("worktree", "add", "-q", "--detach", str(unlisted))
+        common = self.repo / ".git"
+        with (mock.patch.object(style_reader, "reader_binary", return_value=Path(sys.executable)),
+              selection_compare.private_snapshot(self.repo, "names") as (_, saved, _)):
+            self.assertNotIn(unlisted, {mount.live for mount in saved.checkouts.mounts})
+            metadata = saved.private_path(saved.capture.root / "before", common)
+            relative = Path("worktrees") / unlisted.name
+            self.assertEqual(files_in(metadata / relative),
+                             {metadata / path.relative_to(common): data for path, data in files_in(common / relative).items()})
+
 
 class SelectionCompareTests(SelectionCompareFixture):
     @override
