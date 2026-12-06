@@ -56,7 +56,7 @@ def _read_rows(repo: Path, database: Path, ids: Sequence[str],
 
 def rename_proofs(repo: Path, database: Path, identity: str, target: str) -> FindingReplies:
     """Read the rename proofs for one finding at the caller's target."""
-    return _read_rows(repo, database, (identity,), _RENAME_SCHEMA, ("--rename-target", target))
+    return _read_rows(repo, database, (identity,), _RENAME_SCHEMA, ("--rename-only", "--rename-target", target))
 
 
 def rename_refusal(row: Mapping[str, object]) -> approved_renames.OuterBindingBlocked | approved_renames.OuterBindingUnproved:

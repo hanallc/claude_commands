@@ -19,11 +19,12 @@ from pathlib import Path
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, ClassVar, TypedDict, cast, override
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict, cast, override
 from unittest import mock
 from scripts.style import rules
 from scripts.style.style_config import StyleUnitAssignment
-from scripts.style import style_ledger
+from scripts.style import style_config, style_finding, style_ledger
 from scripts.style.approved_renames import AppliedCheck
 from scripts.style import style_rules
 from scripts.style.style_reader_test_support import oracle_reader
@@ -96,6 +97,30 @@ def legacy_overlapping_tickets() -> Generator[None]:
     """Seed ticket combinations that an earlier ledger allowed."""
     with mock.patch.object(style_ledger.Ledger, "_check_reservation_overlap"):
         yield
+
+
+@contextmanager
+def assert_finding_proof_source(source: Literal["python", "rust"], python_method: str) -> Generator[None]:
+    """Observe the real Rust process and the Python proof for one call."""
+    binary = os.environ["STYLE_TEST_FINDING_BINARY"]
+    rust = mock.Mock(wraps=subprocess.run)
+    finding_subprocess = SimpleNamespace(run=rust, DEVNULL=subprocess.DEVNULL)
+    with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": source, "STYLE_READER_BINARY": binary}),
+          mock.patch.object(style_config, "reader_protocol", return_value=1),
+          mock.patch.object(style_finding, "subprocess", finding_subprocess),
+          mock.patch.object(style_ledger.Ledger, python_method, autospec=True,
+                            side_effect=getattr(style_ledger.Ledger, python_method)) as python):
+        yield
+    if source == "rust":
+        rust.assert_called()
+        python.assert_not_called()
+        for call in rust.call_args_list:
+            command = cast(list[str], call.args[0])
+            if command[:2] != [binary, "finding"]:
+                raise AssertionError(f"expected the real cargo-style finding process, got {command[:2]!r}")
+    else:
+        python.assert_called()
+        rust.assert_not_called()
 
 
 @dataclass(frozen=True)

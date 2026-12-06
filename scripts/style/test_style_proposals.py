@@ -25,7 +25,7 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from threading import Event
-from typing import cast, final, override
+from typing import Literal, cast, final, override
 from unittest import mock
 
 
@@ -36,7 +36,7 @@ from scripts.style import style_ledger
 from scripts.style import style_proposals
 from scripts.style import unit_plans
 from scripts.style import add_style, style_config
-from scripts.style.ledger_test_support import write_style_units
+from scripts.style.ledger_test_support import assert_finding_proof_source, write_style_units
 from scripts.style import approved_renames
 from scripts.style import refill_facts
 from scripts.style import style_rules
@@ -97,10 +97,8 @@ class StyleProposalsTests(unittest.TestCase):
                                kind="restructure", before="old layout", after="new layout")
             _ = self.commit_tip(ledger, {disappearing: None})
             before = self.written(ledger)
-        def follow(source: str, *options: str) -> tuple[int, str]:
-            with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": source,
-                                               "STYLE_READER_BINARY": os.environ["STYLE_TEST_FINDING_BINARY"]}),
-                  mock.patch.object(style_config, "reader_protocol", return_value=1),
+        def follow(source: Literal["python", "rust"], *options: str) -> tuple[int, str]:
+            with (assert_finding_proof_source(source, "_declaration_reading"),
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                 code = style_proposals.main(["follow", "--repo", str(self.repo), "--proposals", str(self.proposals), *options])
             self.assertEqual(code, 0, errors.getvalue())
@@ -125,9 +123,7 @@ class StyleProposalsTests(unittest.TestCase):
             before = self.written(ledger)
         replies: list[str] = []
         for source in ("python", "rust"):
-            with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": source,
-                                               "STYLE_READER_BINARY": os.environ["STYLE_TEST_FINDING_BINARY"]}),
-                  mock.patch.object(style_config, "reader_protocol", return_value=1),
+            with (assert_finding_proof_source(source, "applied_check"),
                   self.ledger() as ledger, redirect_stdout(io.StringIO()) as out):
                 _ = style_proposals.reopen(ledger, issue, "parent", dry_run=True)
                 replies.append(out.getvalue())

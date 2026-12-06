@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.ledger_test_support import assert_finding_proof_source, ticket_owner_id
 
 import hashlib
 import json
@@ -16,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast, final
 from unittest import mock
-from scripts.style import style_config, style_ledger
+from scripts.style import style_ledger
 from scripts.style import rules
 from scripts.style.approved_renames import AppliedInCode, Folder, NoAppliedCheck, NoOuterBindingBlock, RenameNotApplied
 from scripts.style import declarations
@@ -45,9 +45,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         for source in ("python", "rust"):
             copy = self.root / f"held-built-{source}.sqlite"
             style_ledger.backup_ledger(ledger.database, copy)
-            with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": source,
-                                               "STYLE_READER_BINARY": os.environ["STYLE_TEST_FINDING_BINARY"]}),
-                  mock.patch.object(style_config, "reader_protocol", return_value=1),
+            with (assert_finding_proof_source(source, "_built_check"),
                   mock.patch.object(style_ledger, "_now", return_value=fixed_time),
                   style_ledger.Ledger(self.repo, copy) as reading):
                 for identity in ids:
@@ -65,9 +63,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             with self.subTest(source=source):
                 copy = self.root / f"first-sync-{source}.sqlite"
                 style_ledger.backup_ledger(ledger.database, copy)
-                with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": source,
-                                                   "STYLE_READER_BINARY": os.environ["STYLE_TEST_FINDING_BINARY"]}),
-                      mock.patch.object(style_config, "reader_protocol", return_value=1),
+                with (assert_finding_proof_source(source, "_built_check"),
                       style_ledger.Ledger(self.repo, copy) as reading):
                     reading.mark_built(identity)
                     finding, = reading.named_held((identity,))
@@ -3167,9 +3163,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
 
     @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_rust_follows_the_same_live_outside_rename_examples(self) -> None:
-        with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": "rust",
-                                           "STYLE_READER_BINARY": os.environ["STYLE_TEST_FINDING_BINARY"]}),
-              mock.patch.object(style_config, "reader_protocol", return_value=1)):
+        with assert_finding_proof_source("rust", "_declaration_reading"):
             self._assert_live_outside_rename_examples()
 
     def _assert_live_outside_rename_examples(self) -> None:
