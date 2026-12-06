@@ -2332,8 +2332,8 @@ print({json.dumps(answer)!r})
             _ = self.git("merge", "-q", "--ff-only", self.tip, cwd=self.style)
             ledger.set_tip(self.tip, "style/main")
 
-    def fake_berth_release(self, settled: str = "", retry: str = "", *,
-                           directors: tuple[str, ...] = (), retry_attempts: int = 1) -> Path:
+    def fake_berth_release(self, settled: str = "", retry: str = "", *, directors: tuple[str, ...] = (),
+                           retry_attempts: int = 1, foreign_root: Path | None = None) -> Path:
         settled, retry = (BERTH_CLAIMS[label] if label else "" for label in (settled, retry))
         directors = tuple(BERTH_CLAIMS[label] for label in directors)
         calls = self.root / "berth-release-calls"
@@ -2349,7 +2349,7 @@ print({json.dumps(answer)!r})
             "merge_extent": {"status": "not_derived", "protection": [{"kind": "file", "path": self.sources[0]}]},
         }
         foreign = {**snapshot, "reservation_id": BERTH_CLAIMS["foreign"],
-                   "holder": {"worktree_root": str(self.style), "branch": "refs/heads/style/main"}}
+                   "holder": {"worktree_root": str(foreign_root or self.style), "branch": "refs/heads/style/main"}}
         _ = executable.write_text(f"""#!{sys.executable}
 import json, subprocess, sys
 from pathlib import Path
@@ -2995,6 +2995,24 @@ else:
                 self.assertEqual(connection.execute("SELECT reservation FROM ticket_berth_releases").fetchall(),
                                  [(BERTH_CLAIMS["director"],)])
         self.assertTrue(record.is_file())
+
+    def test_removed_checkout_on_the_board_does_not_stop_the_release(self) -> None:
+        self.sync()
+        path = self.sources[0]
+        rule = self.assign_ticket("1583", path)
+        self.checkpoint_ticket("1583", path, rule)
+        removed = self.root / "removed-checkout"
+        calls = self.fake_berth_release(directors=("director",), foreign_root=removed)
+        skipped = f"style_ledger: skipped missing holder checkout {str(removed)!r} from Berth claim {BERTH_CLAIMS['foreign']}"
+        runs = self.root / "runs"
+        runs.mkdir()
+        errors = io.StringIO()
+        with (self.ledger() as ledger, mock.patch.object(unit_runs, "run_roots", return_value=(runs,)),
+              mock.patch.object(berth_board, "read_board", side_effect=read_berth_board), redirect_stderr(errors)):
+            self.merge_ticket("1583")
+            self.assertEqual(ledger.ticket_get("1583")["state"], "merged")
+        self.assertEqual(errors.getvalue().splitlines().count(skipped), 1)
+        self.assertEqual(self.released(calls), ["director"])
 
     def test_missing_peer_checkout_defers_release_and_allows_independent_merge(self) -> None:
         self.sync()

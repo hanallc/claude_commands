@@ -3241,7 +3241,7 @@ class Ledger:
         if access == LedgerAccess.READ_WRITE:
             database.parent.mkdir(parents=True, exist_ok=True)
         self._staff_resolver: session_staff.RowResolver | None = resolver
-        self._reported_stale_phase_holders: set[tuple[Path, Path]] = set()
+        self._reported_missing_holders: set[tuple[Path, str]] = set()
         self._connection: sqlite3.Connection = (
             sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=BUSY_TIMEOUT_SECONDS)
             if access != LedgerAccess.READ_WRITE else sqlite3.connect(database, timeout=BUSY_TIMEOUT_SECONDS))
@@ -5956,7 +5956,7 @@ class Ledger:
                 except (OSError, ValueError) as error:
                     raise _HolderReleaseCheckRefused(f"ticket {ticket}: {error}") from error
                 checked.add(directory)
-            holders = phase_reservation.phase_claim_holders(checked, unit, self._reported_stale_phase_holders)
+            holders = phase_reservation.phase_claim_holders(checked, unit, self._reported_missing_holders)
             if self._has_berth_table("ticket_berth_claims"):
                 exact = cast(list[tuple[object, str, str | None]], self._connection.execute(
                     "SELECT c.reservation,c.worktree,t.state FROM ticket_berth_claims c LEFT JOIN tickets t ON t.id=c.ticket "
@@ -6017,7 +6017,11 @@ class Ledger:
             claims: list[str] = []
             for claim in board.reservations():
                 reservation = phase_reservation.berth_claim_id(claim.reservation_id, "Berth board")
-                if claim.lifecycle in ("active", "outstanding") and phase_reservation.holder_path(claim.holder_worktree_root) == worktree:
+                if claim.lifecycle not in ("active", "outstanding"):
+                    continue
+                holder = phase_reservation.existing_holder(
+                    claim.holder_worktree_root, f"Berth claim {reservation}", self._reported_missing_holders)
+                if holder == worktree:
                     claims.append(reservation)
             if not claims:
                 return None

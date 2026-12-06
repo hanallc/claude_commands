@@ -1181,9 +1181,20 @@ def holder_path(path: Path) -> Path:
     return resolved
 
 
+def existing_holder(checkout: Path, source: str, reported: set[tuple[Path, str]]) -> Path | None:
+    """Resolve a holder checkout. Report a removed checkout once and return None."""
+    try:
+        return holder_path(checkout)
+    except FileNotFoundError:
+        if (checkout, source) not in reported:
+            print(f"style_ledger: skipped missing holder checkout {str(checkout)!r} from {source}", file=sys.stderr)
+            reported.add((checkout, source))
+        return None
+
+
 def _phase_record_worktree(directory: Path, run: Path, record: Path, saved: Path | None,
                            by_id: dict[str, staff.StaffRow], open_runs: dict[Path, staff.StaffRow],
-                           *, keep_missing: bool, reported: set[tuple[Path, Path]]) -> Path | None:
+                           *, keep_missing: bool, reported: set[tuple[Path, str]]) -> Path | None:
     path = directory / WORKTREE_FILE
     override_text = _optional_record_text(path)
     override = Path(override_text.strip()) if override_text is not None else None
@@ -1211,22 +1222,14 @@ def _phase_record_worktree(directory: Path, run: Path, record: Path, saved: Path
     checkout = saved if saved is not None else expected
     if checkout is None:
         raise StateRefused(f"{directory}: the phase has no recorded holder")
-    try:
+    if keep_missing:
         return holder_path(checkout)
-    except FileNotFoundError:
-        if keep_missing:
-            raise
-        if (checkout, record) not in reported:
-            print(f"style_ledger: skipped missing holder checkout {str(checkout)!r} from record {str(record)!r}",
-                  file=sys.stderr)
-            reported.add((checkout, record))
-        return None
-
+    return existing_holder(checkout, f"record {str(record)!r}", reported)
 
 
 def _phase_claim(path: Path, run: Path, by_id: dict[str, staff.StaffRow],
                  open_runs: dict[Path, staff.StaffRow], *, keep_missing: bool,
-                 reported: set[tuple[Path, Path]]) -> tuple[str, Path] | None:
+                 reported: set[tuple[Path, str]]) -> tuple[str, Path] | None:
     try:
         state = _read_release_state(path)
     except FileNotFoundError:
@@ -1268,7 +1271,7 @@ def _phase_directory_for_record(path: Path, run: Path, phase: str) -> Path:
     return directory
 
 
-def phase_claim_holders(checked: set[Path], unit: str, reported: set[tuple[Path, Path]]) -> dict[str, Path]:
+def phase_claim_holders(checked: set[Path], unit: str, reported: set[tuple[Path, str]]) -> dict[str, Path]:
     """Read phase claims. Skip missing checkouts for other runs that the ledger does not name."""
     rows = _holder_staff_rows()
     by_id: dict[str, staff.StaffRow] = {}
