@@ -104,16 +104,17 @@ When a relay owner exits with a pending delivery, the next release scans the dir
 At the saved limit, the release scans the transcripts for every pending claim, including claims that have not started writing.
 The release checks the claim before it reads the queue at the saved limit.
 The scan reads plain and compressed files and checks user records and queued prompts from peers.
-The scan resolves symlinks and reads each real file once.
+The scan reads each resolved file once and uses its suffix to select the decoder.
 The scan skips damaged transcript lines.
 Before the saved limit, each scan uses the earlier of the caller's deadline and the claim's saved limit.
 At the saved limit, the scan uses the delivery timeout, subject to the caller's deadline.
-If the shorter caller deadline ends that scan, the release leaves the claim, saved limit, and queue in place.
+If the caller's shorter deadline ends the scan, the release leaves the claim, saved limit, and queue in place.
+The release also keeps the claim, saved limit, and queue if a scan starts before the saved limit and times out.
 The next release scans again.
 The release checks each scan result against the current claim under the message lock.
 A matching receipt settles the group, even if the match finishes after the deadline.
-A complete miss or a timeout on the full scan budget at the saved limit ends the group.
-An early timeout alone keeps the group reserved.
+A complete miss ends a due group, even if the scan starts before the saved limit.
+A timeout ends a group only if the scan starts at or after the saved limit and uses its full delivery timeout.
 Receipt queries leave pending director claims for the release to check.
 Before the saved limit, a queue row or pause marker can confirm acceptance.
 The release completes the group on the same thread with the existing immediate lock checks.

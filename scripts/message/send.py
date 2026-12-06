@@ -2448,7 +2448,7 @@ def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
                     seen.add(resolved)
                     timeout = operation_deadline.remaining()
                     with closing(worker_admission.transcript_records(
-                            source, decode_timeout=None if timeout == math.inf else timeout)) as records:
+                            resolved, decode_timeout=None if timeout == math.inf else timeout)) as records:
                         for record in records:
                             operation_deadline.check()
                             if isinstance(record, dict) and _director_receipt_in_record(record, receipt["text"]):
@@ -6727,17 +6727,15 @@ def once_relay_status(key: str, *, require_readable: bool = False, receipt_query
             if at_limit or (claim["stage"] == "relay-unconfirmed" and _owner_released(claim)):
                 result: bool | TimeoutError
                 caller_deadline = worker_lifecycle.effective_deadline()
+                if at_limit and scan_timeout is None:
+                    scan_timeout = delivery_timeout()
+                    scan_deadline = time.monotonic() + scan_timeout
                 try:
-                    if at_limit and scan_timeout is None:
-                        scan_timeout = delivery_timeout()
-                        scan_deadline = time.monotonic() + scan_timeout
                     with operation_deadline.within(scan_deadline if at_limit else scan_started + seconds_left):
                         result = receipt is not None and director_relay_transcript_received(receipt)
                 except TimeoutError as error:
-                    if at_limit and caller_deadline < scan_deadline:
-                        continue
-                    result = error
-                if scan_timeout is None and director_relay_limit_reached(attempt):
+                    result = False if at_limit and caller_deadline >= scan_deadline else error
+                if scan_timeout is None and isinstance(result, bool) and director_relay_limit_reached(attempt):
                     scan_timeout = delivery_timeout()
                     scan_deadline = time.monotonic() + scan_timeout
                 scanned[address] = (attempt, result)
@@ -6774,7 +6772,7 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
                          if pending.get(address) == attempt}
         due = {address for address, attempt in pending.items() if director and attempt.get("once_per_key")
                and "postmaster" in attempt and director_relay_limit_reached(attempt)}
-        due_scans = due.intersection(current_scans)
+        due_scans = {address for address in due if isinstance(current_scans.get(address), bool)}
         early_timeout = next((result for address, result in current_scans.items()
                               if address not in due and isinstance(result, TimeoutError)), None)
         # Check matches, then due claims without a result, then completed scans of due claims.
@@ -6790,10 +6788,10 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
                     return BatchSubmissionUnconfirmed(CODEX_PANE_UNCONFIRMED)
                 return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
             scan = current_scans.get(address)
+            if address in due and address not in due_scans:
+                return RepeatPending(str(scan) if isinstance(scan, TimeoutError) else POSTMASTER_UNCONFIRMED)
             if early_timeout is not None and scan is not True and address not in due_scans:
                 raise early_timeout
-            if address in due and scan is None:
-                return RepeatPending(POSTMASTER_UNCONFIRMED)
             receipt_found = None
             if scan is True or address in due_scans:
                 receipt_found = scan is True
@@ -7653,6 +7651,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     if isinstance(prior, DirectorRelayLimitReached):
                         report_timeout = prior.timeout
                         prior = DirectorBatchUndeliverable("failed", prior.reason)
+                    if isinstance(prior, RepeatPending):
+                        return Result("pending", prior.reason)
                     remaining = replace(batch, messages=undelivered_director_messages(batch))
                 except (OSError, ValueError) as error:
                     return Result("retry", f"the undeliverable group record is unreadable at {archive}: {error}")
@@ -7662,8 +7662,6 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     if relay_limit_reached:
                         _ = completion.enter_context(director_completion_deadline())
                     prior = DirectorBatchUndeliverable("failed", archived.reason)
-                if isinstance(prior, RepeatPending):
-                    return Result("pending", prior.reason)
                 transferred = False
                 if isinstance(prior, DirectorBatchUndeliverable):
                     result = prior
