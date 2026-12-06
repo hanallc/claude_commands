@@ -2561,10 +2561,10 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
     if director_receipt_found is not True and reservation["stage"] in ("direct-relay-ready", "relay-unconfirmed"):
         try:
             refused = recover_relay_refusal(states, key, recipient, reservation)
-        except RelayRefusalUnreadable as error:
+        except RelayRefusalUnreadable:
             if director_batch:
                 raise
-            return RepeatPending(str(error))
+            refused = False
         if refused:
             release_postmaster_claim(state, recipient, pending)
             return ClaimGranted()

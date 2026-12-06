@@ -2799,6 +2799,70 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertTrue(send.once_accepted(batch.receipt))
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
 
+    def test_producer_batch_confirms_the_transcript_when_the_refusal_read_fails(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Producer report.").outcome, "kept")
+        key = review_hold.ProducerBatchKey("recipient")
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        entry_id = "0123456789abcdef0123456789abcdef"
+        receipt = f"Batch receipt: {entry_id}"
+        source = self.root / "recipient.jsonl"
+        _ = source.write_text(stream({"type": "user", "message": {"role": "user", "content": receipt}}))
+        owner = send.PostmasterOwner(entry_id=entry_id, owner_pid=os.getpid(), owner_start="saved owner lifetime")
+        with send.key_states() as states:
+            states[batch.receipt] = {"last": {}, "pending": {"session:recipient": {
+                "started": at.isoformat(), "limit_seconds": 40, "once_per_key": True,
+                "postmaster": send.RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", **owner,
+                    transcript_receipt={"session": "recipient", "text": receipt}),
+            }}, "batch_submission": send.SubmittingBatch(stage="submitting", owner_pid=owner["owner_pid"],
+                                                         owner_start=owner["owner_start"])}
+        refusal = send.relay_refusal_path(entry_id)
+        read_text = Path.read_text
+
+        def read(path: Path, encoding: str | None = None, errors: str | None = None,
+                 newline: str | None = None) -> str:
+            if path == refusal:
+                raise OSError(errno.EIO, "Refusal read failed")
+            return read_text(path, encoding=encoding, errors=errors, newline=newline)
+
+        with (mock.patch.object(Path, "read_text", autospec=True, side_effect=read),
+              mock.patch.object(sessions, "transcript_locations", return_value=[source]),
+              mock.patch.object(send, "now", return_value=at + timedelta(seconds=60))):
+            result = send.release_producer_batch(key)
+        self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertTrue(send.once_accepted(batch.receipt))
+        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+        self.assertEqual(self.relayed, [])
+
+    def test_ordinary_keyed_send_recovers_a_stopped_claim_when_the_refusal_read_fails(self) -> None:
+        self.session("recipient", "Recipient")
+        key = "ordinary-key"
+        entry_id = "0123456789abcdef0123456789abcdef"
+        with send.key_states() as states:
+            states[key] = {"last": {}, "pending": {"session:recipient": {
+                "started": send.now().isoformat(), "limit_seconds": 40, "once_per_key": True,
+                "postmaster": send.DirectRelayReady(stage="direct-relay-ready", entry_id=entry_id,
+                    owner_pid=os.getpid(), owner_start="saved owner lifetime"),
+            }}}
+        refusal = send.relay_refusal_path(entry_id)
+        read_text = Path.read_text
+
+        def read(path: Path, encoding: str | None = None, errors: str | None = None,
+                 newline: str | None = None) -> str:
+            if path == refusal:
+                raise PermissionError(errno.EACCES, "Refusal read denied")
+            return read_text(path, encoding=encoding, errors=errors, newline=newline)
+
+        options = local_options(["--to", "session:recipient", "--text", "Ordinary report.",
+                                 "--key", key, "--once-per-key"])
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=read):
+            result = send.send(options)
+            self.assertEqual(result.outcome, "sent", result.detail)
+            self.assertEqual(send.send(options), send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertEqual([message.key for message in self.relayed], [key])
+        self.assertTrue(send.once_accepted(key))
+
     def test_non_producer_messages_still_send_at_once(self) -> None:
         self.session("recipient", "Recipient")
         result = self.send_producer("New update.")
