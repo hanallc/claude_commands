@@ -29,7 +29,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -3144,6 +3144,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         key, batch, _ = self.pending_director_group(at, ready=True)
         saved = (send.STATE / "keys.json").read_bytes()
         with mock.patch.object(send, "now", return_value=at + timedelta(seconds=39)):
+            self.check_receipt_query_during_reservation_fault(key, batch.receipt)
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(send.main(["once-receipt", batch.receipt]), send.EXIT["pending"])
             self.assertEqual((send.STATE / "keys.json").read_bytes(), saved)
@@ -3172,6 +3173,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             with (self.subTest(second=second),
                   mock.patch.object(send, "now", return_value=at + timedelta(seconds=second)),
                   redirect_stdout(io.StringIO())):
+                self.check_receipt_query_during_reservation_fault(key, batch.receipt)
                 self.assertEqual(send.main(["once-receipt", batch.receipt]), send.EXIT["pending"])
                 self.assertEqual((send.STATE / "keys.json").read_bytes(), saved)
         source = self.root / ".claude2/projects/original/recipient.jsonl"
@@ -3195,6 +3197,10 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         saved = (send.STATE / "keys.json").read_bytes()
         with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
               redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO())):
+            queue = send.queue_path(address)
+            queued = queue.read_bytes()
+            self.check_receipt_query_during_reservation_fault(key, batch.receipt)
+            self.assertEqual(queue.read_bytes(), queued)
             self.assertEqual(send.main(["once-receipt", batch.receipt]), send.EXIT["pending"])
             self.assertEqual((send.STATE / "keys.json").read_bytes(), saved)
             result = send.release_director_batch("recipient", force=True)
@@ -3205,6 +3211,24 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertFalse(review_hold.has_producer_batch(key))
         self.assertFalse(send.queue_path(address).exists())
         self.assertEqual([entry.key for entry in self.relayed], [f"{batch.receipt}:undeliverable:staff:fixture"])
+        self.assertEqual([entry["detail"] for entry in self.log() if entry.get("key") == batch.receipt], [result.detail])
+
+    def check_receipt_query_during_reservation_fault(self, key: review_hold.BatchRecipientKey, receipt: str) -> None:
+        keys = send.STATE / "keys.json"
+        saved = keys.read_bytes()
+        read_text = Path.read_text
+
+        def read(path: Path, encoding: str | None = None, errors: str | None = None,
+                 newline: str | None = None) -> str:
+            if path == key.state_path:
+                raise OSError(errno.EIO, "Reservation read failed")
+            return read_text(path, encoding=encoding, errors=errors, newline=newline)
+
+        with (mock.patch.object(Path, "read_text", autospec=True, side_effect=read),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(send.main(["once-receipt", receipt]), send.EXIT["pending"])
+        self.assertEqual(output.getvalue().splitlines(), ["PENDING: no durable acceptance receipt"])
+        self.assertEqual(keys.read_bytes(), saved)
 
     def test_director_group_ends_when_the_receipt_scan_times_out_at_the_limit(self) -> None:
         at = self.director_batch()
@@ -3696,7 +3720,9 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
         def read(path: Path, encoding: str | None = None, errors: str | None = None,
                  newline: str | None = None) -> str:
-            if path in (key.state_path, send.STATE / "keys.json"):
+            if path == key.state_path:
+                raise FileNotFoundError(errno.ENOENT, "The reservation is missing")
+            if path == send.STATE / "keys.json":
                 raise OSError(errno.EIO, "Fixture state read failed")
             return read_text(path, encoding=encoding, errors=errors, newline=newline)
 
@@ -3716,6 +3742,51 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("Other message.", delivered)
         self.assertNotIn("Original report.", delivered)
         self.assertEqual([entry["key"] for entry in send.read_queue(send.queue_path(address))], [batch.receipt])
+
+    def test_a_settled_producer_row_drains_after_an_archive_read_fault(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey(str(self.staff_rows["recipient"].id))
+        self.assertEqual(self.send_producer("Producer report.").outcome, "kept")
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        address = send.staff_queue_key(self.staff_rows["recipient"].id)
+        entry = send.Message(address, "fixture", "Grouped messages", "Producer report.", batch.receipt,
+                             sent_header="", once_per_key=True)
+        send.enqueue(entry, "Fixture queue entry", at, director_group=True)
+        path = review_hold.BatchRecipientKey.director("other").state_path
+        path.touch()
+        archive = path.with_suffix(".undeliverable")
+        archive.mkdir()
+        read_text, iterdir, stat = Path.read_text, Path.iterdir, Path.stat
+
+        def read(record: Path, encoding: str | None = None, errors: str | None = None,
+                 newline: str | None = None) -> str:
+            if record == path:
+                raise OSError(errno.EIO, "Reservation read failed")
+            return read_text(record, encoding=encoding, errors=errors, newline=newline)
+
+        def records(directory: Path) -> Iterator[Path]:
+            return iter(sorted(iterdir(directory), key=lambda record: record != path))
+
+        def read_stat(record: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if record.parent == archive:
+                raise OSError(errno.EIO, "Archive lookup failed")
+            return stat(record, follow_symlinks=follow_symlinks)
+
+        with mock.patch.object(Path, "stat", autospec=True, side_effect=read_stat):
+            with (mock.patch.object(Path, "read_text", autospec=True, side_effect=read),
+                  mock.patch.object(Path, "iterdir", autospec=True, side_effect=records)):
+                self.assertTrue(send.recover_once(batch.receipt))
+            path.unlink()
+            review_hold.settle_producer_batch(key, batch, at.timestamp(), review_hold.BatchSettlement.ACCEPTED)
+            self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+            self.assertEqual(send.pending(address), "")
+            self.assertEqual([row["key"] for row in send.read_queue(send.queue_path(address))], [batch.receipt])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(send.main(["once-receipt", batch.receipt]), send.EXIT["pending"])
+        self.assertEqual(send.pending(address).count("Producer report."), 1)
+        self.assertEqual(send.pending(address), "")
+        self.assertFalse(send.queue_path(address).exists())
 
     def test_saved_director_expiry_blocks_recovery_after_an_archive_write_fails(self) -> None:
         at = self.director_batch()

@@ -127,7 +127,10 @@ The mailbox and receipt recovery skip a director group if its saved expiry decis
 The archive protects the group if the claim or reservation is unreadable.
 The mailbox also skips the row if the archive lookup, read, or validation fails.
 When a reservation identifies the owner, the lookup uses only that owner's archive.
-If an I/O error blocks a read of the `.batches` directory, the producer-batch row waits until the directory is readable.
+The reservation search continues after a read error.
+If the search cannot identify the owner after a read error, receipt queries leave the claim and its saved limit in place.
+When ownership is unknown, a producer-batch row waits while the batch directory, a reservation, or a director archive folder is unreadable.
+This wait can also apply after settlement clears a producer reservation.
 The drain continues with the other rows.
 The release settles the group after queue cleanup succeeds.
 A later timer retries cleanup or settlement when either step fails.

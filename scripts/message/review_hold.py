@@ -1124,15 +1124,19 @@ def reserved_batch(key: BatchRecipientKey) -> ReservedMessageBatch | NoReservedM
 
 def reserved_batch_path(group_id: str) -> Path | None:
     """Read the reservation ID from the atomic batch records."""
+    read_error: Exception | None = None
     for path in _batch_directory().iterdir():
         if path.suffix != ".json":
             continue
         try:
             release = _read_batch_record(path).get("releasing")
-        except (OSError, ValueError, RecursionError, AttributeError):
+        except (OSError, ValueError, RecursionError, AttributeError) as error:
+            read_error = error
             continue
         if isinstance(release, dict) and cast(dict[str, object], release).get("id") == group_id:
             return path
+    if read_error is not None:
+        raise ValueError("A batch reservation is unreadable.") from read_error
     return None
 
 
