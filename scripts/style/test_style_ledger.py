@@ -2660,6 +2660,40 @@ else:
             self.assertEqual(phase_reservation.saved_ticket_claim(directory, "1583"), "phase-1583")
         self.assertEqual(self.released(calls), ["director"])
 
+    def test_holder_release_preserves_a_claim_during_checkpoint_publication(self) -> None:
+        self.sync()
+        first, second = self.sources[:2]
+        _ = self.modules_unit()
+        modules = self.root / "modules"
+        rule = self.assign_ticket("1583", first, unit="modules")
+        parent = self.git("rev-parse", "HEAD", cwd=modules)
+        _ = (modules / first).write_text("pub fn checkpoint_1583() {}\n")
+        _ = self.git("add", "--", first, cwd=modules)
+        _ = self.git("commit", "-qm", "Prepare ticket 1583", cwd=modules)
+        candidate = self.git("rev-parse", "HEAD", cwd=modules)
+        self.record(rule, first, candidate, ticket="1583")
+        session = self.root / "ticket-run-1583"
+        directory = phase_reservation.phase_directory(session, "7")
+        _ = phase_reservation.enroll(directory, "7", "board_ready")
+        self.assertTrue(phase_reservation.record_active(
+            directory, phase_reservation.Acquisition("phase-1583", "run", parent)))
+        calls = self.fake_berth_release(directors=("phase-1583", "director"))
+        with self.ledger() as ledger, mock.patch.object(berth_board, "read_board", side_effect=read_berth_board):
+            ticket = ledger.ticket_get("1583")
+            publication = style_ledger.PendingPublication(
+                "1583", ticket["branch"], parent, candidate, (first,), str(session), "7")
+            ledger.prepare_publication("1583", publication, ticket, ledger.open_ticket_reservation(ticket))
+            self.assertEqual(phase_reservation.saved_ticket_claim(directory, "1583", publishing=True), "phase-1583")
+            phase_reservation.committed(directory, candidate, "1583", self.unit)
+            rule = self.assign_ticket("1589", second)
+            self.checkpoint_ticket("1589", second, rule)
+            self.merge_ticket("1589")
+            self.assertEqual(ledger.ticket_get("1583")["state"], "assigned")
+            self.assertEqual(ledger.pending_publication(ticket["branch"]), publication)
+            self.assertEqual(ledger.ticket_get("1589")["state"], "merged")
+            self.assertEqual(phase_reservation.saved_ticket_claim(directory, "1583"), "phase-1583")
+        self.assertEqual(self.released(calls), ["director"])
+
     def test_unreadable_live_phase_record_defers_holder_releases_without_blocking_merge(self) -> None:
         directory = self.checkpoint_phase_in_names_worktree()
         _ = (directory / phase_reservation.STATE_FILE).write_text("{")
@@ -2670,7 +2704,63 @@ else:
             self.assertTrue(any(line.startswith("ticket 1589: holder releases stay pending: ticket 1583:") for line in changes))
             self.assertEqual(ledger.ticket_get("1589")["state"], "merged")
             self.assertEqual(ledger.ticket_get("1583")["state"], "checkpointed")
-            self.assertEqual(ledger.release_merged_reservations(), ())
+            self.assertTrue(any(release.still_held and "ticket 1583:" in release.line
+                                for release in ledger.release_merged_reservations()))
+        self.assertEqual(self.released(calls), [])
+
+    def test_holder_candidates_survive_merge_and_retry_after_a_peer_record_is_repaired(self) -> None:
+        directory = self.checkpoint_phase_in_names_worktree()
+        path = directory / phase_reservation.STATE_FILE
+        original = path.read_text()
+        _ = path.write_text("{")
+        calls = self.fake_berth_release(retry="director", directors=("phase-1583", "director"))
+        with mock.patch.object(berth_board, "read_board", side_effect=read_berth_board):
+            with mock.patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit) as failure:
+                self.merge_ticket("1589")
+            self.assertEqual(failure.exception.code, 2)
+        self.assertEqual(self.released(calls), [])
+        _ = self.fake_berth_release(retry="director", directors=("phase-1583", "director", "post-merge"))
+        with mock.patch.object(berth_board, "read_board", side_effect=AssertionError("read the holder board")):
+            with self.ledger() as ledger:
+                self.assertEqual(ledger.ticket_get("1589")["state"], "merged")
+                with self.assertRaisesRegex(style_ledger.LedgerError, "ticket 1583:"):
+                    ledger.retry_merged_berth_releases()
+            _ = path.write_text(original)
+            errors = io.StringIO()
+            with mock.patch.object(sys, "stderr", errors), self.assertRaises(SystemExit) as failure:
+                self.merge_ticket("1589")
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn("reservation director stays held: waiting for integration", errors.getvalue())
+            self.assertEqual(self.released(calls), ["director"])
+            with style_ledger.refill_lock(self.repo), self.ledger() as ledger:
+                self.assertEqual(ledger.release_merged_reservations(), ())
+                self.assertEqual(ledger.ticket_get("1583")["state"], "checkpointed")
+        self.assertEqual(self.released(calls), ["director", "director"])
+        self.assertEqual(phase_reservation.saved_ticket_claim(directory, "1583"), "phase-1583")
+
+    def test_deep_phase_record_defers_merge_and_holder_retry(self) -> None:
+        directory = self.checkpoint_phase_in_names_worktree()
+        nested_record = "[" * 10_000 + "]" * 10_000
+        _ = (directory / phase_reservation.STATE_FILE).write_text(nested_record)
+        calls = self.fake_berth_release(directors=("phase-1583", "director"))
+
+        def decode(value: str) -> object:
+            if value == nested_record:
+                raise RecursionError("phase record nesting exceeds the decoder limit")
+            return cast(object, json.loads(value))
+
+        decoder = mock.Mock(wraps=json, loads=decode)
+        with (self.ledger() as ledger,
+              mock.patch.object(berth_board, "read_board", side_effect=read_berth_board),
+              mock.patch.object(phase_reservation, "json", decoder)):
+            with self.assertRaisesRegex(phase_reservation.StateRefused, "phase reservation record is unreadable"):
+                _ = phase_reservation.release_held(directory, "1583", self.tip)
+            changes = ledger.reconcile("main", "style/main")
+            self.assertIn("ticket 1589: checkpointed -> merged", changes)
+            self.assertTrue(any(line.startswith("ticket 1583: berth holder release stays pending:") for line in changes))
+            self.assertEqual(ledger.ticket_get("1583")["state"], "checkpointed")
+            with self.assertRaisesRegex(style_ledger.LedgerError, "ticket 1583:.*phase reservation record is unreadable"):
+                ledger.retry_merged_berth_releases()
         self.assertEqual(self.released(calls), [])
 
     def test_saved_holder_release_rechecks_a_new_phase_reference(self) -> None:

@@ -610,9 +610,10 @@ This includes claims without a session mapping.
 The merge saves the IDs in the same transaction that marks the ticket merged.
 A lookup failure reports a pending release and leaves the ticket checkpointed.
 The merge validates its ticket's phase record before it changes the ticket state.
-Before it saves holder releases, the merge excludes claim IDs from live tickets' exact rows and phase records.
-If another live ticket's phase record is unreadable, the merge completes and reports pending holder releases.
-In that case, the merge saves no holder release IDs.
+The merge excludes claims from live tickets' exact rows and phase records.
+A pending checkpoint publication also protects the claim in its phase record.
+If a peer phase record is unreadable, the merge saves the candidate IDs and reports a pending release.
+Before release, the retry checks those IDs against the peer records.
 A final ticket's saved phase reference on the same worktree defers a holder release until the phase release clears.
 Reconcile records the pending result and continues with the tickets that can merge independently.
 Refill retries saved IDs. This preserves claims acquired after the merge.

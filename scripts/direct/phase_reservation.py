@@ -1097,24 +1097,33 @@ def _pending_release_record(path: Path, state: object) -> PendingPhaseRelease | 
     return PendingPhaseRelease(reservation, checkpoint, owner, worktree)
 
 
-def _read_pending_release(phase_dir: Path) -> PendingPhaseRelease | Literal["inactive"] | None:
+def _read_release_state(path: Path) -> object:
+    try:
+        return cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError, RecursionError) as error:
+        raise StateRefused(f"{path}: the phase reservation record is unreadable: {error}") from error
+
+
+def saved_ticket_claim(phase_dir: Path, ticket: str, *, publishing: bool = False) -> str:
+    """Read the claim in the phase record that a checkpoint or publication names."""
     path = phase_dir / STATE_FILE
     try:
-        state = cast(object, json.loads(path.read_text(encoding="utf-8")))
+        state = _read_release_state(path)
     except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as error:
-        raise StateRefused(f"{path}: the phase reservation record is unreadable: {error}") from error
-    return _pending_release_record(path, state)
-
-
-def saved_ticket_claim(phase_dir: Path, ticket: str) -> str:
-    """Read the claim in the phase record that this checkpoint names."""
-    record = _read_pending_release(phase_dir)
+        return ""
+    fields = _object(state)
+    if publishing and fields.get("kind") == ACTIVE:
+        claim = _recorded(fields)
+        if not claim.strip():
+            raise StateRefused(f"{path}: the active phase record needs a reservation ID")
+        return claim
+    record = _pending_release_record(path, state)
     if not isinstance(record, PendingPhaseRelease):
         return ""
     if record.ticket != ticket:
-        raise StateRefused(f"{phase_dir / STATE_FILE}: the pending phase record does not name ticket {ticket}")
+        raise StateRefused(f"{path}: the pending phase record does not name ticket {ticket}")
     return record.reservation_id
 
 
@@ -1127,7 +1136,11 @@ def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
     later commit that `merged` contains. Only an `active` reservation is released. berth's
     release snapshots its worktree's HEAD, so a worktree that moved off the checkpoint keeps the
     reservation held, as does a board that shows another lifecycle or does not confirm the release."""
-    pending = _read_pending_release(phase_dir)
+    path = phase_dir / STATE_FILE
+    try:
+        pending = _pending_release_record(path, _read_release_state(path))
+    except FileNotFoundError:
+        return ""
     if not isinstance(pending, PendingPhaseRelease) or pending.ticket != ticket or pending.worktree is None:
         return ""
     reservation, commit, worktree = pending.reservation_id, pending.checkpoint_commit, pending.worktree
