@@ -288,10 +288,11 @@ class TranscriptRecordBoundary(Enum):
 
 
 def transcript_records(source: Path, *, offset: int = 0,
+                       decode_timeout: float | None = None,
                        boundary: TranscriptRecordBoundary = TranscriptRecordBoundary.ALL_RECORDS
                        ) -> Generator[dict[str, object] | TornTranscriptRecord]:
     """Read transcript records from the supplied byte boundary."""
-    with open_transcript(source) as stream:
+    with open_transcript(source, decode_timeout=decode_timeout) as stream:
         _ = stream.seek(offset)
         for line in stream:
             if boundary is not TranscriptRecordBoundary.ALL_RECORDS and not line.endswith(b"\n"):

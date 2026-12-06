@@ -89,7 +89,7 @@ def transcript_source(path: Path) -> Path:
 
 
 @contextmanager
-def open_transcript(path: Path) -> Generator[BinaryIO]:
+def open_transcript(path: Path, *, decode_timeout: float | None = None) -> Generator[BinaryIO]:
     """Keep decompression outside memory and permit existing readers to seek."""
     source = transcript_source(path)
     if source.suffix != ".zst":
@@ -99,7 +99,9 @@ def open_transcript(path: Path) -> Generator[BinaryIO]:
     with tempfile.TemporaryFile() as stream:
         try:
             _ = subprocess.run(["zstd", "-q", "-d", "-c", "--", str(source)],
-                               stdout=stream, stderr=subprocess.PIPE, check=True)
+                               stdout=stream, stderr=subprocess.PIPE, check=True, timeout=decode_timeout)
+        except subprocess.TimeoutExpired as error:
+            raise TimeoutError(f"{source}: transcript decode timed out") from error
         except subprocess.CalledProcessError as error:
             if not source.exists():
                 raise FileNotFoundError(source) from error
