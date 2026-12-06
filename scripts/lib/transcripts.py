@@ -4,12 +4,61 @@ from __future__ import annotations
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
+import json
 import os
 import pwd
 import re
 import subprocess
 import tempfile
-from typing import BinaryIO
+import time
+from typing import BinaryIO, TypedDict, cast
+
+
+class ContentBlock(TypedDict, total=False):
+    type: str
+    text: str
+    id: str
+    name: str
+    input: dict[str, object]
+    tool_use_id: str
+    content: object
+    is_error: bool
+
+
+class TranscriptMessage(TypedDict, total=False):
+    content: list[ContentBlock] | str
+
+
+class TranscriptEntry(TypedDict, total=False):
+    type: str
+    timestamp: str
+    message: TranscriptMessage
+    isApiErrorMessage: bool
+    cwd: str
+    gitBranch: str
+    toolDenialKind: str
+
+
+def transcript_fields(line: bytes) -> dict[str, object] | None:
+    """Read the fields of one transcript record."""
+    try:
+        value = cast(object, json.loads(line))
+    except ValueError:
+        return None
+    return cast(dict[str, object], value) if isinstance(value, dict) else None
+
+
+def transcript_entry(line: bytes) -> TranscriptEntry:
+    """Read one Claude transcript record."""
+    return cast(TranscriptEntry, cast(object, transcript_fields(line) or {}))
+
+
+def blocks_of(entry: TranscriptEntry) -> list[ContentBlock]:
+    message = entry.get("message")
+    content: object = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return []
+    return [cast(ContentBlock, cast(object, block)) for block in cast(list[object], content) if isinstance(block, dict)]
 
 
 def uncompressed_path(path: Path) -> Path:
@@ -47,6 +96,11 @@ def transcript_paths(root: Path, pattern: str = "**/*.jsonl") -> list[Path]:
         for path in root.glob(pattern + suffix):
             found[uncompressed_path(path)] = path
     return sorted(found.values(), key=str)
+
+
+def claude_helper_transcripts(projects: Path, session_id: str) -> list[Path]:
+    """Find helper transcripts within the main session's folders."""
+    return transcript_paths(projects, f"*/{session_id}/subagents/agent-*.jsonl")
 
 
 def claude_transcript_candidates(config_dir: Path, session_id: str) -> Generator[Path]:
@@ -88,6 +142,44 @@ def transcript_source(path: Path) -> Path:
     return path
 
 
+def _decoder_command(source: Path) -> list[str]:
+    return ["zstd", "-q", "-d", "-c", "--", str(source)]
+
+
+def decompress_transcript(source: Path, output: BinaryIO, *, timeout: float | None = None) -> None:
+    """Decode a compressed transcript to the caller's stream."""
+    command = _decoder_command(source)
+    if timeout is None:
+        _ = subprocess.run(command, stdout=output, stderr=subprocess.PIPE, check=True)
+    else:
+        _ = subprocess.run(command, stdout=output, stderr=subprocess.PIPE, check=True, timeout=timeout)
+
+
+def decompress_transcript_with_progress(source: Path, output: BinaryIO, stall_seconds: float) -> None:
+    """Stop the decoder if the output does not grow within the limit."""
+    command = _decoder_command(source)
+    size = os.fstat(output.fileno()).st_size
+    last_progress = time.monotonic()
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(command, stdout=output, stderr=errors) as decoder:
+        while True:
+            try:
+                status = decoder.wait(timeout=min(1, stall_seconds))
+            except subprocess.TimeoutExpired:
+                current = os.fstat(output.fileno()).st_size
+                now = time.monotonic()
+                if current > size:
+                    size = current
+                    last_progress = now
+                elif now - last_progress >= stall_seconds:
+                    decoder.kill()
+                    raise TimeoutError(f"The decoder produced no bytes in {stall_seconds:g} seconds.") from None
+                continue
+            if status:
+                _ = errors.seek(0)
+                raise subprocess.CalledProcessError(status, command, stderr=errors.read())
+            return
+
+
 @contextmanager
 def open_transcript(path: Path, *, decode_timeout: float | None = None) -> Generator[BinaryIO]:
     """Keep decompression outside memory and permit existing readers to seek."""
@@ -98,8 +190,7 @@ def open_transcript(path: Path, *, decode_timeout: float | None = None) -> Gener
         return
     with tempfile.TemporaryFile() as stream:
         try:
-            _ = subprocess.run(["zstd", "-q", "-d", "-c", "--", str(source)],
-                               stdout=stream, stderr=subprocess.PIPE, check=True, timeout=decode_timeout)
+            decompress_transcript(source, stream, timeout=decode_timeout)
         except subprocess.TimeoutExpired as error:
             raise TimeoutError(f"{source}: transcript decode timed out") from error
         except subprocess.CalledProcessError as error:
