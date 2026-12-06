@@ -3768,6 +3768,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
               mock.patch.object(time, "monotonic", side_effect=lambda: clock),
               mock.patch.object(Path, "stat", autospec=True, side_effect=read_stat),
+              mock.patch.object(review_hold, "_run_timer", return_value=True),
               operation_deadline.within(100.1), redirect_stderr(io.StringIO()) as errors):
             result = send.release_director_batch("recipient", force=True)
         self.assertEqual(len(checked), 1, checked)
