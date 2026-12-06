@@ -134,6 +134,28 @@ class RefusalWatchStartTests(RefusedActionFixture):
         question, = self.questions()
         self.assertEqual(question.item.get("permission_refusals"), [f"{UNIT.id}/{UNIT.current_session}/new"])
 
+    def test_withdrawn_refusal_question_stays_closed_for_old_refusals(self) -> None:
+        watch_start = NOW - 61 * MINUTE
+        self.scan(watch_start)
+        self.call("first", "mv old new", watch_start + MINUTE)
+        self.scan()
+        first, = self.questions()
+        self.assertEqual(first.status, "open")
+        withdrawal = update_registration.ListQuestionWithdrawal(investigation.ListDestination(PRODUCER.id, 1),
+            PRODUCER.id, "List", "The first stop was settled.", datetime.fromtimestamp(NOW, timezone.utc),
+            update_registration.WithdrawalListState.CHECK_LOG)
+        with update_registration.wrap_question_locks(OWNER.id):
+            withdrawn = update_registration.save_list_question_withdrawal(first, withdrawal)
+        self.assertEqual(withdrawn.status, "closed")
+        self.assertIn("list_withdrawal", withdrawn.item)
+
+        self.call("old", "mv next archive", watch_start - MINUTE)
+        self.scan(NOW + 7 * MINUTE)
+        self.assertEqual(self.questions(), [withdrawn])
+        self.assertEqual(len(self.alerts), 1)
+        positions = cast(dict[str, refused_actions.TranscriptPosition], self.saved_state()["positions"])
+        self.assertEqual(positions[str(self.path)]["offset"], self.path.stat().st_size)
+
     def test_existing_state_without_a_watch_start_drops_old_pending_refusals(self) -> None:
         self.folder.mkdir(parents=True)
         prefix = f"{UNIT.id}/{UNIT.current_session}/"
