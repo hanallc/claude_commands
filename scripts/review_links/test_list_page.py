@@ -4728,8 +4728,12 @@ window.fetch=()=>new Promise(resolve=>{
   window.fetch=async(url,options)=>{
    const response=await fetchPage(url,options);
    if(url===reviewSaveFailurePath && options.body.get('row')==='sdlc/C'+number){
-    receiveReceipt(await response.clone().json());
-    await delayReceipt;
+    // Under load the first check can reach the server before the save is recorded; the page checks again.
+    const receipt=await response.clone().json();
+    if(['saved','refused','missing','undone'].includes(receipt?.outcome)){
+     receiveReceipt(receipt);
+     await delayReceipt;
+    }
    }else if((url===reviewPagePath || url.startsWith(SEND_HOLD_PATH+'/')) && response.ok &&
             (await response.clone().json()).words_saved===true){
     return Response.json(null);
