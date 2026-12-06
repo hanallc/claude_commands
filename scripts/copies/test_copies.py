@@ -1620,6 +1620,44 @@ source_check_seconds=1
             self.assertFalse(registration.exists())
             self.assertFalse((saved / registration.relative_to(checkout.common_dir)).exists())
 
+    def test_live_capture_accepts_a_vanished_worktrees_directory(self) -> None:
+        for stage in ("after existence check", "at enumeration", "before metadata read"):
+            with self.subTest(stage=stage):
+                self._check_vanished_worktrees_directory(stage)
+
+    def _check_vanished_worktrees_directory(self, stage: str) -> None:
+        linked = self.base / "linked"
+        _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(linked))
+        common = git_files.at(linked).common_dir
+        registrations = common / "worktrees"
+        scan = os.scandir
+        copy_stat = shutil.copystat
+
+        def scan_during_capture(
+            path: str | os.PathLike[str] | int | None = None,
+        ) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+            if ((stage == "after existence check" and path == common)
+                    or (stage == "at enumeration" and path in (registrations, str(registrations)))):
+                _ = self.git(self.source, "worktree", "remove", str(linked))
+            return scan(path)
+
+        def copy_stat_after_removal(source: str | os.PathLike[str], target: str | os.PathLike[str], *,
+                                    follow_symlinks: bool = True) -> None:
+            if source == registrations and stage == "before metadata read":
+                self.assertTrue((Path(target) / linked.name / "HEAD").is_file())
+                _ = self.git(self.source, "worktree", "remove", str(linked))
+            copy_stat(source, target, follow_symlinks=follow_symlinks)
+
+        with (copies.live_worktree_capture() as capture,
+              mock.patch.object(os, "scandir", new=scan_during_capture),
+              mock.patch.object(shutil, "copystat", new=copy_stat_after_removal)):
+            checkouts = capture.save_checkouts({self.source}, set(), self.base / "staff.json")
+            mounts = {mount.live: mount.stored for mount in checkouts.mounts}
+            saved = capture.root / "before" / mounts[common]
+            self.assertFalse(registrations.exists())
+            self.assertFalse((saved / registrations.name).exists())
+            self.assertEqual((saved / "HEAD").read_bytes(), (common / "HEAD").read_bytes())
+
     def test_live_capture_propagates_a_registration_copy_error(self) -> None:
         linked = self.base / "linked"
         _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(linked))

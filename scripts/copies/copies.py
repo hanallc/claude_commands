@@ -1441,7 +1441,28 @@ def _capture_git_metadata(source: Path, target: Path, excluded_file: Path) -> No
 
     _ = shutil.copytree(source, target, symlinks=True, ignore=ignored)
     if copy_registrations:
-        _capture_worktree_registrations(worktrees, target / worktrees.name, ignored)
+        registrations = target / worktrees.name
+        with _discard_copy_if_source_vanished(worktrees, registrations):
+            _capture_worktree_registrations(worktrees, registrations, ignored)
+
+
+@contextmanager
+def _discard_copy_if_source_vanished(source: Path, target: Path) -> Generator[None]:
+    try:
+        yield
+    except Exception:
+        try:
+            _ = source.lstat()
+        except FileNotFoundError:
+            if not target.is_symlink() and target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink(missing_ok=True)
+            return
+        except OSError:
+            # Preserve the original error if the source check fails.
+            pass
+        raise
 
 
 def _capture_worktree_registrations(source: Path, target: Path, ignored: Callable[[str, list[str]], set[str]]) -> None:
@@ -1452,24 +1473,11 @@ def _capture_worktree_registrations(source: Path, target: Path, ignored: Callabl
         if entry.name in excluded:
             continue
         destination = target / entry.name
-        try:
+        with _discard_copy_if_source_vanished(entry, destination):
             if stat.S_ISDIR(entry.lstat().st_mode):
                 _ = shutil.copytree(entry, destination, symlinks=True, ignore=ignored)
             else:
                 _ = shutil.copy2(entry, destination, follow_symlinks=False)
-        except Exception:
-            try:
-                _ = entry.lstat()
-            except FileNotFoundError:
-                if not destination.is_symlink() and destination.is_dir():
-                    shutil.rmtree(destination)
-                else:
-                    destination.unlink(missing_ok=True)
-                continue
-            except OSError:
-                # Preserve the copy error if the source cannot be checked.
-                pass
-            raise
     shutil.copystat(source, target)
 
 
