@@ -1003,6 +1003,18 @@ def _publication_name(name: PublicationName, *, allow_leaf_mount: bool = False) 
 _host_publication_state: ContextVar[bool] = ContextVar("host_publication_state", default=False)
 _fixture_publication_root: ContextVar[Path | None] = ContextVar("fixture_publication_root", default=None)
 _gate_publication_home: ContextVar[Path | None] = ContextVar("gate_publication_home", default=None)
+_box_publication_home: ContextVar[Path | None] = ContextVar("box_publication_home", default=None)
+
+
+@contextmanager
+def use_box_publication_home(home: Path) -> Generator[None]:
+    """Keep a gate box's host record in the box account home."""
+    token = _box_publication_home.set(home.resolve())
+    try:
+        yield
+    finally:
+        _box_publication_home.reset(token)
+
 _MAC_LINUX_HOST_HOME = "MAC_LINUX_GUEST_HOME"
 
 
@@ -1092,7 +1104,7 @@ def _publication_state(roots: Iterable[Path] = ()) -> Path:
     # A test run keeps its own namespace, so test roots never reach the host record.
     shared = run is None and bool(checked_roots) and _publication_fixture(checked_roots[0], checked_roots) is None
     if shared or _host_publication_state.get():
-        host_home = _gate_publication_home.get()
+        host_home = _gate_publication_home.get() or _box_publication_home.get()
         if host_home is None:
             host_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
         return host_home / ".local/state/build-publication" / host

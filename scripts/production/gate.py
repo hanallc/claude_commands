@@ -2494,6 +2494,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     # A custom box root can differ from its memory mount. Pass its checked boundary to the modules.
     gate_info = gate_parent.stat() if box_gate and build_folders.gate_module_mount(gate_parent) != gate_parent else None
     with ((build_folders.use_gate_publication_root(gate_parent) if box_gate else nullcontext()),
+          # The box account owns the box's host record, so a nested test box keeps its own record.
+          (build_folders.use_box_publication_home(Path.home()) if box_gate else nullcontext()),
           (build_folders.use_guest_publication_home(suite_location.account_home)
            if isinstance(suite_location, MacLinuxGuestGateParent) else nullcontext()),
           (build_folders.verified_guest_removal_root(gate_parent, (gate_info.st_dev, gate_info.st_ino))

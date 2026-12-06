@@ -343,6 +343,12 @@ class FolderFormTests(unittest.TestCase):
             run_state = folders._publication_state(roots)  # pyright: ignore[reportPrivateUsage]
         self.assertTrue(run_state.is_relative_to((self.root / "module").resolve()))
 
+    def test_a_gate_box_keeps_its_host_record_in_the_box_home(self) -> None:
+        box_home = self.root / "box-home"
+        with folders.use_box_publication_home(box_home), folders.host_publications():
+            state = folders._publication_state((self.root / "gate",))  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(state.is_relative_to(box_home.resolve() / ".local/state/build-publication"))
+
     def test_a_removed_root_no_longer_blocks_an_overlapping_root(self) -> None:
         outer = self.root / "outer"
         inner = outer / "inner"
