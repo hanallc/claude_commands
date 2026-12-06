@@ -1596,8 +1596,9 @@ source_check_seconds=1
 
         @contextmanager
         def scan_during_copy(path: str | os.PathLike[str] | int | None = None) -> Generator[Iterator[os.DirEntry[str]]]:
+            directory = Path(path) if isinstance(path, (str, os.PathLike)) else None
             with scan(path) as entries:
-                if path == registration and stage == "after enumeration":
+                if directory == registration and stage == "after enumeration":
                     listed = list(entries)
                     shutil.rmtree(registration)
                     yield iter(listed)
@@ -1606,7 +1607,7 @@ source_check_seconds=1
 
         def copy_stat_after_removal(source: str | os.PathLike[str], target: str | os.PathLike[str], *,
                                     follow_symlinks: bool = True) -> None:
-            if source == registration and stage == "before metadata read":
+            if Path(source) == registration and stage == "before metadata read":
                 self.assertTrue((Path(target) / "HEAD").is_file())
                 shutil.rmtree(registration)
             copy_stat(source, target, follow_symlinks=follow_symlinks)
@@ -1621,7 +1622,7 @@ source_check_seconds=1
             self.assertFalse((saved / registration.relative_to(checkout.common_dir)).exists())
 
     def test_live_capture_accepts_a_vanished_worktrees_directory(self) -> None:
-        for stage in ("after existence check", "at enumeration", "before metadata read"):
+        for stage in ("before common enumeration", "at enumeration", "before metadata read"):
             with self.subTest(stage=stage):
                 self._check_vanished_worktrees_directory(stage)
 
@@ -1636,14 +1637,15 @@ source_check_seconds=1
         def scan_during_capture(
             path: str | os.PathLike[str] | int | None = None,
         ) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
-            if ((stage == "after existence check" and path == common)
-                    or (stage == "at enumeration" and path in (registrations, str(registrations)))):
+            directory = Path(path) if isinstance(path, (str, os.PathLike)) else None
+            if ((stage == "before common enumeration" and directory == common)
+                    or (stage == "at enumeration" and directory == registrations)):
                 _ = self.git(self.source, "worktree", "remove", str(linked))
             return scan(path)
 
         def copy_stat_after_removal(source: str | os.PathLike[str], target: str | os.PathLike[str], *,
                                     follow_symlinks: bool = True) -> None:
-            if source == registrations and stage == "before metadata read":
+            if Path(source) == registrations and stage == "before metadata read":
                 self.assertTrue((Path(target) / linked.name / "HEAD").is_file())
                 _ = self.git(self.source, "worktree", "remove", str(linked))
             copy_stat(source, target, follow_symlinks=follow_symlinks)
@@ -1667,14 +1669,44 @@ source_check_seconds=1
         def scan_with_error(
             path: str | os.PathLike[str] | int | None = None,
         ) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
-            if path == registration:
+            if isinstance(path, (str, os.PathLike)) and Path(path) == registration:
                 raise PermissionError(f"{registration}: cannot read")
             return scan(path)
 
         with (copies.live_worktree_capture() as capture,
               mock.patch.object(os, "scandir", new=scan_with_error),
-              self.assertRaisesRegex(PermissionError, re.escape(str(registration)))):
+              self.assertRaisesRegex(shutil.Error, re.escape(f"{registration}: cannot read"))):
             _ = capture.save_checkouts({linked}, set(), self.base / "staff.json")
+
+    def test_live_capture_skips_the_first_registration_if_it_vanishes(self) -> None:
+        common = git_files.at(self.source).common_dir
+        registrations = common / "worktrees"
+        linked = self.base / "linked"
+        registration = registrations / linked.name
+        scan = os.scandir
+        self.assertFalse(registrations.exists())
+
+        @contextmanager
+        def scan_during_capture(path: str | os.PathLike[str] | int | None = None) -> Generator[Iterator[os.DirEntry[str]]]:
+            directory = Path(path) if isinstance(path, (str, os.PathLike)) else None
+            if directory == common:
+                _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(linked))
+            with scan(path) as entries:
+                if directory == registration:
+                    listed = list(entries)
+                    _ = self.git(self.source, "worktree", "remove", str(linked))
+                    yield iter(listed)
+                else:
+                    yield entries
+
+        with (copies.live_worktree_capture() as capture,
+              mock.patch.object(os, "scandir", new=scan_during_capture)):
+            checkouts = capture.save_checkouts({self.source}, set(), self.base / "staff.json")
+            mounts = {mount.live: mount.stored for mount in checkouts.mounts}
+            saved = capture.root / "before" / mounts[common]
+            self.assertFalse(registrations.exists())
+            self.assertFalse((saved / registrations.name).exists())
+            self.assertEqual((saved / "HEAD").read_bytes(), (common / "HEAD").read_bytes())
 
     def test_live_capture_releases_its_lease_on_term(self) -> None:
         with self.assertRaises(copies.RunTerminated), copies.term_ends_run(), copies.live_worktree_capture() as capture:

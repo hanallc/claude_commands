@@ -1431,54 +1431,66 @@ def _capture_checkout_files(checkout: git_files.Checkout, target: Path,
 
 
 def _capture_git_metadata(source: Path, target: Path, excluded_file: Path) -> None:
-    worktrees = source / "worktrees"
-    copy_registrations = worktrees.is_dir() and not worktrees.is_symlink()
-
     def ignored(directory: str, names: list[str]) -> set[str]:
         path = Path(directory)
         return {name for name in names if name.endswith(".lock") or path / name == excluded_file
-                or (path == source and name == "objects") or (copy_registrations and path / name == worktrees)}
+                or (path == source and name == "objects")}
 
-    _ = shutil.copytree(source, target, symlinks=True, ignore=ignored)
-    if copy_registrations:
-        registrations = target / worktrees.name
-        with _discard_copy_if_source_vanished(worktrees, registrations):
-            _capture_worktree_registrations(worktrees, registrations, ignored)
-
-
-@contextmanager
-def _discard_copy_if_source_vanished(source: Path, target: Path) -> Generator[None]:
     try:
-        yield
-    except Exception:
-        try:
-            _ = source.lstat()
-        except FileNotFoundError:
-            if not target.is_symlink() and target.is_dir():
-                shutil.rmtree(target)
-            else:
-                target.unlink(missing_ok=True)
-            return
-        except OSError:
-            # Preserve the original error if the source check fails.
-            pass
-        raise
+        _ = shutil.copytree(source, target, symlinks=True, ignore=ignored)
+    except OSError as error:
+        if not _discard_vanished_sources(error, source, target):
+            raise
 
 
-def _capture_worktree_registrations(source: Path, target: Path, ignored: Callable[[str, list[str]], set[str]]) -> None:
-    entries = list(source.iterdir())
-    excluded = ignored(str(source), [entry.name for entry in entries])
-    target.mkdir()
-    for entry in entries:
-        if entry.name in excluded:
-            continue
-        destination = target / entry.name
-        with _discard_copy_if_source_vanished(entry, destination):
-            if stat.S_ISDIR(entry.lstat().st_mode):
-                _ = shutil.copytree(entry, destination, symlinks=True, ignore=ignored)
+def _discard_vanished_sources(error: OSError, source: Path, target: Path) -> bool:
+    names: list[object] = []
+    if isinstance(error, shutil.Error):
+        failures = cast(object, error.args[0]) if error.args else None
+        if not isinstance(failures, list) or not failures:
+            return False
+        for failure in cast(list[object], failures):
+            if not isinstance(failure, tuple):
+                return False
+            fields = cast(tuple[object, ...], failure)
+            if len(fields) != 3:
+                return False
+            names.append(fields[0])
+    else:
+        names.append(cast(object, error.filename))
+
+    # Check every source before removing any partial copy.
+    missing: set[Path] = set()
+    for name in names:
+        if not isinstance(name, (str, bytes, os.PathLike)):
+            return False
+        path = Path(os.fsdecode(name))
+        if not path.is_relative_to(source) or ".." in path.parts:
+            return False
+        vanished = None
+        while True:
+            try:
+                _ = path.lstat()
+            except FileNotFoundError:
+                if path == source:
+                    return False
+                vanished = path
+                path = path.parent
+            except OSError:
+                return False
             else:
-                _ = shutil.copy2(entry, destination, follow_symlinks=False)
-    shutil.copystat(source, target)
+                break
+        if vanished is None:
+            return False
+        missing.add(vanished.relative_to(source))
+
+    for relative in missing:
+        destination = target / relative
+        if not destination.is_symlink() and destination.is_dir():
+            shutil.rmtree(destination)
+        else:
+            destination.unlink(missing_ok=True)
+    return True
 
 
 def _capture_git_object(source: str, destination: str) -> str:
