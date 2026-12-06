@@ -68,6 +68,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from importlib import import_module
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Literal, NamedTuple, TypedDict, cast, overload
 from uuid import uuid4
 
@@ -1055,19 +1056,35 @@ class PendingPhaseRelease(NamedTuple):
     worktree: Path | None
 
 
-def _pending_release_record(path: Path, state: object) -> PendingPhaseRelease | Literal["inactive"]:
-    def required(fields: dict[str, object], key: str) -> str:
-        value = fields.get(key)
-        if key not in fields:
-            raise StateRefused(f"{path}: the pending phase record has no {key}")
-        if not isinstance(value, str) or not value.strip():
-            raise StateRefused(f"{path}: the pending phase record has an invalid {key}")
-        return value
+def _required_field(path: Path, fields: dict[str, object], key: str, *, record: str = "phase record") -> str:
+    value = fields.get(key)
+    if key not in fields:
+        raise StateRefused(f"{path}: the {record} has no {key}")
+    if not isinstance(value, str) or not value.strip():
+        raise StateRefused(f"{path}: the {record} has an invalid {key}")
+    return value
 
+
+def _validate_acquisition_fields(path: Path, fields: dict[str, object], *, record: str = "phase record") -> None:
+    for key in ("reservation_id", "coordination_run_id", "phase", "phase_start_head"):
+        _ = _required_field(path, fields, key, record=record)
+    if "scopes" in fields:
+        scopes = fields["scopes"]
+        if not isinstance(scopes, list):
+            raise StateRefused(f"{path}: the {record} has invalid scopes")
+        for scope in cast(list[object], scopes):
+            scope_fields = _object(scope)
+            if _required_field(path, scope_fields, "kind", record=record) not in ("file", "tree"):
+                raise StateRefused(f"{path}: the {record} has an invalid scope kind")
+            _ = _required_field(path, scope_fields, "path", record=record)
+
+
+def _pending_release_record(path: Path, state: object) -> PendingPhaseRelease | Literal["inactive"]:
+    label = "pending phase record"
     fields = _object(state)
-    kind = required(fields, "kind")
+    kind = _required_field(path, fields, "kind", record=label)
     if kind in BOARD_STATES.values() and PENDING_FIELD not in fields:
-        _ = required(fields, "phase")
+        _ = _required_field(path, fields, "phase", record=label)
         return "inactive"
     if kind != PENDING:
         raise StateRefused(f"{path}: expected a pending phase record, found {kind!r}")
@@ -1075,35 +1092,25 @@ def _pending_release_record(path: Path, state: object) -> PendingPhaseRelease | 
     if not isinstance(raw_pending, dict):
         raise StateRefused(f"{path}: the pending phase record needs a {PENDING_FIELD} object")
     pending = cast(dict[str, object], raw_pending)
-    reservation = required(pending, "reservation_id")
-    checkpoint = required(pending, "checkpoint_commit")
-    for key in ("coordination_run_id", "phase", "phase_start_head"):
-        _ = required(pending, key)
-    if "scopes" in pending:
-        scopes = pending["scopes"]
-        if not isinstance(scopes, list):
-            raise StateRefused(f"{path}: the pending phase record has invalid scopes")
-        for scope in cast(list[object], scopes):
-            scope_fields = _object(scope)
-            if required(scope_fields, "kind") not in ("file", "tree"):
-                raise StateRefused(f"{path}: the pending phase record has an invalid scope kind")
-            _ = required(scope_fields, "path")
+    _validate_acquisition_fields(path, pending, record=label)
+    reservation = _required_field(path, pending, "reservation_id", record=label)
+    checkpoint = _required_field(path, pending, "checkpoint_commit", record=label)
     if HELD_FOR_TICKET not in pending and WORKTREE not in pending:
         return PendingPhaseRelease(reservation, checkpoint, "", None)
-    owner = required(pending, HELD_FOR_TICKET)
-    worktree = Path(required(pending, WORKTREE))
+    owner = _required_field(path, pending, HELD_FOR_TICKET, record=label)
+    worktree = Path(_required_field(path, pending, WORKTREE, record=label))
     if not worktree.is_absolute():
         raise StateRefused(f"{path}: the pending phase record needs an absolute worktree path")
     return PendingPhaseRelease(reservation, checkpoint, owner, worktree)
 
 
-def _read_release_state(path: Path) -> object:
+def _read_release_state(path: Path, *, record: str = "phase reservation record") -> object:
     try:
         return cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         raise
     except (OSError, ValueError, RecursionError) as error:
-        raise StateRefused(f"{path}: the phase reservation record is unreadable: {error}") from error
+        raise StateRefused(f"{path}: the {record} is unreadable: {error}") from error
 
 
 def _active_claim(path: Path, fields: dict[str, object]) -> str:
@@ -1131,68 +1138,135 @@ def saved_ticket_claim(phase_dir: Path, ticket: str, *, publishing: bool = False
     return record.reservation_id
 
 
-def _phase_record_worktree(directory: Path | None, run: Path, record: staff.StaffSnapshot) -> Path | None:
-    if directory is not None:
-        checkout = phase_worktree_override(directory)
-        if checkout is not None:
-            return checkout.resolve()
-    owner = unit_runs.recorded_run_owner(unit_runs.read_run_fields(run), record)
-    if isinstance(owner, unit_runs.RunOwnerUnrecorded):
-        owner = next((row for row in record.rows if unit_runs.points_to_run(row, run)), owner)
-    if isinstance(owner, staff.StaffRow) and not isinstance(owner.worktree, staff.WorktreeUnfilled):
-        return owner.worktree.path.resolve()
-    return None
+def _holder_staff_rows() -> tuple[staff.StaffRow, ...]:
+    path = staff.record_path()
+    fields = _object(_read_release_state(path, record="staff record"))
+    schema, rows = fields.get("schema"), fields.get("rows")
+    if type(schema) is not int or schema not in (1, 2) or not isinstance(rows, list):
+        raise StateRefused(f"{path}: invalid staff record")
+    return tuple(staff.StaffRow.from_json(row) for row in cast(list[object], rows))
 
 
-def _worktree_phase_claim(path: Path, run: Path, worktree: Path, record: staff.StaffSnapshot) -> str:
-    directory = path.parent if path.parent != run else None
+def _optional_record_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        try:
+            _ = path.lstat()
+        except FileNotFoundError:
+            return None
+        raise
+
+
+def holder_path(path: Path) -> Path:
+    """Resolve an absolute path to its current directory."""
+    if not path.is_absolute():
+        raise StateRefused(f"{path}: the holder path must be absolute")
+    resolved = path.resolve(strict=True)
+    if not S_ISDIR(resolved.stat().st_mode):
+        raise NotADirectoryError(str(resolved))
+    return resolved
+
+
+def _phase_record_worktree(directory: Path, run: Path, saved: Path | None,
+                           by_id: dict[str, staff.StaffRow], open_runs: dict[Path, staff.StaffRow]) -> Path:
+    path = directory / WORKTREE_FILE
+    override_text = _optional_record_text(path)
+    override = holder_path(Path(override_text.strip())) if override_text is not None else None
+    fields = unit_runs.read_run_fields(run, strict=True)
+    owner = open_runs.get(run)
+    if unit_runs.OWNER_FIELD in fields:
+        reference = _required_field(run / unit_runs.STATE_FILE, fields, unit_runs.OWNER_FIELD, record="run record")
+        recorded = by_id.get(reference)
+        if recorded is None or recorded.kind not in ("unit", "showrunner"):
+            raise StateRefused(f"{run}: staff has no run owner {reference}")
+        if owner is not None and owner.id != recorded.id:
+            raise StateRefused(f"{run}: the run record and staff disagree about the owner")
+        owner = recorded
+    elif owner is not None:
+        raise StateRefused(f"{run}: the run record has no owner")
+
+    # The staff home applies only when the phase has no checkout override.
+    expected = override
+    if expected is None and owner is not None and not isinstance(owner.worktree, staff.WorktreeUnfilled):
+        expected = holder_path(owner.worktree.path)
+    if saved is not None:
+        saved = holder_path(saved)
+        if expected is not None and saved != expected:
+            raise StateRefused(f"{path}: the phase record names holder {saved}, but the checkout names {expected}")
+        return saved
+    if expected is None:
+        raise StateRefused(f"{directory}: the phase has no recorded holder")
+    return expected
+
+
+def _phase_claim(path: Path, run: Path, by_id: dict[str, staff.StaffRow],
+                 open_runs: dict[Path, staff.StaffRow]) -> tuple[str, Path] | None:
     try:
         state = _read_release_state(path)
     except FileNotFoundError:
-        return ""
-    except StateRefused:
-        if directory is None or _phase_record_worktree(directory, run, record) in (None, worktree):
-            raise
-        return ""
+        try:
+            _ = path.lstat()
+        except FileNotFoundError:
+            return None
+        raise
 
     fields = _object(state)
-    if directory is None and (phase := _state_phase(fields)):
-        directory = phase_directory(run, phase)
-    if fields.get("kind") == ACTIVE:
-        checkout = _phase_record_worktree(directory, run, record)
-        return _active_claim(path, fields) if checkout in (None, worktree) else ""
-
-    try:
+    kind = _required_field(path, fields, "kind")
+    active_key = "active_phase_reservation"
+    saved = None
+    if kind == ACTIVE:
+        if PENDING_FIELD in fields:
+            raise StateRefused(f"{path}: the active phase record also has a pending release")
+        claim_fields = _object(fields.get(active_key))
+        _validate_acquisition_fields(path, claim_fields)
+        claim = _required_field(path, claim_fields, "reservation_id")
+    else:
+        if active_key in fields:
+            raise StateRefused(f"{path}: the phase record has an unexpected active claim")
         pending = _pending_release_record(path, state)
-    except StateRefused:
-        if _phase_record_worktree(directory, run, record) in (None, worktree):
-            raise
-        return ""
-    if pending == "inactive":
-        return ""
-    checkout = (worktree_records.resolve_saved_path(pending.worktree).resolve() if pending.worktree is not None
-                else _phase_record_worktree(directory, run, record))
-    return pending.reservation_id if checkout in (None, worktree) else ""
+        if pending == "inactive":
+            _ = _phase_directory_for_record(path, run, _required_field(path, fields, "phase"))
+            return None
+        claim_fields = _object(fields.get(PENDING_FIELD))
+        claim, saved = pending.reservation_id, pending.worktree
+    directory = _phase_directory_for_record(path, run, _required_field(path, claim_fields, "phase"))
+    return claim, _phase_record_worktree(directory, run, saved, by_id, open_runs)
 
 
-def worktree_phase_claims(worktree: Path, checked: set[Path]) -> set[str]:
-    """Read the phase claims on the holder worktree."""
-    record = staff.local_snapshot()
-    runs = {run.resolve() for run in unit_runs.run_folders()}
-    runs.update(row.run.path.resolve() for row in record.rows if isinstance(row.run, staff.OpenRun))
-    runs.update(directory.parent.parent.resolve() for directory in checked)
-    claims: set[str] = set()
+def _phase_directory_for_record(path: Path, run: Path, phase: str) -> Path:
+    directory = phase_directory(run, phase)
+    if not phase_directory_name(phase) or path.parent not in (run, directory):
+        raise StateRefused(f"{path}: the phase record names a different phase {phase!r}")
+    return directory
+
+
+def phase_claim_holders(checked: set[Path]) -> dict[str, Path]:
+    """Read the holder of each phase claim. Refuse incomplete or conflicting records."""
+    rows = _holder_staff_rows()
+    by_id: dict[str, staff.StaffRow] = {}
+    open_runs: dict[Path, staff.StaffRow] = {}
+    for row in rows:
+        if row.id in by_id:
+            raise StateRefused(f"staff has more than one record for {row.id}")
+        by_id[row.id] = row
+        if isinstance(row.run, staff.OpenRun):
+            run = holder_path(row.run.path)
+            if run in open_runs:
+                raise StateRefused(f"{run}: staff has more than one owner for the run")
+            open_runs[run] = row
+
+    runs = {run.resolve(strict=True) for run in unit_runs.run_folders(strict=True)}
+    runs.update(open_runs)
+    runs.update(directory.parent.parent.resolve(strict=True) for directory in checked)
+    claims: dict[str, Path] = {}
     for run in sorted(runs):
-        try:
-            directories = tuple((run / PHASES_DIR).iterdir())
-        except FileNotFoundError:
-            directories = ()
-        for directory in (run, *(path for path in directories if path.is_dir())):
-            if directory in checked:
-                continue
-            claim = _worktree_phase_claim(directory / STATE_FILE, run, worktree, record)
-            if claim:
-                claims.add(claim)
+        for directory in (run, *unit_runs.directory_children(run / PHASES_DIR)):
+            found = _phase_claim(directory / STATE_FILE, run, by_id, open_runs)
+            if found is not None:
+                claim, checkout = found
+                if claims.setdefault(claim, checkout) != checkout:
+                    raise StateRefused(f"{directory}: phase records disagree about the holder of {claim}")
     return claims
 
 

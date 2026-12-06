@@ -624,12 +624,12 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   If the lookup fails, the ticket stays checkpointed and the merge reports a pending release.
   The merge validates its ticket's phase record before it changes the ticket state.
   Merge capture and retry use the same phase claim check.
-  The check reads the claims named by unmerged tickets and pending checkpoint publications.
-  It also reads the phase records on the holder worktree, including records from merged tickets.
+  The check reads the saved claims, ticket phase references and pending checkpoint publications.
+  It scans the configured run roots and the runs that staff or the ledger name.
   Only a phase release can send a claim named by a phase record to Berth.
-  If a peer phase record is unreadable, the merge saves the candidate IDs and reports a pending release.
-  A retry reads the phase records again before it sends a saved claim to Berth.
-  An unreadable phase record keeps the release pending.
+  A read error, invalid record or disagreement about a holder keeps the release pending.
+  If the check fails, the merge saves the candidate IDs for retry.
+  A retry reads the same inputs again before it sends a saved claim to Berth.
   The retry deletes the saved release if a live ticket uses the worktree or a phase record names the claim.
   Reconcile continues with tickets that can merge independently.
   Refill retries saved IDs. This preserves claims acquired after the merge.

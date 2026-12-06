@@ -14,7 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from contextlib import closing, redirect_stdout
@@ -2822,6 +2822,68 @@ else:
             self.assertEqual(self.released(calls), ["director"])
             self.assertEqual(phase_reservation.saved_ticket_claim(directory, "1583"), "phase-1583")
             self.assertEqual(phase_reservation.read_state(active)["kind"], phase_reservation.ACTIVE)
+
+    def test_holder_release_stays_pending_when_a_run_root_is_unreadable(self) -> None:
+        self.sync()
+        path = self.sources[0]
+        rule = self.assign_ticket("1583", path)
+        self.checkpoint_ticket("1583", path, rule)
+        runs = self.root / "runs"
+        directory = phase_reservation.phase_directory(runs / "unlinked", "7")
+        _ = phase_reservation.enroll(directory, "7", "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.unit))
+        self.assertTrue(phase_reservation.record_active(
+            directory, phase_reservation.Acquisition("unlinked-phase", "run", self.tip)))
+        calls = self.fake_berth_release(directors=("unlinked-phase", "director"))
+        iterdir = Path.iterdir
+
+        def read_directory(folder: Path) -> Iterator[Path]:
+            if folder == runs:
+                raise PermissionError(f"cannot read {folder}")
+            return iterdir(folder)
+
+        with (self.ledger() as ledger,
+              mock.patch.object(unit_runs, "run_roots", return_value=(runs,)),
+              mock.patch.object(berth_board, "read_board", side_effect=read_berth_board)):
+            with mock.patch.object(Path, "iterdir", read_directory):
+                self.assertIsInstance(ledger.ticket_merge("1583"), style_ledger.MergedWithPendingHolderRelease)
+                with self.assertRaisesRegex(style_ledger.LedgerError, "cannot read.*runs"):
+                    ledger.retry_merged_berth_releases()
+                self.assertEqual(self.released(calls), [])
+            ledger.retry_merged_berth_releases()
+            self.assertEqual(self.released(calls), ["director"])
+
+    def test_holder_release_stays_pending_for_bad_or_conflicting_phase_fields(self) -> None:
+        original = self.checkpoint_phase_in_names_worktree(attach_record=False)
+        runs = self.root / "runs"
+        runs.mkdir()
+        run = original.parent.parent.rename(runs / "unlinked")
+        directory = phase_reservation.phase_directory(run, "7")
+        state = phase_reservation.read_state(directory)
+        pending = cast(dict[str, object], state[phase_reservation.PENDING_FIELD])
+        record = directory / phase_reservation.STATE_FILE
+        override = directory / phase_reservation.WORKTREE_FILE
+        _ = override.write_text(str(self.root / "modules"))
+        _ = record.write_text(json.dumps({**state, phase_reservation.PENDING_FIELD: {**pending, "checkpoint_commit": 1}}))
+        calls = self.fake_berth_release(directors=("phase-1583", "director"))
+        with (self.ledger() as ledger,
+              mock.patch.object(unit_runs, "run_roots", return_value=(runs,)),
+              mock.patch.object(berth_board, "read_board", side_effect=read_berth_board)):
+            self.assertIsInstance(ledger.ticket_merge("1589"), style_ledger.MergedWithPendingHolderRelease)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "invalid checkpoint_commit"):
+                ledger.retry_merged_berth_releases()
+            _ = record.write_text(json.dumps(state))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "but the checkout names"):
+                ledger.retry_merged_berth_releases()
+            _ = record.write_text(json.dumps({**state, phase_reservation.PENDING_FIELD:
+                                            {**pending, phase_reservation.WORKTREE: str(self.root / "modules")}}))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "disagree about the holder of phase-1583"):
+                ledger.retry_merged_berth_releases()
+            self.assertEqual(self.released(calls), [])
+            _ = record.write_text(json.dumps(state))
+            _ = override.write_text(str(self.unit))
+            ledger.retry_merged_berth_releases()
+            self.assertEqual(self.released(calls), ["director"])
 
     def test_reconcile_continues_after_a_pending_release(self) -> None:
         self.sync()
