@@ -681,9 +681,10 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
     if not text.strip():
         raise InvestigationError("answer must not be empty")
     selected_path, selected, repeated = _answer_target(store, identity, text, question_id, reply, source)
+    exchange = reply_tokens.digest(reply_tokens.RawReplyToken(reply.token)) if isinstance(reply, SubmissionReply) else question_id
+    key = console_text.draft_key("investigation-answer", str(selected_path.resolve()), exchange)
     if not repeated:
-        exchange = reply.key.request_id if isinstance(reply, SubmissionReply) else question_id
-        console_text.require(text, "investigation answer", identity=f"{selected_path}/{exchange}",
+        console_text.require(text, "investigation answer", identity=key,
                              refusal=InvestigationError)
 
     def save() -> tuple[Investigation, bool]:
@@ -696,6 +697,7 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
             item = replace(item, state=InvestigationState.ANSWER_READY, answered=_now(), answer=text,
                            log=(*item.log, ReviewLog(datetime.now(timezone.utc), str(store.owner), "Answer: "+text)))
             _ = _save(store, item, path)
+            console_text.clear_refusal(key)
             return item, True
 
     return save

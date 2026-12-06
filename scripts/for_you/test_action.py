@@ -479,6 +479,30 @@ class ActionTests(unittest.TestCase):
                         self.assertNotIn("--after-go:", errors.getvalue())
                     self.assertEqual(self.store.list(), ())
 
+    def test_cli_add_accepts_an_edit_after_one_model_refusal(self) -> None:
+        revised = "You approve access for the release."
+        arguments = ("add", "--title", "Restore access", "--command", "go", "--machine", "natedev",
+                     "--cwd", "/fixture/repo", "--requested-by", self.requester.id, "--reason", "User access",
+                     "--waits", "Release", "--concerns", "console", "--dedupe-key", "access",
+                     "--you-approve", revised, "--after-go", AFTER_GO, "--if-nothing", IF_NOTHING)
+
+        def unused_runner(*_args: object, **_options: object) -> subprocess.CompletedProcess[str]:
+            raise AssertionError("Use the fixture verdict")
+
+        with (staff.supplied_snapshot(staff.StaffSnapshot((self.requester,))),
+              patch.object(action, "card_url", return_value="http://fixture/review"),
+              patch.object(review, "review_question",
+                           return_value=review.QuestionReviewFailed("", ("Name what the user approves.",))) as reader,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(self.cli_add(self.requester.name, command="go", runner=unused_runner), (2, ""))
+            self.assertIn("Name what the user approves.", errors.getvalue())
+            self.assertEqual(self.store.list(), ())
+            status, _ = self.cli(*arguments, runner=unused_runner)
+            self.assertEqual(status, 0, errors.getvalue())
+            self.assertEqual(reader.call_count, 3)
+        saved, = self.store.list()
+        self.assertEqual(saved.decision, action.WordDecision(revised, AFTER_GO, IF_NOTHING))
+
     def test_the_showrunner_word_wait_in_produce_md_files_and_withdraws_an_action(self) -> None:
         words = {"name": "hana", "exact words": "yes", "host": "natedev", "cwd": "/fixture/repo",
                  "staff id": self.requester.id, "why only the user": "Auto mode refused the resume.",

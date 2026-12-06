@@ -30,7 +30,6 @@ from typing import cast
 
 
 from scripts.console_text import check as console_text
-from scripts.review_links.console_text import ModelReview
 
 from scripts.lib import atomic_file, urgency  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
@@ -445,7 +444,8 @@ def _numbering_input(path: Path, source: Path) -> tuple[Issue, str, str]:
 
 def _review_numbering_body(path: Path, body: str) -> None:
     title = path.stem
-    console_text.require(f"## {title}\n\n{body}", "proposal", identity=str(path), title=title, refusal=Refusal)
+    key = console_text.draft_key("proposal-file", str(path))
+    console_text.require(f"## {title}\n\n{body}", "proposal", identity=key, title=title, refusal=Refusal)
 
 
 def _numbered_proposal(issue: Issue, text: str, identity: str, today: date, *,
@@ -504,6 +504,8 @@ def number(paths: list[Path], today: date) -> list[str]:
                 _ = rollback.enter_context(record_store.keep_file_on_error(write.path))
                 with numbers.write(write.path, write.identity, write.owner):
                     _replace_issue(write.path, write.text)
+        for write in writes:
+            console_text.clear_refusal(console_text.draft_key("proposal-file", str(write.path)))
         return lines
 
 
@@ -526,6 +528,7 @@ def publish_numbered_draft(path: Path, draft_file: Path, today: date) -> str:
             with numbers.write(write.path, write.identity, write.owner, new_record=True):
                 _require_moved(write.path, write.text)
                 record_store.create_record_text(write.path, write.text)
+    console_text.clear_refusal(console_text.draft_key("proposal-file", str(path)))
     return f"number {path.name}: {write.identity}"
 
 
@@ -572,8 +575,10 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
                          details: new_item_dialog.ReviewSubmission, *,
                          before_write: Callable[[str, Path], None] = lambda _id, _path: None) -> Issue:
     """File the user's proposal with a P number in the existing vault."""
-    if not (isinstance(details.notice, new_item_dialog.SubmissionNotice) and details.notice.from_command):
-        console_text.require(f"## {title}\n\n{words}", "proposal", identity=f"{recipient}/{details.request_id}",
+    key = console_text.draft_key("proposal-submission", recipient, details.request_id)
+    from_command = isinstance(details.notice, new_item_dialog.SubmissionNotice) and details.notice.from_command
+    if not from_command:
+        console_text.require(f"## {title}\n\n{words}", "proposal", identity=key,
                              title=title, refusal=Refusal)
     slug = " ".join(re.sub(r"[^\w ]", " ", title.lower()).split())[:50].rstrip() or "proposal"
     today = datetime.now(user_zone()).date()
@@ -606,11 +611,15 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
                                 or PROPOSAL_TAG not in found.fields.get("tags", []) or not numbers.number(saved_id)):
                             raise OSError(f"Cannot read a saved proposal at {path}.") from None
                         before_write(saved_id, path)
+                        if not from_command:
+                            console_text.clear_refusal(key)
                         return found
             except record_store.OccupiedRecordPath:
                 names.add(path.name)
                 identity = numbers.next_id_after_collision(identity, path)
                 continue
+            if not from_command:
+                console_text.clear_refusal(key)
             lines = text.splitlines()
             return Issue(path, header_fields(lines[1:_closing_fence(lines, path)]))
 
@@ -625,14 +634,14 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
     """Review the reply and return a function that checks and saves it."""
     selected = Issue(path, frontmatter(path))
     reply = "Answer: " + words
-    model = ModelReview(("review-answer", key.request_id, reply_tokens.digest(reply_tokens.RawReplyToken(token))))
+    review_key = console_text.draft_key("review-answer", key.request_id, reply_tokens.digest(reply_tokens.RawReplyToken(token)))
     if not _submission_reply_is_repeat(selected, key, reply, token, owner, review_log(selected)):
-        model.require_reply(words, Refusal)
+        console_text.require(words, "reply", identity=review_key, refusal=Refusal)
 
     def save() -> bool:
         changed = record_review(path, reply, NoMark(), datetime.now(user_zone()).date(), owner,
                                 submission_reply=ProposalSubmissionReply(owner, key, token, selected))
-        model.saved()
+        console_text.clear_refusal(review_key)
         return changed
 
     return save

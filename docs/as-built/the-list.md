@@ -29,7 +29,10 @@ The model can refuse each CLI List field once. The next save of that field can u
 The List keeps its character limits and fixed text checks.
 The `/new_item` command can receive one model refusal per draft. A session can have one refused draft per type and assignee.
 The model sees the first line as a title once. The saved item keeps nate's words.
-The model can refuse an answer to a Review Change, a tracked Question, a Proposal, or an Efficiency item once.
+The shared Console text check allows one model refusal per draft. Use the feedback to edit the draft.
+The fixed text rules and length limits apply on each call. A successful save clears the refusal.
+Review answers use the saved item and exchange as the draft identity.
+Image captions, change text, nightly candidates, and For You decision text also use the shared check.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.

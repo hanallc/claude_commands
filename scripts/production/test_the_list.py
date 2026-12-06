@@ -2711,9 +2711,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertIn("Name the change.", errors)
             self.assertEqual(the_list.load(MORTY.id, item.id), item)
             limit = LIST_TEXT_LIMITS["max_chars.latest_status"]
-            code, _, errors = self.command(*arguments, "--latest-status", "x" * (limit + 1))
-            self.assertEqual(code, 1)
-            self.assertIn("--latest-status limit is", errors)
+            for _ in range(2):
+                code, _, errors = self.command(*arguments, "--latest-status", "x" * (limit + 1))
+                self.assertEqual(code, 1)
+                self.assertIn("--latest-status limit is", errors)
             self.assertEqual(self.command(*arguments, *revised), (0, "", ""))
             self.assertEqual(reader.call_count, 2)
         saved = the_list.load(MORTY.id, item.id)

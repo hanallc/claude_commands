@@ -377,7 +377,8 @@ class Arguments(argparse.Namespace):
     json: bool = False
 
 
-def _check_word_card(args: Arguments, runner: review.ProcessRunner | None) -> WordDecision:
+def _check_word_card(args: Arguments, requester: ActionRequester, folder: Path,
+                     runner: review.ProcessRunner | None) -> tuple[WordDecision, list[review.QuestionKey]]:
     """Refuse tab directions and check each sentence before saving the action."""
     from scripts.console_text import check as console_text
     from scripts.notify import review
@@ -386,16 +387,15 @@ def _check_word_card(args: Arguments, runner: review.ProcessRunner | None) -> Wo
         raise ActionStoreError("Put the tab in --tab, not in the command.")
 
     errors: list[str] = []
+    keys: list[review.QuestionKey] = []
     for option, sentence in (("--you-approve", args.approves), ("--after-go", args.after_go),
                              ("--if-nothing", args.if_nothing)):
         if not sentence.strip():
             errors.append(f"{option}: provide a sentence.")
             continue
-        if failures := console_text.fast_check(sentence, "reply"):
-            errors.extend(f"{option}: {failure.rule}: {failure.quote}" for failure in failures)
-            continue
-        result = review.review_question(review.QuestionKey(f"for-you/{option}", sentence), sentence,
-                                        runner=review.run_process if runner is None else runner, console_kind="reply")
+        key = console_text.draft_key("for-you", str(folder.resolve()), requester.key, args.dedupe_key, option)
+        keys.append(key)
+        result = console_text.check(sentence, "reply", key=key, runner=runner)
         match result:
             case review.QuestionAccepted():
                 continue
@@ -409,7 +409,7 @@ def _check_word_card(args: Arguments, runner: review.ProcessRunner | None) -> Wo
                     errors.append(f"{option}: text check failed.")
     if errors:
         raise ActionStoreError("\n".join(errors))
-    return WordDecision(args.approves, args.after_go, args.if_nothing)
+    return WordDecision(args.approves, args.after_go, args.if_nothing), keys
 
 
 def main(argv: list[str], *, runner: review.ProcessRunner | None = None) -> int:
@@ -437,13 +437,17 @@ def main(argv: list[str], *, runner: review.ProcessRunner | None = None) -> int:
     store = ActionStore()
     try:
         if args.operation == "add":
-            decision = _check_word_card(args, runner)
+            from scripts.console_text import check as console_text
+
             requester = resolve_requester(args.requested_by)
+            decision, keys = _check_word_card(args, requester, store.folder, runner)
             record = store.add(title=args.title, command=args.command, machine=args.machine, cwd=args.cwd,
                                requested_by=requester.key, reason=args.reason, waits=args.waits,
                                concerns=args.concerns, dedupe_key=args.dedupe_key, requester_aliases=requester.aliases,
                                decision=decision,
                                tab=re.sub(r"(?:^|\s+)tab$", "", args.tab.strip(), flags=re.IGNORECASE))
+            for key in keys:
+                console_text.clear_refusal(key)
             print(record.key)
             print(card_url())
         elif args.operation == "withdraw":

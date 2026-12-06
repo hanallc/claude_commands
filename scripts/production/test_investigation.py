@@ -81,6 +81,22 @@ class InvestigationTests(unittest.TestCase):
             self.assertIn("unreviewed: reviewer unavailable", (directory / "review.jsonl").read_text())
             reader.assert_called_once()
 
+    def test_answer_saves_an_edit_after_one_model_refusal(self) -> None:
+        report = investigation.file(OWNER.id, "Find the cause", "Which check failed?",
+                                    waiting_why="The owner answers.")
+        first = "The check failed."
+        revised = "The display check failed."
+        with patch.object(review, "review_question",
+                          return_value=review.QuestionReviewFailed(first, ("Name the check.",))) as reader:
+            code, _, errors = self.command("answer", "--id", report.id, "--text", first)
+            self.assertEqual(code, 1)
+            self.assertIn("Name the check.", errors)
+            self.assertEqual(investigation.load(OWNER.id, report.id), report)
+            code, _, errors = self.command("answer", "--id", report.id, "--text", revised)
+            self.assertEqual(code, 0, errors)
+            self.assertEqual(investigation.load(OWNER.id, report.id).answer, revised)
+            reader.assert_called_once()
+
     def test_answer_reviews_without_the_owner_lock_and_refuses_a_changed_record(self) -> None:
         report = investigation.file(OWNER.id, "Find the cause", "Which check failed?",
                                     waiting_why="The owner answers.")

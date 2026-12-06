@@ -10,7 +10,7 @@ argument-hint: "<type> <assignee> <description> [extra, such as a time]"
 The CLI is `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/new_item.py"`. Run it with the sandbox off.
 
 The model can refuse a draft once and show feedback. Run the same type and assignee in the same session to file the edit.
-The command keeps nate's words. It uses the first line as the title for the model and includes that line once.
+The fixed text rules apply on each call. The command keeps nate's words. It uses the first line as the title for the model and includes that line once.
 The command still checks the type, assignee, and required words.
 
 If Send loses its reply, reopen New item in the same tab. Select Retry to recover the submitted item.

@@ -54,11 +54,11 @@ from scripts.production import issues, list_exchange, new_item_answer
 from scripts.production import delivery_state, goal, investigation, queue_order, record_store, repeat_rule, session_pane, staff
 from scripts.production import update_registration
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
-from scripts.review_links.console_text import ModelReview
 from scripts.review_links.review_items import LegacyValidationLog, ValidationLogStart
 
 
 if TYPE_CHECKING:
+    from scripts.notify import review
     from scripts.production import change_routing
     from scripts.review_links import change_page, review_items, review_submissions
 
@@ -10141,7 +10141,8 @@ class _ListQuestionStore:
 
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
         _ = self.require_answerer(load(self.keeper, item), question_id)
-        console_text.require(answer.text, "reply", identity=f"list/{self.keeper}/{item}/{question_id}",
+        key = console_text.draft_key("list-answer", self.keeper, item, question_id)
+        console_text.require(answer.text, "reply", identity=key,
                              refusal=question_record.AnswerRefused)
         store = _store(self.keeper)
         with store.locked():
@@ -10164,6 +10165,7 @@ class _ListQuestionStore:
             except AtomicDurabilityUnconfirmed:
                 if load(self.keeper, item) != changed:
                     raise
+        console_text.clear_refusal(key)
         file_exchange = cast(Callable[[staff.StaffId, ListItem], None],
                              import_module("scripts.review_links.answer_sources").file_saved_list)
         file_exchange(self.keeper, changed)
@@ -10997,7 +10999,7 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
     return changes
 
 
-def _review_cli_fields(identity: tuple[str, ...], changes: ItemChanges, add_evidence: str = "") -> list[ModelReview]:
+def _review_cli_fields(identity: tuple[str, ...], changes: ItemChanges, add_evidence: str = "") -> list[review.QuestionKey]:
     """Check the fields before filing and retain the refused fields for retry."""
     fields = [
         ("title", changes.get("title", "")), ("next_step", changes.get("next_step", "")),
@@ -11012,18 +11014,19 @@ def _review_cli_fields(identity: tuple[str, ...], changes: ItemChanges, add_evid
         fields.append(("next_check", next_check.text))
     fields.extend((f"blocked_by/{dependency.number}", dependency.condition) for dependency in changes.get("blocked_by", ()))
     console_text.require(tuple(words for _, words in fields), "list field", refusal=ListError)
-    models: list[ModelReview] = []
+    keys: list[review.QuestionKey] = []
     reasons: list[str] = []
     for name, words in fields:
         if not words.strip():
             continue
-        model = ModelReview(("list-field", *identity, name))
-        models.append(model)
-        if reason := model.refusal(words, "list field"):
+        key = console_text.draft_key("list-field", *identity, name)
+        keys.append(key)
+        outcome = console_text.check(words, "list field", key=key)
+        if reason := console_text.refusal_reason(outcome, "list field"):
             reasons.append(f"{name}: {reason}")
     if reasons:
         raise ListError("\n".join(reasons))
-    return models
+    return keys
 
 
 def _cli_schedule_edits(args: argparse.Namespace) -> ScheduleChanges:
@@ -11508,11 +11511,11 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
         keeper = _single_list_folder_keeper(identity, keepers.values())
     keeper = _index_keeper(keeper)
     changes = _cli_changes(args, record, None)
-    models = _review_cli_fields((keeper, identity), changes)
+    review_keys = _review_cli_fields((keeper, identity), changes)
     _ = _update(keeper, identity, changes, source=caller.member.name, assigned_to=caller,
                 schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
-    for model in models:
-        model.saved()
+    for key in review_keys:
+        console_text.clear_refusal(key)
 
 
 def _print_top_priority(item: ListItem, record: staff.StaffSnapshot) -> None:
@@ -11758,14 +11761,14 @@ def main(argv: list[str] | None = None) -> int:
             changes = _cli_changes(args, record, add_evidence)
             if "description" in changes:
                 _check_cli_description_size(keeper, identity, changes["description"])
-            models = _review_cli_fields((keeper, identity), changes, add_evidence or "")
+            review_keys = _review_cli_fields((keeper, identity), changes, add_evidence or "")
             scope = AllItems.INCLUDED if assigned_to is AllItems.INCLUDED else caller
             changed = _update(keeper, identity, changes, source=source or "",
                               add_evidence=add_evidence or "", assigned_to=scope, schedule_edits=_cli_schedule_edits(args),
                               schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED,
                               state_rules=StateRules.MODEL, mark_edit=mark_edit, members=record)
-            for model in models:
-                model.saved()
+            for key in review_keys:
+                console_text.clear_refusal(key)
             _send_unpause_notice(keeper, changed)
             if assigned_to is not AllItems.INCLUDED or isinstance(changed, UnchangedEdit):
                 return 0
@@ -11866,7 +11869,7 @@ def main(argv: list[str] | None = None) -> int:
             if owner is None:
                 raise ListError(OWNER_REFUSAL)
             draft_identity = (keeper, f"L{number}") if isinstance(number, int) else (keeper, "new", caller.id, owner)
-            models = _review_cli_fields(draft_identity, changes, add_evidence or "")
+            review_keys = _review_cli_fields(draft_identity, changes, add_evidence or "")
             if add_evidence is not None:
                 changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
             schedule_edits = _cli_schedule_edits(args)
@@ -11882,8 +11885,8 @@ def main(argv: list[str] | None = None) -> int:
             item = add(keeper, cast(str, args.title), owner=owner, source=source,
                        number=number if isinstance(number, int) else NextNumber.AVAILABLE, changes=changes,
                        assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args))
-            for model in models:
-                model.saved()
+            for key in review_keys:
+                console_text.clear_refusal(key)
             print(item.id)
             return notify_producer_assignment(item, keeper, keeper, caller=caller.id)
         elif name == "park":
