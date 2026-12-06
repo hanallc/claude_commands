@@ -3214,9 +3214,113 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual([entry["key"] for entry in send.read_queue(send.queue_path(address))], [queued.receipt])
         self.assertEqual([entry.key for entry in self.relayed], [batch.receipt])
 
+    def test_director_timer_retries_after_a_busy_keys_lock_prevents_the_write(self) -> None:
+        at = self.director_batch()
+        key = review_hold.BatchRecipientKey.director("recipient")
+        timers = FakeProducerTimers(self.root)
+        lock = send.STATE / ".lock"
+        for retry_after in (36, 66):
+            with self.subTest(retry_after=retry_after):
+                self.assertEqual(self.send_director(f"Report after {retry_after} seconds.").outcome, "kept")
+                done = self.root / f"failed-attempt-{retry_after}"
+
+                def fail_before_write() -> None:
+                    with ExitStack() as held:
+                        def relay(message: send.Message, _timeout: float) -> send.Result:
+                            claim = message.direct_relay_claim
+                            assert isinstance(claim, send.DirectRelayClaim)
+                            acquired = held.enter_context(file_lock.exclusive(lock, wait=False))
+                            self.assertIs(acquired, file_lock.LockResult.ACQUIRED)
+                            write = mock.Mock(side_effect=AssertionError("The frame write started."))
+                            with self.assertRaisesRegex(TimeoutError, "the lock \\.lock is busy"):
+                                _ = send.mark_direct_relay_write(claim, start_write=write)
+                            write.assert_not_called()
+                            return send.Result("failed", "The frame write did not start.")
+
+                        with mock.patch.object(send, "relay", side_effect=relay):
+                            result = send.release_director_batch("recipient", force=True)
+                        self.assertEqual(result, send.Result("failed", "the lock .lock is busy"))
+                    done.touch()
+
+                stop_in_child(fail_before_write, Path, "touch", matches=lambda path: path == done)
+                batch = review_hold.reserved_batch(key)
+                assert isinstance(batch, review_hold.ReservedMessageBatch)
+                state = send.read_key_states()[batch.receipt]
+                attempt, = send.pending_deliveries(state).values()
+                assert "postmaster" in attempt
+                claim = attempt["postmaster"]
+                self.assertEqual(claim["stage"], "direct-relay-ready")
+                self.assertIsInstance(process_start.process_start(claim["owner_pid"]), process_start.Gone)
+                self.assertEqual(state.get("batch_submission"), {"stage": "prepared"})
+                callback = timers.active_callbacks()[-1].callback
+                if retry_after > 40:
+                    with (file_lock.exclusive(lock, wait=False) as acquired,
+                          mock.patch.object(send, "now", return_value=at + timedelta(seconds=36)),
+                          redirect_stdout(io.StringIO()) as output):
+                        self.assertIs(acquired, file_lock.LockResult.ACQUIRED)
+                        self.assertEqual(send.main(callback), send.EXIT["failed"])
+                    self.assertEqual(output.getvalue().splitlines(), ["FAILED: the lock .lock is busy"])
+                    self.assertEqual(send.read_key_states()[batch.receipt], state)
+
+                with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=retry_after)),
+                      mock.patch.object(send, "director_relay_transcript_received", return_value=False) as scan,
+                      redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(send.main(callback), send.EXIT["sent"], output.getvalue())
+                    self.assertEqual(send.release_director_batch("recipient").outcome, "skipped")
+                scan.assert_not_called()
+                self.assertEqual(errors.getvalue(), "")
+                delivered, = self.relayed
+                self.assertEqual(delivered.key, batch.receipt)
+                self.assertIn(f"Report after {retry_after} seconds.", delivered.text)
+                self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+                self.assertFalse(key.state_path.with_suffix(".undeliverable").exists())
+                self.assertTrue(send.once_accepted(batch.receipt))
+                self.relayed.clear()
+
+    def test_director_timer_retries_a_proved_incomplete_frame_after_the_limit(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        entry_id = receipt.removeprefix("Batch receipt: ")
+        refusal = send.relay_refusal_path(entry_id)
+        write_text_atomic(refusal, entry_id, new_file_mode=0o600)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=66)),
+              mock.patch.object(send, "director_relay_transcript_received", return_value=False) as scan,
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient")
+            self.assertEqual(result.outcome, "sent", result.detail)
+            self.assertEqual(send.release_director_batch("recipient").outcome, "skipped")
+        scan.assert_not_called()
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual([message.key for message in self.relayed], [batch.receipt])
+        self.assertFalse(refusal.exists())
+        self.assertFalse(key.state_path.with_suffix(".undeliverable").exists())
+        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+        self.assertTrue(send.once_accepted(batch.receipt))
+
+    def test_director_release_queues_an_unwritten_claim_after_the_limit(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        address = send.staff_queue_key(self.staff_rows["recipient"].id)
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=66)),
+              mock.patch.object(send, "director_relay_transcript_received", return_value=False) as scan,
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", stopped=True)
+            self.assertEqual(result.outcome, "queued", result.detail)
+            self.assertEqual(send.release_director_batch("recipient", stopped=True).outcome, "skipped")
+        scan.assert_not_called()
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+        queued, = send.read_queue(send.queue_path(address))
+        self.assertEqual(queued["key"], batch.receipt)
+        self.assertIn("Original report.", queued["text"])
+        self.assertFalse(key.state_path.with_suffix(".undeliverable").exists())
+        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+        self.assertTrue(send.once_accepted(batch.receipt))
+
     def test_receipt_queries_leave_the_ready_claim_for_a_due_match(self) -> None:
         at = self.director_batch()
-        key, batch, text = self.pending_director_group(at, ready=True)
+        key, batch, text = self.pending_director_group(at, owner_alive=True, ready=True)
         saved = (send.STATE / "keys.json").read_bytes()
         for second in (39, 40):
             with (self.subTest(second=second),
@@ -3238,7 +3342,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_a_due_receipt_query_leaves_the_queue_and_claim_for_the_limit_report(self) -> None:
         at = self.director_batch()
-        key, batch, _ = self.pending_director_group(at, ready=True)
+        key, batch, _ = self.pending_director_group(at, owner_alive=True, ready=True)
         address = send.staff_queue_key(self.staff_rows["recipient"].id)
         entry = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
                              sent_header="", once_per_key=True, review_batch=True)
@@ -4335,7 +4439,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_director_group_does_not_report_again_after_a_failed_settlement_write(self) -> None:
         at = self.director_batch()
-        key, batch, _ = self.pending_director_group(at, ready=True)
+        key, batch, _ = self.pending_director_group(at)
         timers = FakeProducerTimers(self.root)
 
         def write(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
@@ -4364,7 +4468,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_director_group_keeps_the_reservation_when_queue_sync_fails(self) -> None:
         at = self.director_batch()
-        key, batch, _ = self.pending_director_group(at, ready=True)
+        key, batch, _ = self.pending_director_group(at)
         archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
         address = send.staff_queue_key(self.staff_rows["recipient"].id)
         queue_sync = mock.Mock(side_effect=OSError("Fixture queue sync failed"))
@@ -4399,7 +4503,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_director_group_blocks_mailbox_delivery_until_queue_rewrite_succeeds(self) -> None:
         at = self.director_batch()
-        key, batch, _ = self.pending_director_group(at, ready=True)
+        key, batch, _ = self.pending_director_group(at)
         timers = FakeProducerTimers(self.root)
         archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
         address = send.staff_queue_key(self.staff_rows["recipient"].id)
@@ -4861,7 +4965,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.session("second-sender", "Second sender")
         with mock.patch.object(staff, "runtime_id", return_value="second-sender"):
             self.assertEqual(self.send_director("A report from the second sender.").outcome, "kept")
-        key, batch, _ = self.pending_director_group(at, ready=True)
+        key, batch, _ = self.pending_director_group(at)
         first = f"{batch.receipt}:undeliverable:staff:fixture"
         second = f"{batch.receipt}:undeliverable:staff:second-sender"
         send_notice = send.send

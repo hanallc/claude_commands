@@ -100,9 +100,11 @@ If staff admission reuses a sender's ID, the notice can reach the replacement (L
 If an older group lacks proof of a sender's staff ID, that notice stays pending.
 A failed release keeps the saved messages and lets the lifecycle operation continue.
 
-When a relay owner exits with a pending delivery, the next release scans the director's transcripts in all Claude accounts.
-At the saved limit, the release scans the transcripts for every pending claim, including claims that have not started writing.
-The release checks the claim before it reads the queue at the saved limit.
+If a relay owner exits before the final write starts, the next release can send the saved group again.
+A saved refusal also permits a retry when the final write did not start.
+The saved limit applies when the release cannot prove that delivery did not start.
+The release scans the director's transcripts in all Claude accounts for these claims.
+At the saved limit, the release checks these claims before it reads the queue.
 The scan reads plain and compressed files and checks user records and queued prompts from peers.
 The scan reads each resolved file once and uses its suffix to select the decoder.
 The scan skips damaged transcript lines.
