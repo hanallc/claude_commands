@@ -4211,7 +4211,8 @@ def approval_digest(ledger: style_ledger.Ledger, configured: Path) -> bytes:
         stores[owner] = tuple(sorted(record_store.known_folders(kind, owner, document=document)))
     folders = {folder for roots in stores.values() for folder in roots}
     folders.add(configured.resolve())
-    paths = set(record_store.stored_paths(folders, strict=True)) | ledger.selection_decision_paths()
+    paths = set(record_store.stored_paths(folders, strict=True))
+    paths.update(ledger.proposal_paths())
     ownership = sorted((row.id, row.kind, row.name, row.parent.id if isinstance(row.parent, staff.ReportsTo) else "",
                         row.current_session) for row in members.all_rows)
     digest = hashlib.sha256(repr((ownership, sorted(stores.items()), configured)).encode())

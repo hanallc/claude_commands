@@ -5964,16 +5964,6 @@ class Ledger:
         ).fetchall())
         return tuple(dict.fromkeys(ticket for ticket, proposal in rows if proposal and Path(proposal) == issue))
 
-    def selection_decision_paths(self) -> set[Path]:
-        """Find decision files that the ledger can name outside the proposal stores."""
-        rows = cast(list[tuple[str]], self._connection.execute(
-            "SELECT proposal FROM held_findings WHERE state<>'withdrawn' AND proposal<>'' "
-            + "UNION SELECT proposal FROM tickets WHERE kind='proposal' AND state IN ('queued','assigned','checkpointed') AND proposal<>'' "
-            + "UNION SELECT p.proposal FROM ticket_proposals p JOIN tickets t ON t.id=p.ticket "
-            + "WHERE t.state IN ('queued','assigned','checkpointed') AND p.proposal<>''",
-        ).fetchall())
-        return {Path(path) for path, in rows}
-
     def unsynced_merges(self, proposal: Path) -> tuple[TicketRecord, ...]:
         """The merged tickets of the proposal whose checkpoint the synced commit does not hold."""
         commit = self.synced_commit()

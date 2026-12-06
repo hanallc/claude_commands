@@ -633,6 +633,48 @@ class InstalledBinaryTests(StylePlanFixture):
         self.assertIsInstance(kept[identity].state, style_ledger.Filed)
         self.assertIsInstance(kept[rename_id].state, style_ledger.Filed)
 
+    def test_a_changed_close_reason_for_an_issue_with_only_withdrawn_findings_restarts_refill(self) -> None:
+        rule = self.rule("read")
+        removed_path, renamed_path = self.sources[:2]
+        self.write(removed_path, "pub enum Removed { One, Two }\n")
+        self.write("crates/alpha/src/removal_twin.rs", "pub enum Removed { One, Two }\n")
+        self.write(renamed_path, "pub fn old() {}\n")
+        self.commit_to_every_checkout()
+        source = self.approved_decision(rule, (), "restructure")
+        issue = self.root / "legacy-decisions" / source.name
+        issue.parent.mkdir()
+        _ = source.rename(issue)
+        approved = self.approved_decision(rule, (), "rename", name="rename-decision")
+        removed_id = self.tracked_finding(rule, removed_path, "restructure", "change the cases", "use a type")
+        rename_id = self.tracked_finding(rule, renamed_path, "rename", "old", "fresh")
+        with self.ledger() as ledger:
+            ledger.file_held(removed_id, issue)
+            ledger.file_held(rename_id, approved)
+        (self.repo / removed_path).unlink()
+        self.write(renamed_path, "pub fn fresh() {}\n")
+        self.commit_to_every_checkout()
+        with self.ledger() as ledger:
+            _ = ledger.follow_declarations((removed_id,), self.tip, style_proposals.approved_decision)
+            withdrawn, = ledger.proposal_findings(issue)
+            self.assertIsInstance(withdrawn.state, style_ledger.Withdrawn)
+            close, = style_proposals.plan_withdrawal(ledger, {}).closes
+            self.assertEqual(close.issue, issue)
+
+        old_text = issue.read_text().replace("status: open\n", "status: open\nreason: earlier reason\n", 1)
+        _ = issue.write_text(old_text)
+        changed_text = old_text.replace("reason: earlier reason\n", "reason: revised reason\n", 1)
+
+        def change() -> None:
+            _ = issue.write_text(changed_text)
+
+        effect: dict[str, object] = {"kind": "close", "issue": str(issue), "reason": close.reason}
+        note: dict[str, object] = {"kind": "decision_close", "issue": str(issue), "reason": close.reason}
+        _ = self.compare_changed_approvals(change, [effect], [note])
+        self.assertEqual(issue.read_text(), changed_text)
+        with self.ledger() as ledger:
+            renamed, = ledger.named_held((rename_id,))
+        self.assertIsInstance(renamed.state, style_ledger.Built)
+
     def test_the_observation_and_effects_share_the_ledger_write_lock(self) -> None:
         self.proposals_field(self.root / "proposals")
         self.sync()
