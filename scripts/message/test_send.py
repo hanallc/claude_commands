@@ -2991,7 +2991,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("First report.", delivered.text)
         self.assertIn("Second report.", delivered.text)
 
-    def test_forced_director_release_with_an_uncertain_reply_retries_in_30_seconds(self) -> None:
+    def test_forced_director_release_with_an_uncertain_reply_retries_after_the_setting(self) -> None:
         at = self.director_batch()
         self.assertEqual(self.send_director("Report with a lost reply.").outcome, "kept")
         timers = FakeProducerTimers(self.root)
@@ -3003,8 +3003,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
         retry, = timers.active_callbacks()
         self.assertNotEqual(retry.unit, original.unit)
-        self.assertIn("--on-active=30.000000s", retry.arguments)
-        with mock.patch.object(send, "now", return_value=forced + timedelta(seconds=30)):
+        self.assertIn(f"--on-active={review_hold.batch_retry_seconds():.6f}s", retry.arguments)
+        with mock.patch.object(send, "now", return_value=forced + timedelta(seconds=review_hold.batch_retry_seconds())):
             self.assertEqual(send.main(retry.callback), send.EXIT["pending"])
         self.assertEqual(timers.active_callbacks(), [retry])
         self.assertEqual(len(self.relayed), 1)
@@ -3022,7 +3022,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
         retry, = timers.active_callbacks()
         self.assertNotEqual(retry.unit, original.unit)
-        self.assertIn("--on-active=30.000000s", retry.arguments)
+        self.assertIn(f"--on-active={review_hold.batch_retry_seconds():.6f}s", retry.arguments)
         with mock.patch.object(send, "now", return_value=forced + timedelta(seconds=10)):
             self.assertEqual(send.main(original.callback), send.EXIT["skipped"])
         batch = review_hold.reserved_batch(key)
@@ -3076,7 +3076,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         with mock.patch.object(send, "now", return_value=due):
             for lock, path in paths.items():
                 with file_lock.exclusive(path), redirect_stderr(io.StringIO()) as error:
-                    self.assertEqual(send.main(callback.callback), send.EXIT["failed"], lock)
+                    expected = send.EXIT["retry"] if lock == "delivery" else send.EXIT["failed"]
+                    self.assertEqual(send.main(callback.callback), expected, lock)
                     self.assertIn("Retry after 43 seconds.", error.getvalue(), lock)
                     self.assertEqual(timers.active_callbacks(), [callback])
                     self.assertEqual(self.relayed, [])
@@ -6703,7 +6704,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(self.send_producer(report).outcome, "kept")
                 timers = FakeProducerTimers(self.root)
                 callback, = timers.active_callbacks()
-                self.assertIn("--on-unit-inactive=30s", callback.arguments)
+                self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
                 stop_in_child(
                     lambda: self.run_producer_callback(at + timedelta(minutes=1), callback),
                     review_hold, checkpoint, when=when,
