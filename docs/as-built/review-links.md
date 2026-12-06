@@ -969,7 +969,6 @@ They have no answer control until an owner becomes available.
 
 The Type row has All, For you, Changes, Investigations, Proposals and Efficiencies.
 The Studio shows filed questions and answers. Review retains unresolved legacy replies under All.
-On a question to nate, the Studio shows each question and answer once across the card and the log.
 An old Question or Response filter link still selects that filter for legacy records.
 Legacy Bug records remain visible under All and in searches by ID.
 Review opens old Bug filter links with All types selected.
@@ -3450,31 +3449,14 @@ Before Nate answers, the asker, the asking unit's parent showrunner, or the item
 After Nate answers, only the asker or the asking unit's parent showrunner can close the question.
 Clear the **Needs me** mark before you close a question outside **New**.
 An unread reply stays unread when the question closes.
-The List close and the legacy withdraw command refuse while nate waits for a follow-up answer.
-The close checks an open source even when its Review log has no follow-up entry.
-Changing the type to work keeps the close guard for filed follow-ups and asks from the question item.
-Studio preserves the original question source when it makes the item a work item.
-The same save records the conversion in the item log.
-For older records, the close guard uses the direction recorded for each ask.
-If the direction is missing, Studio allows Close.
-The close guard uses the original source when the item also has linked questions.
-Studio hides **Close item** while the guard applies.
-The source saves the agent that runs Answer or Withdraw for the automatic List close.
-Production cleanup refuses to close the batch if a source or List item holds a pending follow-up.
-Review checks the List for a separate follow-up before Answer or Feedback closes the source.
-Review can supersede a follow-up saved in its own source.
-Studio checks the owner and pending follow-ups under one List lock scope.
-It takes the List destination lock before the keeper lock.
 To close a filed question that no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 Use one nonempty line for `--source`. Omit the clock time and the log separator ` — `.
 The command checks permission under the source and List locks.
-For an open source, one write withdraws the question and saves the closing words, List destination, and caller.
+For an open source, one write saves the withdrawal, the closing words, the List destination, and the caller.
 If that write fails, the List row stays open and Nate can still answer.
 If the source is already closed, the command saves the same details before filing.
 After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
-The **Closed** log entry credits the agent who supplied the closing words.
-An old receipt can name nate, nate via Studio, or nate via List.
-A retry uses the saved caller for the log and notice.
+The **Closed** log entry on the List credits the caller for the closing words.
 The **Closed** log entry records the name of a non-producer who closes the item. Studio omits this field.
 If filing leaves the row open after withdrawal, any caller with close permission can finish it with the saved words.
 The log names the caller who closes the row after another caller saves the withdrawal.
@@ -3501,13 +3483,7 @@ For older withdrawals, the command checks the List log for the prior state.
 Studio and producer edits preserve the question type until filing confirms the saved close.
 If the initial exchange closed without an answer, a type edit verifies the exchange receipt and syncs its directory.
 The edit clears the exchange journal if every entry matches the saved row and receipt.
-A filing can close a **Working** question with a closed original question when no follow-up or reopen keeps it active.
-An automatic close records the List as its source.
-`the_list.py reopen` restores a closed question to nate with a saved answer to **Answered**.
-It accepts answers from the native question and from the List.
-It clears the closing fields, preserves the exchanges, and records the caller.
-Later filing ignores a saved withdrawal that predates the reopen.
-A new List close can save new words and replace that withdrawal.
+A filing can close a **Working** question to Nate when the original question closes. A reopen keeps the item open.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
 They keep the original keeper and number for a reserved row.
@@ -3548,36 +3524,23 @@ The save sends no message. `the_list.make_work_item` refuses a closed item and a
 Question rules follow the item's current type (List 1102).
 An item with a type other than Question keeps its question record but follows the ordinary item rules.
 An answer does not set **Answered**, and **Mark read** does not close it. A reopen passes.
-The recipient can answer the follow-up after conversion. The work state stays the same.
 An open follow-up puts an unparked question item under **Answering** even when it has an unread reply.
 A question item that waits for its first reply also shows under **Answering**.
-A closed staff source ends its filed follow-up. A saved follow-up field on that source does not start a wait.
-An unread reply puts a question item under **Answered**.
-A question to nate with an open follow-up stays under **Answering** while it is unparked.
-The Sequence shows **Working** after the follow-up saves.
-The row names the saved recipient of the follow-up.
-The question card uses the author from the List request receipt.
-If nate asked, the card shows “Question from nate” and the question time.
-An open question also shows “waiting for an answer.”
-The card keeps its heading after a legacy conversion.
-A supersession in the source log closes the matching filed follow-up.
-The last saved follow-up answer clears **Needs me** and moves the item to **Answered**, even without a recorded reply time.
-While the follow-up waits, an unread reply keeps the item in the **Answered** filter and keeps the **New answer** mark.
+A closed staff question with an open follow-up files in **Working**.
+An unread reply puts a question item under **Answered**, including while it waits for a follow-up.
 This includes **Closed** questions and questions with the **Needs me** mark.
 Only **Mark read** clears a reply mark.
 The reply mark stays when Nate answers the original question or when the asker or producer closes a question to Nate.
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 An **Answered** Question offers **Mark read** after its unread mark clears.
-**Ask a follow-up** appears beside **Mark read** when both actions are available.
-A **Working** question to nate can still ask a follow-up after **Mark read**.
-The button names the available owner or the List keeper if the assigned owner is unavailable.
-If the question has no owner, the button names the available producer or the List keeper.
-On other question items, it names the available producer or the record keeper.
-**Mark read** saves words for the question owner or, when unassigned, the producer.
+**Ask a follow-up** appears in the button row whenever nate can ask a follow-up.
+It names the available item owner or the List keeper.
+**Mark read** with words and **Tell** use the same recipient.
+Studio shows each saved question time and answer time once.
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
 When the action closes the question, its tooltip says “Mark read closes this question.”
-Studio refuses **Mark read** with words if the recipient changed after the form opened.
+Studio refuses **Mark read** with words if the owner changed after the form opened.
 If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
 The path checks the save receipt and files a Bug for morty if the save did not reach the server.
 After a restart interrupts a held Mark read, Studio checks the List receipt.

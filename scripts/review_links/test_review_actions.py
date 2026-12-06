@@ -1,8 +1,6 @@
 """The user's question supplies the Waiting reason for each Review type."""
 from __future__ import annotations
 
-import html
-import re
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -17,10 +15,10 @@ from uuid import uuid4
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib import file_lock
 from scripts.agents.remote import local_machine
-from scripts.production import change_review, change_routing, investigation, list_exchange, record_store, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, investigation, record_store, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_member
 from scripts.production import test_waiting_why as fixtures
-from scripts.review_links import answer_sources, change_browser, change_page, new_item_dialog, reply_tokens, review_actions, review_items, review_page, review_submissions
+from scripts.review_links import change_browser, change_page, new_item_dialog, reply_tokens, review_actions, review_items, review_page, review_submissions
 
 
 class WaitingActionTests(unittest.TestCase):
@@ -29,52 +27,6 @@ class WaitingActionTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.fixture = set_up_fixture(self.addCleanup, fixtures.WaitingWhyTests('runTest'))
-
-    def test_linked_studio_answer_saves_without_reacquiring_the_list_lock(self) -> None:
-        root = self.fixture.root
-        key = self.fixture.question
-        members = staff.snapshot()
-        source = next(item.source for item in review_items.read(root) if item.key == key)
-        assert isinstance(source, review_items.QuestionSource)
-        answer_sources.file_saved_question(source.record, members)
-        _ = change_page.console_folder(root)
-        snapshot = review_page.build_snapshot(root)
-        target = review_actions.studio_question_target(snapshot.records[key])
-        card = snapshot.body(key, view=review_page.ReviewBodyView.STUDIO_INLINE,
-                             studio_item=f'{target.keeper}/L{target.number}').decode()
-        fields = {match[1]: html.unescape(match[2]) for match in
-                  re.finditer(r'<input type="hidden" name="(row|token|revision)" value="([^"]*)">', card)}
-        self.assertEqual(set(fields), {'row', 'token', 'revision'})
-        words = 'Use the wide layout.'
-        body = urlencode({**fields, 'outcome': 'answer', 'feedback': words})
-        destination_lock = record_store.state_root() / '.list-allocation.lock'
-        keeper_lock = the_list.folder(target.keeper) / '.lock'
-        orders: list[file_lock.LockAvailability] = []
-
-        @contextmanager
-        def timed_lock(path: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
-            lock = file_lock.exclusive_within(path, 1) if wait else file_lock.exclusive(path, wait=False)
-            with lock as result:
-                if wait:
-                    self.assertIs(result, file_lock.LockResult.ACQUIRED, f'Timed out acquiring {path.name}')
-                if result is file_lock.LockResult.ACQUIRED and path.resolve() == keeper_lock.resolve():
-                    orders.append(file_lock.probe_existing_exclusive(destination_lock))
-                yield result
-
-        status = change_page.DeliveryStatus(root)
-        with patch.object(record_store, 'exclusive', side_effect=timed_lock):
-            delivery, answer = review_page.submit(root, body, status, snapshot=snapshot)
-        self.assertEqual(answer, words)
-        assert isinstance(delivery, change_page.MessageDelivery)
-        self.assertEqual(delivery.recipients, (target.owner,))
-        self.assertTrue(orders)
-        self.assertEqual(set(orders), {file_lock.LockAvailability.HELD})
-        self.assertEqual(update_registration.read_question_record(source.record.path).status, 'closed')
-        item = the_list.load(target.keeper, f'L{target.number}')
-        self.assertIs(item.state, the_list.ItemState.WORKING)
-        exchange, = item.filed_exchanges
-        assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
-        self.assertEqual(exchange.answer.text, words)
 
     def test_does_not_work_with_a_blank_item_files_a_report_on_the_linked_item(self) -> None:
         fixture = self.fixture.fixture

@@ -1058,9 +1058,10 @@ def request_token(root: Path, keeper: str, identity: str, prefix: str) -> str:
 
 def signed_item_request(entry: ListRecord, secret: str, *,
                         ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT,
-                        priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '') -> tuple[str, str]:
+                        priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '',
+                        words_recipient: staff.StaffId | None = None) -> tuple[str, str]:
     request = ListFormRequestPrefix(secrets.token_hex(16), the_list.unread_update(entry.item),
-                                    the_list.feedback_recipient(entry.item), entry.item.repair_revision, ask_signature,
+                                    words_recipient or feedback_recipient(entry.item), entry.item.repair_revision, ask_signature,
                                     priority, entry.item.producer, shown_replies_digest(change_read)).format()
     return request, signed_token(secret, entry.keeper, entry.item.id, request)
 
@@ -1080,14 +1081,22 @@ def signed_tag_request(root: Path, keeper: staff.StaffId, identity: str) -> Sign
 
 def signed_form_fields(entry: ListRecord, secret: str, *,
                        ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT,
-                       priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '') -> str:
-    request, token = signed_item_request(entry, secret, ask_signature=ask_signature, priority=priority, change_read=change_read)
+                       priority: SignedPriority = NoSignedPriority.ABSENT, change_read: str = '',
+                       words_recipient: staff.StaffId | None = None) -> str:
+    request, token = signed_item_request(entry, secret, ask_signature=ask_signature, priority=priority,
+                                         change_read=change_read, words_recipient=words_recipient)
     fields = {"keeper": entry.keeper, "id": entry.item.id, "request": request, "token": token}
     if change_read:
         fields["change_read"] = change_read
     return ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
                    for name, value in fields.items())
 
+
+def feedback_recipient(item: the_list.ListItem) -> staff.StaffId:
+    if (the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY
+            and not isinstance(item.owner, the_list.UnassignedOwner)):
+        return item.owner
+    return item.producer
 
 def unconfirmed_list_words(item: the_list.ListItem) -> Iterable[tuple[str, the_list.PageFeedback]]:
     """Find each action request and its words that still need confirmation."""
@@ -1239,26 +1248,30 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     unread = (bool(change_read or unread_answers) or the_list.ItemMark.NEW_ANSWER in entry.item.marks
               or isinstance(entry.item.unread_at, datetime))
     route = routing.ask_receiver(entry.keeper, entry.item, unread_answers, shown_linked_answer=bool(change_read))
+    words_recipient = route.identity if route.followup else feedback_recipient(entry.item)
+    recipient_name = route.name if route.followup else owner_name(members, words_recipient)
     can_read = (the_list.question_can_mark_read(entry.item, unread_answers, shown_linked_answer=bool(change_read))
                 if question else unread)
-    if route.followup and can_read and (
-            entry.item.state is the_list.ItemState.ANSWERED or the_list.ItemMark.NEEDS_ME in entry.item.marks):
+    if (route.followup and can_read and entry.item.state is the_list.ItemState.ANSWERED
+            and the_list.ItemMark.NEEDS_ME not in entry.item.marks):
         suggestion = suggested_action(entry.item.state, works_shown=False, unread=unread)
-        receiver = html.escape(owner_name(members, the_list.feedback_recipient(entry.item)), quote=True)
+        receiver = html.escape(recipient_name, quote=True)
         field = "words-" + entry.key.replace("/", "-")
         ask = page_frame.send_button(review_page.ASK_FOLLOW_UP_LABEL, page_frame.SendTo(route.name),
-                                     'name="action" value="question" disabled')
+                                     'name="action" value="question" data-followup disabled')
+        tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
+                                      'name="action" value="tell" disabled', show_receiver=True)
         tooltip = (f'aria-description="{MARK_READ_CLOSES_QUESTION}" '
                    if entry.item.question_kind is the_list.QuestionItemKind.FROM_NATE
                    and entry.item.state is the_list.ItemState.ANSWERED else "")
-        work_menu = work_item_menu(entry.item.number) if entry.item.state is the_list.ItemState.ANSWERED else ''
         return (FEEDBACK_FORM + f' data-question-read data-read-receiver="{receiver}">'
-                + signed_form_fields(entry, secret, ask_signature=route.signature, change_read=change_read)
+                + signed_form_fields(entry, secret, ask_signature=route.signature, change_read=change_read,
+                                     words_recipient=words_recipient)
                 + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4, maxlength=10000).replace('<textarea', '<div class="list-composer"><textarea', 1)
                 + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
-                + ask + mark_read_button(suggestion, tooltip=tooltip)
-                + work_menu + '</div></div></div></form>')
+                + ask + mark_read_button(suggestion, tooltip=tooltip) + tell
+                + work_item_menu(entry.item.number) + '</div></div></div></form>')
     has_report = isinstance(entry.item.report, the_list.ListReport)
     works_shown = has_report and entry.item.state is the_list.ItemState.DELIVERED
     suggestion = suggested_action(entry.item.state, works_shown=works_shown, unread=unread and can_read)
@@ -1275,10 +1288,9 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     zone = user_zone()
     schedule_editor = ('' if question else '<template data-schedule-template>'
                        + schedule_fields(entry, schedule, members, key, zone) + '</template>')
-    recipient_name = owner_name(members, the_list.feedback_recipient(entry.item))
     words_label = html.escape(f"Your words for {recipient_name} about this item", quote=True)
     remove = ('<button name="action" value="remove">Close item</button>'
-              if not question and not the_list.close_waits_for_followup(entry.item) else '')
+              if entry.item.question_kind is the_list.NoQuestionItem.ORDINARY else '')
     repair = ''
     if has_report:
         if works_shown:
@@ -1286,7 +1298,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
         repair = repair_buttons(entry, members, repaired=works_shown, suggested=suggestion is SuggestedAction.WORKS)
     ask = ''
     ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
-    if not scheduled and (not question or route.followup or entry.item.state is the_list.ItemState.WORKING):
+    if not scheduled:
         ask_signature = route.signature
         split = entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY and route.name != recipient_name
         if split:
@@ -1299,7 +1311,8 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     producer = members.by_id(entry.item.producer) if mark is TopPriorityMark.TOP_ITEM else None
     priority = producer.top_item if producer is not None else staff.NoTopItem()
     revision = priority.revision if isinstance(priority, staff.TopItem) else NoSignedPriority.ABSENT
-    hidden = signed_form_fields(entry, secret, ask_signature=ask_signature, priority=revision, change_read=change_read)
+    hidden = signed_form_fields(entry, secret, ask_signature=ask_signature, priority=revision,
+                                change_read=change_read, words_recipient=words_recipient)
     tell = page_frame.send_button("Tell", page_frame.SendTo(recipient_name),
                                   'name="action" value="tell" disabled', show_receiver=True)
     studio_question = ' data-studio-question' if entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY else ''
@@ -1400,7 +1413,7 @@ def producer_answering_note(names: staff_names.StaffNames) -> str:
 
 def question_answering_note(entry: ListRecord, names: staff_names.StaffNames) -> str:
     item = entry.item
-    if item.question_kind is not the_list.QuestionItemKind.TO_NATE:
+    if item.question_kind is not the_list.QuestionItemKind.TO_NATE and not the_list.has_open_followup(item):
         return producer_answering_note(names)
     recipients = {names.html(recipient, owner_name(names.members, recipient)): None
                   for question in item.questions if question.answer is None
@@ -1428,7 +1441,6 @@ def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: fr
                     failed: frozenset[str] = NO_FAILED_QUESTIONS, *, answer_links: AnswerLinks | None = None,
                     unread_only: bool = False, show_unread: bool = True, show_pending: bool = True) -> str:
     sections: list[str] = []
-    nate_questions = the_list.list_question_ids_from_nate(item)
     for question in item.questions:
         answer = question.answer
         if answer is None and not show_pending:
@@ -1442,13 +1454,8 @@ def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: fr
         pending = answer is None and question.question_id not in failed
         waiting = " — waiting for an answer" if pending else ""
         words = question_text_html(question.words, answer_links)
-        from_nate = question.question_id in nate_questions
-        heading = (nate_question_heading(question.asked_at, today)
-                   if from_nate else
-                   f'<h3>Question {identity}{waiting}</h3>' + question_time_html(question.asked_at, today))
-        body = f'<section class="page-question" data-question="{identity}">' + heading + f'<p>{words}</p>'
-        if pending and from_nate:
-            body += '<p>waiting for an answer</p>'
+        body = (f'<section class="page-question" data-question="{identity}"><h3>Question {identity}{waiting}</h3>'
+                + question_time_html(question.asked_at, today) + f'<p>{words}</p>')
         if answer is not None:
             marker = ' <span class="question-unread">Unread</span>' if unread else ''
             body += (f'<h3>Answer{marker}</h3>'
@@ -3444,7 +3451,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(replies.list_ids)).lower(),
                                "change_answer_time": stamp.timestamp() if (stamp := replies.change_time) else 0}
-    if open_question and item.question_kind is the_list.QuestionItemKind.TO_NATE:
+    if open_question and (item.question_kind is the_list.QuestionItemKind.TO_NATE or the_list.has_open_followup(item)):
         saved["question_note_html"] = question_answering_note(entry, staff_names.StaffNames(members))
     if include_detail and item.question_kind is not the_list.NoQuestionItem.ORDINARY:
         saved["sequence_state_html"] = item_state_badges(item, location=ItemBadgeLocation.SEQUENCE)

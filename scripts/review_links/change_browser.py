@@ -11,7 +11,6 @@ import secrets
 import shlex
 import time
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
@@ -876,7 +875,7 @@ def save_outcome(production: update_registration.QuestionScope, question: Waitin
     """Answer, send a follow-up or move the question to the end of its queue; return whom the message goes to."""
     text = question.record.item["text"]
     if outcome in ("answer", "feedback"):
-        return update_registration.answer(production, text, identities=identities, only_open=True)
+        return update_registration.answer(production, text, identities=identities, only_open=True, from_review=True)
     if outcome == "question":
         return update_registration.followup(production, text, words, identities=identities, recipient=question.owner)
     if outcome == "followup":
@@ -909,7 +908,7 @@ def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, 
 
         _ = update_registration.write_selected_item(
             question.record, production, "answer", lambda item, moment: item.update(asked_by=asker.id),
-            close=True, history=record_result)
+            close=True, history=record_result, closed_by="nate")
         return
 
     def record_followup(item: update_registration.OutstandingItem, now: datetime) -> None:
@@ -927,21 +926,11 @@ def save_question_record(production: update_registration.QuestionScope, question
                          outcome: change_page.QuestionOutcome, words: str,
                          save: ExactQuestionSave | SelectedQuestionSave, *,
                          before_write: Callable[[], None],
-                         recipient: staff.StaffId | change_page.NoDelivery = _NO_FOLLOWUP_DELIVERY,
-                         list_guard: Callable[[], AbstractContextManager[None]] | None = None) -> None:
+                         recipient: staff.StaffId | change_page.NoDelivery = _NO_FOLLOWUP_DELIVERY) -> None:
     """Validate and write one canonical question under its owner's lock."""
     path = update_registration.outstanding_path(production)
     superseded = ''
-    closing = outcome in ('answer', 'feedback')
-    with update_registration.outstanding_lock(path), ExitStack() as locks:
-        if list_guard is not None:
-            _ = locks.enter_context(list_guard())
-        elif closing:
-            try:
-                _ = locks.enter_context(update_registration.guard_staff_question_close(
-                    (question.record,), "answer", include_source_followups=False))
-            except update_registration.RegistrationFailure as error:
-                raise change_page.QuestionAnswerRefused(str(error)) from error
+    with update_registration.outstanding_lock(path):
         if isinstance(save, ExactQuestionSave):
             _ = save.verify_revision()
         records = update_registration.selected_question_records([question.record.path], (), None, owner=question.owner)
@@ -961,7 +950,8 @@ def save_question_record(production: update_registration.QuestionScope, question
             superseded = f'User chose {outcome} before the answer; superseded the previous wait.'
             for event in ('Superseded followup: '+pending['text'], superseded):
                 events = review_events.append(events, review_events.ReviewLog(now, 'nate', event))
-        if closing:
+        if outcome in ('answer', 'feedback'):
+            current.item["closed_by"] = "nate"
             current = replace(current, status='closed')
         elif outcome in ('followup', 'question'):
             assert isinstance(recipient, str)

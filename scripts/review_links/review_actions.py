@@ -7,8 +7,8 @@ import re
 import secrets
 import shlex
 import sys
-from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack, contextmanager, nullcontext
+from collections.abc import Callable, Iterable
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, tzinfo
 from importlib import import_module
@@ -410,23 +410,13 @@ def studio_question_action(item: review_items.ReviewItem, record: update_registr
         opened = change_page.OpenQuestion(identity, words.strip(), change_page.NoDelivery())
     page = change_page.UserQuestionPage(record.path, document, (record.path.stem,), '', saved)
 
-    @contextmanager
-    def lock_question() -> Generator[None]:
-        try:
-            with the_list.lock_staff_question_write(
-                    review_items.question_record_key(record), include_source_followups=False,
-                    check_followups=action == 'answer', list_item=investigation.ListDestination(target.keeper, target.number)
-            ) as linked:
-                if linked is None or linked.owner != target.owner:
-                    raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
-                yield
-        except the_list.ListError as error:
-            raise change_page.QuestionAnswerRefused(str(error)) from error
-
     def save() -> None:
-        change_browser.save_question_record(route.production, question, action, words,
-                                            change_browser.ExactQuestionSave(verify_revision), before_write=lambda: None,
-                                            recipient=target.owner, list_guard=lock_question)
+        with the_list.locked_item(target.keeper, f'L{target.number}') as current:
+            if current.owner != target.owner:
+                raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
+            change_browser.save_question_record(route.production, question, action, words,
+                                                change_browser.ExactQuestionSave(verify_revision), before_write=lambda: None,
+                                                recipient=target.owner)
 
     return save_delivery(page, target.owner, lambda _key: save(), status, opened), words
 

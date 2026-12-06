@@ -312,8 +312,7 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
         check_keys(fields, {"since", "text", "after", "question", "parts", "reviewed", "review_unavailable", "urgency",
                             "due", "marked", "follows", "asked_by", "followup", "followups", "review_id", "review_log", "waiting_why",
                             "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal",
-                            "closed_by", "permission_refusals", "permission_refusals_settled",
-                            "permission_refusal_reopened_by"}, where)
+                            "closed_by", "permission_refusals", "permission_refusals_settled", "permission_refusal_reopened_by"}, where)
         refusals = fields.get("permission_refusals", [])
         if not isinstance(refusals, list) or any(not isinstance(key, str) for key in cast(list[object], refusals)):
             raise InputError(f"{where}.permission_refusals: expected a list of refusal IDs")
@@ -1341,12 +1340,10 @@ def close_questions(document: Path, identities: QuestionStaff) -> None:
     """Close the production's questions and retain their records for history."""
     owner = identities.owner(document).id
     with outstanding_lock(outstanding_file(owner, identities=identities)), _question_number_lock(owner):
-        open_records = tuple(record for record in question_records_for_document(document, identities, strict=True)
-                             if record.status == "open" and not pending_review_reply(record))
-        with (guard_staff_question_close(open_records, "withdraw"),
-              _committed_question_writes() as closed, question_numbers() as numbers, ExitStack() as rollback):
-            closing = [replace(record, status="closed") for record in open_records]
-            texts = [_question_text(record) for record in closing]
+        closing = [replace(record, status="closed") for record in question_records_for_document(document, identities, strict=True)
+                   if record.status == "open" and not pending_review_reply(record)]
+        texts = [_question_text(record) for record in closing]
+        with _committed_question_writes() as closed, question_numbers() as numbers, ExitStack() as rollback:
             for record, text in zip(closing, texts, strict=True):
                 _ = rollback.enter_context(record_store.keep_file_on_error(record.path))
                 _write_question_text(record, text, numbers, closed=closed)
@@ -1561,6 +1558,7 @@ def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: da
             item["permission_refusals_settled"] = ids(record)
             _ = item.pop("after", None)
             _ = item.pop("followup", None)
+            _ = item.pop("closed_by", None)
             item["waiting_why"] = ""
             if (withdrawal := item.pop("list_withdrawal", None)) is not None:
                 log = review_events.decode(item.get("review_log", ""))
@@ -2601,25 +2599,17 @@ def current_open_question(record: QuestionRecord, action: QuestionAction) -> Que
 
 def write_selected_item(selected: OpenItemRecord, production: QuestionScope, action: QuestionAction,
                         change: Callable[[OutstandingItem, datetime], None], *, close: bool = False,
-                        history: Callable[[Path, OutstandingItem, datetime], None] | None = None) -> OutstandingItem:
+                        history: Callable[[Path, OutstandingItem, datetime], None] | None = None,
+                        closed_by: str = "", protect_followup: bool = False) -> OutstandingItem:
     """Write one selected Question or reminder under its owner's lock."""
-    return _write_selected_item(selected, production.zone, action, change, close=close, history=history)
-
-
-def guard_staff_question_close(records: tuple[QuestionRecord, ...], action: QuestionAction, *,
-                               include_source_followups: bool = True) -> AbstractContextManager[None]:
-    """Protect a source close while an answer to nate is pending."""
-    native = tuple(record for record in records if "review_submission" not in record.item)
-    if not native:
-        return nullcontext()
-    guard = cast(Callable[[tuple[QuestionRecord, ...], QuestionAction, bool], AbstractContextManager[None]],
-                 import_module("scripts.review_links.answer_sources").guard_staff_question_close)
-    return guard(native, action, include_source_followups)
+    return _write_selected_item(selected, production.zone, action, change, close=close, history=history,
+                                closed_by=closed_by, protect_followup=protect_followup)
 
 
 def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: QuestionAction,
                          change: Callable[[OutstandingItem, datetime], None], *, close: bool,
-                         history: Callable[[Path, OutstandingItem, datetime], None] | None) -> OutstandingItem:
+                         history: Callable[[Path, OutstandingItem, datetime], None] | None,
+                         closed_by: str = "", protect_followup: bool = False) -> OutstandingItem:
     path = state_root() / "outstanding" / f"{selected.owner}.json"
     suffix = ".answered.jsonl" if action == "answer" else ".history.jsonl"
     retained_history = (nullcontext() if history is None
@@ -2629,15 +2619,14 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
         if isinstance(selected, QuestionRecord):
             with _question_number_lock(selected.owner):
                 current = current_open_question(selected, action)
-                with (guard_staff_question_close((current,), action) if close else nullcontext()):
-                    change(current.item, now)
-                    if close and action in ("answer", "withdraw") and "review_submission" not in current.item:
-                        caller = staff.snapshot().by_current_session(staff.caller_identity())
-                        if caller is not None:
-                            current.item["closed_by"] = caller.name
-                    save_history = None if history is None else lambda: history(path, current.item, now)
-                    saved = replace(current, status="closed") if close else current
-                    _ = _publish_question(saved, record_history=save_history)
+                if protect_followup and "followup" in current.item:
+                    raise RegistrationFailure(action, "You cannot close this question while nate waits for a follow-up answer.")
+                change(current.item, now)
+                if close and closed_by:
+                    current.item["closed_by"] = closed_by
+                save_history = None if history is None else lambda: history(path, current.item, now)
+                saved = replace(current, status="closed") if close else current
+                _ = _publish_question(saved, record_history=save_history)
             if action in ("answer", "withdraw"):
                 _file_list_exchange(saved, staff.snapshot())
             return current.item
@@ -2675,7 +2664,8 @@ _FOLLOWUP_TO_ASKER = FollowupToAsker()
 
 def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, action: QuestionMutation,
                     identities: QuestionStaff, *, words: str = "", only_open: bool = False,
-                    adopt: bool = False, followup_recipient: staff.StaffId | FollowupToAsker = _FOLLOWUP_TO_ASKER
+                    adopt: bool = False, followup_recipient: staff.StaffId | FollowupToAsker = _FOLLOWUP_TO_ASKER,
+                    from_review: bool = False, closer: staff.StaffRow | None = None
                     ) -> AnswerRelay:
     """Apply an action only after resolving and checking its selected item."""
     with select_question(production, selector, action, identities, only_open=only_open) as selected:
@@ -2709,8 +2699,9 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
                 scope = production if selected.owner == production.owner.id else question_scope(selected.owner, identities.record)
                 item["asked_by"] = question_member(scope, item, identities).id
 
+        closed_by = "nate" if from_review else (closer or production.owner).name
         if action == "withdraw":
-            _withdraw_selected_item(selected, production.zone, record_asker)
+            _withdraw_selected_item(selected, production.zone, record_asker, closed_by=closed_by)
             adopt_state()
             report(action, "ok", f"{name}: {title}")
             return _NO_QUESTION_RELAY
@@ -2749,7 +2740,8 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
         close = action == "answer"
         updated = write_selected_item(selected, production, action, change, close=close,
                                       history=(lambda path, item, now: record_answer(path, name, item, now))
-                                      if close else None)
+                                      if close else None, closed_by=closed_by,
+                                      protect_followup=close and not from_review)
         adopt_state()
         if action == "followup":
             return followup_relay
@@ -2771,10 +2763,10 @@ def mark_item_important(item: OutstandingItem, now: datetime) -> None:
 
 
 def answer(production: QuestionScope, words: str | ByQuestionKey, *, identities: QuestionStaff | None = None,
-           only_open: bool = False) -> AnswerRelay:
+           only_open: bool = False, from_review: bool = False) -> AnswerRelay:
     """Answer the selected item and resolve its asker's current staff row."""
     identities = identities if identities is not None else QuestionStaff.read()
-    return act_on_question(production, words, "answer", identities, only_open=only_open)
+    return act_on_question(production, words, "answer", identities, only_open=only_open, from_review=from_review)
 
 
 def withdraw(production: QuestionScope, words: str | ByQuestionKey, *, identities: QuestionStaff | None = None) -> None:
@@ -2784,12 +2776,12 @@ def withdraw(production: QuestionScope, words: str | ByQuestionKey, *, identitie
 
 
 def _withdraw_selected_item(selected: OpenItemRecord, zone: ZoneInfo,
-                            record_asker: Callable[[OutstandingItem], None]) -> None:
+                            record_asker: Callable[[OutstandingItem], None], *, closed_by: str) -> None:
     def history(path: Path, item: OutstandingItem, now: datetime) -> None:
         record_question_history(path, [item], now, withdrawn=True)
 
     _ = _write_selected_item(selected, zone, "withdraw", lambda item, now: record_asker(item),
-                             close=True, history=history)
+                             close=True, history=history, closed_by=closed_by, protect_followup=True)
 
 
 class NoCloserName(Enum):
@@ -2876,6 +2868,7 @@ def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuesti
         if withdrawal.from_legacy_withdrawal:
             fields["from_legacy_withdrawal"] = True
         item["list_withdrawal"] = fields
+        item["closed_by"] = withdrawal.source
         saved = replace(current, item=item, status="closed")
         if current.status == "closed":
             text = current.path.read_text(encoding="utf-8", newline="")
@@ -3355,6 +3348,8 @@ def main() -> int:
             target = subcommand.add_mutually_exclusive_group(required=True)
             _ = target.add_argument("--item", help="the title of the selected item")
             _ = target.add_argument("--key", help="the full key of the selected item")
+            if action in ("answer", "withdraw"):
+                _ = subcommand.add_argument("--source", help="the name or staff ID of the caller")
             if action == "reply":
                 _ = subcommand.add_argument("--text", required=True, help="your reply to the user's follow-up")
                 _ = subcommand.add_argument(new_item_answer.NEW_ITEM_OPTION, default="",
@@ -3435,7 +3430,15 @@ def main() -> int:
                 raise RegistrationFailure(action, "the reply is empty")
             if action == "reply":
                 words = new_item_answer.checked_text(words, cast(str, args.new_item))
-            _ = act_on_question(scope, selector, action, identities, words=words, adopt=key is None)
+            closer = None
+            if action in ("answer", "withdraw") and (source := cast(str | None, args.source)):
+                closer = identities.record.by_id(staff.StaffId(source))
+                if closer is None:
+                    matches = [row for row in identities.record.rows if row.name == source]
+                    if len(matches) != 1:
+                        raise RegistrationFailure(action, "The source must name one staff member.")
+                    closer = matches[0]
+            _ = act_on_question(scope, selector, action, identities, words=words, adopt=key is None, closer=closer)
             return 0
         if action == "questions-table":
             assert identities is not None
