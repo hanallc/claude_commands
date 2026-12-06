@@ -102,10 +102,11 @@ A failed release keeps the saved messages and lets the lifecycle operation conti
 
 If a relay owner exits before the final write starts, the next release can send the saved group again.
 A saved refusal also permits a retry when the final write did not start.
-If the refusal record is unreadable, the release keeps the group pending.
+The release checks saved acceptance and current transcript receipts before it acts on a refusal read error.
+If no other evidence settles the claim, a refusal read error keeps the group pending.
 The saved limit applies when the release cannot prove that delivery did not start.
 The release scans the director's transcripts in all Claude accounts for these claims.
-At the saved limit, the release checks these claims before it reads the queue.
+At the saved limit, the release checks due claims before it reads the queue.
 The scan reads plain and compressed files and checks user records and queued prompts from peers.
 The scan reads each resolved file once and uses its suffix to select the decoder.
 The scan skips damaged transcript lines.
