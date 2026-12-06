@@ -2970,16 +2970,6 @@ def request_search_words(item: the_list.ListItem) -> str:
     return _PASTED_PATH.sub(" ", the_list.added_words(item))
 
 
-# Lucide pencil, from github.com/lucide-icons/lucide/blob/main/icons/pencil.svg.
-TITLE_PENCIL = (
-    '<svg class="lucide lucide-pencil" width="15" height="15" viewBox="0 0 24 24"'
-    ' fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"'
-    ' aria-hidden="true" focusable="false">'
-    '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352'
-    'a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>'
-)
-
-
 def description_body_html(item: the_list.ListItem, links: AnswerLinks) -> str:
     text = the_list.item_description(item)
     return (question_text_html(text, links, paragraphs=True) if text
@@ -2995,7 +2985,7 @@ def description_section(entry: ListRecord, secret: str, links: ListLinks) -> str
         request = secrets.token_hex(16)
         token = signed_token(secret, entry.keeper, item.id, request)
         button = ('<button type="button" data-edit-description aria-label="Edit description"'
-                  f' title="Edit description">{TITLE_PENCIL}</button>')
+                  f' title="Edit description">{page_frame.EDIT_PENCIL}</button>')
         editor = (f'<form data-description-editor data-request="{html.escape(request, quote=True)}" data-token="{token}"'
                   ' novalidate hidden><textarea name="description" rows="6" aria-label="Item description" required>'
                   '</textarea><div><button type="submit">Save</button>'
@@ -3010,7 +3000,7 @@ def description_section(entry: ListRecord, secret: str, links: ListLinks) -> str
 TITLE_EDITOR_TEMPLATE = (
     '<template data-list-title-template><div data-title-controls>'
     '<span data-title-line><button type="button" data-edit-title'
-    f' aria-label="Edit title" title="Edit title">{TITLE_PENCIL}</button></span>'
+    f' aria-label="Edit title" title="Edit title">{page_frame.EDIT_PENCIL}</button></span>'
     '<form data-title-editor novalidate hidden><input type="text" name="title" aria-label="Item title" required>'
     '<button type="submit">Save</button><button type="button" data-cancel-title>Cancel</button></form>'
     '<p data-title-error role="status" hidden></p></div></template>'
