@@ -6,12 +6,13 @@ applies the effects only when the state that the reply observed is still the liv
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -217,18 +218,36 @@ def check_current(observed: Observation, live: Observation) -> None:
 
 def run_cargo_style(command: str, repo: Path, ledger: Path, unit: str, state: SelectionState,
                     binary: Path | None = None) -> dict[str, object]:
-    """Run one `cargo style` selection command and return its reply object."""
+    """Return a selection reply that used the current approvals."""
     with tempfile.TemporaryDirectory(prefix="style-selection-") as folder:
         path = Path(folder) / "state.json"
         _ = path.write_text(json.dumps(state.value()), encoding="utf-8")
         arguments = [str(binary or reader_binary()), command, "--repo", str(repo), "--ledger", str(ledger),
                      "--unit", unit, "--state", str(path)]
         times = next_stage_times.get() if command == "next" else None
-        if times is None:
-            result = subprocess.run(arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-        else:
-            result = times.call("cargo_style", subprocess.run, arguments, stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, check=False)
+        for _ in range(2):
+            # Rust can omit the follow effect when it predicts no writes.
+            proposals = style_ledger.follow_proposal_paths(ledger) if command == "next" and ledger.is_file() else ()
+            approvals = _approval_answers(proposals)
+            if times is None:
+                result = subprocess.run(arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            else:
+                result = times.call("cargo_style", subprocess.run, arguments, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, check=False)
+            reply = _selection_reply(command, result)
+            if _approval_answers(proposals) == approvals:
+                if approvals:
+                    reply["effects"] = [{"kind": "check_follow_approvals", "approvals": approvals},
+                                        *reply_list(reply, "effects")]
+                return reply
+    raise StaleSelection("stale selection: decision approvals changed during cargo style selection")
+
+
+def _approval_answers(paths: Iterable[str]) -> dict[str, bool]:
+    return {path: style_proposals.approved_decision(Path(path)) for path in paths}
+
+
+def _selection_reply(command: str, result: subprocess.CompletedProcess[str]) -> dict[str, object]:
     # Exit 4 is the typed unavailable board reply; it still carries a reply object.
     if result.returncode not in (0, 4):
         detail = result.stderr.strip().splitlines()
@@ -427,6 +446,16 @@ def _follow_declarations(ledger: style_ledger.Ledger, effect: Mapping[str, objec
             return
         except _FollowApprovalChanged:
             pass
+    if ledger.synced_commit() != tip:
+        raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
+    findings = {finding.finding_id: finding for finding in ledger.named_held(identities)}
+    folder = next((finding.state.proposal.parent for finding in findings.values()
+                   if isinstance(finding.state, style_ledger.Filed)), None)
+    if folder is not None:
+        writer = style_proposals.decision_writer(ledger, folder, "")
+        with redirect_stdout(io.StringIO()):
+            plan = style_proposals.run_follow(writer, (findings[identity] for identity in identities), dry_run=True)
+        identities = tuple(outcome.finding.finding_id for outcome in plan.reading.outcomes)
     reading = ledger.follow_declarations(identities, tip, style_proposals.approved_decision)
     followed = tuple(outcome.finding.finding_id for outcome in reading.outcomes)
     if reading.tip != tip or followed != identities:
@@ -460,13 +489,17 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
     ledger = context.ledger
     pending = style_ledger.publication_path(context.worktree, "pending-sync")
     match json_text(effect["kind"]):
+        case "check_follow_approvals":
+            approvals = json_object(effect["approvals"])
+            if _approval_answers(approvals) != approvals:
+                raise StaleSelection("stale selection: decision approvals changed before publication")
         case "advance_ticket_counter":
             value = json_integer(effect["value"])
             if (taken := ledger.next_ticket_id()) != str(value):
                 raise StaleSelection(f"stale selection: the next ticket id is {taken}, but cargo style read {value}")
         case "ticket_drop":
             ticket = json_text(effect["ticket"])
-            ledger.ticket_drop(ticket)
+            ledger.ticket_drop(ticket, queued_only=True)
             print(f"dropped {ticket}: {json_text(effect['reason'])}")
         case "ticket_assign":
             ledger.ticket_assign(json_text(effect["ticket"]), json_text(effect["branch"]))

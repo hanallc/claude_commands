@@ -253,6 +253,32 @@ class EffectTests(LedgerTestCase):
         self.assertNotIn(unit, {wait.unit for wait in ledger.sync_waits()})
         self.assertFalse(pending.exists())
 
+    def test_the_drop_effect_requires_a_queued_ticket(self) -> None:
+        rule = self.rule("adapter-drop")
+        ledger = self.ledger()
+        ledger.set_tip(self.initial_tip)
+        ticket = ledger.next_ticket_id()
+        ledger.ticket_add(ticket, ticket_owner_id("names"), "read", "names", "crates/alpha", [self.sources[0]], [rule])
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        effect = {"kind": "ticket_drop", "ticket": ticket, "reason": "files busy"}
+        ledger.ticket_assign(ticket, "main")
+        ledger.record(rule, self.sources[0], self.initial_tip, self.blob(rule), "clean", ticket=ticket, worker="test",
+                      input_scope=style_ledger.DeclaredInputScope.RULE)
+        with self.assertRaisesRegex(style_ledger.LedgerError, "expected a queued ticket, found assigned"):
+            style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(ledger.ticket_get(ticket)["state"], "assigned")
+        ledger.ticket_checkpoint(ticket, self.initial_tip)
+        with self.assertRaisesRegex(style_ledger.LedgerError, "expected a queued ticket, found checkpointed"):
+            style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(ledger.ticket_get(ticket)["state"], "checkpointed")
+        queued = ledger.next_ticket_id()
+        ledger.ticket_add(queued, ticket_owner_id("names"), "read", "names", "crates/alpha", [self.sources[1]], [rule])
+        effect["ticket"] = queued
+        style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(ledger.ticket_get(queued)["state"], "dropped")
+        with self.assertRaisesRegex(style_ledger.LedgerError, "expected a queued ticket, found dropped"):
+            style_next_adapter.apply_effects(context, [effect])
+
     def test_a_moved_ticket_counter_refuses(self) -> None:
         ledger = self.ledger()
         context = style_next_adapter.EffectContext(ledger, self.repo)
@@ -428,6 +454,83 @@ class FollowEffectTests(LedgerTestCase):
         _ = self.follow_matches_full_read(ledger, effect)
         renamed, = ledger.named_held((rename_id,))
         self.assertIsInstance(renamed.state, style_ledger.Filed)
+
+    def test_a_reply_without_follow_is_reselected_when_its_only_finding_gains_approval(self) -> None:
+        ledger, _, finding = self.site_fixture(source="pub fn old() {}\n", line=1)
+        assert isinstance(finding.state, style_ledger.Filed)
+        issue = finding.state.proposal
+        _ = issue.write_text("---\nstatus: open\n---\n")
+        tip = self.commit_tip(ledger, {finding.path: "pub fn fresh() {}\n"})
+        anchor = ledger.finding_anchor(finding)
+        assert isinstance(anchor, style_ledger.FindingAnchor)
+        declaration = {"keyword": "fn", "name": "old", "owner": {"kind": "module_item"}}
+        effect = {"kind": "follow_declarations", "tip": tip, "finding_ids": [finding.finding_id],
+                  "outcomes": [{"finding_id": finding.finding_id,
+                                "anchor": {"status": "anchored", "commit": anchor.commit,
+                                           "path": anchor.path, "line": anchor.line},
+                                "approvals": [{"path": str(issue), "answer": "approved"}],
+                                "declaration": {"status": "declaration_renamed", "declaration": declaration,
+                                                "renamed": {**declaration, "name": "fresh"},
+                                                "path": finding.path, "line": 1}}]}
+        before = ledger.declaration_reading((finding.finding_id,), style_proposals.approved_decision)
+        self.assertIsInstance(before.outcomes[0], style_ledger.RenameAwaitingApproval)
+
+        def select(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            effects = [effect] if style_proposals.approved_decision(issue) else []
+            _ = issue.write_text("---\nstatus: open\nunit: names\n---\n")
+            return subprocess.CompletedProcess(arguments, 0, json.dumps({"schema": 1, "effects": effects}), "")
+
+        unit = ticket_owner_id("names")
+        with mock.patch.object(subprocess, "run", side_effect=select) as selector:
+            reply = style_next_adapter.run_cargo_style("next", self.repo, ledger.database, unit,
+                                                     state(berth_board.BoardUnavailable("down")), Path("cargo-style"))
+        self.assertEqual(selector.call_count, 2)
+        effects = style_next_adapter.reply_list(reply, "effects")
+        self.assertEqual([item["kind"] for item in effects], ["check_follow_approvals", "follow_declarations"])
+        approved = issue.read_text()
+        _ = issue.write_text(approved.replace("unit: names\n", ""))
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        with self.assertRaisesRegex(StaleSelection, "decision approvals changed before publication"), ledger.selection_write():
+            style_next_adapter.apply_effects(context, effects)
+        waiting, = ledger.named_held((finding.finding_id,))
+        self.assertIsInstance(waiting.state, style_ledger.Filed)
+        _ = issue.write_text(approved)
+        baseline = self.root / "python.sqlite"
+        style_ledger.backup_ledger(ledger.database, baseline)
+        with mock.patch.object(style_ledger, "_now", return_value="2026-12-05T15:00:00+00:00"):
+            with style_ledger.Ledger(self.repo, baseline) as python:
+                _ = python.follow_declarations((finding.finding_id,), tip, style_proposals.approved_decision)
+            with ledger.selection_write():
+                style_next_adapter.apply_effects(context, effects)
+        self.assertEqual(self.held_rows(ledger.database), self.held_rows(baseline))
+        renamed, = ledger.named_held((finding.finding_id,))
+        self.assertIsInstance(renamed.state, style_ledger.Built)
+
+    def test_follow_fallback_skips_a_move_when_its_decision_has_no_generated_body(self) -> None:
+        ledger, effect, (move_id, rename_id, _, _) = self.mixed_follow()
+        rename_issue = self.root / "decision.md"
+        _ = rename_issue.write_text(rename_issue.read_text().replace("unit: names\n", ""))
+        moved, = ledger.named_held((move_id,))
+        move_issue = self.root / "move.md"
+        ledger.file_held(move_id, move_issue)
+        _ = move_issue.write_text("---\nstatus: open\ntags: [proposal, style]\nunit: names\n"
+                                  + f"style_rule: {moved.rule}\nstyle_crate: crates/alpha\n"
+                                  + f"style_rule_blob: {moved.rule_blob}\n---\n")
+        baseline = self.root / "python.sqlite"
+        style_ledger.backup_ledger(ledger.database, baseline)
+        identities = tuple(map(style_reader.json_text, style_reader.json_list(effect["finding_ids"])))
+        context = style_next_adapter.EffectContext(ledger, self.repo)
+        with mock.patch.object(style_ledger, "_now", return_value="2026-12-05T15:00:00+00:00"):
+            with style_ledger.Ledger(self.repo, baseline) as python, redirect_stdout(io.StringIO()):
+                writer = style_proposals.decision_writer(python, self.root, "")
+                run = style_proposals.run_follow(writer, python.named_held(identities), dry_run=False)
+            with ledger.selection_write():
+                style_next_adapter.apply_effects(context, [effect])
+        self.assertIn(move_issue, run.skipped)
+        self.assertEqual(self.held_rows(ledger.database), self.held_rows(baseline))
+        kept = {finding.finding_id: finding for finding in ledger.named_held((move_id, rename_id))}
+        self.assertEqual(kept[move_id].path, moved.path)
+        self.assertIsInstance(kept[rename_id].state, style_ledger.Filed)
 
     def test_follow_refuses_a_stale_finding_without_writing(self) -> None:
         ledger, effect, (move_id, _, _, _) = self.mixed_follow()
