@@ -17,6 +17,7 @@ from unittest import mock
 
 from scripts.lib import berth_board
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_reader
+from scripts.style import style_proposals
 from scripts.style.ledger_test_support import LedgerTestCase, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.style_next_adapter import Observation, StaleSelection
@@ -244,6 +245,39 @@ def ledger_rows(database: Path) -> LedgerRows:
             rows[table] = sorted(cast(list[tuple[object, ...]], connection.execute(
                 f"SELECT {','.join(f'\"{name}\"' for name in columns)} FROM \"{table}\"").fetchall()), key=repr)
     return rows
+
+
+class RefusedAssignmentTests(StylePlanFixture):
+    def test_refused_rust_assignment_skips_the_ticket_and_selects_other_work(self) -> None:
+        rule = self.rule("read")
+        probe, gauge = "crates/alpha/src/probe.rs", "crates/alpha/src/gauge.rs"
+        issue = self.file_rename_decision(rule, ((probe, "Rename probe.rs to frame_log.rs and rename its tests too."),))
+        with self.ledger() as ledger:
+            unit = ticket_owner_id("names")
+            finding, = ledger.proposal_findings(issue)
+            ledger.ticket_add("1", unit, "proposal", "names", "crates/alpha", [probe], [rule],
+                              proposal=str(issue), finding_ids=(finding.finding_id,))
+            ledger.ticket_add("2", unit, "read", "names", "crates/alpha", [gauge], [rule])
+            reply: dict[str, object] = {
+                "observed": {"main_tip": OBSERVED.main_tip, "synced_tip": OBSERVED.synced_tip,
+                             "unit_tip": OBSERVED.unit_tip, "rule_pins": OBSERVED.rule_pins,
+                             "ledger_revision": OBSERVED.ledger_revision},
+                "status": "selected", "ticket": {"id": "1"},
+                "effects": [{"kind": "ticket_assign", "ticket": "1", "branch": "demo-style-names"},
+                            {"kind": "start", "issue": str(issue)}],
+            }
+            with (mock.patch.object(style_config, "refill_selection", return_value=style_config.ReaderSource.RUST),
+                  mock.patch.object(style_next_adapter, "run_cargo_style", return_value=reply) as select,
+                  mock.patch.object(style_next_adapter, "live_observation", return_value=OBSERVED),
+                  mock.patch.object(style_proposals, "proposal_command") as proposal_command):
+                code, output, errors = self.run_next()
+            select.assert_called_once()
+            proposal_command.assert_not_called()
+            self.assertEqual(code, 0, errors)
+            self.assertIn(f"skipped 1: {finding.finding_id}: cannot parse all file renames in {probe}\n", output)
+            self.assertEqual(ledger.ticket_get("1")["state"], "dropped")
+            self.assertEqual(ledger.ticket_get("2")["state"], "assigned")
+            self.assertEqual([match.group("id") for match in style_plan.PHASE.finditer(self.plan.read_text())], ["2"])
 
 
 class InstalledBinaryTests(StylePlanFixture):
