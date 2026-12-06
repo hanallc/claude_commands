@@ -41,7 +41,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 from scripts.lib import berth_board
 from scripts.lib.git_blob import git_blob_id
 from scripts.lib.process_failure import failure_detail
-from scripts.style import declarations, finding_sites
+from scripts.style import finding_sites
 from scripts.style.git_process import GitBlob, GitReadFailed, read_batch_blob, run_git
 from scripts.style import mechanical_classes
 from scripts.style.approved_renames import (BindingProof, AppliedInCode, AppliedCheck, ApprovedRename, BindingRename, Declarations,
@@ -50,7 +50,7 @@ from scripts.style.approved_renames import (BindingProof, AppliedInCode, Applied
                               UncertainDeclarationPath, UncertainScan, UnreadableDeclarationText, applied_check, approved_rename,
                               binding_rename, binding_rename_check, binding_admission_check, declaration_sites, enclosing,
                               inline_modules, module_name)
-from scripts.style import rules, style_config
+from scripts.style import rules, style_config, style_finding
 from scripts.style import style_ledger
 from scripts.style import style_reader
 from scripts.style import style_next_adapter, style_stage_times
@@ -4281,46 +4281,11 @@ def _rust_queue_lines(ledger: style_ledger.Ledger, row: UnitWorktree, doc: Path,
     return tuple(lines)
 
 
-def _follow_declaration(value: object) -> declarations.Declaration:
-    item = style_reader.json_object(value)
-    owner = style_reader.json_object(item["owner"])
-    scope = (declarations.ImplOrTraitItem(style_reader.json_text(owner["name"]))
-             if owner["kind"] == "impl_or_trait_item" else declarations.ModuleItem())
-    return declarations.Declaration(style_reader.json_text(item["keyword"]), style_reader.json_text(item["name"]), scope)
-
-
 def _follow_outside_refusal(value: object) -> style_ledger.OutsideRenameNotProven | style_ledger.NoOutsideEvidence:
     refusal = style_reader.json_object(value)
     if refusal["status"] == "none":
         return style_ledger.NoOutsideEvidence()
-    proof = style_reader.json_object(refusal["proof"])
-    mapped = style_reader.json_object(proof["mapped"])
-    text, number = style_reader.json_text, style_reader.json_integer
-    site: declarations.MappedSite
-    match mapped["kind"]:
-        case "mapped_declaration":
-            site = declarations.MappedDeclaration(text(mapped["path"]), number(mapped["line"]),
-                                                  _follow_declaration(mapped["declaration"]))
-        case "mapped_no_declaration":
-            site = declarations.MappedNoDeclaration(text(mapped["path"]), number(mapped["line"]))
-        case "unmapped_site":
-            site = declarations.UnmappedSite(declarations.MappingFailure(text(mapped["reason"])))
-        case kind:
-            raise style_ledger.LedgerError(f"cargo style next replied with unknown mapped evidence {kind!r}")
-    candidates = style_reader.json_object(proof["candidates"])
-    examined: style_ledger.OutsideCandidates | style_ledger.NoOutsideCandidates
-    if candidates["kind"] == "examined_candidates":
-        examined = style_ledger.OutsideCandidates(tuple(
-            style_ledger.OutsideCandidate(text(item["path"]), _follow_declaration(item["declaration"]),
-                                          number(item["line"]), number(item["unchanged"]),
-                                          number(item["old_nonblank_count"]),
-                                          tuple(style_ledger.OutsideFailure(text(check))
-                                                for check in style_reader.json_list(item["checks"])))
-            for item in map(style_reader.json_object, style_reader.json_list(candidates["items"]))))
-    else:
-        examined = style_ledger.NoOutsideCandidates()
-    reasons = tuple(style_ledger.OutsideFailure(text(reason)) for reason in style_reader.json_list(proof["reasons"]))
-    return style_ledger.OutsideRenameNotProven(site, examined, reasons)
+    return style_ledger.rust_outside_refusal(refusal["proof"])
 
 
 def _follow_note_line(note: Mapping[str, object]) -> str:
@@ -4344,11 +4309,13 @@ def _follow_note_line(note: Mapping[str, object]) -> str:
                 return render(message.NEEDS_JUDGMENT, reason=text(evidence["reason"]))
             case "filing_eligible_without_history":
                 return render(message.FILING_ELIGIBLE_WITHOUT_HISTORY)
+            case _:
+                pass
     if status == "kept_for_open_build":
         return render(message.KEPT_FOR_OPEN_BUILD, ticket=text(outcome["ticket"]))
     if "declaration" not in outcome:
         return f"follow {finding_id} {path}:{line}: {json.dumps(answer, sort_keys=True)}"
-    declaration = _follow_declaration(outcome["declaration"])
+    declaration = style_finding.declaration(outcome["declaration"])
     evidence = (_follow_outside_refusal(note["outside_refusal"])
                 if status == "outside_rename_unresolved" or outcome.get("evidence") == "outside_rename_not_proven"
                 else style_ledger.NoOutsideEvidence())
@@ -4376,7 +4343,7 @@ def _follow_note_line(note: Mapping[str, object]) -> str:
             return render(message.REMOVED, declaration=declaration,
                           reason=style_ledger.DeclarationGone(text(note["tip"])), outside=evidence)
         case "declaration_renamed":
-            renamed = _follow_declaration(outcome["renamed"])
+            renamed = style_finding.declaration(outcome["renamed"])
             return render(message.RENAMED, declaration=declaration, name=renamed.name,
                           path=text(outcome["path"]), line=number(outcome["line"]))
         case _:

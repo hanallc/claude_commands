@@ -86,6 +86,55 @@ tags: [issue]
 
 @final
 class StyleProposalsTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_follow_and_withdraw_proofs_match_on_one_snapshot(self) -> None:
+        with self.ledger() as ledger:
+            moved, _, _ = self.moved_parent(ledger)
+            disappearing = "alpha/src/gone.rs"
+            source = "pub fn omitted() {}\n"
+            _ = self.commit_tip(ledger, {disappearing: source, "alpha/src/unchanged.rs": source})
+            gone, = self.judge(ledger, ((disappearing, 1, source.strip()),),
+                               kind="restructure", before="old layout", after="new layout")
+            _ = self.commit_tip(ledger, {disappearing: None})
+            before = self.written(ledger)
+        def follow(source: str, *options: str) -> tuple[int, str]:
+            with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": source,
+                                               "STYLE_READER_BINARY": os.environ["STYLE_TEST_FINDING_BINARY"]}),
+                  mock.patch.object(style_config, "reader_protocol", return_value=1),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                code = style_proposals.main(["follow", "--repo", str(self.repo), "--proposals", str(self.proposals), *options])
+            self.assertEqual(code, 0, errors.getvalue())
+            return code, output.getvalue()
+
+        expected = follow("python", "--dry-run")
+        self.assertEqual(follow("rust", "--dry-run"), expected)
+        self.assertIn(f"follow {moved.finding_id}", expected[1])
+        self.assertIn(f"withdraw {gone.finding_id}", expected[1])
+        with self.ledger() as ledger:
+            self.assertEqual(self.written(ledger), before)
+        self.assertEqual(follow("rust"), expected)
+        with self.ledger() as ledger:
+            rows = {finding.finding_id: finding for finding in ledger.named_held((moved.finding_id, gone.finding_id))}
+            self.assertEqual(rows[moved.finding_id].path, "alpha/src/b.rs")
+            self.assertIsInstance(rows[gone.finding_id].state, style_ledger.Withdrawn)
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_reopen_applied_proofs_match_on_one_snapshot(self) -> None:
+        with self.ledger() as ledger:
+            issue, _, missing = self.built_decision(ledger, "alpha")
+            before = self.written(ledger)
+        replies: list[str] = []
+        for source in ("python", "rust"):
+            with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": source,
+                                               "STYLE_READER_BINARY": os.environ["STYLE_TEST_FINDING_BINARY"]}),
+                  mock.patch.object(style_config, "reader_protocol", return_value=1),
+                  self.ledger() as ledger, redirect_stdout(io.StringIO()) as out):
+                _ = style_proposals.reopen(ledger, issue, "parent", dry_run=True)
+                replies.append(out.getvalue())
+                self.assertEqual(self.written(ledger), before)
+        self.assertEqual(replies[1], replies[0])
+        self.assertIn(f"filed again {missing.finding_id}", replies[0])
+
     root: Path = Path()
     repo: Path = Path()
     catalog: Path = Path()

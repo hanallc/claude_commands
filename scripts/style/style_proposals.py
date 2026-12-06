@@ -1565,7 +1565,7 @@ def file_unapplied_again(ledger: style_ledger.Ledger, issue: Path, parent: str, 
             continue
         if finding.finding_id in verdicts.applied:
             # The check is certain when the old name is still declared, so it refuses a verdict of applied.
-            if isinstance(ledger.applied_check(finding, commit), RenameNotApplied):
+            if isinstance(ledger.proposal_applied_check(finding, commit), RenameNotApplied):
                 raise style_ledger.LedgerError(
                     f"{issue}: finding {finding.finding_id}: the check finds the rename not applied; use --finding")
             applied.append(finding)
@@ -1577,7 +1577,7 @@ def file_unapplied_again(ledger: style_ledger.Ledger, issue: Path, parent: str, 
         # A person who read the code of a built finding settled it, so the check does not judge it again.
         if isinstance(finding.state, style_ledger.Built) and isinstance(finding.reading, style_ledger.ReadByPerson):
             continue
-        check = ledger.applied_check(finding, commit)
+        check = ledger.proposal_applied_check(finding, commit)
         if isinstance(check, RenameNotApplied):
             unbuilt.append(finding)
         elif isinstance(check, NoAppliedCheck) and isinstance(finding.state, style_ledger.Built):
@@ -1896,6 +1896,8 @@ class FollowMessage(Enum):
 
 FollowMessageField = str | int | tuple[str, ...] | Declaration | style_ledger.DeclarationGone | style_ledger.OutsideRenameNotProven
 
+_NO_OUTSIDE_EVIDENCE = style_ledger.NoOutsideEvidence()
+
 
 @dataclass(frozen=True)
 class FollowLine:
@@ -1905,7 +1907,7 @@ class FollowLine:
     line: int
 
     def render(self, message: FollowMessage, *,
-               outside: style_ledger.NoOutsideEvidence | style_ledger.OutsideRenameNotProven = style_ledger.NoOutsideEvidence(),
+               outside: style_ledger.NoOutsideEvidence | style_ledger.OutsideRenameNotProven = _NO_OUTSIDE_EVIDENCE,
                **fields: FollowMessageField) -> str:
         """Render one follow message with fields from either selection reader."""
         suffix = style_ledger.outside_evidence_suffix(outside) if isinstance(outside, style_ledger.OutsideRenameNotProven) else ""

@@ -55,8 +55,9 @@ from scripts.style.finding_sites import (FilingEligibleWithoutHistory as FilingE
                            FindingAnchor as FindingAnchor, NeedsJudgment as NeedsJudgment,
                            SiteEvidence as SiteEvidence, UnchangedSite as UnchangedSite)
 from scripts.style import style_rules
-from scripts.style import style_config
+from scripts.style import style_config, style_finding
 from scripts.style import style_reader
+from scripts.style.style_reader import json_integer as number, json_list, json_object, json_text as text
 from scripts.style import approved_renames
 from scripts.style.approved_renames import (AppliedCheck, AppliedInCode, ApprovedRename, BindingProof, BindingRename, FileRename, Folder, MissingFile,
                               NoAppliedCheck, NoOuterBindingBlock, OuterBindingBlocked as OuterBindingBlocked, OuterBindingUnproved as OuterBindingUnproved, RenameNotApplied, applied_check,
@@ -74,11 +75,16 @@ from scripts.style.rules import Family, InputScope, MemberReach, Rule, Tier
 
 
 @dataclass(frozen=True)
+class BuildAdmissionAllowed:
+    """The Rust admission proof permits the applied result to decide the build."""
+
+
+@dataclass(frozen=True)
 class BuiltEntryEvidence:
     """Separate edit/person-reading result and mandatory current local-admission capability."""
 
     applied: AppliedCheck
-    admission: approved_renames.RenameAdmission
+    admission: approved_renames.RenameAdmission | BuildAdmissionAllowed
 
     @property
     def outcome(self) -> AppliedCheck:
@@ -1532,6 +1538,100 @@ class DeclarationReading:
 
     tip: str
     outcomes: tuple[DeclarationOutcome, ...]
+
+
+def rust_outside_refusal(value: object) -> OutsideRenameNotProven:
+    """Decode the outside-rename refusal shared by finding and next replies."""
+    proof = json_object(value)
+    mapped = json_object(proof["mapped"])
+    site: declarations.MappedSite
+    match mapped["kind"]:
+        case "mapped_declaration":
+            site = declarations.MappedDeclaration(text(mapped["path"]), number(mapped["line"]),
+                                                  style_finding.declaration(mapped["declaration"]))
+        case "mapped_no_declaration":
+            site = declarations.MappedNoDeclaration(text(mapped["path"]), number(mapped["line"]))
+        case "unmapped_site":
+            site = declarations.UnmappedSite(declarations.MappingFailure(text(mapped["reason"])))
+        case kind:
+            raise LedgerError(f"cargo style returned unknown mapped evidence {kind!r}")
+    candidates = json_object(proof["candidates"])
+    examined: OutsideCandidates | NoOutsideCandidates
+    if candidates["kind"] == "examined_candidates":
+        examined = OutsideCandidates(tuple(
+            OutsideCandidate(text(item["path"]), style_finding.declaration(item["declaration"]),
+                                          number(item["line"]), number(item["unchanged"]),
+                                          number(item["old_nonblank_count"]),
+                                          tuple(OutsideFailure(text(check))
+                                                for check in json_list(item["checks"])))
+            for item in map(json_object, json_list(candidates["items"]))))
+    else:
+        examined = NoOutsideCandidates()
+    reasons = tuple(OutsideFailure(text(reason)) for reason in json_list(proof["reasons"]))
+    return OutsideRenameNotProven(site, examined, reasons)
+
+
+def _rust_finding_anchor(value: Mapping[str, object]) -> FindingAnchor:
+    return FindingAnchor(text(value["commit"]), text(value["path"]), number(value["line"]))
+
+
+def _rust_site_evidence(value: object) -> SiteEvidence:
+    row = json_object(value)
+    match row["status"]:
+        case "unchanged":
+            location = json_object(row["site"])
+            return UnchangedSite(text(location["path"]), number(location["line"]),
+                                              _rust_finding_anchor(json_object(row["anchor"])))
+        case "needs_judgment":
+            return NeedsJudgment(text(row["reason"]))
+        case "filing_eligible_without_history":
+            return FilingEligibleWithoutHistory(text(row["path"]), number(row["line"]))
+        case status:
+            raise LedgerError(f"cargo style finding returned unknown site evidence {status!r}")
+
+
+def _rust_declaration_outcome(finding: HeldFinding, answer: Mapping[str, object]) -> DeclarationOutcome:
+    row = json_object(answer["declaration"])
+    status = row["status"]
+    match status:
+        case "declaration_not_read":
+            return DeclarationNotRead(finding)
+        case "declaration_in_place":
+            return DeclarationInPlace(finding)
+        case "rename_awaiting_approval":
+            return RenameAwaitingApproval(finding)
+        case "kept_for_open_build":
+            return KeptForOpenBuild(finding, text(row["ticket"]))
+        case "finding_site":
+            return FindingSite(finding, _rust_site_evidence(answer["site_evidence"]))
+        case _:
+            pass
+    subject = style_finding.declaration(row["declaration"])
+    if status == "outside_rename_unresolved":
+        return OutsideRenameUnresolved(finding, subject, rust_outside_refusal(answer["outside_rename"]))
+    evidence = (rust_outside_refusal(answer["outside_rename"]) if row.get("evidence") == "outside_rename_not_proven"
+                else NoOutsideEvidence())
+    match status:
+        case "declaration_moved":
+            return DeclarationMoved(finding, subject, text(row["path"]), number(row["line"]))
+        case "declaration_removed":
+            return DeclarationRemoved(finding, subject, evidence)
+        case "declared_in_several_files":
+            return DeclaredInSeveralFiles(finding, subject, tuple(map(text, json_list(row["paths"]))), evidence)
+        case "declared_in_another_crate":
+            return DeclaredInAnotherCrate(finding, subject, text(row["path"]), evidence)
+        case "declaration_renamed":
+            return DeclarationRenamed(finding, subject, style_finding.declaration(row["renamed"]),
+                                                   text(row["path"]), number(row["line"]))
+        case "declaration_gone_from_file":
+            return DeclarationGoneFromFile(finding, subject, evidence)
+        case "trait_identity_uncertain":
+            return TraitIdentityUncertain(finding, subject)
+        case "statement_not_followed":
+            return StatementNotFollowed(finding, subject, text(row["path"]),
+                                                      declarations.StatementRefusal(text(row["reason"])))
+        case _:
+            raise LedgerError(f"cargo style finding returned unknown declaration proof {status!r}")
 
 
 @dataclass(frozen=True)
@@ -3145,6 +3245,7 @@ class Ledger:
         self.repo: Path = repo
         self._reader_source: style_config.ReaderSource = style_config.refill_reader()
         self._membership_source: style_config.ReaderSource = style_config.refill_membership()
+        self._finding_source: style_config.ReaderSource = style_config.finding_source()
         self._reader_word_class: style_reader.NameWordClass = style_reader.names_word_class(self._search_locale())
         self._maintain_judgments: bool = access == LedgerAccess.READ_WRITE
         self._maintaining_cell: bool = False
@@ -5235,6 +5336,52 @@ class Ledger:
             if not isinstance(current, str) or not admission.covers(finding.finding_id + ":" + self.finding_input_identity(finding), admission.rename, finding.path, current):
                 return BuiltEntryEvidence(check, OuterBindingUnproved("local admission snapshot changed", finding.line, finding.text))
         return BuiltEntryEvidence(check, admission)
+
+    def _check_finding_reply(self, reply: style_finding.FindingReplies, revision: int | None) -> None:
+        expected = "absent" if revision is None else {"revision": revision}
+        if reply.revision != expected or self.selection_revision() != revision:
+            raise ChangedBeforeLock("the ledger changed while Rust read finding proofs; rerun")
+        if any(row["status"] == "unknown_finding" for row in reply.rows):
+            raise ChangedBeforeLock("a finding changed while Rust read its proof; rerun")
+
+    def _rust_rename_proofs(self, finding: HeldFinding, commit: str) -> dict[str, object]:
+        revision = self.selection_revision()
+        try:
+            reply = style_finding.rename_proofs(self.repo, self.database, finding.finding_id, commit)
+        except style_reader.ReaderError as error:
+            raise LedgerError(str(error)) from error
+        self._check_finding_reply(reply, revision)
+        row, = reply.rows
+        if self._held(finding.finding_id) != finding:
+            raise ChangedBeforeLock("the finding changed while Rust read its rename proofs; rerun")
+        return row
+
+    def _held_built_check(self, finding: HeldFinding, commit: str) -> BuiltEntryEvidence:
+        if self._finding_source == style_config.ReaderSource.PYTHON:
+            return self._built_check(finding, commit)
+        row = self._rust_rename_proofs(finding, commit)
+        try:
+            admission = json_object(row["rename_admission"])
+            match admission["status"]:
+                case "admitted" | "non_local_reference_companion":
+                    permission = BuildAdmissionAllowed()
+                case "blocked" | "unproved":
+                    permission = style_finding.rename_refusal(admission)
+                case status:
+                    raise LedgerError(f"cargo style finding returned unknown rename admission {status!r}")
+            return BuiltEntryEvidence(style_finding.applied_check(row["rename_applied"]), permission)
+        except (KeyError, style_reader.ReaderError) as error:
+            raise LedgerError(f"cannot decode cargo style finding rename proofs: {error}") from error
+
+    def proposal_applied_check(self, finding: HeldFinding, commit: str) -> AppliedCheck:
+        """Read the rename evidence used to reopen a proposal."""
+        if self._finding_source == style_config.ReaderSource.PYTHON:
+            return self.applied_check(finding, commit)
+        row = self._rust_rename_proofs(finding, commit)
+        try:
+            return style_finding.applied_check(row["rename_applied"])
+        except (KeyError, style_reader.ReaderError) as error:
+            raise LedgerError(f"cannot decode cargo style finding applied proofs: {error}") from error
 
     def _record_rename_block(self, finding_id: str, block: OuterBindingBlocked | OuterBindingUnproved) -> None:
         """Idempotent structured evidence; the finding remains filed, never built or waived."""
@@ -8938,8 +9085,37 @@ class Ledger:
 
         approved tells whether the user approved the decision at a path.
         """
+        ids = tuple(finding_ids)
+        if self._finding_source == style_config.ReaderSource.RUST:
+            return retry_on_change(lambda: self._proposal_declarations(ids, self.synced_commit(), approved)[0])
         with self._finding_observation():
-            return self._declaration_reading(tuple(finding_ids), self._synced_tip(), approved)
+            return self._declaration_reading(ids, self._synced_tip(), approved)
+
+    def _proposal_declarations(self, ids: tuple[str, ...], at: str,
+                               approved: Callable[[Path], bool]) -> tuple[DeclarationReading, Mapping[str, str]]:
+        if not ids:
+            return DeclarationReading(at, ()), {}
+        revision = self.selection_revision()
+        findings = self._requested_findings(ids)
+        pins: dict[str, set[str]] = defaultdict(set)
+        for finding in findings:
+            pins[base_rule(finding.rule)].add(finding.rule_blob)
+        for rule, pin in cast(list[tuple[str, str]], self._connection.execute(
+            "SELECT DISTINCT rule,rule_blob FROM active_judgments "
+            + f"WHERE {base_rule_sql('rule')} IN (SELECT value FROM json_each(?))", (json.dumps(list(pins)),)
+        ).fetchall()):
+            pins[base_rule(rule)].add(pin)
+        try:
+            reply = style_finding.follow_proofs(self.repo, self.database, ids, self._catalog, pins, approved)
+            self._check_finding_reply(reply, revision)
+            if reply.tip != at:
+                raise ChangedBeforeLock("the synced tip changed while Rust read declaration proofs; rerun")
+            outcomes = tuple(_rust_declaration_outcome(finding, row) for finding, row in zip(findings, reply.rows, strict=True))
+            anchors = {finding.finding_id: _rust_finding_anchor(row).commit if row["status"] == "anchored" else ""
+                       for finding, row in zip(findings, reply.rows, strict=True)}
+        except (KeyError, ValueError, style_reader.ReaderError) as error:
+            raise LedgerError(f"cannot decode cargo style finding declaration proofs: {error}") from error
+        return DeclarationReading(at, outcomes), anchors
 
     def _coordinate_commit(self, finding: HeldFinding) -> str:
         anchor = self.finding_anchor(finding)
@@ -8963,8 +9139,14 @@ class Ledger:
         def attempt() -> DeclarationReading:
             if self.synced_commit() != at:
                 raise moved_tip()
-            tip = self._tip(at)
-            plan = self._declaration_reading(ids, tip, approved)
+            tip = self._tip(at) if self._finding_source == style_config.ReaderSource.PYTHON else at
+
+            def read() -> tuple[DeclarationReading, Mapping[str, str]]:
+                if isinstance(tip, RepositoryTip):
+                    return self._declaration_reading(ids, tip, approved), {}
+                return self._proposal_declarations(ids, tip, approved)
+
+            plan, anchors = read()
             moves = [item for item in plan.outcomes if isinstance(item, DeclarationMoved)]
             sites = [item for item in plan.outcomes if isinstance(item, FindingSite)]
             follows = [(item.finding, item.evidence) for item in sites if isinstance(item.evidence, UnchangedSite)]
@@ -8975,7 +9157,7 @@ class Ledger:
             with self._write_transaction(immediate=True):
                 if self.synced_commit() != at:
                     raise moved_tip()
-                if self._declaration_reading(ids, tip, approved) != plan:
+                if read() != (plan, anchors):
                     raise ChangedBeforeLock("the findings or their decisions changed while their declarations were read; rerun")
                 affected = {finding.build_ticket.ticket
                             for finding in (*(item.finding for item in moves), *(finding for finding, _ in follows))
@@ -8983,10 +9165,16 @@ class Ledger:
                 reservations = {id: self.open_ticket_reservation(ticket) for id in sorted(affected)
                                 if (ticket := self._ticket(id))["state"] in ("assigned", "checkpointed")}
                 now = _now()
+
+                def coordinate_commit(finding: HeldFinding) -> str:
+                    if self._finding_source == style_config.ReaderSource.RUST:
+                        return anchors[finding.finding_id]
+                    return self._coordinate_commit(finding)
+
                 _ = self._connection.executemany(
                     "UPDATE held_findings SET path=?,line=?,followed_from=?,followed_from_line=?,followed_from_commit=?,followed_at=?,updated_at=? WHERE finding_id=?",
-                    [(item.path, item.line, item.finding.path, item.finding.line, self._coordinate_commit(item.finding), tip.commit, now, item.finding.finding_id)
-                     for item in moves] + [(site.path, site.line, finding.path, finding.line, self._coordinate_commit(finding), tip.commit, now, finding.finding_id)
+                    [(item.path, item.line, item.finding.path, item.finding.line, coordinate_commit(item.finding), at, now, item.finding.finding_id)
+                     for item in moves] + [(site.path, site.line, finding.path, finding.line, coordinate_commit(finding), at, now, finding.finding_id)
                                          for finding, site in follows],
                 )
                 # A person's reading was of an old build, so the new build clears it. A rename follows to its new
@@ -8994,12 +9182,12 @@ class Ledger:
                 _ = self._connection.executemany(
                     "UPDATE held_findings SET state='built',person_read_by='',path=?,line=?,followed_from=?,followed_from_line=?,"
                     + "followed_from_commit=?,followed_at=?,built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
-                    [(item.path, item.line, item.finding.path, item.finding.line, self._coordinate_commit(item.finding), tip.commit, now, now, item.finding.finding_id)
+                    [(item.path, item.line, item.finding.path, item.finding.line, coordinate_commit(item.finding), at, now, now, item.finding.finding_id)
                      for item in renames],
                 )
                 _ = self._connection.executemany(
                     "UPDATE held_findings SET state='withdrawn',declaration_gone_at=?,updated_at=? WHERE finding_id=?",
-                    [(tip.commit, now, item.finding.finding_id) for item in removals],
+                    [(at, now, item.finding.finding_id) for item in removals],
                 )
                 for id, previous in reservations.items():
                     self._check_publication_mutation(id)
@@ -9034,7 +9222,7 @@ class Ledger:
             if isinstance(finding.state, Built):
                 return
             ticket = merged_build_ticket(finding)
-            evidence = self._built_check(finding, ticket["checkpoint"])
+            evidence = self._held_built_check(finding, ticket["checkpoint"])
             check = evidence.outcome
             if isinstance(check, OuterBindingBlocked | OuterBindingUnproved):
                 self.record_rename_block(finding_id, check)
@@ -9114,7 +9302,7 @@ class Ledger:
                 if isinstance(judged, JudgedCommit) and judged.commit != commit and self._is_ancestor(commit, judged.commit):
                     raise LedgerError(f"{finding_id}: {merge} is older than {judged.commit[:7]}, where the finding was judged")
                 self._refuse_merge_without_checkpoints(finding_id, rows.linked, commit, merge)
-                evidence = self._built_check(finding, commit)
+                evidence = self._held_built_check(finding, commit)
                 check = evidence.outcome
                 match check:
                     case OuterBindingBlocked():

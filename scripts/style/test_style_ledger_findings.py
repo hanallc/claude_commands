@@ -6,6 +6,7 @@ from scripts.style.ledger_test_support import ticket_owner_id
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import unittest
@@ -15,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast, final
 from unittest import mock
-from scripts.style import style_ledger
+from scripts.style import style_config, style_ledger
 from scripts.style import rules
 from scripts.style.approved_renames import AppliedInCode, Folder, NoAppliedCheck, NoOuterBindingBlock, RenameNotApplied
 from scripts.style import declarations
@@ -25,6 +26,53 @@ from scripts.style.ledger_test_support import (remove_generation_schema, LedgerT
 
 @final
 class StyleLedgerFindingsTests(LedgerTestCase):
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_held_built_proofs_match_at_checkpoint_after_revert(self) -> None:
+        original = "fn run(old: usize, other: usize) { take(old); take(other); }\n"
+        ledger, issue, _ = self.binding_ticket(original, ((1, "old", "first"), (1, "other", "second")))
+        self.write(self.sources[0], original.replace("old", "first").replace("other", "second"))
+        checkpoint = self.commit("Apply both ticket renames")
+        self.write(self.sources[0], original)
+        tip = self.commit("Revert both ticket renames")
+        ledger.set_tip(tip, "main")
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("UPDATE tickets SET state='merged',checkpoint=? WHERE id='1'", (checkpoint,))
+        ids = tuple(finding.finding_id for finding in ledger.proposal_findings(issue))
+        self.assertEqual(len(ids), 2)
+
+        readings: list[tuple[style_ledger.HeldFinding, ...]] = []
+        fixed_time = "2026-10-27T10:00:00+00:00"
+        for source in ("python", "rust"):
+            copy = self.root / f"held-built-{source}.sqlite"
+            style_ledger.backup_ledger(ledger.database, copy)
+            with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": source,
+                                               "STYLE_READER_BINARY": os.environ["STYLE_TEST_FINDING_BINARY"]}),
+                  mock.patch.object(style_config, "reader_protocol", return_value=1),
+                  mock.patch.object(style_ledger, "_now", return_value=fixed_time),
+                  style_ledger.Ledger(self.repo, copy) as reading):
+                for identity in ids:
+                    reading.mark_built(identity)
+                readings.append(reading.proposal_findings(issue))
+        self.assertEqual(readings[1], readings[0])
+        self.assertTrue(all(isinstance(finding.state, style_ledger.Built) for finding in readings[0]))
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_held_built_proofs_match_before_a_first_sync(self) -> None:
+        ledger, identity, _, _ = self.checkpointed_type_findings()
+        with closing(sqlite3.connect(ledger.database)) as connection, connection:
+            _ = connection.execute("DELETE FROM sync")
+        for source in ("python", "rust"):
+            with self.subTest(source=source):
+                copy = self.root / f"first-sync-{source}.sqlite"
+                style_ledger.backup_ledger(ledger.database, copy)
+                with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": source,
+                                                   "STYLE_READER_BINARY": os.environ["STYLE_TEST_FINDING_BINARY"]}),
+                      mock.patch.object(style_config, "reader_protocol", return_value=1),
+                      style_ledger.Ledger(self.repo, copy) as reading):
+                    reading.mark_built(identity)
+                    finding, = reading.named_held((identity,))
+                    self.assertIsInstance(finding.state, style_ledger.Built)
+
     def release_ticket(self) -> tuple[style_ledger.Ledger, str, str]:
         source = "fn run() {\n    let old = 1;\n    let missing = old + 1;\n}\n"
         ledger, issue, _ = self.binding_ticket(source, ((2, "old", "number"), (3, "missing", "replacement")))
@@ -3115,6 +3163,16 @@ class StyleLedgerFindingsTests(LedgerTestCase):
             self.assertEqual(row.text, "fresh request")
 
     def test_live_outside_rename_examples_follow_only_the_two_retained_children(self) -> None:
+        self._assert_live_outside_rename_examples()
+
+    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
+    def test_rust_follows_the_same_live_outside_rename_examples(self) -> None:
+        with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": "rust",
+                                           "STYLE_READER_BINARY": os.environ["STYLE_TEST_FINDING_BINARY"]}),
+              mock.patch.object(style_config, "reader_protocol", return_value=1)):
+            self._assert_live_outside_rename_examples()
+
+    def _assert_live_outside_rename_examples(self) -> None:
         ledger = self.ledger()
         old_body = ["    let rows = collect();", "    serve(move |answers| publish(answers));"]
         old_body.extend(f"    step_{index}();" for index in range(50))
