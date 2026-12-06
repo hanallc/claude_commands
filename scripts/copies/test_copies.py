@@ -34,7 +34,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
 from scripts.accounts import accounts
 from scripts.lib import build_folders, conf, copy_record, git_files, nix_env, process_start, scratch, session_call, session_folder
-from scripts.lib.build_copies_test_support import private_copy_config
+from scripts.lib.build_copies_test_support import fixture_live_build_root, private_copy_config
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, write_config_fixture
@@ -1150,6 +1150,7 @@ class LeaseMaker:
 class RemoteMirrorLeaseTests(unittest.TestCase):
     def test_receive_recreates_the_mirror_and_clears_intent_in_the_checked_parent(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _ = fixture_live_build_root(self, root)
         parent = root / "mirror-parent"
         mirror = parent / "repo"
         mirror.mkdir(parents=True)
@@ -1181,6 +1182,7 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
 
     def test_task_mirror_removal_uses_the_parent_held_during_the_owner_read(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _ = fixture_live_build_root(self, root)
         parent = root / "scratch"
         mirror = parent / "repo"
         mirror.mkdir(parents=True)
@@ -3367,6 +3369,8 @@ with patch.object(subprocess, 'run', pause_clone):
         alias = self.base / "scratch-alias"
         alias.symlink_to(physical, target_is_directory=True)
         os.environ["SCRATCH_ROOT"] = str(alias)
+        info = self.base.stat()
+        self.enterContext(build_folders.verified_guest_removal_root(self.base, (info.st_dev, info.st_ino)))
         return alias
 
     def test_clone_through_symlink_scratch_root(self) -> None:

@@ -57,6 +57,10 @@ class StaleSelection(style_ledger.LedgerError):
     """The live state differs from the state that the reply observed, so no effect is applied."""
 
 
+class RefillNeedsReselection(Exception):
+    """The ledger skipped the selected ticket, so refill needs a new selection."""
+
+
 @dataclass(frozen=True)
 class UnitIdentity:
     staff_id: str
@@ -509,7 +513,8 @@ def apply_effect(context: EffectContext, effect: Mapping[str, object]) -> None:
             ledger.ticket_drop(ticket, queued_only=True)
             print(f"dropped {ticket}: {json_text(effect['reason'])}")
         case "ticket_assign":
-            ledger.ticket_assign(json_text(effect["ticket"]), json_text(effect["branch"]))
+            if not ledger.assign_refill_ticket(json_text(effect["ticket"]), json_text(effect["branch"])):
+                raise RefillNeedsReselection()
         case "ticket_add":
             add_ticket(ledger, json_object(effect["row"]))
         case "wait_for_sync":

@@ -16,6 +16,19 @@ from scripts.review_links.test_page_frame import window_probe_results
 
 
 class ForYouPageTests(unittest.TestCase):
+    def test_refusal_cards_link_to_their_source(self) -> None:
+        row = for_you.ForYouRow("question/fixture", "action", "How should the unit proceed?", "", "", "",
+                               "fixture", "The permission check refused the action.", "", "", "open", "automatic", "")
+        for key, href, label in (("question/fixture", "/console/review.html?body=q&view=card", "Open question"),
+                                 ("list-go/fixture/L1/A1", "/console/list.html#item=L1", "Open Go ask")):
+            with self.subTest(key=key):
+                markup = for_you_page.card(replace(row, key=key, command=href, question_href=href))
+                self.assertIn(f'class="for-you-card" data-action="{key}"', markup)
+                self.assertIn(f'<a href="{href.replace("&", "&amp;")}" target="_top">{label}</a>', markup)
+                self.assertNotIn("data-clear-id", markup)
+                self.assertNotIn("data-for-you-clear", markup)
+                self.assertNotIn("data-copy-code", markup)
+
     def test_each_kind_shows_its_close_line_next_to_clear(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Restore GitHub access", "github-warmup", "mac", "",
                                "fixture", "GitHub access expired on the Mac.", "", "", "open", "manual", "")

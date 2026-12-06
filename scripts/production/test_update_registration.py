@@ -820,6 +820,7 @@ class QuestionIdentityTests(RegistrationFixture):
     def test_reply_reviews_without_record_locks_and_refuses_a_closed_question(self) -> None:
         self.file_question()
         words = "Use the layout settings."
+        other_reply = "Use the existing settings."
         question = self.question_record_path("Choose the layout")
         with mock.patch.dict(os.environ, self.env), production_paths(self.env):
             scope = read_production("example")
@@ -831,6 +832,10 @@ class QuestionIdentityTests(RegistrationFixture):
                 for path in (owner_lock, number_lock):
                     with path.open("r") as handle:
                         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(registration.RegistrationFailure, "while nate waits for a follow-up answer"):
+                    registration.withdraw(scope, "Choose the layout")
+                with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(other_reply)):
+                    registration.reply(scope, "Choose the layout", other_reply)
                 registration.withdraw(scope, "Choose the layout")
                 return review.QuestionAccepted(words)
 
@@ -840,6 +845,7 @@ class QuestionIdentityTests(RegistrationFixture):
             reader.assert_called_once()
         self.assertEqual(self.question_rows(), [])
         self.assertNotIn(words, question.read_text())
+        self.assertIn(other_reply, question.read_text())
 
     def test_selected_reply_refuses_an_unreadable_question_before_and_after_review(self) -> None:
         self.file_question()

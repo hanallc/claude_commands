@@ -3502,6 +3502,17 @@ def _select_observed_phase(
                 if not build_turn and queued and coverage_families else ())
     # On a build turn, all candidates have priority over the first wait in selection order.
     saved_waits: list[WaitingForMerge | WaitingForSync] = []
+    refused_tickets: set[str] = set()
+
+    def skip_refused_ticket(ticket_id: str, reason: str) -> None:
+        ledger.skip_refused_ticket(ticket_id, reason)
+        refused_tickets.add(ticket_id)
+
+    def assign_for_refill(ticket_id: str) -> bool:
+        if ledger.assign_refill_ticket(ticket_id, branch):
+            return True
+        refused_tickets.add(ticket_id)
+        return False
 
     def wait_for_destination(ticket: style_ledger.TicketRecord) -> bool:
         try:
@@ -3509,11 +3520,16 @@ def _select_observed_phase(
         except style_ledger.TicketPathOverlap as error:
             print(f"waiting {ticket['id']}: {error}")
             return True
+        except style_ledger.TicketReservationRefused as error:
+            skip_refused_ticket(ticket["id"], str(error))
+            return True
         return False
 
     def take_queued(tickets: tuple[style_ledger.TicketRecord, ...]) -> (
             PhaseWritten | WaitingForMerge | WaitingForSync | NoAvailableWork):
         for ticket in tickets:
+            if ticket["id"] in refused_tickets:
+                continue
             ticket_family = cast(rules.Family, ticket["family"])
             in_scope = crate_in_scope(scope, ticket["crate"])
             # A file rename whose edit the gate cannot prove is dropped, and its finding waits on the decision path below.
@@ -3527,13 +3543,18 @@ def _select_observed_phase(
                 ranked = (*ranked, "approved findings await build")
             if in_scope and ticket["kind"] == "proposal" and structure_files.intersection(edits.of_ticket(ticket)):
                 continue
+            origin = ledger.ticket_origin(ticket["id"]) if in_scope else None
+            findings = edits.ticket_findings(origin) if isinstance(origin, style_ledger.ApprovedProposal) else ()
+            if findings:
+                rename_plan = style_ledger.ticket_file_renames(findings)
+                if isinstance(rename_plan, style_ledger.RefusedReservation):
+                    skip_refused_ticket(ticket["id"], rename_plan.reason)
+                    continue
             if in_scope and isinstance(predecessor, WaitingCheckpoint):
                 if uncertain:
                     if build_turn:
                         continue
                     raise style_ledger.LedgerError("selected footprint is uncertain")
-                origin = ledger.ticket_origin(ticket["id"])
-                findings = edits.ticket_findings(origin) if isinstance(origin, style_ledger.ApprovedProposal) else ()
                 checkpoint = checkpoint_selection(predecessor, ledger, changes, edits.of_ticket(ticket), findings)
                 if isinstance(checkpoint, WaitingForMerge):
                     if not build_turn:
@@ -3542,8 +3563,6 @@ def _select_observed_phase(
                     continue
             if (in_scope and not uncertain and not ranked
                     and not any(busy.contains(path) for path in edits.of_ticket(ticket))):
-                origin = ledger.ticket_origin(ticket["id"])
-                findings = edits.ticket_findings(origin) if isinstance(origin, style_ledger.ApprovedProposal) else ()
                 sync = ticket_sync_wait(ledger, changes, ticket["kind"], ticket["crate"], ticket["rule"],
                                         edits.of_ticket(ticket), findings)
                 if isinstance(sync, WaitingForSync):
@@ -3551,7 +3570,8 @@ def _select_observed_phase(
                         return sync
                     saved_waits.append(sync)
                     continue
-                ledger.ticket_assign(ticket["id"], branch)
+                if not assign_for_refill(ticket["id"]):
+                    continue
                 for extra in ledger.queued_tickets(unit):
                     if extra["id"] == ticket["id"]:
                         continue
@@ -3638,7 +3658,8 @@ def _select_observed_phase(
                                   list(selected.rules), selected.rule,
                                   [dict(rule=site.rule, path=site.path, line=site.line, text=site.text) for site in selected.sites],
                                   cells=selected.cells)
-            ledger.ticket_assign(ticket_id, branch)
+            if not assign_for_refill(ticket_id):
+                continue
             write_phase(ledger, ledger.ticket_get(ticket_id), plan, text)
             return PhaseWritten(ticket_id)
         return overlap_wait if isinstance(overlap_wait, WaitingForMerge) else NoAvailableWork()
@@ -3787,10 +3808,14 @@ def _select_observed_phase(
                     footprint_waits[(finding.path, f"edits {structure_path}, waiting for structure")] += 1
                     continue
                 edited = next((edited for edited in edits.of(finding) if busy.contains(edited)), None)
-                if edited is None:
-                    free.append(finding)
-                else:
+                if edited is not None:
                     footprint_waits[(finding.path, f"edits {edited}, busy")] += 1
+                    continue
+                rename_plan = style_ledger.ticket_file_renames((finding,))
+                if isinstance(rename_plan, style_ledger.RefusedReservation):
+                    footprint_waits[(finding.path, rename_plan.reason)] += 1
+                    continue
+                free.append(finding)
             by_file[path] = free
         style_proposals.print_finding_waits(issue.path, footprint_waits)
         main_edits = edits_at_main(ledger, changes)
@@ -3818,10 +3843,10 @@ def _select_observed_phase(
             members = tuple(finding for path in available if style_proposals.crate_for(directories, path) == crate
                             for finding in by_file[path])
             candidates_from_decisions.append(BuildableDecision(issue.path, definition, crate, members))
-    if candidates_from_decisions:
-        ordered_decisions = tuple(sorted(candidates_from_decisions, key=lambda candidate: work_order(
-            "structure" if candidate.definition.tier == "D" else "proposal",
-            cast(rules.Family, candidate.definition.family), candidate.crate, blocking_counts)))
+    ordered_decisions = tuple(sorted(candidates_from_decisions, key=lambda candidate: work_order(
+        "structure" if candidate.definition.tier == "D" else "proposal",
+        cast(rules.Family, candidate.definition.family), candidate.crate, blocking_counts)))
+    while ordered_decisions:
         primary = ordered_decisions[0]
         family = next(owned for owned in families if owned == primary.definition.family)
         if not build_turn:
@@ -3849,7 +3874,12 @@ def _select_observed_phase(
                           list(batch.files), sorted({finding.rule for finding in batch.findings}),
                           proposal=str(batch.primary), proposals=batch.decisions,
                           finding_ids=tuple(finding.finding_id for finding in batch.findings))
-        ledger.ticket_assign(ticket_id, branch)
+        if not assign_for_refill(ticket_id):
+            refused = {finding.finding_id for finding in batch.findings}
+            ordered_decisions = tuple(replace(candidate, findings=remaining) for candidate in ordered_decisions
+                                      if (remaining := tuple(finding for finding in candidate.findings
+                                                             if finding.finding_id not in refused)))
+            continue
         for decision in batch.decisions:
             style_proposals.proposal_command("start", str(decision))
         write_phase(ledger, ledger.ticket_get(ticket_id), plan, text)
@@ -4072,8 +4102,12 @@ def _next_phase_attempt(unit: str, plan: Path, repo: Path, run: Path | NoWorkerD
                 else:
                     times.call("publication", restore_ticket_worker, run, row.worktree, plan, ticket["id"], paths)
         if not python_only and style_config.refill_selection() == style_config.ReaderSource.RUST:
-            return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
-                                    resolver.record, at_capacity=len(assigned) >= limit)
+            try:
+                return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
+                                        resolver.record, at_capacity=len(assigned) >= limit)
+            except style_next_adapter.RefillNeedsReselection:
+                # The Python selector parks refused findings before it creates a new ticket.
+                pass
         waiting = tuple(ticket for ticket in opened if ticket["state"] == "checkpointed")
         if len(waiting) >= 2:
             ticket = waiting[0]

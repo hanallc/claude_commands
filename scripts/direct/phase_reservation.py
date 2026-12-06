@@ -62,13 +62,15 @@ import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from enum import Enum
+from importlib import import_module
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Literal, NamedTuple, TypedDict, cast, overload
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_bytes_atomic, write_text_atomic
 from scripts.lib import berth_board, build_folders, copy_record, unit_runs
@@ -300,6 +302,43 @@ def record_own_acquisition(answer: CheckAnswer, root: Path, phases: list[OpenPha
         return acquisition if isinstance(acquisition, Acquisition) else None
 
 
+def _style_director(session_id: str) -> staff.StaffRow | None:
+    """Find the current director of a style unit."""
+    row = staff.local_by_current_session(session_id) if session_id else None
+    return row if row is not None and row.kind == "unit" and row.unit_type == staff.UnitDetails("style") else None
+
+
+def log_style_claim_error(root: Path, detail: str) -> None:
+    line = f"phase reservation: could not record a style ticket claim: {detail}"
+    print(line, file=sys.stderr)
+    try:
+        common = _git_common_directory(root)
+        if common.returncode == 0:
+            log = Path(common.stdout.strip()) / LEDGER_DIRECTORY / "style-claim-errors.log"
+            with log.open("a", encoding="utf-8") as output:
+                _ = output.write(f"{datetime.now(timezone.utc).isoformat()} {line}\n")
+    except OSError:
+        pass  # Standard error still carries the failure.
+
+
+def _record_style_phase_claim(root: Path, phase: OpenPhase, acquisition: Acquisition) -> None:
+    """Use the ticket ID that the style planner passes as the phase title."""
+    run = phase.directory.parent.parent
+    try:
+        title = next((_string(entry.get("title")) for entry in recorder_state.read_open_phases(run)
+                      if entry.get("id") == phase.phase), "")
+        if not title.isdecimal():
+            return
+        owner = _style_director(unit_runs.director(run))
+        if owner is None:
+            return
+        ledger = import_module("scripts.style.style_ledger")
+        record = cast(Callable[[Path, staff.StaffId, str, str], None], ledger.record_phase_berth_claim)
+        record(root, owner.id, title, acquisition.reservation_id)
+    except Exception as error:
+        log_style_claim_error(root, f"phase {phase.phase}, reservation {acquisition.reservation_id}: {error}")
+
+
 def _record_own_acquisition_locked(answer: CheckAnswer, root: Path, phases: list[OpenPhase], session_id: str,
                                    phase: OpenPhase) -> Acquisition | _UnownedAcquisition | None:
     """Take the run lock after the phase lock for `left_unmapped` answers."""
@@ -310,7 +349,10 @@ def _record_own_acquisition_locked(answer: CheckAnswer, root: Path, phases: list
             worker_lifecycle.acquire_flock(lock)
         acquisition = _own_acquisition(answer, root, phases, session_id, phase)
         if isinstance(acquisition, Acquisition):
-            _ = _record_active_locked(phase.directory, acquisition)
+            try:
+                _ = _record_active_locked(phase.directory, acquisition)
+            finally:
+                _record_style_phase_claim(root, phase, acquisition)
         return acquisition
 
 
@@ -840,36 +882,61 @@ def commit_id(repo: Path, name: str) -> str:
     return result.stdout.strip()
 
 
-def committed(phase_dir: Path, commit: str, ticket: str = "", worktree: Path | None = None) -> None:
-    """Replace `Active` with the pending release state that names the checkpoint commit, a full object id.
+def committed(phase_dir: Path, commit: str, ticket: str = "", repo: Path | None = None) -> None:
+    """Record the checkpoint commit as a full object id.
 
-    With a style ticket, the state also names the ticket and the worktree: the reservation stays held
-    until `release-held` runs at that ticket's merge."""
+    A pending checkpoint without a ticket can advance while berth still holds the reservation.
+    A style ticket holds its reservation until `release-held` runs at the ticket's merge."""
+    worktree = repository_root(repo) if ticket and repo is not None else None
     if ticket and worktree is None:
         raise StateRefused(f"ticket {ticket} needs the worktree its merge releases from")
     with phase_lock(phase_dir):
         state = read_state(phase_dir)
-        if _string(state.get("kind")) != ACTIVE:
-            raise StateRefused(f"the phase is {_string(state.get('kind')) or 'not open'}, not active")
-        pending = {**_object(state.get("active_phase_reservation")), "checkpoint_commit": commit}
-        if ticket:
-            pending |= {HELD_FOR_TICKET: ticket, WORKTREE: str(worktree)}
-        _write_state(phase_dir, {"kind": PENDING, PENDING_FIELD: pending})
+        kind = _string(state.get("kind"))
+        if kind == ACTIVE:
+            pending = {**_object(state.get("active_phase_reservation")), "checkpoint_commit": commit}
+            if worktree is not None:
+                pending |= {HELD_FOR_TICKET: ticket, WORKTREE: str(worktree)}
+            _write_state(phase_dir, {"kind": PENDING, PENDING_FIELD: pending})
+            return
+        if kind == PENDING and not ticket:
+            pending = _object(state.get(PENDING_FIELD))
+            previous = _string(pending.get("checkpoint_commit"))
+            reservation = _string(pending.get("reservation_id"))
+            repo = repo if repo is not None else WORKING_DIRECTORY
+            if HELD_FOR_TICKET not in pending and previous and reservation:
+                try:
+                    checkpoint = commit_id(repo, previous)
+                except StateRefused:
+                    checkpoint = ""
+                if (checkpoint and checkpoint != commit and _is_ancestor(repo, checkpoint, commit)
+                        and lifecycle(repo, reservation) == ACTIVE):
+                    _write_state(phase_dir, {**state, PENDING_FIELD: {**pending, "checkpoint_commit": commit}})
+                    return
+        raise StateRefused(f"the phase is {kind or 'not open'}, not active")
 
 
-def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY) -> bool:
+def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *,
+          ticket_claim: tuple[str, str] | None = None) -> bool:
     """Delete the phase's state; True when deleted, False when there was none.
 
     A state that owns no reservation clears at once. The pending release state clears only with
     `released`, the checkpoint commit whose release was confirmed: the recorded string itself, or any
     name `repo` resolves to the recorded commit. The recorded commit remains in the release marker
     until enrollment restores the phase. `Active` clears only when berth's board in `repo` shows its
-    reservation released without a checkpoint; that clear writes no release marker."""
+    reservation released without a checkpoint; that clear writes no release marker.
+    Pass `ticket_claim` after Berth confirms a release. Clear only the matching pending claim."""
     if not (phase_dir / STATE_FILE).is_file() and not (phase_dir.parent.parent / STATE_FILE).is_file():
         return False
     with phase_lock(phase_dir):
         location, state = _read_located_phase_state(phase_dir)
         kind = _string(state.get("kind"))
+        if ticket_claim is not None:
+            pending = _object(state.get(PENDING_FIELD))
+            claimed = (_string(pending.get(HELD_FOR_TICKET)), _string(pending.get("reservation_id")))
+            if kind != PENDING or claimed != ticket_claim:
+                return False
+            released = _string(pending.get("checkpoint_commit"))
         if not kind:
             return False
         if kind == PENDING:
@@ -982,6 +1049,278 @@ def _held_commit(worktree: Path, role: str, name: str, reservation: str) -> str:
         raise StateRefused(f"{role} {refused}; reservation {reservation} stays held") from None
 
 
+class PendingPhaseRelease(NamedTuple):
+    reservation_id: str
+    checkpoint_commit: str
+    ticket: str
+    worktree: Path | None
+
+
+def berth_claim_id(value: object, source: str | Path) -> str:
+    """Read a claim ID in Berth's canonical UUIDv7 form."""
+    if isinstance(value, str):
+        try:
+            identifier = UUID(value)
+        except ValueError:
+            pass
+        else:
+            if identifier.version == 7 and str(identifier) == value:
+                return value
+    raise StateRefused(f"{source}: invalid Berth claim ID {value!r}")
+
+
+def _required_field(path: Path, fields: dict[str, object], key: str, *, record: str = "phase record") -> str:
+    value = fields.get(key)
+    if key not in fields:
+        raise StateRefused(f"{path}: the {record} has no {key}")
+    if not isinstance(value, str) or not value.strip():
+        raise StateRefused(f"{path}: the {record} has an invalid {key}")
+    return value
+
+
+def _validate_acquisition_fields(path: Path, fields: dict[str, object], *, record: str = "phase record") -> None:
+    for key in ("reservation_id", "coordination_run_id", "phase", "phase_start_head"):
+        _ = _required_field(path, fields, key, record=record)
+    if "scopes" in fields:
+        scopes = fields["scopes"]
+        if not isinstance(scopes, list):
+            raise StateRefused(f"{path}: the {record} has invalid scopes")
+        for scope in cast(list[object], scopes):
+            scope_fields = _object(scope)
+            if _required_field(path, scope_fields, "kind", record=record) not in ("file", "tree"):
+                raise StateRefused(f"{path}: the {record} has an invalid scope kind")
+            _ = _required_field(path, scope_fields, "path", record=record)
+
+
+def _pending_release_record(path: Path, state: object) -> PendingPhaseRelease | Literal["inactive"]:
+    label = "pending phase record"
+    fields = _object(state)
+    kind = _required_field(path, fields, "kind", record=label)
+    if kind in BOARD_STATES.values() and PENDING_FIELD not in fields:
+        _ = _required_field(path, fields, "phase", record=label)
+        return "inactive"
+    if kind != PENDING:
+        raise StateRefused(f"{path}: expected a pending phase record, found {kind!r}")
+    raw_pending = fields.get(PENDING_FIELD)
+    if not isinstance(raw_pending, dict):
+        raise StateRefused(f"{path}: the pending phase record needs a {PENDING_FIELD} object")
+    pending = cast(dict[str, object], raw_pending)
+    _validate_acquisition_fields(path, pending, record=label)
+    reservation = _required_field(path, pending, "reservation_id", record=label)
+    checkpoint = _required_field(path, pending, "checkpoint_commit", record=label)
+    if HELD_FOR_TICKET not in pending and WORKTREE not in pending:
+        return PendingPhaseRelease(reservation, checkpoint, "", None)
+    owner = _required_field(path, pending, HELD_FOR_TICKET, record=label)
+    worktree = Path(_required_field(path, pending, WORKTREE, record=label))
+    if not worktree.is_absolute():
+        raise StateRefused(f"{path}: the pending phase record needs an absolute worktree path")
+    return PendingPhaseRelease(reservation, checkpoint, owner, worktree)
+
+
+def _read_release_state(path: Path, *, record: str = "phase reservation record") -> object:
+    try:
+        return cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError, RecursionError) as error:
+        raise StateRefused(f"{path}: the {record} is unreadable: {error}") from error
+
+
+def _active_claim(path: Path, fields: dict[str, object]) -> str:
+    claim = _recorded(fields)
+    if not claim.strip():
+        raise StateRefused(f"{path}: the active phase record needs a reservation ID")
+    return claim
+
+
+def saved_ticket_claim(phase_dir: Path, ticket: str, *, publishing: bool = False) -> str:
+    """Read the claim in the phase record that a checkpoint or publication names."""
+    path = phase_dir / STATE_FILE
+    try:
+        state = _read_release_state(path)
+    except FileNotFoundError:
+        return ""
+    fields = _object(state)
+    if publishing and fields.get("kind") == ACTIVE:
+        return _active_claim(path, fields)
+    record = _pending_release_record(path, state)
+    if not isinstance(record, PendingPhaseRelease):
+        return ""
+    if record.ticket != ticket:
+        raise StateRefused(f"{path}: the pending phase record does not name ticket {ticket}")
+    return record.reservation_id
+
+
+def _holder_staff_rows() -> tuple[staff.StaffRow, ...]:
+    path = staff.record_path()
+    fields = _object(_read_release_state(path, record="staff record"))
+    schema, rows = fields.get("schema"), fields.get("rows")
+    if type(schema) is not int or schema not in (1, 2) or not isinstance(rows, list):
+        raise StateRefused(f"{path}: invalid staff record")
+    return tuple(staff.StaffRow.from_json(row) for row in cast(list[object], rows))
+
+
+def _optional_record_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        try:
+            _ = path.lstat()
+        except FileNotFoundError:
+            return None
+        raise
+
+
+def holder_path(path: Path) -> Path:
+    """Resolve an absolute path to its current directory."""
+    if not path.is_absolute():
+        raise StateRefused(f"{path}: the holder path must be absolute")
+    resolved = path.resolve(strict=True)
+    if not S_ISDIR(resolved.stat().st_mode):
+        raise NotADirectoryError(str(resolved))
+    return resolved
+
+
+def _report_skip(reported: set[tuple[Path, str]], path: Path, line: str) -> None:
+    """Print one skip line once for each path and reason."""
+    if (path, line) not in reported:
+        print(f"style_ledger: {line}", file=sys.stderr)
+        reported.add((path, line))
+
+
+def existing_holder(checkout: Path, source: str, reported: set[tuple[Path, str]]) -> Path | None:
+    """Resolve a holder checkout. Report a removed checkout once and return None."""
+    try:
+        return holder_path(checkout)
+    except FileNotFoundError:
+        _report_skip(reported, checkout, f"skipped missing holder checkout {str(checkout)!r} from {source}")
+        return None
+
+
+def _phase_record_worktree(directory: Path, run: Path, record: Path, saved: Path | None,
+                           by_id: dict[str, staff.StaffRow], open_runs: dict[Path, staff.StaffRow],
+                           *, unit: str, keep_missing: bool, reported: set[tuple[Path, str]]) -> Path | None:
+    path = directory / WORKTREE_FILE
+    override_text = _optional_record_text(path)
+    override = Path(override_text.strip()) if override_text is not None else None
+    fields = unit_runs.read_run_fields(run, strict=True)
+    owner = open_runs.get(run)
+    if unit_runs.OWNER_FIELD in fields:
+        reference = _required_field(run / unit_runs.STATE_FILE, fields, unit_runs.OWNER_FIELD, record="run record")
+        recorded = by_id.get(reference)
+        if recorded is None and owner is None and reference != unit and not keep_missing:
+            _report_skip(reported, run,
+                         f"skipped holder run {str(run)!r} with no staff owner {reference} from record {str(record)!r}")
+            return None
+        if recorded is None or recorded.kind not in ("unit", "showrunner"):
+            raise StateRefused(f"{run}: staff has no run owner {reference}")
+        if owner is not None and owner.id != recorded.id:
+            raise StateRefused(f"{run}: the run record and staff disagree about the owner")
+        owner = recorded
+    elif owner is not None:
+        raise StateRefused(f"{run}: the run record has no owner")
+
+    expected = override
+    if expected is None and owner is not None and not isinstance(owner.worktree, staff.WorktreeUnfilled):
+        expected = owner.worktree.path
+    if saved is not None and expected is not None and saved != expected:
+        saved, expected = holder_path(saved), holder_path(expected)
+        if saved != expected:
+            raise StateRefused(f"{path}: the phase record names holder {saved}, but the checkout names {expected}")
+        return saved
+    checkout = saved if saved is not None else expected
+    if checkout is None:
+        raise StateRefused(f"{directory}: the phase has no recorded holder")
+    if keep_missing:
+        return holder_path(checkout)
+    return existing_holder(checkout, f"record {str(record)!r}", reported)
+
+
+def _phase_claim(path: Path, run: Path, by_id: dict[str, staff.StaffRow],
+                 open_runs: dict[Path, staff.StaffRow], *, unit: str, keep_missing: bool,
+                 reported: set[tuple[Path, str]]) -> tuple[str, Path] | None:
+    try:
+        state = _read_release_state(path)
+    except FileNotFoundError:
+        try:
+            _ = path.lstat()
+        except FileNotFoundError:
+            return None
+        raise
+
+    fields = _object(state)
+    kind = _required_field(path, fields, "kind")
+    active_key = "active_phase_reservation"
+    saved = None
+    if kind == ACTIVE:
+        if PENDING_FIELD in fields:
+            raise StateRefused(f"{path}: the active phase record also has a pending release")
+        claim_fields = _object(fields.get(active_key))
+        _validate_acquisition_fields(path, claim_fields)
+        claim = berth_claim_id(claim_fields.get("reservation_id"), path)
+    else:
+        if active_key in fields:
+            raise StateRefused(f"{path}: the phase record has an unexpected active claim")
+        pending = _pending_release_record(path, state)
+        if pending == "inactive":
+            _ = _phase_directory_for_record(path, run, _required_field(path, fields, "phase"))
+            return None
+        claim_fields = _object(fields.get(PENDING_FIELD))
+        claim, saved = berth_claim_id(pending.reservation_id, path), pending.worktree
+    directory = _phase_directory_for_record(path, run, _required_field(path, claim_fields, "phase"))
+    checkout = _phase_record_worktree(directory, run, path, saved, by_id, open_runs,
+                                      unit=unit, keep_missing=keep_missing, reported=reported)
+    return (claim, checkout) if checkout is not None else None
+
+
+def _phase_directory_for_record(path: Path, run: Path, phase: str) -> Path:
+    directory = phase_directory(run, phase)
+    if not phase_directory_name(phase) or path.parent not in (run, directory):
+        raise StateRefused(f"{path}: the phase record names a different phase {phase!r}")
+    return directory
+
+
+def phase_claim_holders(checked: set[Path], unit: str, reported: set[tuple[Path, str]]) -> dict[str, Path]:
+    """Read phase claims. Skip missing checkouts for other runs that the ledger does not name."""
+    rows = _holder_staff_rows()
+    by_id: dict[str, staff.StaffRow] = {}
+    open_runs: dict[Path, staff.StaffRow] = {}
+    for row in rows:
+        if row.id in by_id:
+            raise StateRefused(f"staff has more than one record for {row.id}")
+        by_id[row.id] = row
+        if isinstance(row.run, staff.OpenRun):
+            run = holder_path(row.run.path)
+            if run in open_runs:
+                raise StateRefused(f"{run}: staff has more than one owner for the run")
+            open_runs[run] = row
+
+    def read_runs() -> set[Path]:
+        return {run.resolve(strict=True) for run in unit_runs.run_folders(strict=True)}
+
+    listed_runs = read_runs()
+    named_runs = {directory.parent.parent.resolve(strict=True) for directory in checked}
+    own_runs = {run for run, owner in open_runs.items() if owner.id == unit}
+    protected_runs = named_runs | own_runs
+    runs = listed_runs | open_runs.keys() | named_runs
+    directories = {run: unit_runs.directory_children(run / PHASES_DIR) for run in sorted(runs)}
+    claims: dict[str, Path] = {}
+    for run, phases in directories.items():
+        for directory in (run, *phases):
+            found = _phase_claim(directory / STATE_FILE, run, by_id, open_runs,
+                                 unit=unit, keep_missing=run in protected_runs, reported=reported)
+            if found is not None:
+                claim, checkout = found
+                if claims.setdefault(claim, checkout) != checkout:
+                    raise StateRefused(f"{directory}: phase records disagree about the holder of {claim}")
+    for run, phases in directories.items():
+        if unit_runs.directory_children(run / PHASES_DIR) != phases:
+            raise StateRefused(f"{run}: the phase directory list changed during the release check")
+    if read_runs() != listed_runs:
+        raise StateRefused("the run directory list changed during the release check")
+    return claims
+
+
 def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
     """Release the reservation the phase's checkpoint kept for this ticket's merge, and clear the record.
 
@@ -991,13 +1330,14 @@ def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
     later commit that `merged` contains. Only an `active` reservation is released. berth's
     release snapshots its worktree's HEAD, so a worktree that moved off the checkpoint keeps the
     reservation held, as does a board that shows another lifecycle or does not confirm the release."""
-    state = read_state(phase_dir)
-    pending = _object(state.get(PENDING_FIELD))
-    if _string(state.get("kind")) != PENDING or _string(pending.get(HELD_FOR_TICKET)) != ticket:
+    path = phase_dir / STATE_FILE
+    try:
+        pending = _pending_release_record(path, _read_release_state(path))
+    except FileNotFoundError:
         return ""
-    reservation = _string(pending.get("reservation_id"))
-    commit = _string(pending.get("checkpoint_commit"))
-    worktree = Path(_string(pending.get(WORKTREE)))
+    if not isinstance(pending, PendingPhaseRelease) or pending.ticket != ticket or pending.worktree is None:
+        return ""
+    reservation, commit, worktree = pending.reservation_id, pending.checkpoint_commit, pending.worktree
     # A record may name its checkpoint in short form (cargo-liner ticket 59); berth and git answer in full.
     checkpoint = _held_commit(worktree, "checkpoint", commit, reservation)
     merged_commit = _held_commit(worktree, "merged commit", merged, reservation)
@@ -1525,7 +1865,7 @@ def main(argv: list[str]) -> int:
     _ = repair.add_argument("--to", metavar="RESERVATION_ID", help="point the phase record at a named Active reservation")
     enrolled = commands.add_parser("enroll", help="write a phase's first state from the /sync board answer")
     _ = enrolled.add_argument("--board", required=True, choices=tuple(BOARD_STATES))
-    done = commands.add_parser("committed", help="replace Active with the pending release of a checkpoint commit")
+    done = commands.add_parser("committed", help="record the checkpoint commit for a pending release")
     _ = done.add_argument("--commit", required=True, help="any name of the checkpoint commit; its full object id is recorded")
     _ = done.add_argument("--ticket", default="", help="a style ticket whose merge releases the reservation")
     _ = done.add_argument("--repo", default=".")
@@ -1560,7 +1900,7 @@ def _state_command(command: str, args: argparse.Namespace) -> int:
         elif command == "committed":
             ticket = cast(str, args.ticket)
             repo = Path(cast(str, args.repo))
-            committed(phase_dir, commit_id(repo, cast(str, args.commit)), ticket, repository_root(repo) if ticket else None)
+            committed(phase_dir, commit_id(repo, cast(str, args.commit)), ticket, repo)
             print(f"phase {phase}: {PENDING}" + (f", held for ticket {ticket}" if ticket else ""))
         elif command == "release-held":
             ticket = cast(str, args.ticket)
