@@ -1093,9 +1093,6 @@ def _publication_state(roots: Iterable[Path] = ()) -> Path:
     shared = run is None and bool(checked_roots) and _publication_fixture(checked_roots[0], checked_roots) is None
     if shared or _host_publication_state.get():
         host_home = _gate_publication_home.get()
-        if host_home is None and module:
-            # A gate inside a test module keeps its host record in the module folder.
-            return Path(module).resolve() / "build-publication" / host
         if host_home is None:
             host_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
         return host_home / ".local/state/build-publication" / host
@@ -1158,6 +1155,15 @@ def _publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
             os.close(descriptor)
 
 
+def _recorded_root_exists(root: Path, fields: Mapping[str, list[int]]) -> bool:
+    """A removed root, or one whose inode another folder now uses, no longer holds its record."""
+    try:
+        info = os.stat(root, follow_symlinks=False)
+    except OSError:
+        return False
+    return [info.st_dev, info.st_ino] == fields[str(root)]
+
+
 def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationName], *, bind: bool) -> None:
     roots = {name.key.root: (name.root_device, name.root_inode) for name in names}
     path = state / "roots.json"
@@ -1181,8 +1187,9 @@ def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationN
                     raise ValueError(f"{root}: the publication root identity is unrecorded")
                 continue
             conflict = next((other for other in map(Path, fields)
-                             if root.is_relative_to(other) or other.is_relative_to(root)
-                             or list(identity) == fields[str(other)]), None)
+                             if (root.is_relative_to(other) or other.is_relative_to(root)
+                                 or list(identity) == fields[str(other)]) and _recorded_root_exists(other, fields)),
+                            None)
             if conflict is not None:
                 raise ValueError(f"{root}: the publication root overlaps a recorded root {conflict}")
             if identity[1]:

@@ -343,6 +343,20 @@ class FolderFormTests(unittest.TestCase):
             run_state = folders._publication_state(roots)  # pyright: ignore[reportPrivateUsage]
         self.assertTrue(run_state.is_relative_to((self.root / "module").resolve()))
 
+    def test_a_removed_root_no_longer_blocks_an_overlapping_root(self) -> None:
+        outer = self.root / "outer"
+        inner = outer / "inner"
+        inner.mkdir(parents=True)
+        with folders.independent_publications():
+            with folders.hold_publication_names((folders.PublicationName(inner, inner / "repo"),)):
+                pass
+            with (self.assertRaisesRegex(ValueError, "overlaps a recorded root"),
+                  folders.hold_publication_names((folders.PublicationName(outer, outer / "repo"),))):
+                self.fail("the live inner root did not block the outer root")
+            inner.rmdir()
+            with folders.hold_publication_names((folders.PublicationName(outer, outer / "repo"),)):
+                self.assertTrue(outer.is_dir())
+
     def test_publication_root_change_preserves_the_prior_namespace(self) -> None:
         root = self.root / "output"
         root.mkdir()
