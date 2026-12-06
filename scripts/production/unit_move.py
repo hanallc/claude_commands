@@ -479,7 +479,8 @@ def _owner_git_checkout(doc: staff.LiveDoc | staff.WrappedDoc) -> Path:
 
 def continue_rename(row: staff.StaffRow, pending: PendingRename) -> bool:
     """Keep the old unit allocation lock until the rename record is cleared."""
-    with ExitStack() as allocation_locks:
+    names = folder_publication_names(pending.source, pending.destination)
+    with build_folders.hold_publication_names(names, wait=True), ExitStack() as allocation_locks:
         if rename_complete(staff.snapshot(), row, pending):
             if _renames_unit_folder(pending.source, pending.destination):
                 transaction = unit_folder_rename(pending.source, pending.destination)
@@ -966,13 +967,54 @@ def _renames_unit_folder(source: Path, destination: Path) -> bool:
             and isinstance(worktree_destination(source, source), ManagedWorktreeDestination))
 
 
+def folder_publication_names(source: Path, destination: Path) -> tuple[build_folders.PublicationName, ...]:
+    names = (*build_folders.checkout_publication_names(source), *build_folders.checkout_publication_names(destination))
+    if _renames_unit_folder(source, destination):
+        parents = tuple(build_folders.PublicationName(name.root, name.path.parent) for name in names
+                        if name.path.parent != name.root)
+        return tuple(dict.fromkeys((*names, *parents)))
+    return tuple(dict.fromkeys(names))
+
+
+def _showrunner_move_source(row: staff.StaffRow) -> Path:
+    doc = row.doc
+    if not isinstance(doc, staff.LiveDoc):
+        raise RenameRefused(f"{row.name}: move-folder requires a live production document")
+    if doc.machine != remote.local_machine():
+        raise RenameRefused(f"{row.name}: run move-folder on {doc.machine}")
+    try:
+        return session_staff.showrunner_folder(doc.path)
+    except production_doc.Refusal as error:
+        raise RenameRefused(str(error)) from error
+
+
+def _unit_move_source(row: staff.StaffRow | None, pending: PendingRename | None) -> Path | None:
+    if pending is not None:
+        return pending.source
+    if row is not None:
+        if row.kind == "showrunner":
+            return _showrunner_move_source(row)
+        if isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)):
+            return row.worktree.path
+    return None
+
+
+def _unit_move_publication_names(source: Path | None, destination: Path) -> frozenset[build_folders.PublicationName]:
+    if source is None:
+        return frozenset(build_folders.checkout_publication_names(destination))
+    return frozenset(folder_publication_names(source, destination))
+
+
 def move_idle_folder(
     unit: staff.StaffId, destination: Path, *, branch: str | KeepBranch,
     allocation_locks: ExitStack | AllocationLockScope = AllocationLockScope.MOVE_ONLY,
 ) -> bool:
     """Move the folder and branch without changes to the session."""
     destination = destination.expanduser().resolve()
-    with (worker_lifecycle.operation_deadline(timeout=_move_timeout("rename_command_timeout_seconds")),
+    held_source = _unit_move_source(staff.snapshot().by_id(unit), pending_rename(unit))
+    names = _unit_move_publication_names(held_source, destination)
+    with (build_folders.hold_publication_names(names, wait=True),
+          worker_lifecycle.operation_deadline(timeout=_move_timeout("rename_command_timeout_seconds")),
           staff.row_operation(str(unit)), ExitStack() as move_locks):
         _check_move_deadline()
         record = staff.snapshot()
@@ -983,6 +1025,9 @@ def move_idle_folder(
         if location.machine != remote.local_machine():
             raise ValueError(f"{unit}: run rename on {location.machine}")
         pending = pending_rename(unit)
+        current_source = _unit_move_source(row, pending)
+        if current_source != held_source or _unit_move_publication_names(current_source, destination) != names:
+            raise RenameRefused(f"{row.name}: the unit location changed during move lock acquisition")
         if pending is not None:
             if destination != pending.destination or branch != pending.branch or row.name != pending.name:
                 raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
@@ -1186,7 +1231,7 @@ class ShowrunnerFolderMove:
     paths: CheckoutPathRewrite
 
     @classmethod
-    def read(cls, row: staff.StaffRow, destination: Path) -> ShowrunnerFolderMove:
+    def read(cls, row: staff.StaffRow, old: Path, destination: Path) -> ShowrunnerFolderMove:
         doc = row.doc
         if not isinstance(doc, staff.LiveDoc):
             raise RenameRefused(f"{row.name}: move-folder requires a live production document")
@@ -1197,10 +1242,6 @@ class ShowrunnerFolderMove:
             raise RenameRefused(f"{row.name}: move-folder cannot move an enrolled showrunner's main checkout")
         if doc.path.resolve(strict=True) != doc.path:
             raise RenameRefused(f"{doc.path}: use the production document's real path")
-        try:
-            old = session_staff.showrunner_folder(doc.path)
-        except production_doc.Refusal as error:
-            raise RenameRefused(str(error)) from error
         checkout = checkout_folders(old)
         if checkout.git_dir == checkout.common_dir:
             raise RenameRefused(f"{row.name}: move-folder requires a linked showrunner checkout")
@@ -1347,18 +1388,28 @@ def read_showrunner_account(row: staff.StaffRow, launch: SessionLaunch) -> accou
 def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBranch = KeepBranch.CURRENT) -> bool:
     """Defer running work, then move the idle worktree and resume the director."""
     destination = destination.expanduser().resolve()
+    held_source = _unit_move_source(staff.snapshot().by_id(unit), pending_rename(unit))
+    names = _unit_move_publication_names(held_source, destination)
     with ExitStack() as locks, ExitStack() as timing:
         _ = timing.enter_context(worker_lifecycle.operation_deadline(timeout=_move_timeout("rename_command_timeout_seconds")))
+        _ = locks.enter_context(build_folders.hold_publication_names(names, wait=True))
         _ = locks.enter_context(staff.row_operation(str(unit)))
         _check_move_deadline()
         record = staff.snapshot()
         row = record.by_id(unit)
         if row is None or row.kind not in ("unit", "showrunner"):
             raise ValueError(f"{unit}: move-folder requires a unit or showrunner")
-        if (pending := pending_rename(unit)) is not None:
+        pending = pending_rename(unit)
+        current_source = _unit_move_source(row, pending)
+        if current_source != held_source or _unit_move_publication_names(current_source, destination) != names:
+            raise RenameRefused(f"{row.name}: the unit location changed during move lock acquisition")
+        if pending is not None:
             raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
         location = row.worktree
-        showrunner = ShowrunnerFolderMove.read(row, destination) if row.kind == "showrunner" else None
+        showrunner = None
+        if row.kind == "showrunner":
+            assert current_source is not None
+            showrunner = ShowrunnerFolderMove.read(row, current_source, destination)
         if showrunner is not None:
             source = showrunner.paths.old
             if isinstance(branch, str):
