@@ -2187,6 +2187,64 @@ class StyleFootprintTests(unittest.TestCase):
                  "src/constants.rs": self.LIMIT_MOVED["src/constants.rs"]}
         self.assert_move_refused("src/reader.rs: a use group names LIMIT", before, after)
 
+    def test_a_module_alias_can_keep_an_old_path_in_use(self) -> None:
+        before = {
+            **self.PUBLIC_FILES,
+            "src/lib.rs": self.PUBLIC_FILES["src/lib.rs"] + "pub use report as old;\n",
+            "src/caller.rs": "pub(crate) fn call() -> usize { crate::old::render() }\n",
+        }
+        after = {
+            "src/format.rs": before["src/format.rs"] + "\n/// Render the report.\npub fn render() -> usize { 3 }\n",
+            "src/report.rs": "use crate::format::render;\n\npub fn total() -> usize { render() }\n",
+        }
+        self.assert_move_refused("src/lib.rs may import a module of the old path", before, after)
+
+    def test_an_included_file_can_keep_an_old_path_in_use(self) -> None:
+        before = {
+            **self.PUBLIC_FILES,
+            "other/Cargo.toml": '[package]\nname = "other"\nversion = "0.1.0"\nedition = "2021"\n'
+                                + '[dependencies]\nprovider = { package = "sample", path = ".." }\n',
+            "other/src/lib.rs": 'include!("call.inc");\n',
+            "other/src/call.inc": "pub fn frame() -> usize { provider::report::render() }\n",
+        }
+        after = {
+            "src/format.rs": before["src/format.rs"] + "\n/// Render the report.\npub fn render() -> usize { 3 }\n",
+            "src/report.rs": "use crate::format::render;\n\npub fn total() -> usize { render() }\n",
+            "src/caller.rs": "pub(crate) fn call() -> usize { crate::format::render() }\n",
+        }
+        self.assert_move_refused("other/src/lib.rs may include Rust source the proof cannot read", before, after)
+
+    def test_a_grouped_alias_of_a_parent_can_keep_an_old_path_in_use(self) -> None:
+        before = {
+            "src/lib.rs": "mod caller;\nmod format;\nmod inner;\nuse crate::inner::{self as old};\n",
+            "src/inner.rs": "pub mod report;\n",
+            "src/inner/report.rs": "pub(crate) fn render() -> usize { 3 }\n",
+            "src/format.rs": "",
+            "src/caller.rs": "pub fn frame() -> usize { crate::old::report::render() }\n",
+        }
+        after = {
+            "src/format.rs": before["src/inner/report.rs"],
+            "src/inner/report.rs": "",
+        }
+        self.assert_move_refused("src/lib.rs may import a module of the old path", before, after)
+
+    def test_a_reexport_through_a_private_parent_can_keep_an_old_path_in_use(self) -> None:
+        before = {
+            "src/lib.rs": "mod format;\nmod inner;\npub use inner::report as old;\n",
+            "src/inner.rs": "pub mod report;\n",
+            "src/inner/report.rs": "pub fn render() -> usize { 3 }\n",
+            "src/format.rs": "",
+            "other/Cargo.toml": '[package]\nname = "other"\nversion = "0.1.0"\nedition = "2021"\n'
+                                + '[dependencies]\nprovider = { package = "sample", path = ".." }\n',
+            "other/src/lib.rs": "pub fn frame() -> usize { provider::old::render() }\n",
+        }
+        after = {
+            "src/format.rs": "pub fn render() -> usize { 3 }\n",
+            "src/inner/report.rs": "",
+        }
+        self.assert_move_refused("render leaves src/inner/report.rs without a re-export, and other/src/lib.rs may use "
+                                 + "its old path", before, after)
+
     def test_an_item_move_is_refused_when_the_reexport_widens_its_visibility(self) -> None:
         after = {**self.LIMIT_MOVED, "src/writer.rs": self.LIMIT_MOVED["src/writer.rs"].replace("use ", "pub use ")}
         self.assert_move_refused("the re-export of LIMIT in src/writer.rs is `pub`", self.LIMIT_FILES, after)
