@@ -12183,11 +12183,9 @@ addEventListener('DOMContentLoaded', async () => {
         saved_item, = the_list.records(keeper.id)
         self.assertEqual(saved_item.id, item.id)
         detail = list_page.action_state(keeper.id, saved_item, status=server_status, include_detail=True).get("detail_html", "")
-        import sys as _s, re as _r
-        print("KIND", saved_item.question_kind, "STATE", saved_item.state, "UNREAD", the_list.unread_answer_ids(saved_item), file=_s.stderr)
-        print("DETAIL", _r.sub(r"<(?!/?section)[^>]*>", " ", detail)[:6000], file=_s.stderr)
         positions = [detail.index(words, detail.index('data-question="Q1"'))
-                     for exchange in zip(questions, answers, strict=True) for words in exchange]
+                     for exchange in zip(questions[:2], answers[:2], strict=True) for words in exchange]
+        self.assertLess(detail.index(answers[2]), detail.index('data-question="Q1"'))
         self.assertEqual(positions, sorted(positions))
         for words in (*questions, *answers):
             self.assertEqual(detail.count(words), 1)

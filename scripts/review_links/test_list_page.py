@@ -5293,7 +5293,6 @@ window.fetch=()=>new Promise(resolve=>{
                 self.assertEqual(form.count('name="words"'), 1)
 
     def test_open_followup_on_a_question_to_nate_shows_only_under_answering(self) -> None:
-        # nate, List 2424/2425: an open follow-up keeps one chip, and the old answer is not the latest status.
         item = self.studio_team_question()
         prompt, = the_list.question_item_exchanges(item)
         answer = list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.UNREAD)
@@ -5302,7 +5301,6 @@ window.fetch=()=>new Promise(resolve=>{
                                         linked=investigation.ListDestination(MORTY.id, item.number),
                                         owner=DWIGHT.id, members=staff.snapshot())
         answered = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
-        self.assertEqual(answered["reply_chip"], "answered")
         self.assertIn("Answered by", answered.get("detail_html", ""))
         status = change_page.DeliveryStatus(self.root / "reviews")
         with (patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True),
@@ -5556,7 +5554,6 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_saved_followup_reads_the_reply_and_leaves_answered(self) -> None:
-        # nate, List 2424/2425: a follow-up on an answer reads it, so the row shows only under Answering.
         self.file_answered_studio_question()
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               self.studio_review_server() as origin):

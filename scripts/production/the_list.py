@@ -9220,7 +9220,6 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
         if change.source == _IMAGE_ANSWER_SOURCE:
             continue
         content = change.what
-        # List 2424/2425: a follow-up reads the answers before it, as Mark read does.
         if (isinstance(content, MarkedRead) or content == "Marked read"
                 or isinstance(content, QuestionRequestReceipt) and content.followup):
             read_times.append(change.time)
