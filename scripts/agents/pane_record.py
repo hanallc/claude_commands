@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from scripts.herdr import herdr
 
 
-from scripts.agents import code_mode
+from scripts.agents import code_mode, member_launch
 from scripts.herdr import herdr_types, pane_launch  # noqa: E402
 from scripts.lib import legacy_identity, models_registry
 from scripts.lib.transcripts import open_transcript, transcript_paths, transcript_source
@@ -276,9 +276,8 @@ def _resume_arguments(entry: pane_launch.NativePaneLaunch, *,
                       mode: staff.CodeMode | staff.NoCodeMode = NORMAL_CLAUDE_RESUME,
                       compact_window: Sequence[str] = ()) -> list[str]:
     if pane_launch.saved_kind(entry) == "codex":
-        arguments = ["resume", entry["session_id"]]
-        arguments.extend(entry.get("codex_policy", []))
-        return arguments
+        return member_launch.codex_command(entry.get("codex_policy", []),
+            operation="resume", identity=entry["session_id"]).arguments
     return claude_conversation_arguments(entry["session_id"], entry["name"], claude_settings,
         entry.get("plugin_directories", []), remote_control=entry["remote_control"], compact_window=compact_window,
         mode=mode)
@@ -312,14 +311,14 @@ def configured_resume_arguments(entry: PaneLaunch, identity: str, name: str,
     """Apply a producer's current model settings and compact window; retain the saved resume options."""
     current = resume_launch(entry) if "session_id" not in entry else cast(pane_launch.CurrentLaunch, entry.copy())
     if settings.kind == "codex":
-        arguments = ["resume", identity, *models_registry.codex_model_arguments(settings)]
+        arguments: list[str] = []
         saved = iter(entry.get("codex_policy", []))
         for option in saved:
             value = next(saved, "")
             if option == "-c" and value.partition("=")[0].strip() in ("model_reasoning_effort", "service_tier"):
                 continue
             arguments.extend((option, value))
-        return arguments
+        return member_launch.codex_command(arguments, operation="resume", identity=identity, settings=settings).arguments
     current.update(kind=settings.kind, session_id=identity, name=name, model=settings.model)
     arguments = _resume_arguments(current, claude_settings=ClaudeResumeSettings(model=settings.model), mode=mode)
     arguments.extend(("--effort", settings.effort, *models_registry.compact_window_arguments("producer", configuration=configuration)))

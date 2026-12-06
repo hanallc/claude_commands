@@ -43,6 +43,8 @@ Use `resumed --all` when all refused work resumes.
 This command records a cutoff that also covers refusals the scan has yet to read.
 
 The refusal scan runs every minute on natedev for the units of the model.
+The watch starts when the job or a command first reads a member state without a cutoff.
+Only refusals after that time can cause a question.
 The scan reads local Claude main and helper transcripts.
 It saves each refusal by staff ID, session ID, and tool-use ID.
 The staff registry retains the outgoing session at each handoff until the scan saves it.

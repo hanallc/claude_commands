@@ -1,8 +1,9 @@
-"""Read the current account, model and effort for a staff launch."""
+"""Read staff launch settings and build Codex commands."""
 from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,10 +29,9 @@ class ConfiguredLaunch:
     effort: Effort
 
     def arguments(self) -> list[str]:
-        flags = ["--model", self.model]
         if self.account.tool == "claude":
-            return [*flags, "--effort", self.effort]
-        return [*flags, "-c", f"model_reasoning_effort={json.dumps(self.effort)}"]
+            return ["--model", self.model, "--effort", self.effort]
+        return codex_command(settings=self).arguments
 
 
 class LaunchConfigurationRefused(ValueError):
@@ -44,6 +44,105 @@ class LaunchWithoutStaff:
 
 
 LAUNCH_WITHOUT_STAFF = LaunchWithoutStaff()
+_EMPTY_ENVIRONMENT: Mapping[str, str] = {}
+
+
+@dataclass(frozen=True)
+class CodexCommand:
+    program: str
+    arguments: list[str]
+    environment: dict[str, str]
+
+    @property
+    def argv(self) -> list[str]:
+        return [self.program, *self.arguments]
+
+
+def codex_command(arguments: Sequence[str] = (), *,
+                  operation: Literal["start", "resume", "fork", "interactive", "exec"] = "start",
+                  identity: str = "", program: str = "codex",
+                  settings: models_registry.LaunchSettings | ConfiguredLaunch | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
+                  sandbox: str = "", trust_folder: Path | str = "",
+                  working_dir: str = "", output: str = "",
+                  environment: Mapping[str, str] = _EMPTY_ENVIRONMENT,
+                  codex_home: Path | str = "") -> CodexCommand:
+    """Build the Codex command from the selected launch settings and account."""
+    options = list(arguments)
+    if operation in ("interactive", "exec") and isinstance(settings, models_registry.LaunchSettings):
+        model = ["-m", settings.model] if settings.model else []
+        effort = ["-c", f"model_reasoning_effort={json.dumps(settings.effort)}"] if settings.effort else []
+        tier = ["-c", f"service_tier={json.dumps(settings.service_tier)}"] if settings.service_tier else []
+        options[:0] = [*model, *effort, *tier]
+    elif isinstance(settings, ConfiguredLaunch):
+        options = ["--model", settings.model, "-c", f"model_reasoning_effort={json.dumps(settings.effort)}",
+                   *without_settings("codex", options)]
+    elif isinstance(settings, models_registry.LaunchSettings):
+        if sandbox:
+            effort = ["-c", f"model_reasoning_effort={json.dumps(settings.effort)}"]
+            tier = ["-c", f"service_tier={json.dumps(settings.service_tier)}"] if settings.service_tier else []
+            options[:0] = ["--model", settings.model, "--sandbox", sandbox, "--ask-for-approval", "never",
+                           *effort, "-c", "notice.hide_rate_limit_model_nudge=true", *tier]
+        else:
+            options[:0] = models_registry.codex_model_arguments(settings)
+    if trust_folder:
+        from scripts.agents.codex_trust import trust_config
+
+        folder = Path(trust_folder).resolve()
+        options[:0] = ["-C", str(folder), "-c", trust_config(folder)]
+    if operation == "exec":
+        options = ["exec", *options, "--ephemeral", "--sandbox", sandbox, "-C", working_dir, "-o", output, "-"]
+    else:
+        if sandbox:
+            options.insert(0, "--no-daemon")
+        if operation in ("resume", "fork"):
+            options[:0] = [operation, identity]
+    env = dict(environment)
+    if codex_home:
+        env["CODEX_HOME"] = str(codex_home)
+    return CodexCommand(program, options, env)
+
+
+def main(arguments: list[str]) -> int:
+    """Run a Codex launch requested by a shell script."""
+    from scripts.lib import nix_env
+    from scripts.lib.agent_program import resolve_program
+
+    dry_run = arguments[:1] == ["--dry-run"]
+    if dry_run:
+        arguments = arguments[1:]
+    program = ""
+    if arguments[:1] == ["--program"] and len(arguments) >= 2:
+        _, program, *arguments = arguments
+    if len(arguments) < 5 or arguments[0] not in ("interactive", "write", "readonly"):
+        print("member_launch: expected [--dry-run] [--program PROGRAM] MODE HOME MODEL EFFORT TIER [REQUEST...]", file=sys.stderr)
+        return 2
+    mode, home, model, effort, tier, *request = arguments
+    if mode != "interactive" and len(request) < 2:
+        print("member_launch: expected a working directory and an output file", file=sys.stderr)
+        return 2
+    try:
+        settings = models_registry.LaunchSettings("codex", model, effort, tier)
+        program = program or resolve_program("codex")
+        if mode == "interactive":
+            command = codex_command(request, operation="interactive", program=program,
+                                    settings=settings, codex_home=home)
+        else:
+            directory, output, *extra = request
+            command = codex_command(extra, operation="exec", program=program, settings=settings, codex_home=home,
+                                    sandbox="danger-full-access" if mode == "write" else "read-only",
+                                    working_dir=directory, output=output)
+        launch = ["exec", "/usr/bin/env", f"CODEX_HOME={command.environment['CODEX_HOME']}", *command.argv]
+        if dry_run:
+            lib = Path(__file__).parent / ".." / "lib"
+            formatted = subprocess.check_output(
+                ["bash", "-c", 'printf "%q " "$@"', "bash", str(lib / "py"), str(lib / "nix_env.py"), *launch],
+                text=True)
+            print(formatted.rstrip(" "), end="")
+            return 0
+        return nix_env.main(launch)
+    except OSError as error:
+        print(error, file=sys.stderr)
+        return 1
 
 
 def without_settings(family: Family, arguments: Sequence[str]) -> list[str]:
@@ -199,3 +298,7 @@ def _launch_settings(settings: models_registry.LaunchSettings, routes: role_map.
     if not isinstance(account, NumberedAccountLabel) or account.tool != settings.kind:
         raise LaunchConfigurationRefused(f"missing numbered account for {'workers' if settings.kind == 'codex' else group}")
     return ConfiguredLaunch(account, ModelId(settings.model), Effort(settings.effort))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
