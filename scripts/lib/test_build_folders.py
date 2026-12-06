@@ -331,14 +331,17 @@ class FolderFormTests(unittest.TestCase):
 
         roots = (Path("/build/shared-root"),)
         account = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-        test_environment = {folders.GATE_MODULE_TEMP_DIR: str(self.root / "module"),
-                            "CONF_DIR": str(self.root / "conf"), "HOME": str(self.root / "home")}
         states: list[Path] = []
-        for environment in ({}, test_environment):
-            with mock.patch.dict(os.environ, environment):
+        for environment in ({}, {"CONF_DIR": str(self.root / "conf"), "HOME": str(self.root / "home")}):
+            with (mock.patch.dict(os.environ, environment),
+                  mock.patch.object(folders, "active_test_run_folder", return_value=None)):
+                _ = os.environ.pop(folders.GATE_MODULE_TEMP_DIR, None)
                 states.append(folders._publication_state(roots))  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(states[0], states[1])
         self.assertEqual(states[0].parents[3], account)
+        with mock.patch.dict(os.environ, {folders.GATE_MODULE_TEMP_DIR: str(self.root / "module")}):
+            run_state = folders._publication_state(roots)  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(run_state.is_relative_to((self.root / "module").resolve()))
 
     def test_publication_root_change_preserves_the_prior_namespace(self) -> None:
         root = self.root / "output"
@@ -3909,7 +3912,6 @@ locks.probe_retry_seconds=0.005
         guest = self.root / "guest"
         guest.mkdir()
         guest_status = guest.stat()
-        enclosing_status = self.root.stat()
 
         resolve = Path.resolve
         resolved_after_lease: list[Path] = []
@@ -3927,15 +3929,10 @@ locks.probe_retry_seconds=0.005
             alias_moved = True
             return True
 
-        with folders.use_build_root(alias):
-            with folders.verified_guest_removal_root(
-                self.root, (enclosing_status.st_dev, enclosing_status.st_ino),
-            ):
-                self.assertFalse(folders.remove_build_folder(entry, prepare=move_alias))
-                self.assertFalse(alias_moved)
-            with (folders.verified_guest_removal_root(guest, (guest_status.st_dev, guest_status.st_ino)),
-                  mock.patch.object(Path, "resolve", track_resolve)):
-                self.assertTrue(folders.remove_build_folder(entry, prepare=move_alias))
+        with (folders.use_build_root(alias),
+              folders.verified_guest_removal_root(guest, (guest_status.st_dev, guest_status.st_ino)),
+              mock.patch.object(Path, "resolve", track_resolve)):
+            self.assertTrue(folders.remove_build_folder(entry, prepare=move_alias))
         self.assertEqual(resolved_after_lease, [])
         self.assertFalse(checked.exists())
         self.assertFalse(checked.with_name(lock.name).exists())

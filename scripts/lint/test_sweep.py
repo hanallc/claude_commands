@@ -1581,7 +1581,7 @@ class ReclamationTests(SweepCase):
                                            dir_fd: int | None = None, follow_symlinks: bool = True) -> os.stat_result:
                 info = read_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
                 if os.path.samestat(info, child_info):
-                    return os.stat_result((info.st_mode, info.st_ino, guard.root_identity[0] + 1, *info[3:]))
+                    return os.stat_result((info.st_mode, info.st_ino, checked.root_identity[0] + 1, *info[3:]))
                 return info
 
             def change_device_after_checks(_path: Path, _guard: removal_guard.RemovalGuard) -> str:

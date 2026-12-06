@@ -1084,17 +1084,18 @@ def _publication_fixture(folder: Path, roots: Collection[Path]) -> Path | None:
 
 
 def _publication_state(roots: Iterable[Path] = ()) -> Path:
-    """Select the lock namespace; a shared root always uses the host namespace, whatever the environment."""
+    """Select the lock namespace; outside a test run, a shared root always uses the host namespace."""
     host = _publication_digest((socket.gethostname(),))
     checked_roots = tuple(roots)
-    shared = bool(checked_roots) and _publication_fixture(checked_roots[0], checked_roots) is None
+    module = os.environ.get(GATE_MODULE_TEMP_DIR)
+    run = Path(module).resolve() if module else active_test_run_folder()
+    # A test run keeps its own namespace, so test roots never reach the host record.
+    shared = run is None and bool(checked_roots) and _publication_fixture(checked_roots[0], checked_roots) is None
     if shared or _host_publication_state.get():
         host_home = _gate_publication_home.get()
         if host_home is None:
             host_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
         return host_home / ".local/state/build-publication" / host
-    module = os.environ.get(GATE_MODULE_TEMP_DIR)
-    run = Path(module).resolve() if module else active_test_run_folder()
     if (fixture_root := _fixture_publication_root.get()) is not None:
         if run is None or not fixture_root.is_relative_to(run.resolve()):
             raise ValueError(f"{fixture_root}: the fixture is outside the test run")
@@ -5609,7 +5610,8 @@ def removal_publication_names(parent: AuthorizedRemovalParent, *paths: Path,
         location = parent.canonical(paths[0]) if paths else parent.path
         gate = gate_root_for(location) or _standalone_gate_root(location)
         guest = _guest_removal_root.get()
-        if gate is None and isinstance(guest, GuestRemovalRoot) and parent.root == guest.path:
+        if (gate is None and isinstance(guest, GuestRemovalRoot) and parent.root == guest.path
+                and not any(location.is_relative_to(root) for root in _configured_change_roots())):
             gate = guest.path
         if gate is None and parent.root == gate_module_boundary(parent.path, configured=False):
             gate = parent.root
