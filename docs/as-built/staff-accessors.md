@@ -377,10 +377,11 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/producer_lifecycle.py` | read | initial_snapshot, slot_operation, validate_name; StaffRow, StaffSnapshot, LiveDoc and PresentWorktree types; add-producer checks the name and the free row before first start |
 | `scripts/production/session_labels.py` | read | snapshot |
 | `scripts/production/session_staff.py` | read | active, snapshot |
+| `scripts/production/refused_actions.py` | write | `snapshot` finds question owners. The scan removes handoff markers after it saves outgoing sessions. |
 | `scripts/production/showrunner_parent.py` | write | cli_result, move, operation, snapshot |
 | `scripts/production/showrunner_tree.py` | read | active, snapshot |
 | `scripts/production/showrunners.py` | read | initial_snapshot, runtime_id, snapshot |
-| `scripts/production/staff.py` | owner | staff.json (owner) |
+| `scripts/production/staff.py` | owner | Writes `staff.json` and retains outgoing sessions for the refusal scan. |
 | `scripts/production/staff_rows_test_support.py` | read | none (StaffRow, StaffId, StaffRoot, ReportsTo and UnitDetails fixture types) |
 | `scripts/production/staff_move.py` | write | cli_result, main, move, operation, snapshot |
 | `scripts/production/staff_sources.py` | write | active, apply_seed, cli_result, ensure, initial_snapshot, native_id, operation, set_doc, snapshot |
@@ -465,6 +466,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/style/add_style.py` | read | snapshot, LiveDoc, WrappedDoc |
 | `scripts/style/coverage_report.py` | read | snapshot |
 | `scripts/style/ledger_test_support.py` | write | apply_seed, initial_snapshot, set_doc |
+| `scripts/style/selection_compare.py` | read | is_owner, record_path, snapshot, supplied_snapshot, StaffSnapshot.parent_of, StaffSnapshot.find, PresentWorktree |
 | `scripts/style/style_config.py` | read | StaffRow, StaffSnapshot.find, StaffSnapshot.parent_of, LiveDoc, WrappedDoc |
 | `scripts/style/style_ledger.py` | read | snapshot |
 | `scripts/style/style_plan.py` | read | snapshot |
@@ -485,7 +487,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/worktree/worktrees.py` | read | snapshot, StaffSnapshot, StaffAbsent, StaffRefused |
 | `~/rust/cargo-liner-handler/crates/cargo-handler/src/census/hierarchy.rs` | read | StaffFileReader reads staff.json (Rust, direct) |
 
-The table has 282 accessor rows (46 write, 235 read, and 1 owner).
+The table has 293 accessor rows (50 write, 242 read, and 1 owner).
 
 ## Approved copies
 

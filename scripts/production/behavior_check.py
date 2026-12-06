@@ -200,20 +200,40 @@ def rust_test_attribute(tokens: list[RustToken], pairs: dict[int, int], first: i
     return position + 1 < end and rust_test_attribute(tokens, pairs, position + 1, end)
 
 
+def rust_cfg_attribute(tokens: list[RustToken], pairs: dict[int, int], first: int, end: int) -> str:
+    if (first + 1 >= end or tokens[first].words != "cfg" or tokens[first + 1].words != "("
+            or pairs.get(first + 1) != end - 1):
+        return ""
+    spacing = {"=": " = ", ",": ", "}
+    return "".join(spacing.get(token.words, token.words) for token in tokens[first:end])
+
+
+def rust_cfg_name(name: str, conditions: list[str]) -> str:
+    return name + "".join(f"[{condition}]" for condition in sorted(conditions))
+
+
 class RustModule(NamedTuple):
     end: int
     name: str
+    qualified_name: str
     attributes: tuple[tuple[int, int], ...]
+
+
+class RustTestDefinition(NamedTuple):
+    plain_span: TestSpan
+    qualified_name: str
 
 
 def rust_tests(source: str) -> Iterator[TestSpan]:
     tokens = rust_tokens(source)
     pairs = rust_pairs(tokens)
     scopes: list[RustModule] = []
+    definitions: list[RustTestDefinition] = []
     index = 0
     first_attribute = -1
     attribute_end = -1
     has_test = False
+    conditions: list[str] = []
     while index < len(tokens):
         while scopes and scopes[-1][0] < index:
             _ = scopes.pop()
@@ -225,6 +245,8 @@ def rust_tests(source: str) -> Iterator[TestSpan]:
                 first_attribute = token.offset
             attribute_end = tokens[end].offset
             has_test = has_test or rust_test_attribute(tokens, pairs, index + 2, end)
+            if condition := rust_cfg_attribute(tokens, pairs, index + 2, end):
+                conditions.append(condition)
             index = end + 1
             continue
         if words == "mod" and index + 2 in pairs and tokens[index + 2].words == "{":
@@ -235,32 +257,50 @@ def rust_tests(source: str) -> Iterator[TestSpan]:
             next_item = body
             while (next_item + 2 in pairs
                    and [part.words for part in tokens[next_item:next_item + 3]] == ["#", "!", "["]):
-                next_item = pairs[next_item + 2] + 1
+                end = pairs[next_item + 2]
+                if condition := rust_cfg_attribute(tokens, pairs, next_item + 3, end):
+                    conditions.append(condition)
+                next_item = end + 1
             if next_item > body:
                 attributes.append((source.count("\n", 0, tokens[body].offset),
                                    source.count("\n", 0, tokens[next_item - 1].offset) + 1))
-            scopes.append(RustModule(pairs[index + 2], tokens[index + 1].words, tuple(attributes)))
+            name = tokens[index + 1].words
+            scopes.append(RustModule(pairs[index + 2], name, rust_cfg_name(name, conditions), tuple(attributes)))
             first_attribute = -1
             has_test = False
+            conditions.clear()
             index = next_item
             continue
         if has_test and words == "fn" and index + 1 < len(tokens):
-            name = "::".join([*(scope.name for scope in scopes), tokens[index + 1].words])
             body = index + 2
             while body < len(tokens) and tokens[body].words not in ("{", ";"):
                 body = pairs.get(body, body) + 1
             if body in pairs and tokens[body].words == "{":
                 end = pairs[body]
-                yield TestSpan(name, source.count("\n", 0, first_attribute),
-                               source.count("\n", 0, tokens[end].offset) + 1,
-                               tuple(attribute for scope in scopes for attribute in scope.attributes))
+                item = tokens[index + 1].words
+                name = "::".join([*(scope.name for scope in scopes), item])
+                qualified_name = "::".join([
+                    *(scope.qualified_name for scope in scopes), rust_cfg_name(item, conditions)])
+                span = TestSpan(name, source.count("\n", 0, first_attribute),
+                                source.count("\n", 0, tokens[end].offset) + 1,
+                                tuple(attribute for scope in scopes for attribute in scope.attributes))
+                definitions.append(RustTestDefinition(span, qualified_name))
                 index = end
             has_test = False
             first_attribute = -1
+            conditions.clear()
         elif words in (";", "{", "}"):
             has_test = False
             first_attribute = -1
+            conditions.clear()
         index += 1
+
+    name_counts = Counter(definition.plain_span.name for definition in definitions)
+    for span, qualified_name in definitions:
+        if name_counts[span.name] > 1:
+            yield span._replace(name=qualified_name)
+        else:
+            yield span
 
 
 def is_test_file(name: str) -> bool:

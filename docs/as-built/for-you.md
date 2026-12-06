@@ -35,6 +35,39 @@ A requester alias can match a stored requester.
 The filer updates a changed card and keeps its key, requester, and creation time.
 An identical request keeps the existing record.
 
+Staff file a For you question at once when a refused action stops work.
+Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file` from the staff session.
+Use the `pending` command to list refusal IDs.
+Use `resumed <refusal-id>` on the same command to record a recovery.
+Use `resumed --all` when all refused work resumes.
+This command records a cutoff that also covers refusals the scan has yet to read.
+
+The refusal scan runs every minute on natedev for the units of the model.
+The watch starts when the job or a command first reads a member state without a cutoff.
+Only refusals after that time can cause a question.
+The scan reads local Claude main and helper transcripts.
+It saves each refusal by staff ID, session ID, and tool-use ID.
+The staff registry retains the outgoing session at each handoff until the scan saves it.
+The archive decoder keeps its output between passes while the scan rotates through transcripts.
+The decoder releases its slot after two minutes without new bytes.
+Later tool results and status messages leave the refusal pending.
+The job uses the oldest refusal time across retries and session changes.
+`config/stall_watch.conf` sets the question deadline and the scan budget.
+The scan processes saved refusals first.
+It reserves two minute slots, 16 seconds for the notifier tick, and one scan budget before the deadline.
+This assumes the notifier finishes its previous tick in time for the next scheduled check.
+The `file` command reports an incomplete scan when it has more transcripts to read and no saved question.
+
+An open Review question groups refusals for its unit.
+A second stop in the same session reopens that day's closed question and keeps its history.
+After a transfer, the scan reopens the question under the current Review owner.
+An open question keeps its owner while that owner is available.
+The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
+For you links to each open question. Review sends the answer to the stopped unit.
+The scan releases its locks before it alerts the Review owner.
+The alert has its own time limit.
+A closed question or an explicit resume removes the covered refusals from the pending state.
+
 Read all retained records with `scripts/lib/py -m scripts.for_you.action list --json`.
 Withdraw an action with the following command:
 

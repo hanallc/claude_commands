@@ -88,6 +88,17 @@ def values(raw: str) -> list[str]:
     return [value.text for value in _field_values(raw, 0)]
 
 
+def _closed_by_values(raw: str, start: int) -> list[IssueFieldValue]:
+    """Read the closer as one name. Writers always store it as a JSON string."""
+    name = raw.strip()
+    if name.startswith('"'):
+        try:
+            name = decode_numbered_field(name)
+        except ValueError:
+            pass
+    return [IssueFieldValue(name, start)] if name else []
+
+
 @dataclass(frozen=True)
 class IssueField:
     """One field declaration and its values, including continuation lines."""
@@ -109,7 +120,8 @@ def located_header_fields(lines: Iterable[str], keys: frozenset[str] = ALL_FIELD
             key = found["key"]
             selected = not keys or key in keys
             if selected:
-                active = IssueField(_field_values(found["value"], start + found.start("value")))
+                read_values = _closed_by_values if key == "closed_by" else _field_values
+                active = IssueField(read_values(found["value"], start + found.start("value")))
                 fields.setdefault(key, []).append(active)
         start += len(source)
     return fields

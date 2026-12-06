@@ -146,8 +146,10 @@ An open Studio takes a new switch state on its next refresh.
 The **GitHub unlock** card follows this switch. Its Days slider and Go button set `github_unlock_days`.
 The card lists each machine as unlocked until a time with the days left, locked, or unknown.
 A Go confirmation says "Change from <live> to <choice> days." The change writes the key on both machines through `tune.py`.
-The card note says that each machine uses the new time at its next relock check, that a Go does not need `github-warmup`, and that a locked machine stays locked until `github-warmup` runs on it.
-The relock check is the `github-relock` job from the nixos repo; before that job is installed, a Go changes only the stored key and the shown end time.
+The Settings page refreshes the dates as soon as the save succeeds.
+It uses the same end as `github-warm-status`. The end is unknown for a warm cache with no warm-up time.
+The `github-relock` job reads the new setting at its next five-minute check.
+A locked machine stays locked until `github-warmup` runs on it.
 The dialog offers Bug, Question, Proposal, Investigation, Enhancement, Task, and Scheduled.
 A Task files a List item of type Task, and the chosen assignee owns it (List 1114). It asks for no mockup.
 The dialog has no Feedback type. The server still reads old Feedback records and drafts.
@@ -3452,11 +3454,11 @@ An unread reply stays unread when the question closes.
 To close a filed question that no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 Use one nonempty line for `--source`. Omit the clock time and the log separator ` — `.
 The command checks permission under the source and List locks.
-For an open source, one write withdraws the question and saves the closing words, List destination, caller, and `--source`.
+For an open source, one write saves the withdrawal, the closing words, the List destination, and the caller.
 If that write fails, the List row stays open and Nate can still answer.
 If the source is already closed, the command saves the same details before filing.
 After the source write, ordinary filing or a retry saves the closed exchange and the closing words together.
-The **Closed** log entry credits `--source` for the closing words.
+The **Closed** log entry on the List credits the caller for the closing words.
 The **Closed** log entry records the name of a non-producer who closes the item. Studio omits this field.
 If filing leaves the row open after withdrawal, any caller with close permission can finish it with the saved words.
 The log names the caller who closes the row after another caller saves the withdrawal.
@@ -3483,7 +3485,7 @@ For older withdrawals, the command checks the List log for the prior state.
 Studio and producer edits preserve the question type until filing confirms the saved close.
 If the initial exchange closed without an answer, a type edit verifies the exchange receipt and syncs its directory.
 The edit clears the exchange journal if every entry matches the saved row and receipt.
-A filing that brings a closed original question with no open exchange closes a **Working** question to Nate.
+A filing can close a **Working** question to Nate when the original question closes. A reopen keeps the item open.
 A question Nate sends from **New item** starts in **Working**.
 Send and restart recovery file the question with the stable request key from the locked submission.
 They keep the original keeper and number for a reserved row.
@@ -3534,9 +3536,11 @@ The reply mark stays when Nate answers the original question or when the asker o
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 An **Answered** Question offers **Mark read** after its unread mark clears.
-**Ask a follow-up** names the item producer when available and the record keeper otherwise.
-The follow-up uses the recipient on the button.
-**Mark read** saves any words beside the button for delivery to the question owner.
+**Ask a follow-up** appears in the button row whenever nate can ask a follow-up.
+It names the available item owner or the List keeper.
+**Mark read** with words and **Tell** use the same recipient.
+Studio shows each saved question time and answer time once.
+The follow-up heading shows “Question from nate” and the time before and after the reply.
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
 When the action closes the question, its tooltip says “Mark read closes this question.”
 Studio refuses **Mark read** with words if the owner changed after the form opened.

@@ -8,6 +8,7 @@ scripts/accounts/role_map.py
 scripts/accounts/session_state.py
 scripts/accounts/worker_names.py
 scripts/agents/code_mode.py
+scripts/agents/codex_trust.py
 scripts/agents/detached_run_process.py
 scripts/agents/detached_run_record.py
 scripts/agents/inventory.py
