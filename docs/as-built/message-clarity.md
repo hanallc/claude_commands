@@ -104,11 +104,15 @@ When a relay owner exits with a pending delivery, the next release scans the dir
 At the saved limit, the release scans the transcripts for every pending claim, including claims that have not started writing.
 The release checks the claim before it reads the queue at the saved limit.
 The scan reads plain and compressed files and checks user records and queued prompts from peers.
+The scan resolves symlinks and reads each real file once.
 The scan skips damaged transcript lines.
 Before the saved limit, each scan uses the earlier of the caller's deadline and the claim's saved limit.
+At the saved limit, the scan uses the delivery timeout, subject to the caller's deadline.
+If the shorter caller deadline ends that scan, the release leaves the claim, saved limit, and queue in place.
+The next release scans again.
 The release checks each scan result against the current claim under the message lock.
 A matching receipt settles the group, even if the match finishes after the deadline.
-If no current claim has a match, a miss or timeout at the saved limit ends the group.
+A complete miss or a timeout on the full scan budget at the saved limit ends the group.
 An early timeout alone keeps the group reserved.
 Receipt queries leave pending director claims for the release to check.
 Before the saved limit, a queue row or pause marker can confirm acceptance.
@@ -116,11 +120,14 @@ The release completes the group on the same thread with the existing immediate l
 The release restores the caller's deadline before routing a message or reserving the next group.
 After expiry, the release starts no further delivery of the group.
 The release saves the director's expiry decision before it writes the archive.
-The release saves the expired group and its report mark in one durable archive write.
+The release saves the expired group with `relay_limit_reached` in one durable archive write.
 The release identifies the senders before it writes the archive mark.
-The mark permits at most one report attempt. A stop after the mark can prevent that attempt.
+The archive permits at most one report attempt.
 The report includes the message log, standard error, the timer's standard output, and one notice per sender staff ID.
 The log append and each sender notice use a fresh deadline with the scan's timeout.
+If the sender's pause lock is busy, the sender loses the notice. The release keeps the line in `log.jsonl`.
+A process kill after the archive write can also prevent a notice.
+The release keeps any line it already wrote to `log.jsonl` and skips a second attempt.
 A failed directory sync can leave the mark visible before the report starts.
 A later timer skips the report when it finds the mark.
 The mailbox and receipt recovery skip a director group if its saved expiry decision or archive marks it as expired.

@@ -2090,9 +2090,8 @@ def read_director_group_archive(path: Path, group_id: str) -> DirectorGroupArchi
     reason = as_str(saved.get("reason"))
     messages = saved.get("messages")
     expired = saved.get("relay_limit_reached", False)
-    reported = saved.get("reported", False)
     if (saved.get("id") != group_id or not reason or not isinstance(messages, list)
-            or not isinstance(expired, bool) or not isinstance(reported, bool) or reported and not expired):
+            or not isinstance(expired, bool)):
         raise ValueError(f"invalid director group record at {path}")
     records = cast(list[object], messages)
     for item in records:
@@ -2155,6 +2154,13 @@ def once_accepted(key: str) -> bool:
 
 
 def recover_once(key: str) -> bool:
+    states = read_key_states()
+    if director_group_receipt_blocked(key, states):
+        return False
+    state = states.get(key, {"last": {}})
+    if state.get("once_accepted") or state.get("once_confirmed"):
+        return True
+    kept = review_hold.kept_once(key)
     with locked():
         states = read_key_states()
         if director_group_receipt_blocked(key, states):
@@ -2162,7 +2168,7 @@ def recover_once(key: str) -> bool:
         state = states.get(key, {"last": {}})
         if state.get("once_accepted") or state.get("once_confirmed"):
             return True
-        if review_hold.kept_once(key):
+        if kept:
             record_once_locked((key,))
             return True
         for path in (STATE / "queue").glob("*.jsonl"):
@@ -2427,6 +2433,7 @@ def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
     """Find a peer receipt in the plain or compressed Claude transcripts."""
     from scripts.production import worker_admission
 
+    seen: set[Path] = set()
     for config in sessions.config_dirs():
         try:
             candidates = list(transcripts.claude_transcript_candidates(config, receipt["session"]))
@@ -2435,8 +2442,10 @@ def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
         for candidate in candidates:
             for source in (candidate, candidate.with_suffix(".jsonl.zst")):
                 try:
-                    if not source.is_file():
+                    resolved = source.resolve(strict=True)
+                    if resolved in seen or not resolved.is_file():
                         continue
+                    seen.add(resolved)
                     timeout = operation_deadline.remaining()
                     with closing(worker_admission.transcript_records(
                             source, decode_timeout=None if timeout == math.inf else timeout)) as records:
@@ -2779,8 +2788,7 @@ def record_postmaster_result(message: Message, entry_id: str,
 
 
 def finish_postmaster_claim(message: Message, entry_id: str,
-                            delivery: postmaster.Delivered | postmaster.RelayRequired, *, recipient: StableRecipient,
-                            director_batch: bool = False) -> bool:
+                            delivery: postmaster.Delivered | postmaster.RelayRequired, *, recipient: StableRecipient) -> bool:
     """Keep fallback ownership under the registered session until delivery ends."""
     if message.key is None:
         return True
@@ -2792,9 +2800,6 @@ def finish_postmaster_claim(message: Message, entry_id: str,
             return False
         reservation = marker["postmaster"]
         if reservation["entry_id"] != entry_id or not _owns_attempt(reservation):
-            return False
-        if (director_batch and reservation["stage"] == "resolved" and reservation["outcome"] == "expired"
-                and director_relay_limit_reached(marker)):
             return False
         if isinstance(delivery, postmaster.Delivered):
             state["last"][message.to] = marker["started"]
@@ -6721,6 +6726,7 @@ def once_relay_status(key: str, *, require_readable: bool = False, receipt_query
                 receipt = RelayTranscriptReceipt(session=conversation, text=relay_batch_receipt_text(relay_claim))
             if at_limit or (claim["stage"] == "relay-unconfirmed" and _owner_released(claim)):
                 result: bool | TimeoutError
+                caller_deadline = worker_lifecycle.effective_deadline()
                 try:
                     if at_limit and scan_timeout is None:
                         scan_timeout = delivery_timeout()
@@ -6728,6 +6734,8 @@ def once_relay_status(key: str, *, require_readable: bool = False, receipt_query
                     with operation_deadline.within(scan_deadline if at_limit else scan_started + seconds_left):
                         result = receipt is not None and director_relay_transcript_received(receipt)
                 except TimeoutError as error:
+                    if at_limit and caller_deadline < scan_deadline:
+                        continue
                     result = error
                 if scan_timeout is None and director_relay_limit_reached(attempt):
                     scan_timeout = delivery_timeout()
@@ -6769,9 +6777,10 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
         due_scans = due.intersection(current_scans)
         early_timeout = next((result for address, result in current_scans.items()
                               if address not in due and isinstance(result, TimeoutError)), None)
-        # Check matches, then scans of due claims, then other claims.
+        # Check matches, then due claims without a result, then completed scans of due claims.
         addresses = sorted(pending, key=lambda address: (current_scans.get(address) is not True,
-                                                         address not in due_scans)) if current_scans else pending
+                                                         address not in due,
+                                                         address in due_scans)) if current_scans else pending
         for address in addresses:
             attempt = pending[address]
             if not attempt.get("once_per_key"):
@@ -7694,7 +7703,6 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         saved = {"reason": reason, **asdict(remaining)}
                         if relay_limit_reached:
                             saved["relay_limit_reached"] = True
-                            saved["reported"] = True
                         write_atomic(archive, json.dumps(saved), new_file_mode=0o600)
                     if not relay_limit_reached or not new_archive:
                         sync_folder(archive.parent)
@@ -8557,8 +8565,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                         cancel_unpublished_postmaster_claim(postmaster_identity, entry_id)
                         raise
                     if isinstance(delivery, postmaster.Delivered):
-                        completed = finish_postmaster_claim(postmaster_identity, entry_id, delivery, recipient=stable,
-                                                           director_batch=bool(options.director_release))
+                        completed = finish_postmaster_claim(postmaster_identity, entry_id, delivery, recipient=stable)
                         if options.director_release and not completed:
                             claim_result = RepeatPending("a later send took the key")
                             result = Result("pending", claim_result.reason)
@@ -8572,8 +8579,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                         result = UnconfirmedPostmasterDelivery("failed", POSTMASTER_UNCONFIRMED)
                         log_route = ClaudeRoute("postmaster", "claimed-no-result", time.monotonic() - claude_started)
                     else:
-                        if finish_postmaster_claim(postmaster_identity, entry_id, delivery, recipient=stable,
-                                                   director_batch=bool(options.director_release)):
+                        if finish_postmaster_claim(postmaster_identity, entry_id, delivery, recipient=stable):
                             result = relay_with_claim(relay_message, max(1.0, options.timeout - delivery.seconds), entry_id)
                             log_route = ClaudeRoute("relay", delivery.reason, time.monotonic() - claude_started)
                         else:
