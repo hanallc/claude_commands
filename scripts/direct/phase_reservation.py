@@ -1183,16 +1183,37 @@ def holder_path(path: Path) -> Path:
     return resolved
 
 
-def _phase_record_worktree(directory: Path, run: Path, saved: Path | None,
-                           by_id: dict[str, staff.StaffRow], open_runs: dict[Path, staff.StaffRow]) -> Path:
+def _report_skip(reported: set[tuple[Path, str]], path: Path, line: str) -> None:
+    """Print one skip line once for each path and reason."""
+    if (path, line) not in reported:
+        print(f"style_ledger: {line}", file=sys.stderr)
+        reported.add((path, line))
+
+
+def existing_holder(checkout: Path, source: str, reported: set[tuple[Path, str]]) -> Path | None:
+    """Resolve a holder checkout. Report a removed checkout once and return None."""
+    try:
+        return holder_path(checkout)
+    except FileNotFoundError:
+        _report_skip(reported, checkout, f"skipped missing holder checkout {str(checkout)!r} from {source}")
+        return None
+
+
+def _phase_record_worktree(directory: Path, run: Path, record: Path, saved: Path | None,
+                           by_id: dict[str, staff.StaffRow], open_runs: dict[Path, staff.StaffRow],
+                           *, unit: str, keep_missing: bool, reported: set[tuple[Path, str]]) -> Path | None:
     path = directory / WORKTREE_FILE
     override_text = _optional_record_text(path)
-    override = holder_path(Path(override_text.strip())) if override_text is not None else None
+    override = Path(override_text.strip()) if override_text is not None else None
     fields = unit_runs.read_run_fields(run, strict=True)
     owner = open_runs.get(run)
     if unit_runs.OWNER_FIELD in fields:
         reference = _required_field(run / unit_runs.STATE_FILE, fields, unit_runs.OWNER_FIELD, record="run record")
         recorded = by_id.get(reference)
+        if recorded is None and owner is None and reference != unit and not keep_missing:
+            _report_skip(reported, run,
+                         f"skipped holder run {str(run)!r} with no staff owner {reference} from record {str(record)!r}")
+            return None
         if recorded is None or recorded.kind not in ("unit", "showrunner"):
             raise StateRefused(f"{run}: staff has no run owner {reference}")
         if owner is not None and owner.id != recorded.id:
@@ -1201,22 +1222,25 @@ def _phase_record_worktree(directory: Path, run: Path, saved: Path | None,
     elif owner is not None:
         raise StateRefused(f"{run}: the run record has no owner")
 
-    # The staff home applies only when the phase has no checkout override.
     expected = override
     if expected is None and owner is not None and not isinstance(owner.worktree, staff.WorktreeUnfilled):
-        expected = holder_path(owner.worktree.path)
-    if saved is not None:
-        saved = holder_path(saved)
-        if expected is not None and saved != expected:
+        expected = owner.worktree.path
+    if saved is not None and expected is not None and saved != expected:
+        saved, expected = holder_path(saved), holder_path(expected)
+        if saved != expected:
             raise StateRefused(f"{path}: the phase record names holder {saved}, but the checkout names {expected}")
         return saved
-    if expected is None:
+    checkout = saved if saved is not None else expected
+    if checkout is None:
         raise StateRefused(f"{directory}: the phase has no recorded holder")
-    return expected
+    if keep_missing:
+        return holder_path(checkout)
+    return existing_holder(checkout, f"record {str(record)!r}", reported)
 
 
 def _phase_claim(path: Path, run: Path, by_id: dict[str, staff.StaffRow],
-                 open_runs: dict[Path, staff.StaffRow]) -> tuple[str, Path] | None:
+                 open_runs: dict[Path, staff.StaffRow], *, unit: str, keep_missing: bool,
+                 reported: set[tuple[Path, str]]) -> tuple[str, Path] | None:
     try:
         state = _read_release_state(path)
     except FileNotFoundError:
@@ -1246,7 +1270,9 @@ def _phase_claim(path: Path, run: Path, by_id: dict[str, staff.StaffRow],
         claim_fields = _object(fields.get(PENDING_FIELD))
         claim, saved = berth_claim_id(pending.reservation_id, path), pending.worktree
     directory = _phase_directory_for_record(path, run, _required_field(path, claim_fields, "phase"))
-    return claim, _phase_record_worktree(directory, run, saved, by_id, open_runs)
+    checkout = _phase_record_worktree(directory, run, path, saved, by_id, open_runs,
+                                      unit=unit, keep_missing=keep_missing, reported=reported)
+    return (claim, checkout) if checkout is not None else None
 
 
 def _phase_directory_for_record(path: Path, run: Path, phase: str) -> Path:
@@ -1256,8 +1282,8 @@ def _phase_directory_for_record(path: Path, run: Path, phase: str) -> Path:
     return directory
 
 
-def phase_claim_holders(checked: set[Path]) -> dict[str, Path]:
-    """Read the holder of each phase claim. Refuse incomplete or conflicting records."""
+def phase_claim_holders(checked: set[Path], unit: str, reported: set[tuple[Path, str]]) -> dict[str, Path]:
+    """Read phase claims. Skip missing checkouts for other runs that the ledger does not name."""
     rows = _holder_staff_rows()
     by_id: dict[str, staff.StaffRow] = {}
     open_runs: dict[Path, staff.StaffRow] = {}
@@ -1275,13 +1301,16 @@ def phase_claim_holders(checked: set[Path]) -> dict[str, Path]:
         return {run.resolve(strict=True) for run in unit_runs.run_folders(strict=True)}
 
     listed_runs = read_runs()
-    runs = listed_runs | open_runs.keys()
-    runs.update(directory.parent.parent.resolve(strict=True) for directory in checked)
+    named_runs = {directory.parent.parent.resolve(strict=True) for directory in checked}
+    own_runs = {run for run, owner in open_runs.items() if owner.id == unit}
+    protected_runs = named_runs | own_runs
+    runs = listed_runs | open_runs.keys() | named_runs
     directories = {run: unit_runs.directory_children(run / PHASES_DIR) for run in sorted(runs)}
     claims: dict[str, Path] = {}
     for run, phases in directories.items():
         for directory in (run, *phases):
-            found = _phase_claim(directory / STATE_FILE, run, by_id, open_runs)
+            found = _phase_claim(directory / STATE_FILE, run, by_id, open_runs,
+                                 unit=unit, keep_missing=run in protected_runs, reported=reported)
             if found is not None:
                 claim, checkout = found
                 if claims.setdefault(claim, checkout) != checkout:

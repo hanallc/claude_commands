@@ -147,6 +147,14 @@ This example applies the source worktree's uncommitted changes before the merge.
 Every `{tree}` occurrence in an argument becomes the checkout's absolute path.
 The command's exit status is returned, and its output passes through.
 
+`copies.live_worktree_capture()` leases one numbered folder for a selection comparison or measurement.
+The capture keeps the original paths of linked worktrees and their Git directories.
+It saves refs, indexes, tracked files, and untracked files that Git does not ignore.
+It also saves the requested plan files and leaves out the live staff record.
+Each trial gets writable files and Git metadata from that capture.
+Trials share the captured Git objects through read-only mounts.
+The selection command releases the lease and removes the folder on exit, including after a handled signal.
+
 `--publish PATH` copies a built file out of the checkout after the command returns.
 The option can repeat. Each PATH is relative to the checkout.
 The copy occurs while `standing()` still holds the lease, so it follows the `target` symlink into the cache root.
@@ -307,7 +315,7 @@ An unset source or Git path inside interpreter text can also pass when its top-l
 
 | Allowed creator | Reason |
 | --- | --- |
-| `scripts/copies/copies.py` | Creates temporary gate checkouts, standing caches, remote mirrors, and registered test clones. |
+| `scripts/copies/copies.py` | Creates temporary gate checkouts, standing caches, remote mirrors, test clones, and live worktree captures. |
 | `scripts/production/add_unit.py` | Creates original unit worktrees. |
 | `scripts/agents/shutdown.py` | Restores original unit worktrees. |
 | `scripts/style/add_style.py` | Creates a unit's original checkout, like `add_unit.py`. |

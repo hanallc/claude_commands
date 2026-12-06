@@ -646,9 +646,12 @@ function editAmounts() {
 }
 
 async function saveAmounts() {
-  const group = {};
+  const group = {...data.quota_amounts?.[types]};
   for (const [region, text] of amountDrafts) {
-    if (!text) continue;
+    if (!text) {
+      delete group[region];
+      continue;
+    }
     const vcpus = Number(text);
     if (!Number.isInteger(vcpus) || vcpus < 1) {
       showAmountStatus(`Use a whole number of 1 or more for ${region}.`);
@@ -1076,6 +1079,12 @@ async function loadAws(supersede = false, current = () => true) {
   const regionsChanged = next.regions.join() !== data.regions.join();
   data = next;
   if (regionsChanged) {
+    for (const region of amountDrafts?.keys() ?? []) {
+      if (!data.regions.includes(region)) {
+        amountDrafts.delete(region);
+        showAmountStatus("");
+      }
+    }
     shown = new Set(allShown ? data.regions : data.regions.filter(region => shown.has(region)));
     markRegions = configureRegionFilter();
     markRegions();
