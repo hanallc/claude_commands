@@ -3307,6 +3307,214 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("The transcript did not confirm delivery within the saved limit.", result.detail)
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
 
+    def test_director_timer_keeps_the_group_when_listing_the_home_folder_times_out(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        home = self.root / "receipt-home"
+        source = home / ".claude2/projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(stream({"type": "user", "origin": {"kind": "peer"},
+                                      "message": {"role": "user", "content": receipt}}))
+        address = send.staff_queue_key(self.staff_rows["recipient"].id)
+        entry = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
+                             sent_header="", once_per_key=True, review_batch=True)
+        send.enqueue(entry, "Fixture queue entry", at, director_group=True)
+        queue = send.queue_path(address)
+        keys = send.STATE / "keys.json"
+        queued, saved = queue.read_bytes(), keys.read_bytes()
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        review_root = key.state_path.parent.parent
+        scandir = os.scandir
+
+        def scan(path: str | os.PathLike[str]) -> object:
+            if Path(path) == home:
+                raise TimeoutError(errno.ETIMEDOUT, "Fixture home folder read timed out")
+            return scandir(path)
+
+        with (mock.patch.dict(os.environ, {"HOME": str(home), "CLAUDE_CONFIG_DIR": ""}),
+              mock.patch.object(review_hold, "_review_root", return_value=review_root),
+              mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(os, "scandir", side_effect=scan),
+              mock.patch.object(cast(object, getattr(Path, "_globber")), "scandir", side_effect=scan),
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+            self.assertEqual(result.outcome, "pending", result.detail)
+            self.assertIn("Fixture home folder read timed out", result.detail)
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            self.assertEqual(keys.read_bytes(), saved)
+            self.assertEqual(queue.read_bytes(), queued)
+            self.assertFalse(archive.exists())
+            self.assertEqual(errors.getvalue(), "")
+            self.assertEqual(self.relayed, [])
+            self.assertFalse(any(row.get("key") == batch.receipt for row in self.log()))
+            os.environ["CLAUDE_CONFIG_DIR"] = "~/.claude2"
+            retry = send.release_director_batch("recipient", force=True)
+        self.assertEqual(retry, send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertTrue(send.once_accepted(batch.receipt))
+
+    def test_director_timer_finds_a_receipt_after_an_account_directory_check_fails(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        unreadable = self.root / ".claude2"
+        unreadable.mkdir()
+        source = self.root / ".claude3/projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(stream({"type": "user", "origin": {"kind": "peer"},
+                                      "message": {"role": "user", "content": receipt}}))
+        stat = Path.stat
+
+        def check(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == unreadable:
+                raise OSError(errno.EIO, "Fixture account directory check failed")
+            return stat(path, follow_symlinks=follow_symlinks)
+
+        with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}),
+              mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(Path, "stat", autospec=True, side_effect=check) as checked,
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+        checked.assert_any_call(unreadable)
+        self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertTrue(send.once_accepted(batch.receipt))
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+
+    def test_director_timer_keeps_the_group_after_a_receipt_stat_fails(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        source = self.root / ".claude2/projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        peer = stream({"type": "user", "origin": {"kind": "peer"},
+                       "message": {"role": "user", "content": receipt}})
+        _ = source.write_text(peer)
+        unreadable = source.resolve(strict=True)
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        keys = send.STATE / "keys.json"
+        saved = keys.read_bytes()
+        stat = Path.stat
+
+        def read_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == unreadable:
+                raise OSError(errno.EIO, "Fixture receipt stat failed")
+            return stat(path, follow_symlinks=follow_symlinks)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(Path, "stat", autospec=True, side_effect=read_stat),
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+            self.assertEqual(result.outcome, "pending", result.detail)
+            self.assertIn("Fixture receipt stat failed", result.detail)
+            self.assertEqual(keys.read_bytes(), saved)
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            readable = self.root / ".claude3/projects/original/recipient.jsonl"
+            readable.parent.mkdir(parents=True)
+            _ = readable.write_text(peer)
+            retry = send.release_director_batch("recipient", force=True)
+        self.assertEqual(retry, send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertTrue(send.once_accepted(batch.receipt))
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertFalse(archive.exists())
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+
+    def test_director_timer_keeps_the_claim_and_queue_when_zstd_cannot_start(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        source = self.root / ".claude2/projects/original/recipient.jsonl.zst"
+        source.parent.mkdir(parents=True)
+        peer = stream({"type": "user", "origin": {"kind": "peer"},
+                       "message": {"role": "user", "content": receipt}})
+        compressed = subprocess.run(["zstd", "-q", "-c"], input=peer.encode(), capture_output=True,
+                                    check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = source.write_bytes(compressed.stdout)
+        address = send.staff_queue_key(self.staff_rows["recipient"].id)
+        entry = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
+                             sent_header="", once_per_key=True, review_batch=True)
+        send.enqueue(entry, "Fixture queue entry", at, director_group=True)
+        queue = send.queue_path(address)
+        keys = send.STATE / "keys.json"
+        queued, saved = queue.read_bytes(), keys.read_bytes()
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              redirect_stderr(io.StringIO()) as errors):
+            with mock.patch.object(transcripts, "_decoder_command", return_value=[str(self.root / "missing-zstd")]):
+                result = send.release_director_batch("recipient", force=True)
+            self.assertEqual(result.outcome, "pending", result.detail)
+            self.assertIn("Cannot start zstd", result.detail)
+            self.assertEqual(keys.read_bytes(), saved)
+            self.assertEqual(queue.read_bytes(), queued)
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            retry = send.release_director_batch("recipient", force=True)
+        self.assertEqual(retry, send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertTrue(send.once_accepted(batch.receipt))
+        self.assertFalse(archive.exists())
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+
+    def test_director_timer_reads_the_project_returned_before_a_listing_error(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        projects = self.root / ".claude2/projects"
+        source = projects / "original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        _ = source.write_text(stream({"type": "user", "origin": {"kind": "peer"},
+                                      "message": {"role": "user", "content": receipt}}))
+        scandir = os.scandir
+
+        def project_entries(entries: Iterator[os.DirEntry[str]]) -> Iterator[os.DirEntry[str]]:
+            yield next(entries)
+            raise OSError(errno.EIO, "Fixture project listing failed")
+
+        @contextmanager
+        def list_projects(path: str | os.PathLike[str]) -> Generator[Iterator[os.DirEntry[str]]]:
+            with scandir(path) as entries:
+                yield project_entries(entries) if Path(path) == projects else entries
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(os, "scandir", side_effect=list_projects),
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+        self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assertTrue(send.once_accepted(batch.receipt))
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+
+    def test_director_timer_checks_the_caller_deadline_between_accounts(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at)
+        homes = {self.root / ".claude2", self.root / ".claude3"}
+        for home in homes:
+            home.mkdir()
+        keys = send.STATE / "keys.json"
+        saved = keys.read_bytes()
+        stat = Path.stat
+        checked: list[Path] = []
+        clock = 100.0
+
+        def read_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            nonlocal clock
+            if path in homes:
+                checked.append(path)
+                clock = 100.1
+            return stat(path, follow_symlinks=follow_symlinks)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(time, "monotonic", side_effect=lambda: clock),
+              mock.patch.object(Path, "stat", autospec=True, side_effect=read_stat),
+              operation_deadline.within(100.1), redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+        self.assertEqual(len(checked), 1, checked)
+        self.assertEqual(result.outcome, "pending", result.detail)
+        self.assertIn("deadline passed", result.detail)
+        self.assertEqual(keys.read_bytes(), saved)
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+
     def test_director_timer_finds_a_receipt_after_another_transcript_times_out(self) -> None:
         self.check_director_timer_transcript_timeout(receipt_in_second_file=True)
 
@@ -3329,12 +3537,10 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         readable = second / "projects/original/recipient.jsonl"
         unreadable.parent.mkdir(parents=True)
         unreadable.touch()
-        configs = [first]
         if receipt_in_second_file:
             readable.parent.mkdir(parents=True)
             _ = readable.write_text(stream({"type": "user", "origin": {"kind": "peer"},
                                             "message": {"role": "user", "content": receipt}}))
-            configs.append(second)
         open_file = Path.open
         reads: list[Path] = []
         elapsed = 40.0
@@ -3349,7 +3555,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 reads.append(path)
             return open_file(path, mode, buffering, encoding, errors, newline)
 
-        with (mock.patch.object(sessions, "config_dirs", return_value=configs),
+        with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}),
               mock.patch.object(send, "now", side_effect=lambda: at + timedelta(seconds=elapsed)),
               mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
               mock.patch.object(Path, "open", autospec=True, side_effect=read),
@@ -3404,22 +3610,22 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         _ = source.write_text(stream({"type": "user", "origin": {"kind": "peer"},
                                       "message": {"role": "user", "content": receipt}}))
         elapsed = 80.0
-        iterdir = Path.iterdir
+        scandir = os.scandir
 
-        def list_projects(path: Path) -> Iterator[Path]:
+        def list_projects(path: str | os.PathLike[str]) -> object:
             nonlocal elapsed
-            if path == last / "projects":
+            if Path(path) == last / "projects":
                 self.assertAlmostEqual(operation_deadline.remaining(), 0.1)
                 elapsed = 80.1
                 raise TimeoutError(errno.ETIMEDOUT, "Fixture project folder read timed out")
-            return iterdir(path)
+            return scandir(path)
 
-        with (mock.patch.object(sessions, "config_dirs", return_value=[first, last]),
+        with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}),
               mock.patch.object(send, "now", side_effect=lambda: at + timedelta(seconds=elapsed)),
               mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
               redirect_stderr(io.StringIO()) as errors):
             with (operation_deadline.within(80.1),
-                  mock.patch.object(Path, "iterdir", autospec=True, side_effect=list_projects)):
+                  mock.patch.object(os, "scandir", side_effect=list_projects)):
                 result = send.release_director_batch("recipient", force=True)
             self.assertEqual(result.outcome, "pending", result.detail)
             self.assertIn("Fixture project folder read timed out", result.detail)

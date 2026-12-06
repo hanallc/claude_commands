@@ -143,6 +143,7 @@ from enum import Enum
 from functools import cache, partial
 from io import StringIO
 from pathlib import Path
+from stat import S_ISREG
 from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
 
 from scripts.alerts import registry, switch
@@ -2437,34 +2438,34 @@ def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool 
     seen: set[Path] = set()
     try:
         operation_deadline.check()
-        for config in sessions.config_dirs():
+        configs, first_error = transcripts.discover_claude_config_dirs(check_deadline=operation_deadline.check)
+        for config in configs:
             operation_deadline.check()
             try:
-                candidates = list(transcripts.claude_transcript_candidates(config, receipt["session"]))
+                with closing(transcripts.claude_transcript_candidates(config, receipt["session"])) as candidates:
+                    for candidate in candidates:
+                        for source in (candidate, candidate.with_suffix(".jsonl.zst")):
+                            operation_deadline.check()
+                            try:
+                                resolved = source.resolve(strict=True)
+                                if resolved in seen or not S_ISREG(resolved.stat().st_mode):
+                                    continue
+                                seen.add(resolved)
+                                timeout = operation_deadline.remaining()
+                                with closing(worker_admission.transcript_records(
+                                        resolved, decode_timeout=None if timeout == math.inf else timeout)) as records:
+                                    for record in records:
+                                        operation_deadline.check()
+                                        if isinstance(record, dict) and _director_receipt_in_record(record, receipt["text"]):
+                                            return True
+                            except FileNotFoundError:
+                                continue
+                            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                                first_error = first_error or error
             except FileNotFoundError:
                 continue
             except (OSError, ValueError) as error:
                 first_error = first_error or error
-                continue
-            for candidate in candidates:
-                for source in (candidate, candidate.with_suffix(".jsonl.zst")):
-                    operation_deadline.check()
-                    try:
-                        resolved = source.resolve(strict=True)
-                        if resolved in seen or not resolved.is_file():
-                            continue
-                        seen.add(resolved)
-                        timeout = operation_deadline.remaining()
-                        with closing(worker_admission.transcript_records(
-                                resolved, decode_timeout=None if timeout == math.inf else timeout)) as records:
-                            for record in records:
-                                operation_deadline.check()
-                                if isinstance(record, dict) and _director_receipt_in_record(record, receipt["text"]):
-                                    return True
-                    except FileNotFoundError:
-                        continue
-                    except (OSError, ValueError, subprocess.SubprocessError) as error:
-                        first_error = first_error or error
         operation_deadline.check()
     except FileNotFoundError:
         pass

@@ -1,9 +1,10 @@
 """Find transcript folders and open plain and compressed transcripts."""
 from __future__ import annotations
 
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
+from stat import S_ISDIR
 import json
 import os
 import pwd
@@ -67,11 +68,38 @@ def uncompressed_path(path: Path) -> Path:
 
 def config_dirs() -> list[Path]:
     """List Claude config folders, including the configured override."""
-    directories = {path for path in Path.home().glob(".claude*") if path.is_dir()}
+    directories, _ = discover_claude_config_dirs()
+    return directories
+
+
+def discover_claude_config_dirs(*, check_deadline: Callable[[], None] | None = None
+                               ) -> tuple[list[Path], OSError | None]:
+    """Return the readable Claude config folders and the first discovery error."""
+    directories: set[Path] = set()
+    first_error: OSError | None = None
+    try:
+        with os.scandir(Path.home()) as entries:
+            for entry in entries:
+                if check_deadline is not None:
+                    check_deadline()
+                if not entry.name.startswith(".claude"):
+                    continue
+                path = Path(entry.path)
+                try:
+                    if S_ISDIR(path.stat().st_mode):
+                        directories.add(path)
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    first_error = first_error or error
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        first_error = first_error or error
     override = os.environ.get("CLAUDE_CONFIG_DIR")
     if override:
         directories.add(Path(override).expanduser())
-    return sorted(directories)
+    return sorted(directories), first_error
 
 
 def codex_transcript_homes(extra_homes: Iterable[Path] = ()) -> list[Path]:
@@ -107,8 +135,9 @@ def claude_transcript_candidates(config_dir: Path, session_id: str) -> Generator
     """Yield one logical path per project. Report directory read errors to the caller."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
         raise ValueError("invalid Claude session ID")
-    for project in (config_dir / "projects").iterdir():
-        yield project / f"{session_id}.jsonl"
+    with os.scandir(config_dir / "projects") as projects:
+        for project in projects:
+            yield Path(project.path) / f"{session_id}.jsonl"
 
 
 def transcript_stems(root: Path) -> list[str]:
@@ -188,14 +217,19 @@ def open_transcript(path: Path, *, decode_timeout: float | None = None) -> Gener
         with source.open("rb") as stream:
             yield stream
         return
-    with tempfile.TemporaryFile() as stream:
+    try:
+        storage = tempfile.TemporaryFile()
+    except FileNotFoundError as error:
+        raise OSError(f"Cannot create temporary storage for transcript {source}. {error}") from error
+    with storage as stream:
         try:
             decompress_transcript(source, stream, timeout=decode_timeout)
+        except FileNotFoundError as error:
+            raise OSError(f"Cannot start zstd for transcript {source}. {error}") from error
         except subprocess.TimeoutExpired as error:
             raise TimeoutError(f"{source}: transcript decode timed out") from error
-        except subprocess.CalledProcessError as error:
-            if not source.exists():
-                raise FileNotFoundError(source) from error
+        except subprocess.CalledProcessError:
+            _ = source.stat()
             raise
         _ = stream.seek(0)
         yield stream

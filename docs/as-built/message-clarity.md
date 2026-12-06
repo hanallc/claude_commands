@@ -108,7 +108,10 @@ The scan reads each resolved file once and uses its suffix to select the decoder
 The scan skips damaged transcript lines.
 Before the saved limit, each scan uses the earlier of the caller's deadline and the claim's saved limit.
 At the saved limit, the scan uses the delivery timeout, subject to the caller's deadline.
-The scan keeps the first read error and checks the remaining paths within its deadline.
+The scan keeps the first error from account discovery, project listing, file checks, or transcript reads.
+It checks each project as the folder listing returns it.
+The scan continues with readable paths within its deadline.
+A decoder that cannot start counts as a scan error.
 A missing file or folder counts as a miss.
 If the scan finds no receipt, a read error or an expired deadline makes the result incomplete.
 The release checks each scan result against the current claim under the message lock.
