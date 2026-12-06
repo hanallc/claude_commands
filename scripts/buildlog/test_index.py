@@ -1919,6 +1919,8 @@ Summary [ 0.020s] 2 tests run: 2 passed, 1 skipped
                 mac_reason="no_tests",
                 local_reason="needs Linux filesystem semantics",
                 mac_s=12.5,
+                wait_s=7,
+                wall_s=16_500,
             ),
         )
 
@@ -1940,6 +1942,29 @@ Summary [ 0.020s] 2 tests run: 2 passed, 1 skipped
             ],
         )
         self.assertGreater(index.SCHEMA_VERSION, 23)
+        self.assertEqual(
+            self.rows("SELECT wait_before_first_step_s FROM calls WHERE id = 'offloaded'"),
+            [(7,)],
+        )
+        self.assertEqual(
+            self.rows("SELECT id, wait_s, run_s FROM call_times ORDER BY id"),
+            [("offloaded", None, None), ("old", None, None)],
+        )
+
+        mac_file = self.root / "mac" / "2026-10.jsonl"
+        mac_file.parent.mkdir()
+        self.write(
+            mac_file,
+            call("short-wall", host="mac", wall_s=34),
+            step("mac-run", host="mac", call_id="offloaded", duration_s=300.0),
+            step("mac-long-step", host="mac", call_id="short-wall", duration_s=35.0),
+        )
+        _ = index.update()
+
+        self.assertEqual(
+            self.rows("SELECT id, wait_s, run_s FROM call_times ORDER BY id"),
+            [("offloaded", 16_200.0, 300.0), ("old", None, None), ("short-wall", None, None)],
+        )
 
     def test_copy_call_fields_reach_index_and_old_records_read_as_null(self) -> None:
         self.write(

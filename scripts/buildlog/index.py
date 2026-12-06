@@ -35,7 +35,7 @@ from scripts.lib import conf
 if TYPE_CHECKING:
     from scripts.test_times.gate_record import ReadSetField
 
-SCHEMA_VERSION = 45
+SCHEMA_VERSION = 46
 
 
 # These indexes support repeated queries over the current schema.
@@ -308,7 +308,7 @@ CALL_COLUMNS: list[Column] = [
     ),
     ("status", "INTEGER", "exit status, NULL when unknown or interrupted"),
     ("cached", "INTEGER", "1 when the call could use a pass record (a worker session's test or lint)"),
-    ("wait_s", "INTEGER", "seconds from script start until the run began"),
+    ("wait_before_first_step_s", "INTEGER", "recorded seconds before the first step"),
     ("token_wait_s", "INTEGER", "seconds spent acquiring the cargo token, a wait that timed out included; 0 when verify.sh sought none"),
     ("mac", "TEXT", "passed (natedev confirmed it; before 2026-10-16), passed_filter, passed_full (ended the call), failed, lost or declined when Mac offload ran or was considered"),
     ("mac_reason", "TEXT", "why Mac offload declined or had no usable result"),
@@ -330,7 +330,7 @@ CALL_COLUMNS: list[Column] = [
     ("copy_s", "REAL", "seconds Mac copies of this call held the Mac, every copy summed"),
     ("copy_count", "INTEGER", "Mac copies started for this call"),
     ("copy_natedev_s", "REAL", "seconds the natedev nextest step had run (from its first cargo line) when the result was decided"),
-    ("wall_s", "INTEGER", "seconds the run took"),
+    ("wall_s", "INTEGER", "reported wall time in seconds"),
     ("build_s", "INTEGER", "cargo's own build seconds, NULL when unmeasured"),
     ("saved_s", "INTEGER", "seconds a reused or replayed record saved"),
     ("mem_kills", "INTEGER", "memory-killed attempts during this verify.sh call"),
@@ -618,6 +618,23 @@ FROM steps GROUP BY day, host, repo, step, caller""",
        count(*) AS calls, sum(wall_s) AS wall_s, sum(saved_s) AS saved_s
 FROM calls GROUP BY day, host, repo, tool, verb, outcome""",
     ),
+    "call_times": (
+        "step time and remaining wall time per call, NULL when they cannot be reconciled",
+        """WITH linked AS (
+    SELECT c.id, c.tool, c.command, c.worktree_name, c.started_at, c.wall_s, c.outcome, c.saved_s, c.mac, c.target,
+           CASE WHEN count(s.id) = count(CASE WHEN typeof(s.duration_s) IN ('integer', 'real')
+                                                AND s.duration_s >= 0 THEN 1 END)
+                THEN sum(s.duration_s) END AS linked_step_s
+    FROM calls c LEFT JOIN steps s ON s.call_id = c.id
+    GROUP BY c.started_at, c.id
+), measured AS (
+    SELECT id, tool, command, worktree_name, started_at, wall_s, outcome, saved_s, mac, target,
+           CASE WHEN typeof(wall_s) IN ('integer', 'real') AND linked_step_s <= wall_s THEN linked_step_s END AS run_s
+    FROM linked
+)
+SELECT id, tool, command, worktree_name, started_at, wall_s, outcome, saved_s, mac, target,
+       wall_s - run_s AS wait_s, run_s FROM measured""",
+    ),
     "slow_tests": (
         "tests over 1 s or reported SLOW, per repo and test: runs, avg_s, max_s, slow_runs, last_at",
         """SELECT repo, binary, test, count(*) AS runs, round(avg(duration_s), 2) AS avg_s,
@@ -745,7 +762,7 @@ def schema_statements() -> list[str]:
     statements.append("CREATE INDEX gate_suites_suite ON gate_suites (suite, started_at)")
     statements.append("CREATE INDEX gate_modules_key ON gate_modules (suite, module, started_at)")
     statements.append("CREATE INDEX gate_tests_key ON gate_tests (suite, module, test, started_at)")
-    statements.append("CREATE INDEX calls_started ON calls (started_at)")
+    statements.append("CREATE INDEX calls_started ON calls (started_at, id)")
     statements.append("CREATE INDEX ci_jobs_run ON ci_jobs (run_id, attempt)")
     statements.append("CREATE INDEX samples_host_at ON samples (host, at)")
     statements.append("CREATE INDEX sccache_samples_host_at ON sccache_samples (host, at)")
@@ -1145,6 +1162,7 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
 def add_call(connection: sqlite3.Connection, record: dict[str, object], src: str) -> None:
     record = {
         **record,
+        "wait_before_first_step_s": record.get("wait_before_first_step_s", record.get("wait_s")),
         "token_wait_s": record.get("token_wait_s", 0),
         "src": src,
         "repo": folder_name(record.get("repo_path")),

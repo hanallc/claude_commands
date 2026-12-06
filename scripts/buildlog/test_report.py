@@ -1603,6 +1603,15 @@ class ReportTests(unittest.TestCase):
                 mac_reason="",
                 mac_s=10.0,
             ),
+            call("mac-lint", command="lint hana", target="mac", wait_s=7, wall_s=16_500),
+            call("mac-check", command="check hana", target="mac", wall_s=35),
+            call("short-wall", command="check widget", target="mac", wall_s=0),
+        )
+        self.write(
+            self.root / "Mac" / "2026-10.jsonl",
+            step("mac-lint-step", host="Mac", call_id="mac-lint", duration_s=300.0),
+            step("mac-check-step", host="Mac", call_id="mac-check", duration_s=35.0),
+            step("mac-long-step", host="Mac", call_id="short-wall", duration_s=35.0),
         )
 
         lines = self.render().splitlines()
@@ -1612,6 +1621,23 @@ class ReportTests(unittest.TestCase):
             )
         ]
         self.assertIn("| reused | 1 |  | 1.0 min |", section)
+        self.assertIn("| Command | Worktree | Start | Wall | Wait | Run |", section)
+        self.assertIn(
+            f"| lint hana | feature | {report.local_time(STAMP)} | 4.6 h | 4.5 h | 5.0 min |",
+            section,
+        )
+        self.assertIn(
+            f"| check hana | feature | {report.local_time(STAMP)} | 35.0 s | 0.0 s | 35.0 s |",
+            section,
+        )
+        self.assertIn(
+            f"| check widget | feature | {report.local_time(STAMP)} | 0.0 s | unknown | unknown |",
+            section,
+        )
+        self.assertIn(
+            f"| test hana | feature | {report.local_time(STAMP)} | 0.0 s | unknown | unknown |",
+            section,
+        )
         self.assertFalse(any(line.startswith("| failed |") for line in section))
         self.assertFalse(any(line.startswith("| ran |") for line in section))
 

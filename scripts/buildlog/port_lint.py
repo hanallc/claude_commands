@@ -292,7 +292,7 @@ def note_call(started: float, words: list[str], outcome: str, status: int, found
         "outcome": outcome,
         "status": status,
         "cached": False,
-        "wait_s": 0,
+        "wait_before_first_step_s": 0,
         "wall_s": round(time.time() - started),
         "build_s": None,
         "saved_s": round(found.duration_s) if found else 0,
