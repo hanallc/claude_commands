@@ -3203,18 +3203,74 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_director_group_expires_with_a_younger_claim_without_a_stage(self) -> None:
         at = self.director_batch()
-        for once in (False, True):
-            with self.subTest(once=once):
-                key, batch, _ = self.pending_director_group(at, ready=True, body=f"Original report. Once {once}.")
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        with send.key_states() as states:
+            state = states[batch.receipt]
+            assert "pending" in state
+            claim = {"entry_id": "fedcba9876543210fedcba9876543210", "owner_pid": 987654,
+                     "owner_start": "saved owner lifetime"}
+            state["pending"]["session:younger"] = send.PendingDelivery(
+                started=(at + timedelta(seconds=10)).isoformat(), limit_seconds=40, once_per_key=False,
+                postmaster=cast(send.PostmasterReservation, cast(object, claim)))
+        self.check_director_claim_expires(key, batch, at)
+
+    def test_director_group_expires_with_invalid_claim_values(self) -> None:
+        at = self.director_batch()
+        for case in ("not a timestamp", "invalid", "NaN limit", "blank entry ID"):
+            with self.subTest(case=case):
+                key, batch, _ = self.pending_director_group(at, ready=True, body=f"Original report. {case}")
+                with send.key_states() as states:
+                    state = states[batch.receipt]
+                    due = send.pending_deliveries(state)["session:recipient"]
+                    assert "pending" in state and "postmaster" in due
+                    ready = due["postmaster"]
+                    assert ready["stage"] == "direct-relay-ready"
+                    if case == "blank entry ID":
+                        ready["entry_id"] = " "
+                    else:
+                        invalid_limit = case == "NaN limit"
+                        state["pending"]["session:younger"] = send.PendingDelivery(
+                            started=(at + timedelta(seconds=10)).isoformat() if invalid_limit else case,
+                            limit_seconds=math.nan if invalid_limit else 40, once_per_key=invalid_limit,
+                            postmaster={**ready, "entry_id": "fedcba9876543210fedcba9876543210"})
+                self.check_director_claim_expires(key, batch, at)
+
+    def test_director_group_keeps_either_queue_with_a_younger_keyed_claim_without_a_stage(self) -> None:
+        at = self.director_batch()
+        row = self.staff_rows["recipient"]
+        native = send.ConversationRecipient(send.machine(), "recipient")
+        for mailbox in (native, send.StaffClaudeRecipient(row.id, native)):
+            with self.subTest(mailbox=mailbox):
+                address = send.stable_mailbox_key(mailbox)
+                key, batch, _ = self.pending_director_group(at, ready=True, body=f"Original report. {address}")
+                entry = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
+                                     sent_header="", once_per_key=True, review_batch=True)
+                send.enqueue(entry, "Fixture queue entry", at, mailbox=mailbox, director_group=True)
+                queue = send.queue_for(address) if mailbox is native else send.queue_path(address)
+                before = queue.read_bytes()
                 with send.key_states() as states:
                     state = states[batch.receipt]
                     assert "pending" in state
                     claim = {"entry_id": "fedcba9876543210fedcba9876543210", "owner_pid": 987654,
                              "owner_start": "saved owner lifetime"}
                     state["pending"]["session:younger"] = send.PendingDelivery(
-                        started=(at + timedelta(seconds=10)).isoformat(), limit_seconds=40, once_per_key=once,
+                        started=(at + timedelta(seconds=10)).isoformat(), limit_seconds=40, once_per_key=True,
                         postmaster=cast(send.PostmasterReservation, cast(object, claim)))
-                self.check_director_claim_expires(key, batch, at)
+                before_claims = send.read_key_states()[batch.receipt]
+                with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=41)),
+                      redirect_stderr(io.StringIO()) as errors):
+                    result = send.release_director_batch("recipient", force=True)
+                self.assertEqual(result, send.Result("failed", "'stage'"))
+                self.assertEqual(queue.read_bytes(), before)
+                self.assertEqual(review_hold.reserved_batch(key), batch)
+                self.assertEqual(send.read_key_states()[batch.receipt], before_claims)
+                archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+                self.assertFalse(archive.exists())
+                self.assertEqual(errors.getvalue(), "")
+                self.assertEqual(self.relayed, [])
+                queue.unlink()
+                review_hold.settle_producer_batch(key, batch, at.timestamp(),
+                                                  review_hold.BatchSettlement.ACCEPTED, schedule=False)
 
     def test_director_group_expires_with_a_submission_without_a_stage(self) -> None:
         self.check_director_group_with_invalid_submission({})
