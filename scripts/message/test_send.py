@@ -3517,6 +3517,31 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(send.release_director_batch("recipient"), send.Result("skipped", send.ONCE_ACCEPTED))
         self.assert_director_receipt_settled(key, batch)
 
+    def test_director_release_uses_a_postmaster_receipt_when_the_refusal_is_unreadable(self) -> None:
+        at = self.director_batch()
+        key, batch, text = self.pending_director_group(at)
+        entry_id = postmaster.new_entry_id()
+        with send.key_states() as states:
+            pending = states[batch.receipt].setdefault("pending", {})
+            relay = pending["session:recipient"]
+            assert not isinstance(relay, str)
+            relay["started"] = (at + timedelta(seconds=2)).isoformat()
+            pending["session:former"] = {**relay, "started": at.isoformat(), "postmaster": {
+                "stage": "publishing", "entry_id": entry_id, "owner_pid": 987654,
+                "owner_start": "saved owner lifetime",
+            }}
+        receipt = postmaster.OutboxResult(id=entry_id, outcome="delivered", detail="", sha256="0" * 64,
+                                          claimed_ms=1, finished_ms=2)
+        result_path = self.root / "postmaster" / "results" / f"{entry_id}.json"
+        result_path.parent.mkdir(parents=True)
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=39)),
+              self.unreadable_relay_refusal(text.removeprefix("Batch receipt: "))):
+            _ = result_path.write_text(json.dumps({**receipt, "session_id": "different"}))
+            self.assertEqual(send.release_director_batch("recipient").outcome, "pending")
+            _ = result_path.write_text(json.dumps({**receipt, "session_id": "former"}))
+            self.assertEqual(send.release_director_batch("recipient"), send.Result("skipped", send.ONCE_ACCEPTED))
+        self.assert_director_receipt_settled(key, batch)
+
     def test_director_release_uses_current_acceptance_before_rechecking_refusals(self) -> None:
         at = self.director_batch()
         for proof in ("transcript", "resolved"):
@@ -3600,6 +3625,62 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertFalse(key.state_path.with_suffix(".undeliverable").exists())
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
         self.assertTrue(send.once_accepted(batch.receipt))
+
+    def test_director_release_uses_a_saved_queue_row_before_retrying_a_due_claim(self) -> None:
+        at = self.director_batch()
+        address = send.staff_queue_key(self.staff_rows["recipient"].id)
+        for refusal_changes in (False, True):
+            with self.subTest(refusal_changes=refusal_changes):
+                key, batch, text = self.pending_director_group(at, owner_alive=refusal_changes, ready=True)
+                entry_id = text.removeprefix("Batch receipt: ")
+                refusal = send.relay_refusal_path(entry_id)
+                scanned = False
+
+                def scan(_receipt: send.RelayTranscriptReceipt) -> bool:
+                    nonlocal scanned
+                    scanned = True
+                    return False
+
+                if refusal_changes:
+                    refusal.parent.mkdir(parents=True, exist_ok=True)
+                    _ = refusal.write_text(entry_id, encoding="utf-8")
+                message = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
+                                       sent_header="", once_per_key=True, review_batch=True)
+                send.enqueue(message, "Fixture queue entry", at, director_group=True)
+                with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+                      mock.patch.object(send, "director_relay_transcript_received", side_effect=scan),
+                      self.unreadable_relay_refusal(entry_id, unreadable=lambda: refusal_changes and not scanned)):
+                    result = send.release_director_batch("recipient")
+                self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
+                self.assertEqual(scanned, refusal_changes)
+                self.assert_director_receipt_settled(key, batch)
+                self.assertEqual(send.pending(address).count("Original report."), 1)
+                self.assertEqual(send.pending(address), "")
+
+    def test_director_group_settles_saved_acceptance_after_the_deadline(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        send.record_once(batch.receipt)
+        monotonic = time.monotonic
+        elapsed = 0.0
+        read_states = send.read_key_states
+
+        def read(*, require_readable: bool = False) -> send.KeyStates:
+            nonlocal elapsed
+            states = read_states(require_readable=require_readable)
+            elapsed = 2.0
+            return states
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(time, "monotonic", side_effect=lambda: monotonic() + elapsed),
+              mock.patch.object(send, "read_key_states", side_effect=read),
+              operation_deadline.within(monotonic() + 1)):
+            result = send.release_director_batch("recipient")
+            self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
+            with self.assertRaises(TimeoutError):
+                operation_deadline.check()
+        self.assertEqual(elapsed, 2.0)
+        self.assert_director_receipt_settled(key, batch)
 
     def test_receipt_queries_leave_the_ready_claim_for_a_due_match(self) -> None:
         at = self.director_batch()

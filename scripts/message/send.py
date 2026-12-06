@@ -2539,10 +2539,30 @@ def director_relay_limit_reached(pending: PendingDelivery) -> bool:
     return director_relay_seconds_left(pending) <= 0
 
 
+def publishing_postmaster_receipt(entry_id: str, recipient: str, pending: PendingDelivery
+                                  ) -> postmaster.OutboxResult | RepeatPending:
+    receipt = postmaster.receipt(STATE, entry_id)
+    if isinstance(receipt, postmaster.ResultPending):
+        if postmaster.unpublished(STATE, entry_id):
+            return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
+        return RepeatPending(POSTMASTER_UNCONFIRMED)
+    target = pending.get("recipient")
+    if target is not None and postmaster.receipt_has_recipient_fields(receipt) and (
+            target["kind"] == "relay-process" or "generation" not in target
+            or not postmaster.receipt_matches_recipient(receipt, target["conversation"],
+                target["generation"]["pid"], target["generation"]["started"])):
+        return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
+    if (target is None and recipient.startswith("session:") and "session_id" in receipt
+            and receipt["session_id"] != recipient[8:]):
+        return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
+    return receipt
+
+
 def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
                      refusals_to_remove: list[Path],
                      review_delivery: bool = False,
                      director_batch: bool = False,
+                     publishing_receipt: postmaster.OutboxResult | RepeatPending | None = None,
                      director_retry: Literal["stopped", "refused"] | None = None,
                      director_receipt_found: bool | None = None,
                      director_timeout: float | None = None) -> ClaimGranted | RepeatAccepted | RepeatPending:
@@ -2612,20 +2632,10 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
             return ClaimGranted()
         return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
     if reservation["stage"] == "publishing":
-        receipt = postmaster.receipt(STATE, reservation["entry_id"])
-        if isinstance(receipt, postmaster.ResultPending):
-            if postmaster.unpublished(STATE, reservation["entry_id"]):
-                return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
-            return RepeatPending(POSTMASTER_UNCONFIRMED)
-        target = pending.get("recipient")
-        if target is not None and postmaster.receipt_has_recipient_fields(receipt) and (
-                target["kind"] == "relay-process" or "generation" not in target
-                or not postmaster.receipt_matches_recipient(receipt, target["conversation"],
-                    target["generation"]["pid"], target["generation"]["started"])):
-            return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
-        if (target is None and recipient.startswith("session:") and "session_id" in receipt
-                and receipt["session_id"] != recipient[8:]):
-            return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
+        receipt = publishing_receipt if publishing_receipt is not None else publishing_postmaster_receipt(
+            reservation["entry_id"], recipient, pending)
+        if isinstance(receipt, RepeatPending):
+            return receipt
         if receipt["outcome"] == "abandoned":
             return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED) if review_delivery else RepeatPending(POSTMASTER_UNCONFIRMED)
         reservation = resolve_postmaster_claim(states, key, recipient, reservation, receipt["outcome"])
@@ -6820,7 +6830,9 @@ def once_relay_status(key: str, *, require_readable: bool = False, receipt_query
         with director_completion_deadline() if revalidate else nullcontext():
             status = check_once_relay_status(key, scanned, require_readable=require_readable, director=director is not None,
                                             director_timeout=scan_timeout, receipt_query=receipt_query)
-        if isinstance(status, DirectorRelayLimitReached) and not settling:
+        due_acceptance = (isinstance(status, RepeatAccepted) and director is not None
+                          and director_group_has_pending_claim(director[1]))
+        if not settling and (isinstance(status, DirectorRelayLimitReached) or due_acceptance):
             _ = scope.enter_context(director_completion_deadline())
         return status
 
@@ -6843,12 +6855,22 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
         pending = pending_deliveries(state)
         current_scans = {address: result for address, (attempt, result) in scanned.items()
                          if pending.get(address) == attempt}
+        publishing: dict[str, postmaster.OutboxResult | RepeatPending] = {}
         if director:
             matched = next((address for address in pending if current_scans.get(address) is True), None)
             accepted = matched if matched is not None else director_resolved_recipient(pending)
             if accepted is not None:
                 return postmaster_claim(states, key, accepted, refusals_to_remove=refusals_to_remove,
                                         director_batch=True, director_receipt_found=matched is not None)
+            for address, attempt in pending.items():
+                claim = attempt.get("postmaster")
+                if not attempt.get("once_per_key") or claim is None or claim["stage"] != "publishing":
+                    continue
+                receipt = publishing_postmaster_receipt(claim["entry_id"], address, attempt)
+                if not isinstance(receipt, RepeatPending) and receipt["outcome"] in ("delivered", "queued"):
+                    return postmaster_claim(states, key, address, refusals_to_remove=refusals_to_remove,
+                                            director_batch=True, publishing_receipt=receipt)
+                publishing[address] = receipt
         retryable: dict[str, Literal["stopped", "refused"]] = {
             address: reason for address, attempt in pending.items()
             if director and attempt.get("once_per_key") and "postmaster" in attempt
@@ -6875,6 +6897,7 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
             if early_error is not None and address not in due_scans:
                 return RepeatPending(str(early_error))
             prior = postmaster_claim(states, key, address, refusals_to_remove=refusals_to_remove, director_batch=director,
+                                     publishing_receipt=publishing.get(address),
                                      director_retry=retryable.get(address),
                                      director_receipt_found=False if address in due_scans else None,
                                      director_timeout=director_timeout)
@@ -7489,26 +7512,44 @@ def director_batch_queues(session: str, owner: staff.StaffId | review_hold.NoDir
     return matches
 
 
+def director_queue_receipt(receipt: str, session: str, owner: staff.StaffId | review_hold.NoDirectorBatchOwner
+                           ) -> RepeatAccepted | DirectorBatchUndeliverable | None:
+    """Check queue acceptance under the message state lock."""
+    if not director_batch_queues(session, owner, receipt):
+        return None
+    sync_folder(STATE / "queue")
+    record_once_locked((receipt,))
+    if not isinstance(owner, review_hold.NoDirectorBatchOwner) and staff.authority_snapshot().by_id(owner) is None:
+        return DirectorBatchUndeliverable("failed", "The director retired while the group was queued.")
+    return RepeatAccepted(ONCE_ACCEPTED)
+
+
 def director_batch_receipt(batch: review_hold.ReservedMessageBatch, session: str,
                            owner: staff.StaffId | review_hold.NoDirectorBatchOwner, *,
                            completion: ExitStack | None = None
                            ) -> ClaimGranted | RepeatAccepted | RepeatPending | DirectorBatchUndeliverable:
     with locked():
         state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
-        expired = state.get("director_relay_expired")
-        at_limit = expired or director_group_has_pending_claim(state)
+        if state.get("director_relay_expired"):
+            if completion is not None:
+                _ = completion.enter_context(director_completion_deadline())
+            return DirectorRelayLimitReached(DIRECTOR_RELAY_EXPIRED, delivery_timeout())
+        at_limit = director_group_has_pending_claim(state)
         if not at_limit:
-            if director_batch_queues(session, owner, batch.receipt):
-                sync_folder(STATE / "queue")
-                record_once_locked((batch.receipt,))
-                if not isinstance(owner, review_hold.NoDirectorBatchOwner) and staff.authority_snapshot().by_id(owner) is None:
-                    return DirectorBatchUndeliverable("failed", "The director retired while the group was queued.")
-                return RepeatAccepted(ONCE_ACCEPTED)
-        if not expired and (state.get("once_accepted") or state.get("once_confirmed")):
+            queued = director_queue_receipt(batch.receipt, session, owner)
+            if queued is not None:
+                return queued
+        if state.get("once_accepted") or state.get("once_confirmed"):
+            if at_limit and completion is not None:
+                _ = completion.enter_context(director_completion_deadline())
             return RepeatAccepted(ONCE_ACCEPTED)
         if not at_limit and (state.get("once_remote") or state.get("once_delivery_interrupted")):
             return RepeatPending("the earlier group delivery is unconfirmed")
-    return once_relay_status(batch.receipt, require_readable=True, director=(session, state), completion=completion)
+    prior = once_relay_status(batch.receipt, require_readable=True, director=(session, state), completion=completion)
+    if at_limit and isinstance(prior, ClaimGranted):
+        with locked():
+            return director_queue_receipt(batch.receipt, session, owner) or prior
+    return prior
 
 
 def queue_director_batch(mailbox: StaffClaudeRecipient, batch: review_hold.ReservedMessageBatch,
