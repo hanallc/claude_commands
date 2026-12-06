@@ -6601,7 +6601,13 @@ def once_relay_status(key: str, *, require_readable: bool = False,
                 relay_claim = DirectRelayClaim(key, address, claim["entry_id"])
                 receipt = RelayTranscriptReceipt(session=conversation, text=relay_batch_receipt_text(relay_claim))
             if at_limit or (claim["stage"] == "relay-unconfirmed" and _owner_released(claim)):
-                scanned[address] = (attempt, receipt is not None and director_relay_transcript_received(receipt))
+                try:
+                    receipt_found = receipt is not None and director_relay_transcript_received(receipt)
+                except TimeoutError:
+                    if not at_limit:
+                        raise
+                    receipt_found = False
+                scanned[address] = (attempt, receipt_found)
     with key_states(require_readable=require_readable) as states:
         state = states.get(key, {"last": {}})
         if director is not None and (state.get("once_accepted") or state.get("once_confirmed")):
@@ -7501,9 +7507,14 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         pass
                     with suppress(OSError, ValueError):
                         print(report, file=sys.stderr)
-                    if not relay_limit_reached:
-                        remove_undeliverable_director_queue(session, owner, batch.receipt)
-                    if relay_limit_reached or report_undeliverable_director_batch(remaining, archive, result.detail):
+                    remove_undeliverable_director_queue(session, owner, batch.receipt)
+                    try:
+                        notice_complete = report_undeliverable_director_batch(remaining, archive, result.detail)
+                    except (OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
+                        if not relay_limit_reached:
+                            raise
+                        notice_complete = False
+                    if notice_complete or relay_limit_reached:
                         review_hold.settle_producer_batch(key, batch, now().timestamp(),
                             review_hold.BatchSettlement.UNDELIVERABLE, schedule=not stopped)
                     return DirectorBatchUndeliverable("failed", report)
