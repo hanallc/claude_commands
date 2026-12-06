@@ -3515,13 +3515,14 @@ def _select_observed_phase(
                 ranked = (*ranked, "approved findings await build")
             if in_scope and ticket["kind"] == "proposal" and structure_files.intersection(edits.of_ticket(ticket)):
                 continue
-            if in_scope and isinstance(predecessor, WaitingCheckpoint):
-                origin = ledger.ticket_origin(ticket["id"])
-                findings = edits.ticket_findings(origin) if isinstance(origin, style_ledger.ApprovedProposal) else ()
+            origin = ledger.ticket_origin(ticket["id"]) if in_scope else None
+            findings = edits.ticket_findings(origin) if isinstance(origin, style_ledger.ApprovedProposal) else ()
+            if findings:
                 rename_plan = style_ledger.ticket_file_renames(findings)
                 if isinstance(rename_plan, style_ledger.RefusedReservation):
                     skip_refused_ticket(ticket["id"], rename_plan.reason)
                     continue
+            if in_scope and isinstance(predecessor, WaitingCheckpoint):
                 if uncertain:
                     if build_turn:
                         continue
@@ -3534,8 +3535,6 @@ def _select_observed_phase(
                     continue
             if (in_scope and not uncertain and not ranked
                     and not any(busy.contains(path) for path in edits.of_ticket(ticket))):
-                origin = ledger.ticket_origin(ticket["id"])
-                findings = edits.ticket_findings(origin) if isinstance(origin, style_ledger.ApprovedProposal) else ()
                 sync = ticket_sync_wait(ledger, changes, ticket["kind"], ticket["crate"], ticket["rule"],
                                         edits.of_ticket(ticket), findings)
                 if isinstance(sync, WaitingForSync):
