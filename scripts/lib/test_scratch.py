@@ -42,7 +42,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.message import sessions
 from scripts.production import staff
 from scripts.production.staff_test_support import (
-    StaffTestCase, fixture_runtime_id, fixture_member, fixture_worker, isolated_staff_file,
+    StaffTestCase, fixture_runtime_id, fixture_member, fixture_worker, isolated_staff_file, private_publication_peer,
     source_environment, isolated_source_readers,
 )
 
@@ -3210,6 +3210,7 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
                 return task_of(copy, scratch_settings=scratch_settings)
 
             with (mock.patch.object(remote, "local_machine", return_value="natedev"),
+                  private_publication_peer(self.base),
                   mock.patch.object(scratch, "task_of", side_effect=read_copy)):
                 scratch.hand_over(path, owner.id, "gate:move-during-transfer")
             record = scratch.task_of(path)

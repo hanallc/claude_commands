@@ -248,13 +248,22 @@ def retarget_cargo_liner_records(repository: Path, integration_branch: str, rece
     for original in original_records:
         updated = replace(original, merge_branch=integration_branch)
         before, after = (updated, original) if reverse else (original, updated)
+        path = Path(original.path)
+        saved_path = record_file(path)
         try:
-            current = read_record(record_file(Path(original.path)))
+            revision = worktree_record_revision(saved_path)
         except FileNotFoundError:
             continue
-        if current == before:
-            write_record(after)
-            changed += 1
+        names = checkout_publication_names(path, before.layout)
+        with build_folders.hold_publication_names(names), move_lock():
+            try:
+                current = read_record(saved_path)
+                current_revision = worktree_record_revision(saved_path)
+            except FileNotFoundError:
+                continue
+            if current_revision == revision and current == before:
+                write_record(after)
+                changed += 1
     return changed
 
 def enforce_build_folders() -> bool:
@@ -317,6 +326,16 @@ def ensure_target_link(checkout: Path, output: Path, *, save_existing: bool = Tr
                        output_parent: int | None = None,
                        checked_root: removal_guard.CheckedBuildRoot | None = None) -> None:
     """Create the output and repair the checkout's target link."""
+    names = build_folders.checkout_publication_names(checkout, output)
+    with build_folders.hold_publication_names(names, wait=output_parent is None):
+        if build_folders.checkout_publication_names(checkout, output) != names:
+            raise ValueError(f"{checkout}: the target changed during publication lock acquisition")
+        _ensure_target_link(checkout, output, save_existing=save_existing, output_parent=output_parent,
+                            checked_root=checked_root)
+
+
+def _ensure_target_link(checkout: Path, output: Path, *, save_existing: bool, output_parent: int | None,
+                        checked_root: removal_guard.CheckedBuildRoot | None) -> None:
     target = checkout / "target"
     if save_existing and not target.is_symlink() and target.exists():
         _link_with_previous_target(checkout, output, target, checked_root=checked_root)
@@ -1079,10 +1098,26 @@ def finish_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Adver
     """Keep a failed record for the next scan."""
     from scripts.production import staff
 
+    path = Path(pending.record.path)
     try:
-        return end_absent_record(pending, heads)
+        names = checkout_publication_names(path, pending.record.layout)
+        with build_folders.hold_publication_names(names):
+            if reason := build_folders.publication_removal_use(names):
+                return Kept(path, reason)
+            record = staff.authority_snapshot()
+            if record.completeness is staff.StaffCompleteness.INCOMPLETE:
+                return Kept(path, "the staff authority snapshot is incomplete")
+            return end_absent_record(pending, heads)
     except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused, subprocess.SubprocessError) as error:
-        return Kept(Path(pending.record.path), " ".join(str(error).splitlines()))
+        return Kept(path, " ".join(str(error).splitlines()))
+
+
+def checkout_publication_names(path: Path, layout: RecordedWorktreeOutput | UnassignedOutput,
+                               ) -> tuple[build_folders.PublicationName, ...]:
+    saved = checkout_record(path)
+    outputs = tuple(assignment.output for assignment in (layout, saved.layout if saved else UnassignedOutput())
+                    if isinstance(assignment, RecordedWorktreeOutput))
+    return build_folders.checkout_publication_names(path, *outputs)
 
 
 def create_checkout(path: Path, source: Path,
@@ -1099,14 +1134,26 @@ def create_checkout(path: Path, source: Path,
     """
     path = path.absolute()
     repo = main_checkout(source)
-    with move_lock(), ExitStack() as allocation:
-        checked_root = None
-        if planned_root is not None:
-            from scripts.lib.removal_guard import MissingBuildRoot
+    checked_root = None
+    if planned_root is not None:
+        from scripts.lib.removal_guard import MissingBuildRoot
 
-            checked_root = planned_root.create() if isinstance(planned_root, MissingBuildRoot) else planned_root
-            checked_root.recheck()
+        if isinstance(planned_root, MissingBuildRoot):
+            # Create the root before the publication hold, so its names have a root to bind.
+            with move_lock():
+                checked_root = planned_root.create()
+        else:
+            checked_root = planned_root
+    with ExitStack() as allocation:
+        if checked_root is not None:
             allocation.enter_context(build_folders.use_build_root(checked_root.path))
+        names = checkout_publication_names(path, layout)
+        _ = allocation.enter_context(build_folders.hold_publication_names(names, wait=True))
+        allocation.enter_context(move_lock())
+        if checkout_publication_names(path, layout) != names:
+            raise ValueError(f"{path}: the worktree output changed during publication lock acquisition")
+        if checked_root is not None:
+            checked_root.recheck()
         record = checkout_record(path)
         exists = os.path.lexists(path)
         if record is not None:
@@ -1358,8 +1405,14 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
     if retain_checkout:
         report_retained_folder(path, reason)
     elif not retain_record:
-        release_worktree_pair(path)
-        record_file(path).unlink(missing_ok=True)
+        names = checkout_publication_names(path, layout)
+        with build_folders.hold_publication_names(names):
+            if reason := build_folders.publication_removal_use(names):
+                raise Refused(1, f"{path}: {reason}")
+            if os.path.lexists(path) or _is_registered_worktree(path, repository):
+                raise Refused(1, f"{path}: the checkout returned during removal")
+            release_worktree_pair(path)
+            record_file(path).unlink(missing_ok=True)
 
 
 def unsaved_work(path: Path) -> Kept | Clean:
@@ -1626,7 +1679,8 @@ def _refresh_branch(record: WorktreeRecord, checkout: git_files.Checkout, branch
 
 def sync_worktree_branch(checkout: Path, expected: str) -> None:
     """Publish the expected branch after a unit rename."""
-    with move_lock():
+    names = checkout_publication_names(checkout, UnassignedOutput())
+    with build_folders.hold_publication_names(names), move_lock():
         record = checkout_record(checkout)
         if record is None:
             return
@@ -1640,7 +1694,8 @@ def sync_worktree_branch(checkout: Path, expected: str) -> None:
 def record_branch(checkout: Path) -> tuple[str, str]:
     """Read the old branch and record the checkout's current branch."""
     checkout = checkout.expanduser().resolve()
-    with move_lock():
+    names = checkout_publication_names(checkout, UnassignedOutput())
+    with build_folders.hold_publication_names(names), move_lock():
         record = checkout_record(checkout)
         if record is None:
             raise ValueError(f"{checkout}: no worktree record for this checkout")
@@ -2232,14 +2287,26 @@ def move_worktree(old: Path, repo: str | MoveRepository, unit: str, short_name: 
     old = _move_source(old)
     if _is_numbered_build_copy(old, build_folders.build_root().resolve()):
         raise ValueError(f"{old}: cannot move numbered build copy")
-    with move_lock():
+    saved = _existing_move(old)
+    word = (saved.move.repo if saved is not None else build_folders.repo_word(main_checkout(old)))
+    planned = _move_destination(word, unit, short_name)
+    output = output_record(word, unit, short_name)
+    names = (*checkout_publication_names(old, UnassignedOutput()), *checkout_publication_names(planned, output))
+    with build_folders.hold_publication_names(names, wait=True), move_lock():
+        current = (*checkout_publication_names(old, UnassignedOutput()), *checkout_publication_names(planned, output))
+        if current != names:
+            raise ValueError(f"{old}: the output changed during move lock acquisition")
         journal = _existing_move(old)
+        if journal != saved:
+            raise ValueError(f"{old}: the worktree move changed during publication lock acquisition")
         if journal is None:
             checkout = git_files.at(old)
             if checkout.git_dir == checkout.common_dir:
                 raise ValueError(f"{old}: expected a linked Git worktree")
             _ = _required_branch(checkout)
             origin_repo = build_folders.repo_word(main_checkout(old))
+            if origin_repo != word:
+                raise ValueError(f"{old}: origin changed during publication lock acquisition")
             if isinstance(repo, str) and origin_repo != repo:
                 raise ValueError(f"{old}: the repo word differs from origin")
             new = _move_destination(origin_repo, unit, short_name)

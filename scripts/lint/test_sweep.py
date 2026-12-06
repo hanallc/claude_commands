@@ -605,10 +605,12 @@ class SweepTests(SweepCase):
         assess.assert_called_once_with(source, unit, "unit", snapshot, keep_unstarted=True)
 
     def test_sweep_notices_require_a_second_failed_worktree_removal(self) -> None:
-        path = write(self.output_root / "worktrees/fixture/unit/landed/file").parent
+        workspace = self.output_root.with_name("worktrees")
+        path = write(workspace / "fixture/unit/landed/file").parent
+        _ = write_config_fixture(conf.path("build_folders"), f"roots.workspace={workspace}\n")
         row = sweep.FinishedWorktree(self.output_root / "source", path.parent, path)
         failure = "cannot remove worktree: Permission denied"
-        with (mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
+        with (mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())),
               mock.patch.object(finished_worktrees, "finished_unit_worktrees", return_value=(path,)),
               mock.patch.object(worktree_records, "git", return_value=subprocess.CompletedProcess([], 1, "", failure)),
               mock.patch.object(sweep, "send_sweep_keep") as send):

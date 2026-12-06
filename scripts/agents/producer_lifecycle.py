@@ -15,7 +15,7 @@ from uuid import uuid4
 from scripts.agents import pane_record, producer_creation, remote, restart, restart_support, shutdown_record, stop_resume
 from scripts.herdr import herdr
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import atomic_file, models_registry
+from scripts.lib import atomic_file, build_folders, models_registry
 from scripts.maintenance.vault_save import install_producer_media_rules
 from scripts.message import roster
 from scripts.production import staff
@@ -336,11 +336,14 @@ def retire(reference: str, *, to: str | None) -> int:
         _require_local(row)
         path = _path("retire", row.id)
         name = row.name
-        with staff.slot_operation("producer-first-" + name, name), staff.row_operation(row.id):
+        checkouts = (row.worktree.path,) if isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)) else ()
+        expected_worktree = row.worktree
+        with (build_folders.hold_checkout_publication(*checkouts),
+              staff.slot_operation("producer-first-" + name, name), staff.row_operation(row.id)):
             _require_no_admission(name)
             record = staff.initial_snapshot()
             row = record.by_id(row.id)
-            if row is None or row.kind != "producer" or row.name != name:
+            if row is None or row.kind != "producer" or row.name != name or row.worktree != expected_worktree:
                 raise ValueError(f"{reference}: the producer changed before retirement")
             _require_local(row)
             if not requires_handoff(row):

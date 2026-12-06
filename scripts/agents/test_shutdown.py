@@ -321,6 +321,13 @@ def pending_resume_row(row: staff.StaffRow) -> staff.StaffRow:
 
 
 class PauseWorkersTests(StaffTestCase):
+    @override
+    def setUp(self) -> None:
+        from scripts.production.staff_test_support import private_publication_peer
+
+        super().setUp()
+        _ = self.enterContext(private_publication_peer(self.root))
+
     def test_named_pause_keeps_the_worker_and_resume_sends_one_continuation(self) -> None:
         owner = fixture_member("showrunner", name="production")
         director = local_unit("selected", owner.id)

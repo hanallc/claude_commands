@@ -10,7 +10,7 @@ except FileNotFoundError:
 import argparse
 import json
 from collections.abc import Mapping
-from contextlib import chdir
+from contextlib import ExitStack, chdir
 import os
 import shlex
 import subprocess
@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 from typing import TYPE_CHECKING, NamedTuple, cast, override
 
 from scripts.production import production_log, staff, unit_lookup, staff_sources, unit_config, session_staff
@@ -1252,6 +1253,34 @@ def admit_unit(request: UnitLaunch, *,
     return UnitMembershipPublished(row) if row is not None else UnitAdmissionPending()
 
 
+def admission_names(request: UnitLaunchConfiguration, record: staff.StaffSnapshot, *, preflight: bool = False,
+                    ) -> tuple[build_folders.PublicationName, ...]:
+    try:
+        word = build_folders.repo_word(request.production.checkout)
+    except (OSError, ValueError):
+        if not preflight:
+            raise
+        return build_folders.checkout_publication_names(request.worktree)
+    output = worktrees.unit_checkout_output(request.worktree, word, request.unit_id)
+    member = checked_unit_member(request.production, request.unit_id, record,
+                                 identity=(session_staff.LiveSession(request.session.session_id)
+                                           if isinstance(request.session, ResumedSession) else session_staff.NO_SESSION))
+    old = (build_folders.checkout_publication_names(member.row.worktree.path)
+           if isinstance(member, staff_sources.MemberFound)
+           and isinstance(member.row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)) else ())
+    return tuple(dict.fromkeys((*old, *worktrees.checkout_publication_names(request.worktree, output))))
+
+
+def confirm_admission(request: UnitLaunch, reservation: build_folders.PublicationReservation) -> None:
+    record = staff.authority_snapshot()
+    if record.completeness is staff.StaffCompleteness.INCOMPLETE:
+        raise staff.StaffUnreadable("the staff authority snapshot is incomplete")
+    member = checked_unit_member(request.production, request.unit_id, record)
+    if (isinstance(member, staff_sources.MemberFound)
+            and member.row.worktree == staff.PresentWorktree(remote.local_machine(), request.worktree.resolve())):
+        build_folders.settle_publication(reservation)
+
+
 def publish_unit(ready: ReadyToLaunch, *,
                  record: staff.StaffSnapshot | None = None) -> UnitAdmissionPending | UnitMembershipPublished:
     """Admit the actual worktree before committing its stub plan."""
@@ -1370,10 +1399,13 @@ def _main(argv: list[str]) -> int:
     try:
         from scripts.accounts import moves
 
-        request = launch_request(args)
+        initial = staff.initial_snapshot()
+        request = launch_request(args, record=initial)
         session = request.session
-        with (staff.session_operation(session.session_id, native_key=moves.native_row_key(session.session_id))
-              if isinstance(session, ResumedSession) else staff.row_operation(request.unit_id)) as locked:
+        names = admission_names(request, initial, preflight=True)
+        with (build_folders.hold_publication_names(names, wait=True), ExitStack() as publication_scope,
+              (staff.session_operation(session.session_id, native_key=moves.native_row_key(session.session_id))
+               if isinstance(session, ResumedSession) else staff.row_operation(request.unit_id)) as locked):
             identity_record = locked if isinstance(locked, staff.StaffSnapshot) else staff.initial_snapshot()
             request = launch_request(args, record=identity_record)
             explicit_autocompact = cast(str, args.autocompact)
@@ -1443,6 +1475,14 @@ def _main(argv: list[str]) -> int:
                 if isinstance(ready.plan_transition, BriefToPlanTransition):
                     raise Refusal(f"unit {request.identity.unit} runs its brief in session {labeled_session.unit.place.session}; "
                                   + f"end that session, then run {retry}")
+            current_names = admission_names(request, identity_record)
+            _ = publication_scope.enter_context(build_folders.hold_publication_names(current_names))
+            destination = next((name for name in current_names if name.path == request.worktree), None)
+            reservation = None
+            if destination is not None:
+                purpose = f"admit unit {request.production.checkout}/{request.unit_id} at {request.worktree}"
+                reservation = build_folders.reserve_publication(uuid4(), purpose, current_names, destination)
+                _ = publication_scope.enter_context(build_folders.resume_publication(reservation))
             _ = publish_unit(ready, record=identity_record)
             if isinstance(stopped_tab, LabeledSessionFound):
                 place = stopped_tab.unit.place
@@ -1472,6 +1512,8 @@ def _main(argv: list[str]) -> int:
                     raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: opening prompt not submitted: {outcome.reason}")
                 raise RuntimeError(f"{request.identity.unit}: opening prompt not submitted: {outcome.reason}"
                                    + close_unsent_session(request, outcome))
+            if reservation is not None:
+                confirm_admission(request, reservation)
             if isinstance(handoff, StoppedSessionHandoff):
                 pid = finish_attach(handoff, unit_account, outcome, request.timeout)
                 record(request)

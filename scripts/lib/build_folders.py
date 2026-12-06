@@ -6,6 +6,7 @@ try:
 except FileNotFoundError:
     pass
 
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Container, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from contextvars import ContextVar
@@ -18,17 +19,21 @@ import pwd
 import re
 import shlex
 import signal
+import socket
 import stat
 import subprocess
 from enum import Enum, auto
 from functools import cache
+from hashlib import sha256
 from importlib import import_module
+import json
 from pathlib import Path
 import sys
 from threading import Lock, Thread, current_thread
 import time
 from typing import TYPE_CHECKING, Literal, Protocol, cast, final, overload, override
 from unicodedata import normalize
+from uuid import UUID
 
 from scripts.buildlog.repository import (
     BUILD_FOLDER_SIDECAR as _METADATA,
@@ -57,6 +62,7 @@ TEST_LIVE_BUILD_ROOT_ENV = "DEVTOOLS_TEST_LIVE_BUILD_ROOT"
 # The runner consumes the lease before the module starts. The temporary folder stays in the environment.
 GATE_MODULE_FOLDER_ENV = "MERGE_GATE_MODULE_DIR"
 GATE_MODULE_TEMP_DIR = "GATE_MODULE_TEMP_DIR"
+FIXTURE_PUBLICATION_DIR = ".build-publication"
 
 # Python's mkdtemp allocator uses this suffix.
 MKDTEMP_SUFFIX_PATTERN = r"[a-z0-9_]{8}"
@@ -592,6 +598,8 @@ _selected_build_root: ContextVar[Path | UseConfiguredValue] = ContextVar(
     "selected_build_root", default=UseConfiguredValue.CURRENT)
 # The private folder of the test run in this process. A test can clear the environment, so the process keeps it too.
 _test_run_folder: Path | None = None
+# Gate fixtures can replace the environment after the module starts.
+_publication_inherited_run = os.environ.get(GATE_MODULE_TEMP_DIR) or os.environ.get(TEST_RUN_FOLDER_ENV)
 
 
 class LiveBuildRootInTest(AssertionError):
@@ -726,6 +734,776 @@ def _fixed_path_is_within(path: Path, parent: Path) -> bool:
         except (FileNotFoundError, NotADirectoryError):
             continue
     return False
+
+
+@dataclass(frozen=True, order=True)
+class PublicationName:
+    """A name below a configured root on this host."""
+
+    root: Path
+    path: Path
+
+
+@dataclass(frozen=True, order=True)
+class PublicationKey:
+    root: Path
+    components: tuple[str, ...]
+
+    def contains(self, other: PublicationKey) -> bool:
+        return self.root == other.root and other.components[:len(self.components)] == self.components
+
+
+@dataclass(frozen=True)
+class VerifiedPublicationName:
+    key: PublicationKey
+    root_device: int
+    root_inode: int
+    mount: str
+    ancestor: Path
+    device: int
+    inode: int
+
+
+def _publication_workspace() -> Path:
+    return Path(_settings().text("roots.workspace")).expanduser().resolve()
+
+
+def publication_names(paths: Iterable[Path], *, build: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+                      workspace: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> tuple[PublicationName, ...]:
+    """Select names in the configured workspace and build roots."""
+    output_root = (build_root() if isinstance(build, UseConfiguredValue) else build).resolve()
+    source_root = _publication_workspace() if isinstance(workspace, UseConfiguredValue) else workspace.resolve()
+    roots = (output_root, source_root)
+    names: dict[PublicationName, None] = {}
+    for path in paths:
+        absolute = path.absolute()
+        resolved = absolute.resolve()
+        for root in roots:
+            if absolute.is_relative_to(root) and absolute != root:
+                names[PublicationName(root, absolute)] = None
+            if resolved.is_relative_to(root) and resolved != root:
+                names[PublicationName(root, resolved)] = None
+    return tuple(names)
+
+
+def checkout_publication_names(checkout: Path, *outputs: Path,
+                               verify_assignments: bool = False) -> tuple[PublicationName, ...]:
+    """Include a checkout, its corresponding output and its current target."""
+    workspace = _publication_workspace()
+    build = build_root().resolve()
+    path = checkout.absolute()
+    source = path.resolve()
+    protection = _output_folder_protection()
+    names = [path, *outputs, *protection.recorded_output_names(path, verify_assignments=verify_assignments)]
+    if path != source:
+        names.extend(protection.recorded_output_names(source, verify_assignments=verify_assignments))
+    for location in dict.fromkeys((path, source)):
+        if location.is_relative_to(workspace) and location != workspace:
+            names.append(build / location.relative_to(workspace))
+    return publication_names(names, build=build, workspace=workspace)
+
+
+@contextmanager
+def hold_checkout_publication(*checkouts: Path) -> Generator[None]:
+    """Hold each checkout and its assigned output before changing either."""
+    names = tuple(dict.fromkeys(name for checkout in checkouts for name in checkout_publication_names(checkout)))
+    with hold_publication_names(names):
+        current = tuple(dict.fromkeys(name for checkout in checkouts for name in checkout_publication_names(checkout)))
+        if current != names:
+            raise ValueError("a checkout's output changed during publication lock acquisition")
+        yield
+
+
+def publication_case_sensitive(directory: int) -> bool:
+    if sys.platform == "linux":
+        return True
+    if sys.platform == "darwin":
+        result = os.fpathconf(directory, os.pathconf_names.get("PC_CASE_SENSITIVE", 11))
+        if result in (0, 1):
+            return result == 1
+    raise ValueError("cannot verify the publication volume's naming rules")
+
+
+def _publication_name(name: PublicationName, *, allow_leaf_mount: bool = False) -> VerifiedPublicationName:
+    root, path = name.root, name.path
+    if (not root.is_absolute() or path == root or not path.is_relative_to(root)
+            or ".." in path.parts or root.resolve() != root):
+        raise ValueError(f"{path}: the publication path does not identify a name under {root}")
+    with ExitStack() as opened:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        existing_root = root
+        while not existing_root.exists():
+            existing_root = existing_root.parent
+        directory = os.open(existing_root, flags)
+        _ = opened.callback(os.close, directory)
+        root_info = os.fstat(directory)
+        mount = _removal_mount(directory)
+        if not os.path.samestat(existing_root.stat(), root_info):
+            raise ValueError(f"{root}: the publication root changed")
+        relative = path.relative_to(root).parts
+        ancestor = existing_root
+        info = root_info
+        for index, component in enumerate(relative, start=1):
+            if existing_root != root:
+                break
+            try:
+                child = os.open(component, flags, dir_fd=directory)
+            except FileNotFoundError:
+                break
+            except NotADirectoryError:
+                if index != len(relative):
+                    raise
+                # Hold the name of an occupied leaf without following it.
+                info = os.stat(component, dir_fd=directory, follow_symlinks=False)
+                ancestor /= component
+                break
+            _ = opened.callback(os.close, child)
+            info = os.fstat(child)
+            child_mount = _removal_mount(child)
+            if allow_leaf_mount and index == len(relative):
+                mount = child_mount
+            elif info.st_dev != root_info.st_dev or child_mount != mount:
+                raise ValueError(f"{path}: the publication path crosses a mount")
+            directory = child
+            ancestor /= component
+        components = relative if publication_case_sensitive(directory) else tuple(
+            normalize("NFC", component).casefold() for component in relative)
+        return VerifiedPublicationName(PublicationKey(root, components), root_info.st_dev,
+                                       root_info.st_ino if existing_root == root else 0,
+                                       mount, ancestor, info.st_dev, info.st_ino)
+
+
+def _private_publication_tree(fixture: Path) -> Path | None:
+    """Find the outer private directory of a temporary fixture."""
+    temporary = {Path(path).resolve() for path in ("/tmp", "/var/tmp")}
+    temporary.update(parent for parent in fixture.parents if parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME))
+    if sys.platform == "linux" and temporary.isdisjoint(fixture.parents):
+        with suppress(OSError, ValueError):
+            temporary.update(mount.point for mount in linux_mounts() if mount.filesystem == b"tmpfs")
+    tree = None
+    for parent in (fixture, *fixture.parents):
+        if not any(base in parent.parents for base in temporary):
+            break
+        with suppress(FileNotFoundError):
+            info = parent.stat()
+            if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077:
+                tree = parent
+    return tree
+
+
+def _publication_root_in_fixture(root: Path, tree: Path, run: Path | None) -> bool:
+    if root.is_relative_to(tree):
+        if root != tree:
+            _ = _publication_name(PublicationName(tree, root))
+            if sys.platform == "darwin" and any(point != tree and _fixed_path_is_within(point, tree)
+                                               and _fixed_path_is_within(root, point) for point in _mac_mount_points()):
+                raise ValueError(f"{root}: the publication root crosses a fixture mount")
+        return True
+    if sys.platform != "linux" or run != tree or root == Path("/"):
+        return False
+    # The removal sandbox mounts fixture directories at absolute system paths.
+    projected = tree / root.relative_to("/")
+    try:
+        name = _publication_name(PublicationName(tree, projected))
+        identity = root.stat()
+    except (OSError, ValueError):
+        return False
+    return name.ancestor == projected and (name.device, name.inode) == (identity.st_dev, identity.st_ino)
+
+
+def _publication_state(roots: Collection[Path]) -> Path:
+    host = _publication_digest((socket.gethostname(),))
+    marker = os.environ.get(GATE_MODULE_TEMP_DIR)
+    run = Path(marker) if marker else active_test_run_folder()
+    run = run or (Path(_publication_inherited_run) if _publication_inherited_run else None)
+    run = run.resolve() if run is not None else None
+    config = os.environ.get("CONF_DIR")
+    fixture = Path(config).resolve() if config else None
+    config_tree = _private_publication_tree(fixture) if fixture is not None and fixture.is_dir() else None
+    run_tree = _private_publication_tree(run) if run is not None else None
+    tree = config_tree or run_tree
+    if tree is None:
+        return _account_publication_state(host)
+    distinct_roots = set(roots)
+    inside = {root for root in distinct_roots if _publication_root_in_fixture(root, tree, run)}
+    if inside != distinct_roots:
+        if inside:
+            raise LiveBuildRootInTest("publication cannot mix private fixture roots and account roots")
+        return _account_publication_state(host)
+    if config_tree is not None and fixture is not None:
+        _ = _publication_root_in_fixture(fixture, tree.parent, None)
+        # Use the same case state when a child loses its run marker.
+        identity = fixture.stat()
+        scope = _publication_digest((str(fixture), str(identity.st_dev), str(identity.st_ino)))
+        return fixture / FIXTURE_PUBLICATION_DIR / host / scope
+    assert run is not None
+    if any(root.is_relative_to(tree) for root in distinct_roots):
+        _ = _publication_root_in_fixture(run, tree.parent, None)
+    scope = fixture if fixture is not None else Path.home().resolve()
+    return run / FIXTURE_PUBLICATION_DIR / host / _publication_digest((str(scope),))
+
+
+def _account_publication_state(host: str) -> Path:
+
+    from scripts.lib.python_startup.sitecustomize import within_test_limit
+
+    home = os.environ.get("HOME")
+    if (not home or active_test_run_folder() is not None or _publication_inherited_run
+            or os.environ.get(GATE_MODULE_TEMP_DIR) or os.environ.get(TEST_LIVE_BUILD_ROOT_ENV)
+            or os.environ.get(GATE_MODULE_FOLDER_ENV)
+            or within_test_limit()):
+        raise LiveBuildRootInTest("publication requires a private test run or fixture configuration")
+    account_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    if Path(home).resolve() != account_home:
+        raise LiveBuildRootInTest("publication requires private state when HOME differs from the process account home")
+    return account_home / ".local/state/build-publication" / host
+
+
+def _publication_digest(parts: Sequence[str]) -> str:
+    return sha256(json.dumps(parts, ensure_ascii=True).encode()).hexdigest()
+
+
+@final
+class PublicationNameHeld(BlockingIOError):
+    def __init__(self, key: PublicationKey) -> None:
+        super().__init__(f"{key.root.joinpath(*key.components)}: the staff publication name is held")
+        self.key = key
+
+
+@contextmanager
+def _publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
+                      busy: BlockingIOError) -> Generator[None]:
+    with build_folder_lock.open_folder_parent(path, state, create=True) as directory:
+        descriptor = build_folder_lock.open_lock(path, directory, create=True)
+        try:
+            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            timing = _probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
+            if not build_folder_lock.take_lock(descriptor, mode, timing):
+                raise busy
+            current = os.stat(path.name + ".lock", dir_fd=directory, follow_symlinks=False)
+            if not os.path.samestat(os.fstat(descriptor), current):
+                raise ValueError("a staff publication lock changed")
+            yield
+        finally:
+            os.close(descriptor)
+
+
+def _bind_publication_roots(state: Path, names: Collection[VerifiedPublicationName]) -> None:
+    roots = {name.key.root: (name.root_device, name.root_inode) for name in names}
+    path = state / "roots.json"
+    with _publication_lock(state, state / "roots", exclusive=True, wait=True,
+                           busy=BlockingIOError("the staff publication root record is held")):
+        try:
+            fields = cast(dict[str, list[int]], json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            fields = {}
+        changed = False
+        for root, identity in roots.items():
+            recorded = fields.get(str(root))
+            if recorded == list(identity):
+                continue
+            if recorded is not None:
+                raise ValueError(
+                    f"{root}: the publication root identity changed. Restore the original root. "
+                    + "For a planned replacement, stop publication and removal. "
+                    + "Drain holders and settle pending publications. "
+                    + f"Verify the replacement before updating {path}.",
+                )
+            if any(root.is_relative_to(other) or other.is_relative_to(root) or list(identity) == fields[str(other)]
+                   for other in map(Path, fields)):
+                raise ValueError(f"{root}: the publication root overlaps a recorded root")
+            if identity[1]:
+                fields[str(root)] = list(identity)
+                changed = True
+        if changed:
+            atomic_file.write_locked_atomic(path, json.dumps(fields, sort_keys=True), mode=0o600)
+
+
+@dataclass(frozen=True)
+class EmptyPublicationHold:
+    """A publication request without protected names."""
+
+
+@dataclass(frozen=True)
+class LockedPublicationHold:
+    keys: frozenset[PublicationKey]
+    state: Path
+
+    def __post_init__(self) -> None:
+        if not self.keys:
+            raise ValueError("a publication lock requires protected names")
+
+    def covers(self, key: PublicationKey) -> bool:
+        return any(parent.contains(key) for parent in self.keys)
+
+
+type PublicationHold = EmptyPublicationHold | LockedPublicationHold
+
+
+_publication_hold: ContextVar[PublicationHold | None] = ContextVar("publication_hold", default=None)
+
+
+@contextmanager
+def hold_publication_names(names: Collection[PublicationName], *, wait: bool = False,
+                           borrow: bool = True) -> Generator[PublicationHold]:
+    """Hold each changed name exclusively and its ancestors shared."""
+    verified = {name: _publication_name(name) for name in names}
+    keys = frozenset(name.key for name in verified.values())
+    outer = _publication_hold.get()
+    if borrow and outer is not None:
+        if keys and (not isinstance(outer, LockedPublicationHold) or not all(map(outer.covers, keys))):
+            raise ValueError("the publication needs names outside its outer hold")
+        yield outer
+        return
+    if not keys:
+        hold = EmptyPublicationHold()
+        token = _publication_hold.set(hold)
+        try:
+            yield hold
+        finally:
+            _publication_hold.reset(token)
+        return
+    state = _publication_state(tuple(key.root for key in keys))
+    locked = LockedPublicationHold(keys, state)
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if state.resolve(strict=True) != state:
+        raise ValueError(f"{state}: the publication state must identify a private directory")
+    _bind_publication_roots(state, verified.values())
+    prefixes = {PublicationKey(key.root, key.components[:length]) for key in keys
+                for length in range(1, len(key.components) + 1)}
+    with ExitStack() as held:
+        for key in sorted(prefixes, key=lambda prefix: (prefix.root, len(prefix.components), prefix.components)):
+            lock = state / "prefixes" / _publication_digest((str(key.root), *key.components))
+            _ = held.enter_context(_publication_lock(state, lock, exclusive=key in keys, wait=wait,
+                                                     busy=PublicationNameHeld(key)))
+        for name, previous in verified.items():
+            current = _publication_name(name)
+            if current != previous:
+                raise ValueError(f"{name.path}: the publication name changed during lock acquisition")
+        token = _publication_hold.set(locked)
+        try:
+            yield locked
+        finally:
+            _publication_hold.reset(token)
+
+
+@dataclass(frozen=True)
+class PublicationReservation:
+    """A durable operation that can still publish a protected location."""
+
+    operation: UUID
+    purpose: str
+    names: tuple[PublicationKey, ...]
+    destination: VerifiedPublicationName
+
+    @property
+    def protected_names(self) -> tuple[PublicationName, ...]:
+        return tuple(PublicationName(key.root, key.root.joinpath(*key.components)) for key in self.names)
+
+    def encode(self) -> str:
+        return json.dumps({
+            "purpose": self.purpose,
+            "names": [[str(key.root), list(key.components)] for key in self.names],
+            "destination": [str(self.destination.key.root), list(self.destination.key.components),
+                            self.destination.root_device, self.destination.root_inode, self.destination.mount,
+                            str(self.destination.ancestor), self.destination.device, self.destination.inode],
+        }, sort_keys=True)
+
+
+def _publication_key(value: object) -> PublicationKey:
+    if isinstance(value, list):
+        fields = cast(list[object], value)
+        if len(fields) == 2:
+            root, parts = fields
+            if isinstance(root, str) and isinstance(parts, list) and Path(root).is_absolute():
+                components = cast(list[object], parts)
+                if components and all(isinstance(part, str) and part not in ("", ".", "..") and "/" not in part
+                                      for part in components):
+                    return PublicationKey(Path(root), tuple(cast(list[str], components)))
+    raise ValueError("invalid staff publication name")
+
+
+def _read_publication_journal(path: Path, directory: int) -> str:
+    try:
+        descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError(f"{path}: invalid staff publication journal") from error
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError(f"{path}: invalid staff publication journal")
+        with os.fdopen(descriptor, encoding="utf-8", newline="", closefd=False) as source:
+            return source.read()
+    finally:
+        os.close(descriptor)
+
+
+def _read_publication_reservation(path: Path, directory: int) -> PublicationReservation:
+    return _decode_publication_journal(path, _read_publication_journal(path, directory))
+
+
+def _decode_publication_journal(path: Path, text: str) -> PublicationReservation:
+    fields = cast(object, json.loads(text))
+    if isinstance(fields, dict):
+        record = cast(dict[str, object], fields)
+        purpose, names, destination = (record.get(key) for key in ("purpose", "names", "destination"))
+        if isinstance(purpose, str) and isinstance(names, list) and isinstance(destination, list):
+            return _publication_reservation(path, purpose, cast(list[object], names), cast(list[object], destination))
+    raise ValueError(f"{path}: invalid staff publication journal")
+
+
+def _publication_reservation(path: Path, purpose: str, names: list[object],
+                             destination: list[object]) -> PublicationReservation:
+    match destination:
+        case [root, parts, int() as root_device, int() as root_inode, str() as mount,
+              str() as ancestor, int() as device, int() as inode]:
+            key = _publication_key([root, parts])
+            keys = tuple(_publication_key(name) for name in names)
+            if keys and Path(ancestor).is_absolute():
+                return PublicationReservation(UUID(path.stem), purpose, keys, VerifiedPublicationName(
+                    key, root_device, root_inode, mount, Path(ancestor), device, inode))
+        case _:
+            pass
+    raise ValueError(f"{path}: invalid staff publication journal")
+
+
+def _publication_journal(state: Path, operation: UUID) -> Path:
+    return state / "pending" / f"{operation}.json"
+
+
+class _PublicationDirectoryChanged(ValueError):
+    pass
+
+
+def _require_current_pending_directory(folder: Path, directory: int) -> None:
+    opened = os.fstat(directory)
+    message = f"{folder}: the staff publication journal directory changed"
+    try:
+        current = folder.lstat()
+    except OSError as error:
+        raise _PublicationDirectoryChanged(message) from error
+    if not os.path.samestat(current, opened):
+        raise _PublicationDirectoryChanged(message)
+
+
+@contextmanager
+def _open_pending_directory(folder: Path, *, create: bool = False) -> Generator[int]:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        state = os.open(folder.parent, flags)
+        try:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(folder.name, dir_fd=state)
+            directory = os.open(folder.name, flags, dir_fd=state)
+        finally:
+            os.close(state)
+    except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise ValueError(f"{folder}: invalid staff publication journal directory") from error
+        raise
+    try:
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def publication_proof(operation: UUID, purpose: str, destination: PublicationName,
+                      names: Collection[PublicationName], *,
+                      destination_is_managed: bool = True) -> PublicationReservation:
+    """Verify the destination and find its outstanding journal on this host."""
+    current = _publication_name(destination, allow_leaf_mount=not destination_is_managed)
+    keys = {_publication_name(name).key for name in names}
+    state = _publication_state(tuple(key.root for key in keys))
+    path = _publication_journal(state, operation)
+    with _open_pending_directory(path.parent) as directory:
+        pending = _read_publication_reservation(path, directory)
+        if keys != set(pending.names):
+            raise ValueError("the staff publication journal does not cover every affected name")
+        saved = pending.destination
+        if (pending.purpose != purpose or current.key != saved.key or current.mount != saved.mount
+                or (current.root_device, current.root_inode) != (saved.root_device, saved.root_inode)
+                or (current.ancestor, current.device, current.inode) != (saved.ancestor, saved.device, saved.inode)):
+            raise ValueError(f"{destination.path}: the staff publication proof changed")
+        _require_current_pending_directory(path.parent, directory)
+    return pending
+
+
+def _read_pending_publications(folder: Path, directory: int) -> Iterator[PublicationReservation]:
+    for name in os.listdir(directory):
+        entry = folder / name
+        if entry.suffix != ".json":
+            continue
+        with suppress(FileNotFoundError):
+            yield _read_publication_reservation(entry, directory)
+
+
+def _publication_ancestors(key: PublicationKey) -> Iterator[PublicationKey]:
+    for length in range(1, len(key.components) + 1):
+        yield PublicationKey(key.root, key.components[:length])
+
+
+@dataclass(frozen=True)
+class PendingPublicationIndex:
+    entries: tuple[PublicationReservation, ...]
+    exact: Mapping[PublicationKey, UUID]
+    descendants: Mapping[PublicationKey, UUID]
+
+    @classmethod
+    def read(cls, folder: Path, directory: int) -> PendingPublicationIndex:
+        entries = tuple(_read_pending_publications(folder, directory))
+        exact: dict[PublicationKey, UUID] = {}
+        descendants: dict[PublicationKey, UUID] = {}
+        for pending in entries:
+            for key in pending.names:
+                exact[key] = pending.operation
+                for parent in _publication_ancestors(key):
+                    descendants[parent] = pending.operation
+        return cls(entries, exact, descendants)
+
+    def overlaps(self, key: PublicationKey) -> UUID | None:
+        if (operation := self.descendants.get(key)) is not None:
+            return operation
+        for parent in _publication_ancestors(key):
+            if (operation := self.exact.get(parent)) is not None:
+                return operation
+        return None
+
+
+def _journal_identity(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+type _PendingGeneration = tuple[tuple[int, ...], tuple[tuple[str, tuple[int, ...]], ...]]
+
+
+def _pending_generation(directory: int) -> _PendingGeneration:
+    info = os.fstat(directory)
+    with os.scandir(directory) as entries:
+        journals = tuple(sorted((entry.name, _journal_identity(entry.stat(follow_symlinks=False)))
+                                for entry in entries if entry.name.endswith(".json")))
+    return _journal_identity(info), journals
+
+
+_publication_indexes: OrderedDict[tuple[Path, _PendingGeneration], PendingPublicationIndex] = OrderedDict()
+_publication_indexes_lock = Lock()
+
+
+def _read_publication_index(folder: Path, directory: int) -> PendingPublicationIndex:
+    generation = _pending_generation(directory)
+    key = (folder, generation)
+    with _publication_indexes_lock:
+        index = _publication_indexes.get(key)
+        if index is not None:
+            _publication_indexes.move_to_end(key)
+    if index is not None:
+        _require_current_pending_directory(folder, directory)
+        return index
+    index = PendingPublicationIndex.read(folder, directory)
+    current = _pending_generation(directory)
+    with _publication_indexes_lock:
+        _require_current_pending_directory(folder, directory)
+        if current != generation:
+            raise ValueError("the staff publication journals changed during indexing")
+        _publication_indexes[key] = index
+        _publication_indexes.move_to_end(key)
+        if len(_publication_indexes) > 16:
+            _ = _publication_indexes.popitem(last=False)
+    return index
+
+
+def _pending_directory_if_present(folder: Path, opened: ExitStack) -> int | None:
+    try:
+        return opened.enter_context(_open_pending_directory(folder))
+    except FileNotFoundError:
+        if os.path.lexists(folder):
+            raise
+        return None
+
+
+def _publication_index(state: Path) -> PendingPublicationIndex:
+    folder = state / "pending"
+    with ExitStack() as opened:
+        directory = _pending_directory_if_present(folder, opened)
+        if directory is None:
+            return PendingPublicationIndex((), {}, {})
+        return _read_publication_index(folder, directory)
+
+
+def pending_publication(purpose: str, names: Collection[PublicationName], *,
+                        operation: UUID | None = None) -> PublicationReservation | None:
+    """Find a journal by operation when the caller knows it."""
+    roots = {_publication_name(name).key.root for name in names}
+    hold = _publication_hold.get()
+    if not roots and isinstance(hold, LockedPublicationHold):
+        roots.update(key.root for key in hold.keys)
+    state = _publication_state(roots)
+    states = [state]
+    if operation is not None and not roots:
+        with suppress(LiveBuildRootInTest):
+            account = _account_publication_state(_publication_digest((socket.gethostname(),)))
+            if account != state:
+                states.append(account)
+    pending = None
+    with ExitStack() as opened:
+        directories: list[tuple[Path, int]] = []
+        for candidate in states:
+            folder = candidate / "pending"
+            directory = _pending_directory_if_present(folder, opened)
+            if directory is None:
+                continue
+            directories.append((folder, directory))
+            if operation is None:
+                entries = _read_publication_index(folder, directory).entries
+                matches = [entry for entry in entries if entry.purpose == purpose]
+                if len(matches) > 1:
+                    raise ValueError("several staff publication journals match this request")
+                if matches:
+                    pending = matches[0]
+                continue
+            path = _publication_journal(candidate, operation)
+            try:
+                journal = _read_publication_reservation(path, directory)
+            except FileNotFoundError:
+                continue
+            if journal.purpose != purpose:
+                raise ValueError("the staff publication journal does not match the receipt")
+            if pending is not None:
+                raise ValueError("several staff publication journals match this operation")
+            state, pending = candidate, journal
+        if pending is not None and _publication_state(tuple(key.root for key in pending.names)) != state:
+            raise ValueError("the staff publication journal uses the wrong publication state")
+        for folder, directory in directories:
+            _require_current_pending_directory(folder, directory)
+        return pending
+
+
+def publication_removal_use(names: Collection[PublicationName]) -> str:
+    """Check the indexed journals again after obtaining the removal leases."""
+    keys = tuple(_publication_name(name).key for name in names)
+    if not keys:
+        return ""
+    hold = _publication_hold.get()
+    state = (hold.state if isinstance(hold, LockedPublicationHold) and all(map(hold.covers, keys))
+             else _publication_state(tuple(key.root for key in keys)))
+    index = _publication_index(state)
+    for key in keys:
+        if (operation := index.overlaps(key)) is not None:
+            return f"staff publication {operation} remains unresolved"
+    for pending in _output_folder_protection().managed_move_names():
+        affected = _publication_name(pending).key
+        if any(key.contains(affected) or affected.contains(key) for key in keys):
+            return f"worktree move for {pending.path} remains unresolved"
+    return ""
+
+
+_parent_publication: ContextVar[frozenset[UUID]] = ContextVar("parent_publication", default=frozenset())
+
+
+@contextmanager
+def resume_publication(reservation: PublicationReservation) -> Generator[None]:
+    """Allow a nested staff write under the existing durable reservation."""
+    hold = _publication_hold.get()
+    if not isinstance(hold, LockedPublicationHold) or not all(map(hold.covers, reservation.names)):
+        raise ValueError("resuming staff publication requires a hold for every affected name")
+    token = _parent_publication.set(_parent_publication.get() | {reservation.operation})
+    try:
+        yield
+    finally:
+        _parent_publication.reset(token)
+
+
+def _create_publication_journal(path: Path, directory: int, text: str) -> None:
+    import secrets
+
+    for name in os.listdir(directory):
+        match = atomic_file.TEMPORARY_NAME.fullmatch(name)
+        if match is None or match.group("target") != path.name:
+            continue
+        pid = int(match.group("pid"))
+        if pid <= 1:
+            continue
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError, OverflowError):
+            try:
+                os.unlink(name, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                print(f"cannot remove abandoned staging file {path.with_name(name)}: {error}", file=sys.stderr)
+        except PermissionError:
+            pass
+    temporary = f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    descriptor = os.open(temporary, flags, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            os.fchmod(output.fileno(), 0o600)
+            _ = output.write(text)
+            output.flush()
+            os.fsync(output.fileno())
+        try:
+            os.link(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        except FileExistsError as error:
+            raise ValueError(f"staff publication {path.stem} already exists") from error
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
+    os.fsync(directory)
+
+
+def reserve_publication(operation: UUID, purpose: str, names: Collection[PublicationName],
+                        destination: PublicationName, *, destination_is_managed: bool = True) -> PublicationReservation:
+    """Save intent while the caller holds each affected name."""
+    verified = _publication_name(destination, allow_leaf_mount=not destination_is_managed)
+    keys = tuple(sorted({_publication_name(name).key for name in names}))
+    hold = _publication_hold.get()
+    if (not isinstance(hold, LockedPublicationHold) or not keys or (destination_is_managed and verified.key not in keys)
+            or not all(map(hold.covers, keys))):
+        raise ValueError("staff publication requires a hold for every affected name")
+    path = _publication_journal(hold.state, operation)
+    with _open_pending_directory(path.parent, create=True) as directory:
+        pending_entries = _read_publication_index(path.parent, directory).entries
+        for pending in pending_entries:
+            if pending.purpose == purpose and pending.names == keys:
+                _require_current_pending_directory(path.parent, directory)
+                return pending
+        for pending in pending_entries:
+            if pending.operation in _parent_publication.get():
+                continue
+            if any(key.contains(old) or old.contains(key) for key in keys for old in pending.names):
+                raise ValueError(f"staff publication {pending.operation} remains unresolved")
+        pending = PublicationReservation(operation, purpose, keys, verified)
+        _create_publication_journal(path, directory, pending.encode())
+        try:
+            _require_current_pending_directory(path.parent, directory)
+        except _PublicationDirectoryChanged:
+            os.unlink(path.name, dir_fd=directory)
+            os.fsync(directory)
+            raise
+    return pending
+
+
+def settle_publication(reservation: PublicationReservation) -> None:
+    """Clear the journal only after the caller confirms the publication outcome."""
+    hold = _publication_hold.get()
+    if not isinstance(hold, LockedPublicationHold) or not all(map(hold.covers, reservation.names)):
+        raise ValueError("settling staff publication requires a hold for every affected name")
+    path = _publication_journal(hold.state, reservation.operation)
+    with _open_pending_directory(path.parent) as directory:
+        text = _read_publication_journal(path, directory)
+        if _decode_publication_journal(path, text) != reservation:
+            raise ValueError("the staff publication journal changed")
+        _require_current_pending_directory(path.parent, directory)
+        os.unlink(path.name, dir_fd=directory)
+        os.fsync(directory)
+        try:
+            _require_current_pending_directory(path.parent, directory)
+        except _PublicationDirectoryChanged:
+            _create_publication_journal(path, directory, text)
+            raise
 
 
 class FixedCheckoutRegistration(Enum):
@@ -1934,6 +2712,7 @@ class LinuxMount:
     device: bytes
     root: Path
     point: Path
+    filesystem: bytes
 
 
 def _decode_mount_path(value: bytes) -> Path:
@@ -1963,10 +2742,13 @@ def _parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
         fields = line.split()
         if len(fields) < 10 or b"-" not in fields[6:]:
             raise ValueError("invalid Linux mount table entry")
+        separator = fields.index(b"-", 6)
+        if separator + 1 == len(fields):
+            raise ValueError("invalid Linux mount table entry")
         root, point = map(_decode_mount_path, fields[3:5])
         if not root.is_absolute() or not point.is_absolute():
             raise ValueError("invalid Linux mount path")
-        mounts.append(LinuxMount(int(fields[0]), fields[2], root, point))
+        mounts.append(LinuxMount(int(fields[0]), fields[2], root, point, fields[separator + 1]))
     return tuple(mounts)
 
 
@@ -5519,6 +6301,8 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
 
 
 class _OutputFolderProtection(Protocol):
+    def recorded_output_names(self, checkout: Path, /, *, verify_assignments: bool = False) -> tuple[Path, ...]: ...
+    def managed_move_names(self) -> Iterator[PublicationName]: ...
     def unprotected_output_folders(self, paths: tuple[Path, ...], root: Path, /) -> tuple[Path, ...]: ...
     def staff_home_output_use(self, path: Path, root: Path, /) -> str: ...
     def copy_removal_use(self, paths: tuple[Path, ...], root: Path, held: ExitStack,
