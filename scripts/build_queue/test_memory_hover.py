@@ -1389,13 +1389,22 @@ class MemoryHoverTests(unittest.TestCase):
 
     def test_the_running_table_shows_tokens_and_the_header_shows_the_pool(self) -> None:
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "waiters": [],
-                "walk": [{"name": "hana nextest", "queued": True, "pid": 10, "tokens": 3, "progress": {"kind": "NoProgress"}},
-                         {"name": "mac nextest", "queued": True, "pid": 11, "progress": {"kind": "NoProgress"}}]}
+                "walk": [{"name": "hana nextest", "queued": True, "machine": "natedev", "pid": 10, "tokens": 3,
+                          "progress": {"kind": "NoProgress"}},
+                         {"name": "mac nextest", "queued": True, "machine": "mac", "pid": 11,
+                          "progress": {"kind": "NoProgress"}}]}
         rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", data, walk=True)
         root = ElementTree.fromstring(f"<root>{rendered}</root>")
         self.assertEqual(root.findtext(".//th[@class='tokens']"), "Tokens")
         self.assertEqual(root.findtext(".//tr[@data-tip='row:fixture-run-0']/td[@class='tokens']"), "3")
         self.assertEqual(root.findtext(".//tr[@data-tip='row:fixture-run-1']/td[@class='tokens']"), "—")
+        with self.subTest(machine_filter="mac"):
+            title, filtered = cast(list[str], self.page_expression(
+                "(machineFilter = 'mac', renderWalk(data), [$('walk-title').textContent, $('walk').innerHTML])",
+                data, walk=True))
+            self.assertEqual(title, "Running, in start order (1)")
+            rows = ElementTree.fromstring(f"<root>{filtered}</root>").findall(".//tbody/tr")
+            self.assertEqual([row.get("data-tip") for row in rows], ["row:fixture-run-1"])
         gib = 1024 ** 3
         for pool, expected in (({"kind": "TokenPool", "total": 31, "free": 4, "memory_floor_bytes": 12 * gib, "paused": True},
                                 [("Total", "31"), ("Available", "4")]),
@@ -3706,6 +3715,8 @@ function fitLabels() {}
             functions += html[start:html.index('$("queue-action").addEventListener', start)]
             constants += """
 const document = {activeElement:null};
+$("walk").querySelector = () => ({prepend() {}});
+$("machine-filter").contains = () => false;
 function beginCapUpdate() { return null; }
 function showKillResults() {}
 let painted;

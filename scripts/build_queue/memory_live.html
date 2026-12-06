@@ -364,7 +364,10 @@ h3 { margin: 12px 0 4px; font-size: 0.88rem; font-weight: 600; }
 .error { color: var(--cap); font-weight: 600; }
 #mac-idle-alert { white-space: pre-line; }
 .bump-notices { margin-bottom: 8px; line-height: 1.3; overflow-wrap: anywhere; }
-.walk-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+.walk-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.walk-title-row { position: relative; display: flex; align-items: center; gap: inherit; min-height: 30px; }
+.walk-head.tokens-below { display: grid; gap: 4px 12px; }
+.walk-head.tokens-below .walk-tokens { margin-left: auto; }
 .walk-tokens { margin-left: auto; display: flex; align-items: baseline; gap: 6px; color: var(--ink-2); font-size: 0.86rem; }
 .walk-tokens dl { display: grid; grid-template-columns: repeat(2, max-content); gap: 0 6px; margin: 0; }
 .walk-tokens dt { text-align: left; }
@@ -572,6 +575,7 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 @media (max-width: 560px) {
   .card { padding: 14px 12px; }
   .walk-head { flex-wrap: wrap; gap: 4px; }
+  .walk-title-row { flex-wrap: wrap; }
   .walk-tokens { margin-left: 0; }
   .gauge { grid-template-columns: minmax(0, 1fr); row-gap: 6px; font-size: 0.75rem; }
   .gauge .gt { grid-column: 1 / -1; grid-row: 2; }
@@ -644,11 +648,20 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .aws-key-item { display: inline-flex; flex-wrap: wrap; gap: 2px 8px; }
 .aws-history { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line); }
 .aws-history h3 { margin: 0; font-size: 1rem; font-weight: 600; }
-#aws-costs .filter { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-#aws-costs .filter button { font: inherit; font-size: 0.86rem; color: var(--role-label-color, var(--ink-2)); background: transparent; border: 0; padding: 5px 12px; cursor: pointer; }
-#aws-costs .filter button + button { border-left: 1px solid var(--line); }
-#aws-costs .filter button[aria-pressed="true"] { background: var(--accent); color: #fff; }
-#aws-costs .filter button:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+:is(#aws-costs .filter, .machine-filter) { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+:is(#aws-costs .filter, .machine-filter) button { font: inherit; font-size: 0.86rem; color: var(--role-label-color, var(--ink-2)); background: transparent; border: 0; padding: 5px 12px; cursor: pointer; }
+:is(#aws-costs .filter, .machine-filter) button + button { border-left: 1px solid var(--line); }
+:is(#aws-costs .filter, .machine-filter) button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+:is(#aws-costs .filter, .machine-filter) button:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+.machine-filter { flex: none; }
+.walk-table .machine-filter { position: absolute; left: var(--machine-center); top: var(--title-center);
+  transform: translate(-50%, -50%); }
+.machine-filter button { display: grid; place-items: center; }
+.machine-filter svg { width: 18px; height: 18px; fill: none; stroke: currentColor;
+  stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+@media (max-width: 900px) {
+  .machine-filter button { padding-inline: 8px; }
+}
 .aws-scroll { overflow: auto; }
 .aws-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; margin-top: 6px; }
 .aws-table th, .aws-table td { padding: 6px 0; text-align: left; border-bottom: 1px solid var(--line); }
@@ -830,9 +843,27 @@ small .aws-point { cursor: help; }
 
   <section class="card">
     <div id="kill-results" role="status" aria-live="polite"></div>
-    <div class="walk-head"><span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span><div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div></div>
-    <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
-    <div class="walk-scroll"><div class="walk" id="walk"></div></div>
+    <div class="walk-scroll">
+      <div class="walk-head">
+        <div class="walk-title-row">
+          <span class="section-head" id="walk-title" data-tip="walkhead">Running, in start order</span>
+          <div class="filter machine-filter" id="machine-filter" role="group" aria-label="Filter running and waiting by machine">
+            <button type="button" data-machine-filter="linux" aria-pressed="false" aria-label="Linux" title="Linux">
+              <svg aria-hidden="true"><use href="#machine-linux"></use></svg>
+            </button>
+            <button type="button" data-machine-filter="mac" aria-pressed="false" aria-label="Mac" title="Mac and Mac Linux">
+              <svg aria-hidden="true"><use href="#machine-apple"></use></svg>
+            </button>
+            <button type="button" data-machine-filter="cloud" aria-pressed="false" aria-label="Cloud" title="Cloud">
+              <svg aria-hidden="true"><use href="#machine-cloud"></use></svg>
+            </button>
+          </div>
+        </div>
+        <div class="walk-tokens num" data-tip="tokens"><span>Tokens</span><dl id="walk-tokens"></dl></div>
+      </div>
+      <div class="bump-notices wait-note" id="bump-notices" role="status" hidden></div>
+      <div class="walk" id="walk"></div>
+    </div>
     <div class="queue-feedback" id="queue-feedback" hidden>
       <span id="queue-status" role="status"></span><button type="button" id="queue-action" hidden>Undo</button>
     </div>
@@ -1878,7 +1909,7 @@ const TIPS = {
   progress: () => [field('Build progress', '', 'title'), field('Blue', 'building'), field('Pink', 'testing')],
   walkhead: () => [field('Running, in start order', '', 'title'), field('Blue', 'in use now'), field('Hatching', 'reserved'),
     field('Dashed outline', 'waiting step'), field('Red line', 'queue cap')],
-  queuehead: d => [field('Queued', d.waiters.length, 'title'),
+  queuehead: d => [field('Queued', visibleQueueRows(d).length, 'title'),
     ...(d.queued_priority_units?.length ? [staffField('Priority', d.queued_priority_units)] : []),
     field('Order', 'submission order')],
   taken: d => legendTip('Taken', hasCap(d) ? d.memory.taken.bytes : null, 'Memory used or held by builds', [
@@ -3501,14 +3532,18 @@ function showQueue(d) {
 function showWalk(d) {
   const before = beginCapUpdate();
   displayedQueue = d;
-  const focusedMove = document.activeElement?.dataset.moveId;
+  const filter = $("machine-filter");
+  const focused = document.activeElement;
+  const focusedMove = focused?.dataset.moveId;
   renderWalk({...d, queueControls:{
     canMove:Boolean(d.move_revision && d.queueReady !== false && queueAccess?.token),
     lifted:queueDrag?.row.move.row_id,
     highlighted:queueHighlight
   }});
+  $("walk").querySelector(".walk-table").prepend(filter);
   showKillResults();
   fitLabels(before);
+  if (filter.contains(focused)) focused.focus({preventScroll:true});
   if (focusedMove) $("walk").querySelector(`.queue-grip[data-move-id="${CSS.escape(focusedMove)}"]`)?.focus({preventScroll:true});
 }
 
@@ -3575,7 +3610,8 @@ function previewQueueMove(neighbor) {
   items.splice(from, 1);
   items.splice(to, 0, drag.row);
   drag.items = items;
-  drag.destination = to === 0 ? {kind:"QueueHeadDrop"}
+  const filteredKeyboardMove = drag.pointer === null && machineFilter !== "all";
+  drag.destination = to === 0 && !filteredKeyboardMove ? {kind:"QueueHeadDrop"}
     : {kind:"QueueDrop", neighbor:neighbor.move.row_id, side:to < from ? "before" : "after"};
   const preview = queueWithOrder(drag.reading, lineWithMove(drag.reading.move_line, drag.row.move.row_id, drag.destination));
   const place = queuePlace(preview, drag.row.move.row_id);
@@ -3742,7 +3778,7 @@ $("walk").addEventListener("keydown", event => {
   else if (queueDrag.pointer !== null) return;
   else if (event.key === " " || event.key === "Enter") finishQueueDrag(true);
   else {
-    const items = queueDrag.items;
+    const items = queueDrag.items.filter(queueRowMatches);
     previewQueueMove(items[items.indexOf(queueDrag.row) + (event.key === "ArrowUp" ? -1 : 1)]);
   }
 });
@@ -4055,7 +4091,6 @@ function renderWalk(d) {
   const scale = d.total;
   const pct = (v) => `${v / scale * 100}%`;
   const tableRows = [];
-  const held = d.held_places || [];
   const {canMove, lifted, highlighted} = d.queueControls ?? {};
   const grip = row => {
     if (!canMove || !row.move || row.move.movable === false) return "";
@@ -4090,7 +4125,8 @@ function renderWalk(d) {
       `<td class="row-action">${actionName ? rowAdd(actionName) : ""}</td>` +
       `<td class="kill"${kill}${!kept && typeof pid === "number" ? ` data-pid="${pid}"` : ""}></td></tr>`);
   };
-  const ordered = d.walk.filter(row => row.kind === "cloud" || macRow(row) || placedRow(row) || row.queued && !row.ci);
+  const ordered = d.walk.filter(row => machineMatches(row.machine) &&
+    (row.kind === "cloud" || macRow(row) || placedRow(row) || row.queued && !row.ci));
   const runningCount = ordered.filter(row => row.kind !== "mac-unavailable").length;
   $("walk-title").textContent = `Running, in start order (${runningCount})`;
   const rows = ordered.map(r => {
@@ -4107,20 +4143,18 @@ function renderWalk(d) {
   notices.innerHTML = bumpLines.map(({unit, detail}) =>
     `<div>${unit ? `Bump for ${unitName(unit)}` : "Bumps"} ${esc(detail)}</div>`).join("");
   notices.hidden = !bumpLines.length;
-  const waitingCount = d.waiters.length, heldCount = held.length;
-  if (waitingCount || heldCount) tableRows.push(`<tr class="queue-head">${columns("#", STEP_TABLE_HEADERS.waiting)}</tr>`);
-  const units = waitingCount || heldCount ? d.queued_priority_units || [] : [];
+  const queue = visibleQueueRows(d);
+  if (queue.length) tableRows.push(`<tr class="queue-head">${columns("#", STEP_TABLE_HEADERS.waiting)}</tr>`);
+  const units = queue.length ? d.queued_priority_units || [] : [];
   const title = d.move_revision ? "Waiting, in queue order"
     : !units.length ? "Queued, in order of submission"
     : units.length === 1 ? `Queued, ${units[0]} first, then in submission order`
     : `Queued, ${units.join(" followed by ")} and then in submission order`;
   const titleHtml = d.move_revision || !units.length ? esc(title) : units.length === 1 ? `Queued, ${roleName(units[0])} first, then in submission order`
     : `Queued, ${units.map(unit=>roleName(unit)).join(' followed by ')} and then in submission order`;
-  rows.push(`<div class="walk-chart-head queue-head"><span class="queue-title section-head" title="${esc(title)}" data-tip="queuehead"><span>${titleHtml}</span><span> (${waitingCount + heldCount})</span></span>${rowMemory("room")}</div>`);
-  let localPosition = 0;
-  queueRows(d.waiters, held).forEach((w, i) => {
+  rows.push(`<div class="walk-chart-head queue-head"><span class="queue-title section-head" title="${esc(title)}" data-tip="queuehead"><span>${titleHtml}</span><span> (${queue.length})</span></span>${rowMemory("room")}</div>`);
+  queue.forEach(({row:w, place}, i) => {
     if (w.kind === "held") {
-      localPosition = w.position;
       const unit = ownerText(w.unit);
       const state = w.move && (w.move.row_id === lifted ? " queue-lift"
         : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
@@ -4133,8 +4167,6 @@ function renderWalk(d) {
       rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:`${w.unit} kept place`})}${rowLabel(labels)}</div>`);
       return;
     }
-    if (w.kind !== "cloud") localPosition = w.place ?? localPosition + 1;
-    const place = w.kind === "cloud" ? "cloud" : String(localPosition);
     const tip = `wait:${w.key}`;
     const state = w.move && (w.move.row_id === lifted ? " queue-lift"
       : w.move.row_id === highlighted ? " queue-highlight" : "") || "";
@@ -4166,6 +4198,30 @@ function renderWalk(d) {
   const shown = shownReading(d);
   renderTaken(shown);
   $("walk-tokens").innerHTML = tokenPoolRows(d.tokens).map(row => `<dt>${esc(row.label)}</dt><dd>${esc(row.value)}</dd>`).join('');
+}
+
+const machineFilterTargets = {
+  linux: new Set(["natedev"]),
+  mac: new Set(["mac", "mac-linux"]),
+  cloud: new Set(["aws", "claude-aws", "hana-aws", "hana-gpu"]),
+};
+let machineFilter = "all";
+const machineMatches = machine => machineFilter === "all" || machineFilterTargets[machineFilter].has(machine);
+
+function queueRowMatches(row) {
+  const targets = row.targets?.length ? row.targets : [row.machine];
+  return targets.some(machineMatches);
+}
+
+function visibleQueueRows(reading) {
+  let position = 0;
+  return queueRows(reading.waiters, reading.held_places ?? []).flatMap(row => {
+    // Assign positions before the filter hides rows.
+    if (row.kind === "held") position = row.position;
+    else if (row.kind !== "cloud") position = row.place ?? position + 1;
+    return queueRowMatches(row)
+      ? [{row, place:row.kind === "cloud" ? "cloud" : String(position)}] : [];
+  });
 }
 // The taken bar under the memory bar: the part inside the cap, then the part over it, past the dashed cap line.
 function renderTaken(shown) {
@@ -4255,6 +4311,18 @@ document.addEventListener('click', event => {
   dialog?.addEventListener('close', () => {
     if (!button.isConnected) document.querySelector(`tr[data-tip="${CSS.escape(key)}"] .row-add`)?.focus({preventScroll: true});
   }, {once: true});
+});
+
+$("machine-filter").addEventListener("click", event => {
+  const button = event.target.closest("[data-machine-filter]");
+  if (!button || (queueDrag && queueDrag.pointer !== null)) return;
+  if (queueDrag?.pointer === null) finishQueueDrag(false);
+  const selected = button.dataset.machineFilter;
+  machineFilter = machineFilter === selected ? "all" : selected;
+  for (const option of $("machine-filter").querySelectorAll("button")) {
+    option.setAttribute("aria-pressed", String(option.dataset.machineFilter === machineFilter));
+  }
+  if (displayedQueue) showWalk(displayedQueue);
 });
 
 
@@ -4706,8 +4774,29 @@ function fitWaitNotes() {
   notes.forEach((note, index) => note.style.setProperty("--note-room", rooms[index]));
 }
 
+function placeMachineFilter() {
+  const filter = $("machine-filter");
+  const table = filter.closest(".walk-table");
+  if (!table) return;
+  const head = table.closest(".walk-scroll").querySelector(".walk-head");
+  const column = table.querySelector("thead .machine").getBoundingClientRect();
+  const center = column.left + column.width / 2;
+  const width = filter.offsetWidth;
+  const tokensWidth = head.querySelector(".walk-tokens").offsetWidth;
+  const gap = parseFloat(getComputedStyle(head).columnGap);
+  head.classList.toggle("tokens-below", center + width / 2 + gap > head.getBoundingClientRect().right - tokensWidth);
+  const title = $("walk-title").getBoundingClientRect();
+  const bounds = table.getBoundingClientRect();
+  filter.style.setProperty("--machine-center", `${center - bounds.left}px`);
+  filter.style.setProperty("--title-center", `${title.top + title.height / 2 - bounds.top}px`);
+}
+
 function fitLabels(before = beginCapUpdate()) {
+  const scroll = $("walk").parentElement;
+  const scrollLeft = scroll.scrollLeft;
   fitWalkDetails();
+  placeMachineFilter();
+  if (scroll.scrollLeft !== scrollLeft) scroll.scrollLeft = scrollLeft;
   if (latest) placeMemoryBars(latest);
   fitWaitNotes();
   const line = $("walk").querySelector(".walk-bud");
