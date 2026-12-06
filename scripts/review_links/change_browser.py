@@ -1,4 +1,5 @@
 """Prepare every change once, with staff tabs and local browser navigation."""
+# pyright: reportImportCycles=false
 from __future__ import annotations
 
 import hashlib
@@ -972,7 +973,7 @@ def save_question_record(production: update_registration.QuestionScope, question
             raise change_page.AnswerRefused('choose an action on this card')
         label = 'feedback sent' if outcome == 'feedback' else outcome
         item['review_log'] = review_events.encode(review_events.append(
-            events, review_events.ReviewLog(now.astimezone(user_zone()), 'nate', label+': '+words)))
+            events, update_registration.question_review_event(item, now, 'nate', label+': '+words)))
         update_registration.write_question_record(current, assign_id=True, before_write=before_write)
         if current.status == 'closed':
             with review_items.after_store_write(question.key):
@@ -1098,9 +1099,11 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
     saved: change_page.StoredUserAnswer = {"saved": False, "source": str(question.record.path), "production": str(document),
         "owner": question.owner, "question": item["text"], "answer": answer, "message": message, "kind": outcome}
     page = change_page.UserQuestionPage(question.record.path, document, (question.record.path.stem,), "", saved)
+    queue_save = isinstance(save, QuestionQueueSave)
+    canonical_save = not queue_save or ("permission_refusals" in item and outcome in ("answer", "feedback"))
     # The delivery lock prevents startup recovery from reading an answer during its save.
     with status.locked():
-        if isinstance(save, QuestionQueueSave) and frontmatter(question.record.path).get("status") != ["open"]:
+        if queue_save and frontmatter(question.record.path).get("status") != ["open"]:
             raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page")
         previous_page = status.metadata_page(page)
         previous_slots = status.slots(page, page.rows[0])
@@ -1113,9 +1116,10 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
             status.request_attempts[attempt] = change_page.AttemptOwnership(status.path(page, page.rows[0]), "claimed")
 
         try:
-            if not isinstance(save, QuestionQueueSave):
-                save_question_record(production, question, outcome, words, save, before_write=claim_delivery,
-                                     recipient=recipient)
+            if canonical_save:
+                selected = SelectedQuestionSave() if isinstance(save, QuestionQueueSave) else save
+                save_question_record(production, question, outcome, words, selected,
+                                     before_write=claim_delivery, recipient=recipient)
             else:
                 claim_delivery()
                 if checked_route:
@@ -1126,7 +1130,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
         except BaseException as error:
             try:
                 if attempt in status.request_attempts:
-                    if not isinstance(save, QuestionQueueSave):
+                    if canonical_save:
                         status.write_slots(previous_page, page.rows[0], previous_slots)
                     else:
                         status.clear_locked(page, page.rows[0], status.slots(page, page.rows[0]), "verdict")
@@ -1138,7 +1142,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
         intent = replace(intent, recipients=(recipient,))
         page = replace(page, saved={**saved, "saved": True})
         status.mark_review_saved(page, page.rows[0], replace(slots, verdict=intent), intent)
-        if isinstance(save, QuestionQueueSave) and outcome != "skip":
+        if not canonical_save and outcome != "skip":
             with review_items.after_store_write(question.key):
                 update_registration.record_review_log(question.record.path,
                     ('feedback sent' if outcome == 'feedback' else outcome)+": "+words, owner=question.owner)
