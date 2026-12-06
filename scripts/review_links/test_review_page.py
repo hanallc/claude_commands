@@ -825,10 +825,17 @@ window.fetch=(url,options)=>{
  const motion=copy(id)?.getAnimations()[0];
  if(!motion || !posts.has(row.dataset.key)) throw new Error('The Response save must start the fade.');
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>saveReply});
- motion.finish();await nextFrame(2);
+ motion.finish();
+ // Under load a frame can take longer than the nextFrame fallback, so wait for the row to settle.
+ const settled=()=>{
+  const row=rows().find(item=>item.dataset.key===id);
+  return action==='question' ? row?.dataset.state==='Waiting' : !row;
+ };
+ for(const end=performance.now()+10000;!settled() && performance.now()<end;) await nextFrame();
  const current=rows().find(item=>item.dataset.key===id);
- check(postCount===1 && (action==='question' ? current?.dataset.state==='Waiting' : !current),
-  'A follow-up stays under Answers in Open. Got it removes the row.');
+ check(postCount===1 && settled(),
+  'A follow-up stays under Answers in Open. Got it removes the row. '+
+  JSON.stringify({postCount,present:Boolean(current),state:current?.dataset.state}));
  check(place()===before && filterControl.ownerId(selected('owner'))===row.dataset.owner &&
   selected('type')===responses && selected('show')===chip('show',show) && words.value==='which layout',
   'The Response submit keeps each filter and the sort. '+JSON.stringify({
