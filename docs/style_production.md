@@ -777,10 +777,13 @@ proof and its rules, and the unit text and the ticket gate read it. The classes:
   `types-live-with-their-behavior`, `split-by-type-ownership`): one item (a
   const, static, fn, struct, enum, type alias or impl) goes to its owning module
   or to a named shared owner (`constants.rs`, the type's module) in the same
-  crate. Its uses are re-pointed, and a re-export keeps every old path. It is
-  mechanical also where criteria 1 and 3 bar it. `prove_item_moves` finds that
-  only paths and `use` lines changed. The move is still held when the finding
-  names no destination, or when the move makes an import cycle or crosses crates.
+  crate. Point its uses to the new path or keep a re-export. Without a
+  re-export, the proof reads the text of every tracked file after the move.
+  It compares names in Unicode NFC form and counts names in comments and strings.
+  The move stays held if the proof cannot account for every occurrence.
+  The move is mechanical even where criteria 1 and 3 bar it.
+  The move stays held if the finding gives no destination, the move makes an
+  import cycle, or the move crosses crates.
 - `stale-allow-lint` (proof `lint_removal`; rule `test-module-allow-boilerplate`):
   a lint name goes out of an `allow` attribute in test code (a test file or a
   `#[cfg(test)]` item) when its pattern has no match in the attribute's scope,
