@@ -301,7 +301,7 @@ def transcript_records(source: Path, *, offset: int = 0,
                 break
             try:
                 fields = cast(object, json.loads(line))
-            except (json.JSONDecodeError, UnicodeDecodeError):
+            except (ValueError, RecursionError):
                 yield TornTranscriptRecord()
                 continue
             if isinstance(fields, dict):

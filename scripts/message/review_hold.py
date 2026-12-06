@@ -1136,6 +1136,20 @@ def reserved_director_batch_path(group_id: str) -> Path | None:
     return None
 
 
+def find_director_group_archive(name: str) -> Path | None:
+    """Find the exact archive when the reservation cannot identify its directory."""
+    for folder in _batch_directory().iterdir():
+        if not folder.name.startswith(DIRECTOR_BATCH_PREFIX) or folder.suffix != ".undeliverable":
+            continue
+        path = folder / name
+        try:
+            _ = path.stat()
+        except OSError:
+            continue
+        return path
+    return None
+
+
 def director_batch_generation(key: BatchRecipientKey) -> DirectorBatchGeneration | NoDirectorBatchGeneration:
     with _locked(key.state_path):
         return _read_state(key.state_path).generation
