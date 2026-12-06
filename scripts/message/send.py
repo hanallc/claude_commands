@@ -976,6 +976,10 @@ class DirectorBatchQueueUnreadable(OSError):
     """A queue that can hold the group receipt is unreadable."""
 
 
+class RelayRefusalUnreadable(OSError):
+    """The release cannot read the saved refusal."""
+
+
 class UncertainRelayDelivery(Result):
     """Keep the relay claim and report an unconfirmed review delivery."""
 
@@ -2496,10 +2500,13 @@ def relay_refusal_path(entry_id: str) -> Path:
 def relay_write_refused(entry_id: str) -> bool:
     if re.fullmatch(r"[a-f0-9]{32}", entry_id) is None:
         return False
+    path = relay_refusal_path(entry_id)
     try:
-        return relay_refusal_path(entry_id).read_text(encoding="utf-8") == entry_id
-    except (OSError, UnicodeError):
+        return path.read_text(encoding="utf-8") == entry_id
+    except FileNotFoundError:
         return False
+    except (OSError, UnicodeError) as error:
+        raise RelayRefusalUnreadable(f"could not read relay refusal {path}: {error}") from error
 
 
 def recover_relay_refusal(states: KeyStates, key: str, recipient: str,
@@ -2551,10 +2558,16 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         return ClaimGranted()
     reservation = pending["postmaster"]
     accepted = reservation["stage"] == "resolved" and reservation["outcome"] in ("delivered", "queued")
-    if (director_receipt_found is not True and reservation["stage"] in ("direct-relay-ready", "relay-unconfirmed")
-            and recover_relay_refusal(states, key, recipient, reservation)):
-        release_postmaster_claim(state, recipient, pending)
-        return ClaimGranted()
+    if director_receipt_found is not True and reservation["stage"] in ("direct-relay-ready", "relay-unconfirmed"):
+        try:
+            refused = recover_relay_refusal(states, key, recipient, reservation)
+        except RelayRefusalUnreadable as error:
+            if director_batch:
+                raise
+            return RepeatPending(str(error))
+        if refused:
+            release_postmaster_claim(state, recipient, pending)
+            return ClaimGranted()
     if director_receipt_found is not None and not accepted:
         if director_receipt_found:
             reservation = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
@@ -7801,6 +7814,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                 completion.close()
                 if isinstance(prior, RepeatAccepted) and time.monotonic() >= caller_deadline:
                     return released
+    except RelayRefusalUnreadable as error:
+        return Result("pending", str(error))
     except (staff.StaffUnreadable, DirectorBatchQueueUnreadable) as error:
         return Result("retry", str(error))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, staff.StaffRefused) as error:

@@ -3324,6 +3324,53 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
         self.assertTrue(send.once_accepted(batch.receipt))
 
+    def test_director_timer_preserves_the_claim_when_the_refusal_read_fails(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at, owner_alive=True, ready=True)
+        entry_id = receipt.removeprefix("Batch receipt: ")
+        refusal = send.relay_refusal_path(entry_id)
+        claim = send.DirectRelayClaim(batch.receipt, "session:recipient", entry_id)
+        finish_write = mock.Mock(side_effect=AssertionError("The final write started."))
+        with ExitStack() as locks:
+            def write_prefix() -> None:
+                acquired = locks.enter_context(file_lock.exclusive(send.STATE / ".lock", wait=False))
+                self.assertIs(acquired, file_lock.LockResult.ACQUIRED)
+
+            with (review_hold.try_director_release_locks(),
+                  self.assertRaisesRegex(TimeoutError, "the lock \\.lock is busy")):
+                _ = send.mark_direct_relay_write(claim, start_write=write_prefix, finish_write=finish_write)
+        finish_write.assert_not_called()
+        self.assertEqual(refusal.read_text(encoding="utf-8"), entry_id)
+        saved = send.read_key_states()[batch.receipt]
+        read_text = Path.read_text
+
+        def read(path: Path, encoding: str | None = None, errors: str | None = None,
+                 newline: str | None = None) -> str:
+            if path == refusal:
+                raise OSError(errno.EIO, "Refusal read failed")
+            return read_text(path, encoding=encoding, errors=errors, newline=newline)
+
+        callback = FakeProducerTimers(self.root).active_callbacks()[-1].callback
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(Path, "read_text", autospec=True, side_effect=read),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(send.main(callback), send.EXIT["pending"], output.getvalue())
+        self.assertIn("Refusal read failed", output.getvalue())
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(send.read_key_states()[batch.receipt], saved)
+        self.assertEqual(self.relayed, [])
+        self.assertFalse(key.state_path.with_suffix(".undeliverable").exists())
+        self.assertTrue(review_hold.has_producer_batch(key))
+        self.assertTrue(refusal.exists())
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=41)):
+            self.assertEqual(send.release_director_batch("recipient").outcome, "sent")
+            self.assertEqual(send.release_director_batch("recipient").outcome, "skipped")
+        self.assertEqual([message.key for message in self.relayed], [batch.receipt])
+        self.assertFalse(refusal.exists())
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertTrue(send.once_accepted(batch.receipt))
+
     def test_director_release_queues_an_unwritten_claim_after_the_limit(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at, ready=True)
