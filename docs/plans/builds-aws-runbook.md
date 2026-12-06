@@ -69,13 +69,19 @@ Boxes receive signed URLs and no scaler credential file.
 
 ## Regions, prices, and quotas
 
-`regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 19 regions.
+`regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 `us-east-2` is the home region for shared artifacts.
 Before deployment:
 
 1. Enable `eu-south-1` and `eu-south-2` on the AWS Account page.
 2. Confirm that each status is `ENABLED`.
-3. Allow all 19 regions in the `RegionFloor` statement of the Organizations policy `AdvancedModeRegionRestrictionSecurityControlPolicy`: `us-east-2`, `us-west-2`, `eu-north-1`, `eu-south-2`, `us-east-1`, `us-west-1`, `eu-south-1`, `ca-central-1`, `sa-east-1`, `eu-west-1`, `eu-west-2`, `eu-west-3`, `eu-central-1`, `ap-south-1`, `ap-northeast-1`, `ap-northeast-2`, `ap-northeast-3`, `ap-southeast-1` and `ap-southeast-2`.
+3. Allow the 11 regions in the `RegionFloor` statement of `AdvancedModeRegionRestrictionSecurityControlPolicy`.
+
+   | Area | Required regions |
+   | --- | --- |
+   | US | `us-east-2`, `us-west-2`, `us-east-1`, `us-west-1` |
+   | EU | `eu-north-1`, `eu-south-2`, `eu-south-1`, `eu-west-1`, `eu-west-2`, `eu-west-3`, `eu-central-1` |
+
 4. Make sure that no other statement in that policy denies EC2 in one of these regions.
 5. Preserve the current region permissions.
 
@@ -132,8 +138,8 @@ It does not use Cost Explorer or create resources.
 
 `prices` reads deployed-region configuration and candidate-region configuration without duplicates.
 It prints current Spot prices and applied Standard and G and VT quotas.
-The `prices` command includes the GPU types from `gpu_instance_types`.
-The hourly snapshot includes both `gpu_instance_types` and `hana_gpu_instance_types`.
+The `prices` command and the hourly snapshot include the enabled GPU types from `test_machines`.
+Add `off` after the vCPU count to disable a type for new launches.
 It prints no resource identities.
 
 `quota-request` requests Standard Spot quota in each configured gate region.
@@ -163,8 +169,8 @@ If a request has no creation time, the command uses its last update time.
 If a request has neither date, the command shows `age unknown`.
 The command keeps unknown status text and counts the request as open.
 A quota with no history prints `No requests.`
-The final summary lists regions whose applied GPU quota fits the trial and requests that remain open.
-The trial and report share the vCPU calculation over the types in `gpu_size_trial_spot_max_usd_per_hour`.
+The final summary lists the regions that fit every enabled GPU type and the requests that remain open.
+The report uses the largest vCPU count among the enabled GPU types in `test_machines`.
 An approved request does not prove that its value is applied.
 When every applied quota is too small, the summary says `no region has enough applied quota`.
 An unread applied GPU quota adds `unknown for <regions>` after the regions that fit.
@@ -250,6 +256,20 @@ The first run without saved digests deploys every region and saves each digest a
 An unreadable or invalid `regional-stack-digests.json` produces one warning and deploys every region.
 CloudFormation deployment can take several minutes per changed region.
 For a home-only change, regional time goes to network and image preparation and stack status checks.
+
+### Retire the List 2209 gate regions
+
+1. Deploy the 11 retained regions with `deploy.py up --workload gates --approve-resources`.
+2. Run `deploy.py retire-gate-regions --approve-destroy` after the deploy and its probes pass.
+3. Refresh the plan identity with `deploy.py plan-identity --approve-resources`.
+4. Open AWS Organizations → **Policies** → **Service control policies** in the management account.
+5. Open `AdvancedModeRegionRestrictionSecurityControlPolicy` and choose **Edit policy**.
+6. Remove the retired regions from `RegionFloor` → `Condition.StringNotEquals["aws:RequestedRegion"]`.
+7. Choose **Save changes**.
+
+Keep `RegionFloor` in place until the retirement command passes and its storage reads are complete.
+The command reports account-owned snapshots, volumes, log groups, and general-purpose buckets.
+The regional stacks use public NixOS images. Leave those images in place.
 
 ## Foundation maintenance
 
@@ -419,16 +439,16 @@ The existing gate policy remains unchanged.
 The separate GPU policy permits quota and offering reads.
 
 The second command checks the private scaler credential file and starts a transient service.
-The service checks candidate regions in their configured order.
-It selects the first region whose applied G and VT Spot quota fits the largest type the trial launches (`gpu_size_trial_spot_max_usd_per_hour`).
+The service reads the applied G and VT Spot quota in each deployed candidate region.
+A failed quota read excludes that region from the comparison.
+For each type, the service takes the cheapest live Spot offer within `cap.trial` in a region with enough quota.
 An unknown type-size vCPU count stops selection before AWS reads.
 If no region fits, the refusal shows the required vCPUs and each region's applied value.
 `gpu_spot_quota_request_vcpus` still controls the separate quota request size.
 It reports `not offered` for missing types.
 It reports `price above max` when no offered zone fits the configured maximum.
-It never substitutes another type or region.
-
 The service uploads the archive, closure, manifest, and runtime files to the home-region bucket.
+A booking outside the home region includes the cost to transfer `hana-tests.tar.zst` and the other downloaded inputs.
 It removes its temporary upload payload after upload, including an upload failure.
 When the online run ends, it saves the result or error and removes the archive, closure export, source tar, and Cargo cache.
 Metadata, reports, samples, and logs remain for comparison.
@@ -447,15 +467,16 @@ An unconfirmed termination blocks the next box.
 The service's `ExecStopPost` command repeats cleanup after a failure.
 It saves an error and removes large inputs when an interrupted worker leaves no final result.
 
-The ledger reserves the type maximum multiplied by the lifetime hours, plus the configured box extra.
+The ledger reserves compute at the type's maximum Spot price for the booked lifetime.
+The booking includes the estimated S3 LIST, root disk, and IPv4 costs in the selected region.
 It counts completed costs and open reservations against the same trial ID.
 It stops before the next reservation would exceed USD6.
 A restart cannot increase the trial's saved budget.
-The ledger uses the configured extra estimate until bill data establishes the completed cost.
+The ledger uses the estimate until bill data establishes the completed cost.
 
 `gpu_size_trial_root_gib=100` estimates space for the driver, runtime, archive extraction, and two runs.
 This size is an estimate, rather than a measured closure requirement.
-The box extra remains `gpu_size_trial_box_extra_usd=0.05`.
+Regions that meet the offer rules remain eligible regardless of their estimated extra cost.
 
 Each machine runs every selected test twice with zero retries.
 The report retains both statuses, wall times, and largest-process peak RSS values.

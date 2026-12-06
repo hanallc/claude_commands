@@ -56,7 +56,8 @@ class GuardWriteTests(GuardFixture):
             + f"# range: 0.001..\nreport_budget_seconds={seconds}\n")
 
     def hook(self, call: str, *, post: bool = False, codex: bool = False,
-             command: str = "", driver: str = DRIVER, session: str | None = None) -> subprocess.CompletedProcess[str]:
+             command: str = "", driver: str = DRIVER, session: str | None = None, fault: str = "",
+             timeout: float = TEST_HANG_GUARD_SECS) -> subprocess.CompletedProcess[str]:
         event = "PostToolUse" if post else "PreToolUse"
         if codex:
             prefix = "post" if post else "pre"
@@ -74,7 +75,7 @@ class GuardWriteTests(GuardFixture):
             "tool_name": "Bash" if command else "apply_patch" if codex else "Edit",
             "tool_input": tool_input, "hook_event_name": event,
         }
-        return self.run_fixture(["-c", driver, front, json.dumps(self.fixtures), ""], payload)
+        return self.run_fixture(["-c", driver, front, json.dumps(self.fixtures), fault], payload, timeout=timeout)
 
     def lines(self) -> list[dict[str, object]]:
         return [json_object(cast(object, json.loads(line))) for line in self.log.read_text().splitlines()]
@@ -197,6 +198,49 @@ if front in ("dispatch",""")
         line, = self.lines()
         self.assertEqual((line["event"], line["reason"]), ("partial coverage", "report budget expired"))
 
+    def test_codex_reuses_slow_enrollment_reads(self) -> None:
+        driver = DRIVER.replace('code = main(**dependencies)', dedent("""
+            import os
+            from scripts.production import staff
+
+            read_text = Path.read_text
+            staff_reads = {"enrollment": 0, "discovery": 0}
+            phase = "enrollment"
+            document_reads = 0
+
+            def slow_read(path, *args, **kwargs):
+                global document_reads
+                if path == Path(os.environ["STAFF_FILE"]):
+                    staff_reads[phase] += 1
+                    time.sleep(0.3)
+                if path.name == "owner-production-live.md":
+                    document_reads += 1
+                    time.sleep(3.1)
+                return read_text(path, *args, **kwargs)
+
+            def read_document(document):
+                global phase
+                if document.name == "owner-production-live.md":
+                    document.read_text()
+                    staff.local_snapshot()
+                    phase = "discovery"
+                elif str(document) in paths:
+                    staff.local_snapshot()
+                return resolve(document)
+
+            Path.read_text = slow_read
+            dependencies["resolver"] = read_document
+            code = main(**dependencies)
+            expected_discovery_reads = int(Path(front).name.startswith("pre-"))
+            assert staff_reads == {"enrollment": 1, "discovery": expected_discovery_reads}, staff_reads
+            assert document_reads == 1, document_reads
+        """))
+        self.assert_allow(self.hook("slow-reads", codex=True, driver=driver, timeout=8))
+        _ = self.tracked.write_text("# changed\n")
+        self.assert_allow(self.hook("slow-reads", codex=True, post=True, driver=driver, timeout=6))
+        line, = self.lines()
+        self.assertEqual(line["event"], "observed changes")
+
     def test_snapshot_requires_both_ids_and_post_fault_exits_zero(self) -> None:
         for call, session in (("", self.session_id), ("../bad", self.session_id), ("valid", "../bad")):
             result = self.hook(call, session=session)
@@ -208,6 +252,15 @@ if front in ("dispatch",""")
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertRegex(result.stderr, r"^showrunner guard report: [^\n]+\n\Z")
         self.assertFalse(self.log.exists())
+        for codex in (False, True):
+            with self.subTest(codex=codex, fault="malformed staff row"), self.malformed_staff_row():
+                result = self.hook("valid", post=True, codex=codex, session="unregistered-session")
+                self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+                self.assertIn("showrunner guard report: staff row must be an object", result.stderr)
+            with self.subTest(codex=codex, fault="stalled document"), self.stalled_document():
+                result = self.hook("valid", post=True, codex=codex, fault="stalled document")
+                self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+                self.assertIn("showrunner guard report: The local enrollment check exceeded its deadline.", result.stderr)
 
 
 class GuardReportReadinessTests(GuardReadinessFixture):

@@ -65,8 +65,9 @@ if command in ("register-local", "check-local", "wait-local"):
 source = Path(os.environ["TEST_REAL_RECORD"]).resolve().parents[2]
 if command == "constraints" and os.environ.get("TEST_ELIGIBLE_MAC"):
     Path(os.environ["CONF_DIR"], "build_targets.conf").write_text(
-        "targets=mac,natedev\\nkind.natedev=local\\nplatform.natedev=linux\\n"
-        + "kind.mac=ssh\\nplatform.mac=macos\\nsettings.mac=mac_test.conf\\n"
+        "targets=mac,natedev\\nkind.natedev=local\\nplatform.natedev=linux\\nenabled.natedev=on\\n"
+        + "kind.mac=ssh\\nplatform.mac=macos\\nsettings.mac=mac_test.conf\\nenabled.mac=on\\n"
+        + f"lanes.mac.{Path.cwd().name.lower()}=1\\nlanes.natedev.{Path.cwd().name.lower()}=unlimited\\n"
         + "# whole: 1..86400\\nunreachable_wait_seconds=45\\n")
 runpy.run_path(str(source / "scripts/build_targets/build_targets.py"), run_name="__main__")
 '''
@@ -139,7 +140,8 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
         })
         self.admission = caller_admission(self, self.fixture.root, self.fixture.environment)
         _ = (self.fixture.root / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\nenabled.natedev=on\n"
+            + f"lanes.natedev.{self.fixture.root.name.lower()}=unlimited\n"
             + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         controls = caller_provider_controls(self, self.admission)
         controls.set_host("natedev", placement.AllowedHost())
@@ -179,11 +181,14 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
             timeout=TEST_HANG_GUARD_SECS,
         )
 
-    def assert_refused(self, result: subprocess.CompletedProcess[str]) -> None:
+    def assert_refused(
+        self, result: subprocess.CompletedProcess[str], *, allow_nextest_version: bool = False,
+    ) -> None:
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("step refused", result.stdout + result.stderr)
         self.assertEqual([event for event in self.fixture.cargo_events()
-                          if event["args"][:1] != ["metadata"]], [])
+                          if event["args"][:1] != ["metadata"]
+                          and not (allow_nextest_version and event["args"] == ["nextest", "--version"])], [])
 
     def test_hold_usage_errors_and_crashes_refuse_before_cargo(self) -> None:
         for command in ("wait-local", "check-local"):
@@ -335,7 +340,10 @@ class VerifyChecksFailClosedTests(unittest.TestCase):
         })
         controls = caller_provider_controls(self, self.admission)
         controls.set_host("natedev", placement.TemporaryExclusion("blocked"))
-        self.assert_refused(self.fixture.verify("test", "sample", "--filter", "smoke", "--no-cache"))
+        result = self.fixture.verify("test", "sample", "--filter", "smoke", "--no-cache")
+        # A Mac assignment can check the nextest version before the release check.
+        self.assert_refused(result, allow_nextest_version=True)
+        self.assertIn("build hold check register-local failed (exit 1); step refused", result.stderr)
 
     def test_check_failure_cannot_continue_to_a_format_step(self) -> None:
         refused = self.fixture.root / "check-failed"

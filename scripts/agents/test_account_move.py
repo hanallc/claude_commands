@@ -346,7 +346,7 @@ class AccountMoveTests(ShutdownTestCase):
                     row = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
                     self.moves.failures[row.id] = "live process account is unreadable"
                 family = "codex:gpt-test:high" if state == "control codex" else "claude:opus:max"
-                _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producers": {row.name: family}})
+                _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producer_defaults": {"model": family}})
                 live = [accounts.LiveGroupMember(identity, row.name, "producers", self.root / ".claude1")] if state == "interrupted" else []
                 move = self.moves.move
                 def start(session: str, target: str, *, why: str) -> stop_resume.MoveResult:

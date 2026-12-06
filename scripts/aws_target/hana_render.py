@@ -10,6 +10,7 @@ import re
 from typing import cast
 
 from scripts.aws_target import hana_guest, hana_payload, hana_protocol, hana_receiver
+from scripts.build_targets import target_config
 from scripts.lib import conf
 
 
@@ -17,7 +18,7 @@ CHECKOUT = Path(__file__).resolve().parents[2]
 DATA_DEVICE = Path('/dev/sdf')
 HANA_TARGET_ALIAS_KEY = 'host'
 HANA_IMAGE_KEYS = (
-    'enabled', 'guard_grace_seconds', 'watchdog_check_seconds', 'permit_max_seconds',
+    'guard_grace_seconds', 'watchdog_check_seconds', 'permit_max_seconds',
     'step_cpu_limit', 'step_memory_gib', 'mount_timeout_seconds', 'aws_timeout_s', 'control_poll_seconds',
     'result_transfer_timeout_s', 'source_max_bytes', 'source_download_timeout_s',
 )
@@ -85,7 +86,9 @@ def main(argv: list[str] | None = None) -> int:
 def affects_guest_config(key: str, configuration: Path) -> bool:
     """Check whether the key selects an image setting for the Hana alias."""
     stem = configuration.stem
-    if stem == 'hana_aws' and key == HANA_TARGET_ALIAS_KEY:
+    if stem == 'build_targets' and key == 'enabled.hana-aws':
+        return True
+    if stem == 'hana_aws' and key in (HANA_TARGET_ALIAS_KEY, 'enabled'):
         return True
     keys = IMAGE_SETTINGS.get(stem, ())
     if not any(key == base or key.startswith(base + '.') for base in keys):
@@ -192,7 +195,9 @@ def guest_files(checkout: Path, configuration: Path | conf.ConfigRead, device: P
         raise ValueError(f'{folders}: {wait_key} must be nonnegative.')
     if float(retry) <= 0:
         raise ValueError(f'{folders}: {retry_key} must be positive.')
-    control = (*hana_guest.render_files(hana_guest.read_settings(parsed, recover_invalid=False), device=device),
+    registry = conf.read("build_targets") if workload.source.parent == conf.directory() else conf.read(targets)
+    enabled = target_config.target_enabled(registry, "hana-aws")
+    control = (*hana_guest.render_files(hana_guest.read_settings(parsed, enabled=enabled, recover_invalid=False), device=device),
                *hana_receiver.render_files(hana_receiver.read_settings(parsed, command_timeout_s=command_timeout)))
     return (
         *(RenderedGuestFile(Path(file.path.name), file.mode, file.content.encode()) for file in control),

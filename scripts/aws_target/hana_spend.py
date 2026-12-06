@@ -66,17 +66,20 @@ def _read_start_settings(configuration: conf.ConfigRead, *, enabled: bool, permi
         configuration.value('gp3_usd_per_gib_month', _positive_amount), permit_max_seconds)
 
 
-def _hana_on(configuration: conf.ConfigRead) -> bool:
-    """Read the Hana switch through aws_switch: an unattended reader counts an invalid value as off.
+def _hana_on() -> bool:
+    """Check the target switch and the lane for new Hana work."""
+    from scripts.build_targets import target_config
 
-    On natedev, the enabled value that hana_guest.read_settings gives is not used."""
-    return isinstance(aws_switch(configuration), AwsOn)
+    return (isinstance(aws_switch("hana-aws"), AwsOn)
+            and not isinstance(target_config.lane_limit(conf.read("build_targets"), "hana-aws", "hana"),
+                               target_config.ClosedLane))
 
 
 def read_settings(configuration: conf.ConfigRead) -> PermitSettings:
     """Read spending and guest safety limits before execution."""
-    safety = hana_guest.read_settings(configuration)
-    start = _read_start_settings(configuration, enabled=_hana_on(configuration),
+    enabled = _hana_on()
+    safety = hana_guest.read_settings(configuration, enabled=enabled)
+    start = _read_start_settings(configuration, enabled=enabled,
                                  permit_max_seconds=safety.permit_max_seconds)
     return PermitSettings(start.enabled, start.region, start.instance_type, start.fallback_instance_types,
         start.spot_max_usd_per_hour, start.root_gib, start.data_gib, start.daily_budget_usd,
@@ -138,7 +141,7 @@ def _setup_record_path(book: ledger.CostLedger) -> Path:
 def _preview_inputs(book: ledger.CostLedger, account: Path, workload: Path, lifecycle: Path) -> _PreviewInputs:
     versions: _PreviewInputs = {}
     for path in (book.path, book.launch_history_path, account, workload, lifecycle, _setup_record_path(book),
-                 conf.path('cloud_gate'), _REPOSITORY_GATE_CONFIG, *book.bill_paths()):
+                 conf.path('cloud_gate'), conf.path('build_targets'), _REPOSITORY_GATE_CONFIG, *book.bill_paths()):
         try:
             stat = path.stat()
         except FileNotFoundError:
@@ -183,8 +186,9 @@ class _PlacementPreview:
                 return saved.result
             self.cached = _NoPlacementPreview()
             with conf.diagnostics() as configuration_warnings:
-                permit = hana_guest.read_permit_window(configuration)
-                settings = _read_start_settings(configuration, enabled=_hana_on(configuration),
+                enabled = _hana_on()
+                permit = hana_guest.read_permit_window(configuration, enabled=enabled)
+                settings = _read_start_settings(configuration, enabled=enabled,
                                                 permit_max_seconds=permit.permit_max_seconds)
                 try:
                     max_age = configuration.whole('preview_max_age_s')

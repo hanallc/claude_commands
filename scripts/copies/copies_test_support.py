@@ -7,7 +7,9 @@ from pathlib import Path
 from unittest import mock
 import unittest
 
+from scripts.build_targets.target_config import lane_key
 from scripts.copies import copies
+from scripts.lib import conf
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lint import memory_test_support
 
@@ -35,14 +37,20 @@ def stop_before_copy(test: unittest.TestCase, copy_root: Path) -> Generator[None
         yield
 
 
-def copies_environment(root: Path, *, repository: str = "fixture",
+def copies_environment(root: Path, *, repository: str = "",
                        configuration: Path | None = None) -> dict[str, str]:
-    # Keep the keyword for callers that still pass it.
-    del repository
     private = private_copy_config(root, configuration=configuration)
-    copies = Path(private.environment["CONF_DIR"]) / "copies.conf"
+    config = Path(private.environment["CONF_DIR"])
+    copies = config / "copies.conf"
     _ = memory_test_support.write_config_fixture(copies,
         "git_timeout_seconds=10\nguard_timeout_seconds=10\n")
+    if repository:
+        key = lane_key("natedev", repository)
+        # The client uses its config folder. AdmissionFixture uses the fixture root.
+        for folder in dict.fromkeys((config, root)):
+            registry = folder / "build_targets.conf"
+            if not registry.exists() or key not in conf.settings(registry.read_text()):
+                _ = memory_test_support.write_config_fixture(registry, f"{key}=unlimited\n")
     return {
         **private.environment,
         "HOME": str(root),

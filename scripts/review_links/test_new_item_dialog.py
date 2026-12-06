@@ -3998,7 +3998,8 @@ window.fetch = (path, options = {}) => {
         legacy_hash = hashlib.sha256(json.dumps(["bug", f"{DISPLAY_WORDS}\n\n{new_item_dialog.MOCKUP_FIRST}", evidence, []], sort_keys=True).encode()).hexdigest()
         with (patch.dict(os.environ, fixture.environment()), patch.object(Path, "home", return_value=fixture.root),
               patch.object(staff, "snapshot", return_value=members)):
-            with patch.object(review_submissions, "_submission_fingerprint", return_value=legacy_hash):
+            with patch.object(review_submissions, "_submission_fingerprints",
+                              return_value=review_submissions.SubmissionFingerprints(current=legacy_hash)):
                 saved = review_submissions.submit(request, members=members)
             receipt_path = review_submissions.image_folder(saved).parent / "receipt.json"
             receipt = receipt_path.read_bytes()

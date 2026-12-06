@@ -37,6 +37,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 
+from scripts.agents.remote import local_machine
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import cargo_target_config
 from scripts.lib import file_lock
@@ -57,6 +58,8 @@ from scripts.buildlog.step_outputs_test_support import create_step_index, record
 from scripts.buildlog import index as build_index
 from scripts.buildlog import repository
 from scripts.copies.copies_test_support import copies_environment
+from scripts.production import staff
+from scripts.worktree import finished_worktrees, worktree_records
 if TYPE_CHECKING:
     from scripts.copies import copies
     from scripts.production.cli_fixture import ImmutableGitSeed
@@ -500,6 +503,128 @@ class DepInfoTests(SweepCase):
 
 
 class SweepTests(SweepCase):
+    def sweep_staff(self, home: Path, showrunner: str) -> staff.StaffSnapshot:
+        parent_id = staff.StaffId("retirement-showrunner")
+        unit_id = staff.StaffId("retirement-unit")
+        parent = staff.StaffRow(parent_id, "showrunner", showrunner, staff.STAFF_ROOT, current_session=parent_id)
+        unit = staff.StaffRow(unit_id, "unit", home.parent.name, staff.ReportsTo(parent_id), current_session=unit_id,
+                              worktree=staff.PresentWorktree(local_machine(), home))
+        return staff.StaffSnapshot((parent, unit))
+
+    def test_unused_folder_report_keeps_the_paths_and_sends_keyed_notices(self) -> None:
+        workspace = self.output_root / "worktrees"
+        source = self.output_root / "source"
+        (source / ".git").mkdir(parents=True)
+        unit = workspace / "fixture/unit"
+        repo_output = self.output_root / "build"
+        canary = write(repo_output / "fixture/unit/old-output/file")
+        finished = write(unit / "landed/file").parent
+        kept = finished_worktrees.WorktreeKeepReason
+        rows = tuple(finished_worktrees.KeptWorktree(write(unit / name / "file").parent, reason)
+                     for name, reason in (("dirty", kept.DIRTY), ("ahead", kept.AWAITING_MAIN),
+                                          ("held", kept.IN_USE), ("fresh", kept.UNSTARTED), ("home", kept.UNIT_HOME)))
+        _ = write_config_fixture(conf.path("build_folders"), "removal.mode=report\n")
+        with (mock.patch.object(build_folders, "build_root", return_value=repo_output),
+              mock.patch.object(copy_record, "worktree_root", return_value=workspace),
+              mock.patch.object(build_folders, "repo_word", return_value="fixture"),
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=source),
+              mock.patch.object(staff, "snapshot", return_value=self.sweep_staff(unit / "home", "fixture")),
+              mock.patch.object(finished_worktrees, "assess_unit_worktrees",
+                                return_value=(finished_worktrees.FinishedWorktree(finished), *rows)) as assess,
+              mock.patch.object(finished_output, "finished_build_folders",
+                                return_value=finished_output.FinishedBuildFolders(
+                                    (canary.parent,), (finished_output.FinishedNumberedCopy(canary.parent),))) as assess_outputs,
+              mock.patch.object(removal_guard, "remove_list") as remove_output,
+              mock.patch.object(sweep, "remove_finished_worktree") as remove_checkout,
+              mock.patch.object(finished_output, "remove_finished_numbered_copy") as remove_copy,
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send,
+              redirect_stdout(io.StringIO()) as printed):
+            args = ["--unused-folders", "--repo", str(source)]
+            self.assertEqual(sweep.main(args), 0, printed.getvalue())
+            self.assertEqual(sweep.main(args), 0, printed.getvalue())
+        self.assertEqual(assess.call_count, 2)
+        assert assess.call_args is not None
+        self.assertEqual(assess.call_args.args[:3], (source, unit, "unit"))
+        assert assess_outputs.call_args is not None
+        scope = cast(finished_output.RepositorySweep, assess_outputs.call_args.kwargs["scope"])
+        self.assertEqual(scope.checkout, source)
+        self.assertEqual(repo_output / scope.word, repo_output / "fixture")
+        for remove in (remove_output, remove_checkout, remove_copy):
+            remove.assert_not_called()
+        for path in (canary, finished / "file", *(row.path / "file" for row in rows)):
+            self.assertTrue(path.is_file(), path)
+        self.assertIn(f"kept for a manual removal list: {finished}", printed.getvalue())
+        commands = [cast(list[str], entry.args[0]) for entry in send.call_args_list]
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(commands[0], commands[1])
+        command = commands[0]
+        row = rows[0]
+        self.assertEqual(command[command.index("--to") + 1], "bob")
+        self.assertIn("--once-per-key", command)
+        self.assertEqual(command[command.index("--text") + 1],
+                         f"{row.path} kept: {row.reason.value}. It needs a person before removal.")
+
+    def test_sweep_notices_require_a_second_guard_refusal(self) -> None:
+        path = write(self.output_root / "refused/file").parent
+        refusal = finished_output.SweepFailure(finished_output.SweepFailureKind.GUARD_REFUSAL, "fixture refusal")
+        with mock.patch.object(sweep, "send_sweep_keep") as send:
+            for failures, expected in ((True, 0), (False, 0), (True, 0), (True, 1)):
+                notices = sweep.SweepNotices(observed={path})
+                if failures:
+                    notices.record_failure(path, refusal)
+                notices.publish()
+                self.assertEqual(send.call_count, expected)
+        assert send.call_args is not None
+        self.assertEqual(send.call_args.args[0], path)
+        self.assertEqual(send.call_args.args[2], "fixture refusal")
+
+
+    def test_repository_worktree_scope_uses_the_resolved_repository(self) -> None:
+        workspace = self.output_root / "worktrees"
+        source = self.output_root / "source"
+        (source / ".git").mkdir(parents=True)
+        unit = workspace / "fixture/unit"
+        unit.mkdir(parents=True)
+        (workspace / "elsewhere/unit").mkdir(parents=True)
+        finished = unit / "landed"
+        identity = staff.StaffId("fixture")
+        snapshot = staff.StaffSnapshot((staff.StaffRow(
+            identity, "unit", "unit", staff.STAFF_ROOT, current_session=identity),))
+        with (mock.patch.object(copy_record, "worktree_root", return_value=workspace),
+              mock.patch.object(build_folders, "repo_word", return_value="fixture"),
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=source),
+              mock.patch.object(staff, "snapshot", return_value=snapshot),
+              mock.patch.object(finished_worktrees, "assess_unit_worktrees",
+                                return_value=(finished_worktrees.FinishedWorktree(finished),)) as assess):
+            scope = finished_output.RepositorySweep(source)
+            rows = sweep.finished_worktree_rows(removal_guard.ListMode.PRINT_ONLY, scope=scope)
+            with self.assertRaisesRegex(ValueError, "expected the configured main checkout"):
+                _ = finished_output.RepositorySweep(source.with_name("elsewhere"))
+        self.assertEqual(rows, [sweep.FinishedWorktree(source, unit, finished)])
+        assess.assert_called_once_with(source, unit, "unit", snapshot, keep_unstarted=True)
+
+    def test_sweep_notices_require_a_second_failed_worktree_removal(self) -> None:
+        path = write(self.output_root / "worktrees/fixture/unit/landed/file").parent
+        row = sweep.FinishedWorktree(self.output_root / "source", path.parent, path)
+        failure = "cannot remove worktree: Permission denied"
+        with (mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
+              mock.patch.object(finished_worktrees, "finished_unit_worktrees", return_value=(path,)),
+              mock.patch.object(worktree_records, "git", return_value=subprocess.CompletedProcess([], 1, "", failure)),
+              mock.patch.object(sweep, "send_sweep_keep") as send):
+            for expected in (0, 1):
+                notices = sweep.SweepNotices()
+                token = sweep.SWEEP_NOTICES.set(notices)
+                try:
+                    self.assertEqual(sweep.remove_finished_worktree(row), 1)
+                finally:
+                    sweep.SWEEP_NOTICES.reset(token)
+                notices.publish()
+                self.assertEqual(send.call_count, expected)
+        assert send.call_args is not None
+        self.assertEqual(send.call_args.args[0], path)
+        self.assertEqual(send.call_args.args[2], "git worktree remove: " + failure)
+        self.assertTrue(path.is_dir())
+
     def test_budget_requires_a_recent_window_before_it_can_remove_output(self) -> None:
         target = self.target()
         roots, trees = [str(target.root)], [str(target.tree)]
@@ -1275,6 +1400,17 @@ class ReclamationTests(SweepCase):
         self.assertFalse(older.exists())
         self.assertFalse(newer.exists())
 
+    def test_an_approved_linux_list_removes_an_eligible_output(self) -> None:
+        folder = self.candidate("eligible", time.time() - DAY)
+        guard = self.guard(self.output_root)
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        with mock.patch.object(sweep, "form_folder_use", return_value=""):
+            sweep.assess_form_folders(guard, plan)
+        self.assertEqual(list(plan.rows), [folder])
+        self.assertTrue((folder / "output").is_file())
+        self.assertEqual(self.approve(plan, guard).splitlines(), [f"removed {str(folder)!r}"])
+        self.assertFalse(folder.exists())
+
     def test_directory_swapped_for_symlink_is_not_followed_or_credited(self) -> None:
         root = self.candidate("candidate", time.time() - DAY)
         outside = write(self.build_home / "outside" / "keep")
@@ -1412,12 +1548,49 @@ class ReclamationTests(SweepCase):
                 return os.stat_result((info.st_mode, info.st_ino, guard.root_identity[0] + 1, *info[3:]))
             return info
 
-        with (mock.patch.object(os, "fstat", side_effect=fstat_with_different_device),
-              mock.patch.object(removal_guard, "mount_id", return_value="fixture")):
+        guest = self.output_root.parent
+        info = guest.stat()
+        with (build_folders.verified_guest_removal_root(guest, (info.st_dev, info.st_ino)),
+              mock.patch.object(os, "fstat", side_effect=fstat_with_different_device)):
             self.assertEqual(self.approve(plan, guard).splitlines(), [
                 f"kept {str(folder)!r}: mount between the build root and the path, at the path, or below it: {folder}",
             ])
         self.assertTrue((folder / "output").is_file())
+        self.assertFalse(sweep.target_deletes_path().exists())
+
+    def test_approval_refuses_a_device_change_below_the_path_in_the_guest_root(self) -> None:
+        folder = self.candidate("different-device", time.time() - DAY)
+        child = folder / "child"
+        child.mkdir()
+        guard = self.guard(self.output_root)
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        with guard.check(folder) as checked:
+            stamp = removal_guard.fingerprint(folder, checked)
+            _ = plan.add_checked(checked, 0, "idle build folder", stamp)
+
+        child_info = child.stat()
+        read_stat = os.stat
+        with ExitStack() as checks:
+            def stat_with_different_device(path: int | str | bytes | os.PathLike[str] | os.PathLike[bytes], *,
+                                           dir_fd: int | None = None, follow_symlinks: bool = True) -> os.stat_result:
+                info = read_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+                if os.path.samestat(info, child_info):
+                    return os.stat_result((info.st_mode, info.st_ino, guard.root_identity[0] + 1, *info[3:]))
+                return info
+
+            def change_device_after_checks(_path: Path, _guard: removal_guard.RemovalGuard) -> str:
+                _ = checks.enter_context(mock.patch.object(os, "stat", side_effect=stat_with_different_device))
+                return ""
+
+            guest = self.output_root.parent
+            info = guest.stat()
+            with (build_folders.verified_guest_removal_root(guest, (info.st_dev, info.st_ino)),
+                  mock.patch.object(sweep, "form_folder_use", side_effect=change_device_after_checks)):
+                self.assertEqual(self.apply_review(plan, guard).splitlines(), [
+                    f"kept {str(folder)!r}: mount between the build root and the path, at the path, or below it: {child}",
+                ])
+        self.assertTrue((folder / "output").is_file())
+        self.assertTrue(child.is_dir())
         self.assertFalse(sweep.target_deletes_path().exists())
 
     def test_approval_refuses_a_link_at_the_configured_build_root(self) -> None:
@@ -3040,11 +3213,12 @@ class FloorTests(SweepCase):
         with scratch.removal_lock(tree.parent) as acquired:
             self.assertTrue(acquired)
             self.assertEqual(self.hold(base, 10 * GIB, [10 * GIB - 1, 10 * GIB], recorded=True)[0], 0)
+            measured = sweep.directory_blocks(str(outer))
         self.assertTrue(residue.exists())
         self.assertTrue(nested.exists())
         recorded = self.saved_record()
-        after = sweep.directory_blocks(str(outer))
-        self.assertEqual(recorded.build_cache_bytes, after)
+        self.assertEqual(recorded.build_cache_bytes, measured)
+        self.assertEqual(sweep.directory_blocks(str(outer)), before)
         scan_row, = [row for row in self.build_log_rows() if row.get("kind") == "floor_scan"]
         targets = cast(list[dict[str, object]], scan_row["idle_targets"])
         # Busy nested output is accounted outside the idle scan, never in its outer target.
@@ -8060,6 +8234,7 @@ class MacCullTests(SweepCase):
         tree, older = self.output("sample", now - 4 * DAY)
         newer = unit(tree, "deps", "newer", DEMO, now)
         _ = write_config_fixture(conf.path("mac_test"), "# range: 5e-324..\nmac_budget_gib.sample=0.00001\n")
+        _ = write_config_fixture(conf.path("build_targets"), "lanes.mac.sample=1\n")
         state = claim_state.StatePaths(self.build_home / "fixture-claims")
         repository = claim_state.MacRepositoryIdentity("sample", "sample", "sample.json", "sample",
                                                         claim_state.KnownMacHistoryKey("sample")).for_new_claim()

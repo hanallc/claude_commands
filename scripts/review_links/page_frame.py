@@ -7,7 +7,7 @@ import json
 import re
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cache
@@ -25,6 +25,32 @@ ICONS = Path(__file__).with_name("lucide")
 QUESTION_WAITING = "The {owner_role} will answer this"
 LIST_PAGE_PATH = "/console/list.html"
 STUDIO_PAGE_PATH = "/console/studio.html"
+
+# Lucide pencil from github.com/lucide-icons/lucide/blob/main/icons/pencil.svg.
+EDIT_PENCIL = (
+    '<svg class="lucide lucide-pencil" width="15" height="15" viewBox="0 0 24 24"'
+    ' fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"'
+    ' aria-hidden="true" focusable="false">'
+    '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352'
+    'a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>'
+)
+
+
+def list_row_toggle(number: str, label: str, **attributes: str) -> str:
+    """Render the button that opens and closes a List row."""
+    fields = "".join(f' {key.replace("_", "-")}="{html.escape(value, quote=True)}"'
+                     for key, value in attributes.items())
+    return ('<button type="button" class="list-toggle" aria-expanded="false"'
+            + f' aria-label="{html.escape(label, quote=True)}"{fields}>'
+            + '<span class="list-chevron" aria-hidden="true">›</span>'
+            + f'<span class="list-toggle-number">{html.escape(number)}</span></button>')
+
+
+LIST_ROW_TOGGLE_SCRIPT = """function setListRowToggle(button, expanded, label){
+ button.setAttribute('aria-expanded',String(expanded));
+ button.setAttribute('aria-label',label);
+}
+"""
 
 
 def list_item_fragment(keeper: str, number: int, *, only_item: bool = False) -> str:
@@ -47,7 +73,7 @@ def snapshot_generation() -> str:
     return _snapshot_generation
 
 
-OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "delivered", "disks", "images", "list", "aws_machines", "placement_disk",
+OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
                          "rebuilds", "review", "settings", "studio"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
@@ -173,7 +199,7 @@ OWNER_STYLE = """<style>
 .page-owner{display:flex;align-items:center;gap:8px;min-width:0;font:600 14px/1.4 system-ui,sans-serif}
 .page-owner-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .page-owner button{display:grid;place-items:center;flex:none;width:36px;height:36px;min-height:36px;
-margin:0;padding:7px;background:var(--card,#1a1a19);color:var(--ink-2,#c3c2b7);border:1px solid var(--line,#34332f);border-radius:8px;cursor:pointer}
+margin:0;padding:7px;background:var(--card,#1a1a19);color:var(--ink-2,#c3c2b7);border-radius:8px;cursor:pointer}
 .page-owner svg{width:18px;height:18px}
 [data-page-actions]{position:relative;flex:0 0 100%;display:flex;
 justify-content:flex-end;align-items:flex-start;gap:8px;max-width:100%;margin-bottom:8px;color:var(--ink,CanvasText)}
@@ -364,7 +390,7 @@ ITEM_TYPE_STYLES = {"bug": ("bug", "#ed876b"), "enhancement": ("sparkles", "#efb
 
 
 def icon_svg(name: str) -> str:
-    """Read a vendored Lucide icon without a path outside the icon folder."""
+    """Read a Lucide icon without a path outside the icon folder."""
     if not re.fullmatch(r"[a-z][a-z-]*", name):
         raise ValueError(f"unsupported console icon: {name}")
     source = (ICONS / f"{name}.svg").read_text(encoding="utf-8")
@@ -398,16 +424,18 @@ def item_type_symbols() -> str:
 
 
 def title(text: str, page: str, version: str = "", *, status_companion: str = "",
-          frozen_controls: str = "") -> str:
+          frozen_controls: str = "", status_options: Mapping[str, object] | None = None) -> str:
     """Build the title, refresh status, and optional frozen controls."""
-    settings = conf.read_or_repository("console")
-    status_page = "list" if page == "studio" else page
-    options = {"roundTripLimit": settings.number("status.round_trip_limit_seconds"),
-               "renderLimit": settings.number("status.render_limit_seconds"),
-               "readingDelay": settings.number("status.reading_delay_seconds"),
-               "ageLimit": settings.number(f"status.{status_page}.age_limit_seconds"), "zone": str(user_zone())}
-    if status_page in {"list", "review", "accounts", "images"}:
-        options["typingQuietSeconds"] = typing_quiet_seconds()
+    options = dict(status_options) if status_options is not None else {}
+    if status_options is None:
+        settings = conf.read_or_repository("console")
+        status_page = "list" if page == "studio" else page
+        options.update(roundTripLimit=settings.number("status.round_trip_limit_seconds"),
+                       renderLimit=settings.number("status.render_limit_seconds"),
+                       readingDelay=settings.number("status.reading_delay_seconds"),
+                       ageLimit=settings.number(f"status.{status_page}.age_limit_seconds"), zone=str(user_zone()))
+        if status_page in {"list", "review", "accounts", "images"}:
+            options["typingQuietSeconds"] = typing_quiet_seconds()
     icons = ''.join(f'<span data-status-icon="{state}"' + ('' if state == 'Reading' else ' hidden')
                     + '>' + icon_svg(icon) + '</span>' for state, icon in (
                         ('Live', 'radio'), ('Reading', 'loader-circle'), ('Late', 'clock-alert'),
@@ -582,13 +610,26 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const line=document.querySelector('[data-page-status]');
  const options=line ? JSON.parse(line.dataset.statusOptions) : {};
  const hidden=()=>document.visibilityState!=='visible' || window.frameElement?.hidden===true;
+ const hiddenAncestor=()=>{
+  for(let frame=window.frameElement?.ownerDocument?.defaultView?.frameElement;
+      frame;frame=frame.ownerDocument?.defaultView?.frameElement)
+   if(frame.hidden) return true;
+  return false;
+ };
+ const pageHidden=()=>hidden() || hiddenAncestor();
  const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const typingPause=pageTypingPause(options.typingQuietSeconds || 0);
  let last=null,failure='',reading=false,busy='',heldBeforeData='';
  let request=0,active=false,started=0,pending=null,timer,clock,delay;
  let trip=null,state='',nextAt=0;
  const duration=value=>Number(value)<10 ? Number(value).toFixed(2) : Number(value).toFixed(0);
- const held=()=>hidden() ? 'This page is hidden.' : hold();
+ const held=()=>pageHidden() ? 'This page is hidden.' : hold();
+ function setStatusLimits(value){
+  if(!line || !value || value===line.dataset.statusOptions) return;
+  const {roundTripLimit,renderLimit,readingDelay,ageLimit}=JSON.parse(value);
+  Object.assign(options,{roundTripLimit,renderLimit,readingDelay,ageLimit});
+  line.dataset.statusOptions=value;
+ }
  function draw(){
   if(!line) return;
   const reason=held(),age=last ? Math.max(0,Math.floor(Date.now()/1000-last.readAt)) : 0;
@@ -633,6 +674,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  }
  async function refresh(supersede=false){
   if(hidden()){draw();return;}
+  if(hiddenAncestor()){draw();return;}
   if(active && !supersede) return;
   const own=++request,current=()=>own===request;
   const pauseForTyping=()=>typingPause(current);
@@ -640,7 +682,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   try{
    const pause=pauseForTyping();
    if(pause) await pause;
-   if(!current() || hidden()) return;
+   if(!current() || pageHidden()) return;
    const began=performance.now();started=began;
    if(!last) reading=true;
    delay=setTimeout(()=>{if(current()){reading=true;draw();}},options.readingDelay*1000);
@@ -667,7 +709,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
   clearInterval(timer);clearInterval(clock);
   const period=Number(seconds());nextAt=performance.now()+period*1000;
   clock=setInterval(changed,1000);
-  if(!hidden() && period>0) timer=setInterval(()=>{
+  if(!pageHidden() && period>0) timer=setInterval(()=>{
    if(performance.now()>=nextAt){nextAt=performance.now()+period*1000;void refresh();}
   },period*1000);
   draw();
@@ -682,7 +724,7 @@ function createPageRefresh(load,seconds=()=>0,hold=()=>'',initial){
  const first=initial || (line?.dataset.readAt ? pageRefreshFacts() : null);
  if(first){const navigation=performance.getEntriesByType('navigation')[0];
   void present(first,navigation?.requestStart || started,request,true);}
- return {restart,refresh,changed,abandon,setBusy};
+ return {restart,refresh,changed,abandon,setBusy,setStatusLimits};
 }
 '''
 
@@ -737,6 +779,7 @@ def render_code_blocks(text: str, render_text: Callable[[str], str]) -> str:
 
 
 BUTTON_STATES = '''
+.page-owner button,.button-outline{border:1px solid color-mix(in srgb,var(--ink,CanvasText) 50%,var(--card,Canvas))}
 :where(button[aria-pressed=true]){--button-hover-tint:rgb(0 0 0 / 24%)}
 :where(:is(button:enabled,summary,th[aria-sort][tabindex="0"]):not([aria-disabled=true]):hover,
 label:hover>input:enabled+[data-button-face],tr[aria-expanded]:not([aria-disabled=true]):hover>:is(th,td)){
@@ -905,7 +948,7 @@ CONSOLE_DIALOG_STYLE = '''
  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-block: 20px 16px;
 }
 .console-dialog-frame > header h2 { margin: 0; font-size: 22px; line-height: 1.2; }
-.console-dialog-frame > header [data-close] {
+.console-dialog-frame > header [data-close], .console-close {
  flex: none; min-height: 30px; margin: 0; padding: 0; cursor: pointer;
  border: 0; border-radius: 6px; background: transparent; width: 30px; height: 30px;
  color: var(--ink-2, #c3c2b7); font-size: 22px; line-height: 1;
@@ -1406,7 +1449,7 @@ const RETRY_LIMIT_MS=120_000,KEEPALIVE_LIMIT=64*1024;
 const heldRequests=new Map();
 const newHoldId=()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
-function trackHeldRequest(key,id){
+function trackHeldRequest(key,id,releaseOnPageHide){
  const view=sendUndoHost().defaultView || window;
  const started=Date.now(),elapsed=performance.now();
  const expired=()=>Date.now()-started>=RETRY_LIMIT_MS || performance.now()-elapsed>=RETRY_LIMIT_MS;
@@ -1420,7 +1463,7 @@ function trackHeldRequest(key,id){
   if(request.closed) return;
   request.closed=true;
   request.closeToast?.();
-  fetch(SEND_HOLD_PATH+'/'+request.hold+'/send',
+  if(releaseOnPageHide) fetch(SEND_HOLD_PATH+'/'+request.hold+'/send',
    {method:'POST',headers:{[SEND_REQUEST_HEADER]:id},keepalive:true}).catch(()=>{});
  }
  view.addEventListener('pagehide',close);
@@ -1464,13 +1507,14 @@ async function showImmediateReceipt(request,response,filedReceipt){
  const {toast,text}=createSendToast();
  showFiledReceipt(toast,text,message,()=>toast.remove());
 }
-function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd}={}){
+function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=false,filedReceipt,onExpiry,onEnd,undoLabel}={}){
  const {hold}=request,{host,view,toast,text}=createSendToast();
  const button=host.createElement('button'),bar=host.createElement('div');
  const sent=receiver===null ? 'Saved.' : receiver ? 'Sent to '+receiver+'.' : 'Sent.';
  text.textContent=reason || (receiver || receiver===null ? sent : 'Sending.');
  if(reason) text.setAttribute('role','alert');
  button.type='button';button.textContent='Undo';
+ if(undoLabel) button.setAttribute('aria-label',undoLabel);
  const canUndo=!saved || Boolean(hold);
  if(canUndo){bar.dataset.sendUndoBar='';toast.append(button,bar);}
  const timing={duration:seconds*1000,easing:'linear',fill:'forwards'};
@@ -1574,14 +1618,15 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
-async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,undoText='',...init}={},
+async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
+                          undoText='',undoLabel,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const postSignal=init.signal ?? (requestTimeoutSeconds===undefined ? undefined : AbortSignal.timeout(requestTimeoutSeconds*1000));
  const headers=new Headers(init.headers);
- if(allowUndo) headers.set('X-Undo-Hold','1');
+ if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
  const body=String(init.body ?? '');
  const key=holdId ?? holdRequestId ?? JSON.stringify([new URL(url,location.href).href,headers.get('Content-Type'),body]);
- const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId());
+ const request=heldRequests.get(key) || trackHeldRequest(key,holdId ?? holdRequestId ?? newHoldId(),releaseOnPageHide);
  onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
  const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
@@ -1602,20 +1647,31 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  }
  const {hold,seconds}=await first.json();
  const resumable=Boolean(holdId);
- if(resumable && hold!==holdId) throw new Error('The send hold does not match this request.');
+ if(resumable && hold!==holdId && !joinHold) throw new Error('The send hold does not match this request.');
  request.releaseDueAt=releaseGraceEndsAt()+seconds*1000;
  let undoExpired=false;
  request.hold=hold;
  let undo=false;
+ if(joinHold && (request.closed || seconds<=0)) onHold?.(hold);
  if(!request.closed && seconds>0){
   // undoText names the action in the toast in place of the send words.
-  const shown=showSendUndo(request,seconds,receiver,{reason:undoText,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
+  const reason=typeof undoText==='function' ? undoText(seconds) : undoText;
+  const shown=showSendUndo(request,seconds,receiver,{reason,undoLabel,resumable,filedReceipt,onEnd:onUndoEnd,onExpiry:()=>{
    undoExpired=true;
    // The countdown runs on the animation clock, which can end a frame before the wall clock.
    // The slack keeps the wall release time then. A countdown that ends early still moves the release forward.
    request.releaseDueAt=Math.min(request.releaseDueAt,releaseGraceEndsAt()+COUNTDOWN_CLOCK_SLACK_MS);
   }});
-  onHold?.();
+  onHold?.(hold);
+  if(joinHold){
+   const result=readHeldResult(hold,request,false,true,{requestTimeoutSeconds});
+   try{
+    return await Promise.race([result,shown.then(undone=>{
+     if(undone===true) throw new SendUndone();
+     return result;
+    })]);
+   }finally{request.closeToast?.();request.finish();}
+  }
   undo=await shown;
  }
  if(undo===true){request.finish();throw new SendUndone();}
@@ -1654,10 +1710,13 @@ async function readHeldResult(hold,request,undo,resumable,
      }else if(nextRead) signal=nextRead();
      continue;
     }
+    if(response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone'){
+     request?.closeToast?.();
+     request?.finish();
+     throw new SendUndone();
+    }
     if(resumable || response.status!==404 || !request?.expired()) request?.finish();
     if(typeof undo==='function') await undo(response);
-    if(resumable && response.status===404 && response.headers.get('X-Send-Hold-Outcome')==='undone')
-     throw new SendUndone();
     return response;
    }catch(error){
     if(error instanceof SendUndone || ++failures>=30) throw error;
@@ -1674,9 +1733,9 @@ heldFetch.resume=(id,limits)=>{
  const request=heldRequests.get(id);
  return readHeldResult(request?.hold ?? id,request,false,true,limits);
 };
-heldFetch.showSaved=({hold,seconds,reason})=>{
+heldFetch.showSaved=({hold,seconds,reason,undoLabel})=>{
  const request={hold,closed:false};
- const done=showSendUndo(request,seconds,null,{saved:true,reason});
+ const done=showSendUndo(request,seconds,null,{saved:true,reason,undoLabel});
  return {done,close(){request.closed=true;request.closeToast();}};
 };
 function sendReceiver(control){

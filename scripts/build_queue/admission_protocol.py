@@ -45,6 +45,7 @@ from scripts.build_queue.admission_wire import (
     Identity as Identity,
     CallerCode as CallerCode,
     AdmitRequest as AdmitRequest,
+    EndStepPlanRequest as EndStepPlanRequest,
     ScopeTraceSampling as ScopeTraceSampling,
     ProcessTreeTraceSampling as ProcessTreeTraceSampling,
     TraceSampling as TraceSampling,
@@ -144,7 +145,7 @@ class CloudRow:
 class CloudQueueRead(records.QueueRead):
     """The queue reading includes cloud rows, slot capacity, used slots, and stale push counts."""
     cloud: tuple[CloudRow, ...] = ()
-    cloud_slots: int = 0
+    cloud_slots: int | None = 0
     cloud_gate_stale_pushes: int = field(kw_only=True)
     # Used slots count cloud places and current scaler assignments, as admission counts them.
     cloud_slots_used: int = field(default=0, kw_only=True)

@@ -1,0 +1,252 @@
+"""Render the open actions that need the user."""
+from __future__ import annotations
+
+import hashlib
+import html
+import time
+
+from scripts.lib import conf
+from scripts.review_links import change_page, for_you, page_frame, page_version
+
+PAGE_PATH = "/console/for-you.html"
+CLEAR_PATH = "/console/for-you-clear"
+READ_ERROR = "Some actions could not be read."
+PARTIAL_READ = "At least one record could not be read."
+
+
+def card(row: for_you.ForYouRow) -> str:
+    """Show the action details and the command in two columns."""
+    if (decision := row.decision) is not None:
+        sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
+                     ("If you do nothing:", decision.if_nothing))
+        lines = "".join(f'<p><strong>{label}</strong> {html.escape(sentence)}</p>'
+                        for label, sentence in sentences)
+        details = f'<div class="for-you-facts">{lines}</div>'
+    else:
+        reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
+        reason = "\n".join(reasons) or row.reason
+        details = f'<p>{html.escape(reason)}</p>'
+    body = f'<div><h2>{html.escape(row.title)}</h2>{details}'
+    clear_attr = ""
+    if row.question_href:
+        label = "Open Go ask" if row.key.startswith("list-go/") else "Open question"
+        href = html.escape(row.question_href, quote=True)
+        body += f'</div><div><a href="{href}" target="_top">{label}</a></div>'
+    else:
+        where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
+                 or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
+        close_line = html.escape(row.card_kind.close_line(row.machine))
+        body += (f'<div class="for-you-close"><span>{close_line}</span>'
+                 + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div></div>'
+                 + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
+                 + page_frame.copy_code_block(row.command) + '</div>')
+        clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
+    revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
+    return (f'<article class="for-you-card" data-action="{html.escape(row.key, quote=True)}"'
+            + clear_attr
+            + f' data-card-revision="{revision}">{body}</article>')
+
+
+def render(*, clear_token: str = "") -> bytes:
+    """Render the open cards with the shared page heading and live status."""
+    started, read_at = time.perf_counter(), time.time()
+    snapshot = for_you.read_for_console(include_running_revision=True)
+    settings = conf.read("review_links")
+    heading = page_frame.title("For you", "review", SCRIPT_VERSION)
+    return _render(snapshot, started, read_at, heading, settings.number("page_refresh_seconds"),
+                   settings.whole("page_request_timeout_seconds"), clear_token)
+
+
+def unavailable() -> bytes:
+    """Keep live refresh available even if the settings cannot be read."""
+    started, read_at = time.perf_counter(), time.time()
+    heading = page_frame.title("For you", "review", SCRIPT_VERSION, status_options={
+        "roundTripLimit": 1, "renderLimit": 1, "readingDelay": 1, "ageLimit": 45,
+    })
+    return _render(None, started, read_at, heading, 15, 15)
+
+
+def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: float, heading: str,
+            refresh_seconds: float, request_timeout_seconds: int, clear_token: str = "") -> bytes:
+    count_attr, cards = "", ""
+    show_empty = show_partial = False
+    if snapshot is not None and isinstance(count := snapshot.count_with_current_stores(allow_partial=True),
+                                           for_you.KnownOpenCount):
+        count_attr = f' data-count="{count.value}"'
+        open_count = snapshot.open_count
+        if isinstance(open_count, for_you.KnownOpenCount):
+            count_attr += ' data-count-confirmed'
+        elif isinstance(open_count, for_you.PartialOpenCount):
+            count_attr += ' data-count-partial'
+            show_partial = open_count.affected_parts != (for_you.ForYouCountPart.REBUILD_COMPARISON,)
+            if show_partial:
+                count_attr += ' data-count-stale'
+        cards = ''.join(map(card, snapshot.open_rows))
+        show_empty = count.value == 0 and not show_partial
+    else:
+        heading = heading.replace('data-page-facts', f'data-page-facts data-read-error="{READ_ERROR}"', 1)
+    sources = dict.fromkeys(source.source for source in snapshot.unavailable) if snapshot is not None else {}
+    source_notice = f"Unavailable sources · {', '.join(sources)}." if sources else ""
+    empty_hidden = "" if show_empty else " hidden"
+    partial_hidden = "" if show_partial else " hidden"
+    read_error_hidden = " hidden" if count_attr else ""
+    sources_hidden = "" if source_notice else " hidden"
+    unavailable_hidden = " hidden" if count_attr and not (source_notice or show_partial) else ""
+    body = (STYLE + heading
+            + '<p class="for-you-notice" data-for-you-notice role="alert" hidden></p>'
+            + f'<div data-for-you-cards data-refresh-seconds="{refresh_seconds}" '
+            + f'data-clear-token="{html.escape(clear_token, quote=True)}" '
+            + f'data-request-timeout-seconds="{request_timeout_seconds}"{count_attr}>'
+            + f'<p data-for-you-empty role="status"{empty_hidden}>Nothing needs you now.</p>'
+            + f'<p data-for-you-partial role="status"{partial_hidden}>{PARTIAL_READ}</p>'
+            + f'<div data-for-you-unavailable{unavailable_hidden}>'
+            + f'<p data-for-you-read-error role="status"{read_error_hidden}>{READ_ERROR}</p>'
+            + f'<p data-for-you-sources role="status"{sources_hidden}>{html.escape(source_notice)}</p>'
+            + '<button type="button" class="button-outline" data-for-you-retry>Retry</button></div>'
+            + cards + '</div>'
+            + '<script>' + page_frame.REFRESH_SCRIPT + page_frame.HELD_SEND_SCRIPT + SCRIPT + '</script>')
+    return page_frame.rendered(change_page.document(body, "For you"), started, read_at)
+
+
+STYLE = '''<style>
+main{max-width:none}
+[data-for-you-cards]{display:grid;gap:12px;margin-top:22px;font:15px/1.45 system-ui,sans-serif}
+[data-for-you-cards]>[hidden]{display:none}
+.for-you-card{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:24px;
+padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
+.for-you-card h2{font-size:18px;margin:0 0 6px}
+.for-you-card p{margin:0;color:var(--ink-2)}
+.for-you-facts{display:grid;gap:5px}
+.for-you-facts strong{color:var(--ink)}
+.for-you-notice{margin:16px 0 0;color:var(--warn,var(--ink))}
+.for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin-top:5px;color:var(--ink-2);font-size:13px}
+.for-you-close button{min-height:0;margin:0;padding:3px 9px;border-radius:9px;line-height:18px;font-family:inherit;font-size:inherit;
+ background:transparent;color:var(--ink);cursor:pointer}
+.for-you-card .for-you-instruction{font-weight:600;color:var(--ink);margin:0 0 7px}
+.for-you-card .code-block{margin:0}
+.for-you-card pre{background:var(--bg);border-color:var(--line);padding:9px 42px 9px 12px}
+.for-you-card [data-copy-code]{top:50%;transform:translateY(-50%)}
+@media (max-width:680px){.for-you-card{grid-template-columns:1fr;gap:14px}}
+</style>'''
+
+SCRIPT = r'''(() => {
+ const cards=document.querySelector('[data-for-you-cards]');
+ const empty=cards.querySelector('[data-for-you-empty]');
+ const partial=cards.querySelector('[data-for-you-partial]');
+ const unavailable=cards.querySelector('[data-for-you-unavailable]');
+ const readError=unavailable.querySelector('[data-for-you-read-error]');
+ const sources=unavailable.querySelector('[data-for-you-sources]');
+ const notice=document.querySelector('[data-for-you-notice]');
+ const pending=new Set(),cleared=new Set();
+ function drawCards(){
+  let hidden=0;
+  for(const card of cards.querySelectorAll('[data-clear-id]')){
+   card.hidden=pending.has(card.dataset.clearId) || cleared.has(card.dataset.clearId);
+   if(card.hidden) hidden++;
+  }
+  cards.dataset.hiddenCount=String(hidden);
+  empty.hidden=!cards.hasAttribute('data-count') || Number(cards.dataset.count)!==hidden || !partial.hidden;
+  const frame=window.frameElement;
+  frame?.toggleAttribute('data-clear-pending',pending.size>0);
+  frame?.dispatchEvent(new Event('for-you-snapshot',{bubbles:true}));
+ }
+ function apply(fresh){
+  const button=document.activeElement;
+  const focused=button?.matches('[data-copy-code]') && button.closest('[data-action]')?.dataset.action;
+  const old=new Map([...cards.querySelectorAll('[data-action]')].map(node=>[node.dataset.action,node]));
+  const next=[...(fresh?.querySelectorAll('[data-action]') ?? [])].map(node=>{
+   const previous=old.get(node.dataset.action);
+   old.delete(node.dataset.action);
+   if(previous?.dataset.cardRevision===node.dataset.cardRevision) return previous;
+   previous?.replaceWith(node);
+   return node;
+  });
+  for(const node of old.values()) node.remove();
+  let previous=unavailable;
+  for(const node of next){
+   if(previous.nextElementSibling!==node) previous.after(node);
+   previous=node;
+  }
+  for(const name of ['data-count','data-count-confirmed','data-count-partial','data-count-stale']){
+   const value=fresh?.getAttribute(name);
+   if(value==null) cards.removeAttribute(name);
+   else cards.setAttribute(name,value);
+  }
+  partial.hidden=fresh?.querySelector('[data-for-you-partial]')?.hidden!==false;
+  cards.dataset.clearToken=fresh?.dataset.clearToken ?? '';
+  readError.hidden=cards.hasAttribute('data-count');
+  sources.textContent=fresh?.querySelector('[data-for-you-sources]')?.textContent ?? '';
+  sources.hidden=!sources.textContent;
+  unavailable.hidden=readError.hidden && sources.hidden && partial.hidden;
+  if(focused && !button.isConnected){
+   cards.querySelector('[data-action="'+CSS.escape(focused)+'"] [data-copy-code]')?.focus({preventScroll:true});
+  }
+  drawCards();
+ }
+ async function clearCard(button){
+  const card=button.closest('[data-clear-id]'),id=card.dataset.clearId;
+  if(pending.has(id) || cleared.has(id)) return;
+  const title=card.querySelector('h2').textContent;
+  notice.hidden=true;notice.textContent='';
+  pending.add(id);drawCards();
+  try{
+   const response=await heldFetch('/console/for-you-clear',{
+    method:'POST',body:new URLSearchParams({token:cards.dataset.clearToken,card:id}),
+    requestTimeoutSeconds:pageRequestSeconds(),undoText:'Cleared.',
+   },null);
+   if(!response.ok){
+    const reply=await response.json().catch(()=>null);
+    throw new Error(reply?.reason || 'The clear failed.');
+   }
+   cleared.add(id);
+   void live.refresh(true);
+  }catch(error){
+   if(!(error instanceof SendUndone)){
+    notice.textContent='Could not clear '+title+'. '+(error.message || 'Try again.');
+    notice.hidden=false;
+   }
+  }finally{
+   pending.delete(id);drawCards();
+   if(!cleared.has(id) && document.activeElement===document.body){
+    cards.querySelector('[data-clear-id="'+CSS.escape(id)+'"] [data-for-you-clear]')?.focus({preventScroll:true});
+   }
+  }
+ }
+ async function refresh(_supersede,current){
+  try{
+   const response=await fetch(location.pathname,{cache:'no-store',signal:pageRequestSignal()});
+   if(!response.ok) throw new Error('The actions could not be read.');
+   const page=new DOMParser().parseFromString(await response.text(),'text/html');
+   if(!current()) return;
+   const fresh=page.querySelector('[data-for-you-cards]');
+   if(!fresh) throw new Error('The page has no action list.');
+   const facts=pageRefreshFacts(page);
+   live.setStatusLimits(page.querySelector('[data-page-status]')?.dataset.statusOptions);
+   apply(fresh);
+   const restart=cards.dataset.refreshSeconds!==fresh.dataset.refreshSeconds;
+   cards.dataset.refreshSeconds=fresh.dataset.refreshSeconds;
+   cards.dataset.requestTimeoutSeconds=fresh.dataset.requestTimeoutSeconds;
+   if(restart) live.restart();
+   // A selection can defer the reload after the cards and count update.
+   reloadForNewScript(page,()=>pending.size>0);
+   return facts;
+  }catch(error){
+   if(current()) apply(null);
+   throw error;
+  }
+ }
+ const live=createPageRefresh(refresh,()=>cards.dataset.refreshSeconds);
+ cards.addEventListener('click',event=>{
+  const button=event.target.closest('[data-for-you-clear]');
+  if(button) void clearCard(button);
+ });
+ cards.querySelector('[data-for-you-retry]').addEventListener('click',()=>live.refresh());
+ addEventListener('focus',()=>live.refresh());
+ addEventListener('message',event=>{
+  if(event.source===parent && event.origin===location.origin && event.data==='for-you-completed') live.refresh(true);
+ });
+ drawCards();
+})();'''
+
+SCRIPT_VERSION = page_version.script_version(change_page.DOCUMENT_ASSETS, STYLE, READ_ERROR, PARTIAL_READ,
+                                             page_frame.REFRESH_SCRIPT, page_frame.HELD_SEND_SCRIPT, SCRIPT)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from scripts.production.staff_test_support import unit_membership, fixture_member, ClaudeBackendFixture, StaffTestCase, fixture_runtime_id
+from scripts.production.staff_test_support import (
+    ClaudeBackendFixture, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, unit_membership,
+)
 
 from scripts.lib import build_folders, names
 from scripts.lib.atomic_file import write_text_atomic
@@ -65,6 +67,7 @@ class NativeClaudeUnitTests(StaffTestCase):
         super().setUp()
         _ = self.fixture_git(self.root, "init", "-qb", "main")
         _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
+        create_staff_launch_claude_account("claude2", "native-unit-fixture@example.invalid")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"})))
 
     def pending_opening_fixture(self) -> tuple[add_unit.UnitLaunch, add_unit.LabeledSessionFound, Path, str, str]:
@@ -223,13 +226,15 @@ class NativeClaudeUnitTests(StaffTestCase):
         from scripts.accounts.accounts import NamedAccount
 
         caller = claude_catalog_environment(self.root / "caller-account", {"fable": "claude-fable-caller-fixture"})
-        selected = self.root / "selected-account"
+        selected = Path.home() / ".claude2"
         _ = claude_catalog_environment(selected, {"fable": "claude-fable-selected-fixture"})
-        for director_model, saved_model, expected in (
-            ("fixture", "", "fixture"),
-            ("fable", "", "claude-fable-selected-fixture"),
-            ("fixture", "fable", "claude-fable-selected-fixture"),
-            ("fixture", "claude-fable-saved-fixture", "claude-fable-saved-fixture"),
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                           {"production.claude": {"director": "fable:high"}}, update=True)
+        for director_model, saved_model in (
+            ("fixture", ""),
+            ("fable", ""),
+            ("fixture", "fable"),
+            ("fixture", "claude-fable-saved-fixture"),
         ):
             with (self.subTest(director=director_model, saved=saved_model),
                   patch.dict(os.environ, {**caller, "HERDR_BIN": MISSING_HERDR_BIN}),
@@ -239,10 +244,10 @@ class NativeClaudeUnitTests(StaffTestCase):
                   patch.object(herdr, "start_agent", return_value=herdr.PromptSubmitted(LAUNCHED_AT)) as start,
                   patch.object(herdr, "launch_agent", wraps=herdr.launch_agent) as launch):
                 _ = add_unit.launch_session(request, add_unit.DirectorAgent(director_model, add_unit.DefaultEffort()),
-                    "resume", NamedAccount("claude1", selected), model=saved_model)
+                    "resume", NamedAccount("claude2", selected), model=saved_model)
             arguments = cast(list[str], launch.call_args.kwargs["agent_arguments"])
             started = cast(list[str], start.call_args.args[3])
-            self.assertEqual(started[started.index("--model") + 1], expected)
+            self.assertEqual(started[started.index("--model") + 1], "claude-fable-selected-fixture")
             self.assertEqual(arguments[arguments.index("-n") + 1], "row-name")
             self.assertEqual(arguments[arguments.index("--remote-control") + 1], "row-name")
             self.assertEqual(launch.call_args.args[2], "row-name")
@@ -269,7 +274,7 @@ class NativeClaudeUnitTests(StaffTestCase):
 
         with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=backend.launch)):
             outcome = add_unit.launch_session(request, add_unit.DirectorAgent("fixture", add_unit.DefaultEffort()),
-                "/unit:direct plan.md", NamedAccount("claude1", backend.configuration))
+                "/unit:direct plan.md", NamedAccount("claude2", backend.configuration))
         self.assertIsInstance(outcome, herdr.PromptSubmitted)
         row = backend.before_opening.by_id(staff.StaffId(identity))
         assert row is not None

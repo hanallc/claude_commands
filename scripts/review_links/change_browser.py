@@ -1,4 +1,5 @@
 """Prepare every change once, with staff tabs and local browser navigation."""
+# pyright: reportImportCycles=false
 from __future__ import annotations
 
 import hashlib
@@ -26,7 +27,7 @@ from scripts.production.production_doc import Production, Refusal as ProductionR
 from scripts.production.issues import frontmatter, source_paths
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
-from scripts.review_links import change_page, console, new_item_dialog, page_frame, page_version, question_record, review_events
+from scripts.review_links import change_page, console, item_links, new_item_dialog, page_frame, page_version, question_record, review_events
 from scripts.review_links import review_items, review_save_bug, review_submissions, staff_names
 from scripts.review_links.change_page import ReviewBrowser as ReviewBrowser
 from scripts.statusline import rebuild_row
@@ -512,23 +513,30 @@ def text_sections(text: str, *, reviewed: bool = False) -> tuple[str, str]:
     return body, choice_list(choices)
 
 
-def question_parts(item: update_registration.OutstandingItem) -> tuple[str, str]:
+def question_parts(item: update_registration.OutstandingItem, *,
+                   targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                   location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> tuple[str, str]:
     """Return the question body and its choice buttons; a question stored as one text shows in sections."""
     if "parts" not in item:
         _, context = question_text(item)
         body, choices = text_sections(context, reviewed="reviewed" in item)
-        return body + followup_sections(item), choices
-    parts = item["parts"]
-    same = parts["ask"].strip().rstrip("?.").casefold() == item["text"].strip().rstrip("?.").casefold()
-    body = "" if same else page_frame.render_code_blocks(
-        parts["ask"], lambda part: f'<p class="question-ask">{change_page.inline_html(part)}</p>')
-    if parts["context"].strip():
-        body += '<h2>Context</h2>' + question_paragraphs(parts["context"])
-    if parts["items"]:
-        body += item_list(parts["items"])
-    if parts["recommend"].strip():
-        body += '<h2>Recommended</h2>' + change_page.review_text_html(parts["recommend"], inline=True)
-    return body + followup_sections(item), choice_list(parts["choices"])
+    else:
+        parts = item["parts"]
+        same = parts["ask"].strip().rstrip("?.").casefold() == item["text"].strip().rstrip("?.").casefold()
+        body = "" if same else page_frame.render_code_blocks(
+            parts["ask"], lambda part: f'<p class="question-ask">{change_page.inline_html(part)}</p>')
+        if parts["context"].strip():
+            body += '<h2>Context</h2>' + question_paragraphs(parts["context"])
+        if parts["items"]:
+            body += item_list(parts["items"])
+        if parts["recommend"].strip():
+            body += '<h2>Recommended</h2>' + change_page.review_text_html(parts["recommend"], inline=True)
+        choices = choice_list(parts["choices"])
+    body += followup_sections(item)
+    if targets:
+        body = item_links.link_html(body, targets.get, location)
+        choices = item_links.link_html(choices, targets.get, location)
+    return body, choices
 
 
 ANSWER_HELP = "A choice fills this. Edit it or write your own. Nothing sends until you press Answer."
@@ -867,7 +875,7 @@ def save_outcome(production: update_registration.QuestionScope, question: Waitin
     """Answer, send a follow-up or move the question to the end of its queue; return whom the message goes to."""
     text = question.record.item["text"]
     if outcome in ("answer", "feedback"):
-        return update_registration.answer(production, text, identities=identities, only_open=True)
+        return update_registration.answer(production, text, identities=identities, only_open=True, from_review=True)
     if outcome == "question":
         return update_registration.followup(production, text, words, identities=identities, recipient=question.owner)
     if outcome == "followup":
@@ -900,7 +908,7 @@ def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, 
 
         _ = update_registration.write_selected_item(
             question.record, production, "answer", lambda item, moment: item.update(asked_by=asker.id),
-            close=True, history=record_result)
+            close=True, history=record_result, closed_by="nate")
         return
 
     def record_followup(item: update_registration.OutstandingItem, now: datetime) -> None:
@@ -943,6 +951,7 @@ def save_question_record(production: update_registration.QuestionScope, question
             for event in ('Superseded followup: '+pending['text'], superseded):
                 events = review_events.append(events, review_events.ReviewLog(now, 'nate', event))
         if outcome in ('answer', 'feedback'):
+            current.item["closed_by"] = "nate"
             current = replace(current, status='closed')
         elif outcome in ('followup', 'question'):
             assert isinstance(recipient, str)
@@ -954,7 +963,7 @@ def save_question_record(production: update_registration.QuestionScope, question
             raise change_page.AnswerRefused('choose an action on this card')
         label = 'feedback sent' if outcome == 'feedback' else outcome
         item['review_log'] = review_events.encode(review_events.append(
-            events, review_events.ReviewLog(now.astimezone(user_zone()), 'nate', label+': '+words)))
+            events, update_registration.question_review_event(item, now, 'nate', label+': '+words)))
         update_registration.write_question_record(current, assign_id=True, before_write=before_write)
         if current.status == 'closed':
             with review_items.after_store_write(question.key):
@@ -1080,9 +1089,11 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
     saved: change_page.StoredUserAnswer = {"saved": False, "source": str(question.record.path), "production": str(document),
         "owner": question.owner, "question": item["text"], "answer": answer, "message": message, "kind": outcome}
     page = change_page.UserQuestionPage(question.record.path, document, (question.record.path.stem,), "", saved)
+    queue_save = isinstance(save, QuestionQueueSave)
+    canonical_save = not queue_save or ("permission_refusals" in item and outcome in ("answer", "feedback"))
     # The delivery lock prevents startup recovery from reading an answer during its save.
     with status.locked():
-        if isinstance(save, QuestionQueueSave) and frontmatter(question.record.path).get("status") != ["open"]:
+        if queue_save and frontmatter(question.record.path).get("status") != ["open"]:
             raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page")
         previous_page = status.metadata_page(page)
         previous_slots = status.slots(page, page.rows[0])
@@ -1095,9 +1106,10 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
             status.request_attempts[attempt] = change_page.AttemptOwnership(status.path(page, page.rows[0]), "claimed")
 
         try:
-            if not isinstance(save, QuestionQueueSave):
-                save_question_record(production, question, outcome, words, save, before_write=claim_delivery,
-                                     recipient=recipient)
+            if canonical_save:
+                selected = SelectedQuestionSave() if isinstance(save, QuestionQueueSave) else save
+                save_question_record(production, question, outcome, words, selected,
+                                     before_write=claim_delivery, recipient=recipient)
             else:
                 claim_delivery()
                 if checked_route:
@@ -1108,7 +1120,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
         except BaseException as error:
             try:
                 if attempt in status.request_attempts:
-                    if not isinstance(save, QuestionQueueSave):
+                    if canonical_save:
                         status.write_slots(previous_page, page.rows[0], previous_slots)
                     else:
                         status.clear_locked(page, page.rows[0], status.slots(page, page.rows[0]), "verdict")
@@ -1120,7 +1132,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
         intent = replace(intent, recipients=(recipient,))
         page = replace(page, saved={**saved, "saved": True})
         status.mark_review_saved(page, page.rows[0], replace(slots, verdict=intent), intent)
-        if isinstance(save, QuestionQueueSave) and outcome != "skip":
+        if not canonical_save and outcome != "skip":
             with review_items.after_store_write(question.key):
                 update_registration.record_review_log(question.record.path,
                     ('feedback sent' if outcome == 'feedback' else outcome)+": "+words, owner=question.owner)

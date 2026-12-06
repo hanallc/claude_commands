@@ -2,7 +2,7 @@
 """SessionStart hook: record the Claude launch of the herdr pane this session runs in.
 
 The entry is what a restore needs to resume the pane on its own account: see
-`scripts/agents/pane_record.py`. A session outside herdr gets nothing.
+`scripts/agents/pane_record.py`. The staff update also runs outside Herdr.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from scripts.agents import pane_record  # noqa: E402
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.lib import claude_flags
 from scripts.production import session_staff, staff  # noqa: E402
-from scripts.hooks import staff_session_identity  # noqa: E402
+from scripts.hooks import staff_session_identity, staff_start  # noqa: E402
 
 
 class HookInput(TypedDict, total=False):
@@ -61,10 +61,17 @@ def _caller_arguments(owner: herdr.ProvedClaudeForeground) -> list[str]:
 
 def main() -> None:
     environment = dict(os.environ)
+    raw = cast(object, json.load(sys.stdin))
+    if not isinstance(raw, dict):
+        return
+    fields = cast(dict[str, object], raw)
+    session_id = fields.get("session_id")
+    if isinstance(session_id, str) and session_id:
+        staff_start.record_hook_start(session_id, "claude")
+    payload = cast(HookInput, cast(object, fields))
     pane_id = environment.get("HERDR_PANE_ID", "")
     if environment.get("HERDR_ENV") != "1" or not pane_id:
         return
-    payload = cast(HookInput, json.loads(sys.stdin.read()))
     session = environment.get("HERDR_SESSION") or "default"
     try:
         owner = _check_pane_owner(session, pane_id)
@@ -83,8 +90,7 @@ def main() -> None:
     identity = staff_session_identity.handle(cast(Mapping[str, object], payload), environment)
     if identity is staff_session_identity.ClearIdentityResult.STAFFED:
         return
-    session_id = payload.get("session_id", "")
-    if not session_id:
+    if not isinstance(session_id, str) or not session_id:
         return
     if "-p" in arguments or "--print" in arguments:
         return

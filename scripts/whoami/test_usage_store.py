@@ -74,6 +74,21 @@ class UsageStoreTests(unittest.TestCase):
         self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]), credits)
         self.assertNotIn("credits", stored)
 
+    def test_claude_fable_reset_count_survives_timer_reuse_and_a_failed_read(self) -> None:
+        login = "fixture@example.invalid"
+        credits = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.UNKNOWN)
+        for minutes, count in enumerate((3, 0, None)):
+            with self.subTest(count=count):
+                at = READ + timedelta(minutes=2 * minutes)
+                report = Report("Claude", email=login, claude_credits=credits, limit_reset_count=count)
+                usage_store.save([report], at)
+                usage_store.save_timer_usage("selection", [report], at)
+                recent = usage_store.recent_timer_usage("selection", at + timedelta(minutes=1))
+                assert isinstance(recent, usage_store.RecentTimerUsage)
+                self.assertEqual(recent.reports[0].limit_reset_count, count)
+                usage_store.save([Report("Claude", email=login)], at + timedelta(minutes=1))
+                self.assertEqual(usage_store.load()[login].get("fable_reset_count"), count)
+
     def test_old_claude_credit_readings_have_unknown_payment_state(self) -> None:
         login = "fixture@example.invalid"
         file = usage_store.store_file()
@@ -82,6 +97,7 @@ class UsageStoreTests(unittest.TestCase):
             login: {"claude_credits": {"provider_use": "enabled", "at": READ.isoformat(), "spent_usd": 3.25}},
         }))
         stored = usage_store.load()[login]
+        self.assertIsNone(stored.get("fable_reset_count"))
         assert "claude_credits" in stored
         self.assertEqual(usage_store.stored_claude_credit_usage(stored["claude_credits"]),
                          agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED, spent_usd=3.25))

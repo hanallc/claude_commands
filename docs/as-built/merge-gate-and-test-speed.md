@@ -339,12 +339,13 @@ The gate bucket blocks public access, requires HTTPS, encrypts objects, and remo
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `instance_types.default` | `c7a.8xlarge m7a.8xlarge c7a.4xlarge m7a.4xlarge` | List the types for a run without `--box-type`. Use this order to break an exact price tie. |
-| `instance_types.allowed_for_testing` | `c7a.4xlarge m7a.4xlarge` | Supply more types that only a `--box-type` run can name. |
+| `machines` | Four CPU types | Read each type's kind and vCPUs. Use list order to break a price tie. |
+| `test_machines` | Two enabled GPU types and one off | List the trial types and their vCPUs. Add `off` as the fourth word to disable a type. |
+| `cap.trial` | `1.00` | Limit each test machine trial's Spot price in USD per hour. |
 | `slots` | `9` | Supply the later queue limit. |
 | `lifetime_minutes` | `20` | Bound preparation, tests, and result delivery. |
 | `root_gib` | `40` | Hold the disposable system and checkout. |
-| `spot_max_usd_per_hour` | `0.8` | Bound the Spot price and cost reservation. |
+| `cap.claude-aws.claude_commands` (`build_targets.conf`) | `0.80` | Limit the Spot price and cost reservation. |
 | `attempt_allowance_usd` | `0.02` | Reserve storage, IPv4, and transfer charges. |
 | `log_push_s` | `5` | Send progress logs. |
 | `result_poll_s` | `2` | Check remote results. |
@@ -626,12 +627,12 @@ Omit the inner `--repo` option or use `--repo .` or `--repo '{tree}'` to select 
 `gate-step` replaces `{tree}` with the prepared checkout path before validation and launch.
 The early check resolves only the named module paths in the snapshot.
 A standalone named run on natedev waits for the build hold to clear and takes one local admission reservation.
-A named run on natedev uses the build hold exemption for the unit in `max_runs.exempt_unit`.
+A named run on natedev uses the build hold exemption for the unit in `lanes.exempt_unit`.
 A named run on natedev uses a live ancestor's reservation when they share the admission queue or CPU pool.
 It reads the reservation from the state folder in the grant and checks that release has not started.
 The child runs one module at a time and takes no additional CPU slot.
 The Builds page shows the run while it holds the reservation.
-The reservation counts as one run under `max_runs.natedev.claude_commands`.
+The reservation counts as one run under `lanes.natedev.claude_commands`.
 Modules share the CPU slots and use the memory governor.
 A failed module can run once more alone.
 A named run on natedev has no time limit.
@@ -686,7 +687,12 @@ If tracked changes block the tree update, it restores the affected files to the 
 If rollback still fails, it reports `merge NOT undone; merge commit <hash>; blocking files: ...`.
 After SIGTERM or `KeyboardInterrupt`, the gate keeps the pending rollback in the recovery record.
 
-**Showrunner checkpoint checkout.** `merge_checkpoint.py` uses a private worktree per production under the merge lock.
+**Showrunner checkpoint checkout.** `merge_checkpoint.py` keeps one private gate worktree per repository and serving merge unit.
+The gate path is `<worktree root>/<repo word>/<merge unit>/gate`.
+Productions served by the same merge unit reuse the gate when their checkouts share a Git repository.
+The gate records the Git common directory and merge unit name as its owner.
+A production without a serving merge unit keeps its own gate under the production name.
+Each production keeps its own green records in a shared gate.
 The gate starts from the showrunner's committed merge branch tip and fast-forwards if origin is ahead.
 The command fetches the merge branch, then resolves checkpoint revisions in the invocation checkout.
 The command saves a creation intent before the shared checkout service registers the detached gate with a Git worktree lock.
@@ -694,7 +700,7 @@ If creation stops before it saves the owner record, the intent and the matching 
 The command refuses an unowned worktree and preserves its files.
 The gate checks checkpoint ancestry and runs merges and tests in the private worktree.
 Validation can test a formatter commit in a private copy and fast-forward the gate to that commit.
-Fixtures set `MERGE_CHECKPOINT_GATE_ROOT` to keep the gate inside the fixture.
+`MERGE_CHECKPOINT_GATE_ROOT` sets the gate path to `<root>/<owner name>`.
 A failed or stopped run before publication leaves the showrunner checkout and origin unchanged.
 A rerun starts from the showrunner tip unless the retained gate has a matching exact green record.
 The push names the tested commit, with the approved exception for a settings-only main move.
@@ -1252,7 +1258,10 @@ Batch lines refuse `--bump`, `--from-child`, and `--checkpoint` before any merge
 The outer command refuses positional item arguments.
 A batch can contain one item.
 
-1. Take the production merge lock once. While it holds the lock, `land_runs.landing` records every item's commit, so the units board says `waiting on running checkpoint`; a single land records its one commit the same way.
+1. Take the production merge lock once through `main_push_lock.merge_lock`.
+   `land_runs.landing` records each commit while the checkpoint holds the lock.
+   The units board shows `waiting on running checkpoint`.
+   A single checkpoint records its commit in the same way.
    Each item that lands or stops adds a row to `land_results.jsonl` (`land_runs.record_result`); the board shows the newest row of a checkpoint that has not landed.
 2. Fetch the merge branch and the unit branches from origin.
    If the merge branch fetch fails, ask each requester to send the checkpoint again when origin is available.
@@ -1262,7 +1271,13 @@ A batch can contain one item.
    Refuse the batch and name the item if it cannot resolve to a commit.
    Record each item's argument line and resolved commit in Git's internal directory, in batch order.
    Normalize shell quoting and keep the argument order.
-   Refuse a resend unless it matches the full saved row list in order.
+   If the rows differ, retire a stale record under the merge lock and start the new batch.
+   Changed rows can start a new gate if the refreshed origin merge branch contains none of the saved checkpoints.
+   Restore any missing drop result before retiring the old record.
+   Keep the record if the batch cannot verify its state or restore the drop result.
+   If the batch cannot read the record or its drop owner, the error names the record path and gives the cause.
+   It tells the user to check that no batch runs, remove the file, and resend the batch.
+   If origin contains a saved checkpoint, require the full saved row list in order.
 4. Resume a push only when the batch record names `green\t<tested commit>` and the clean gate holds that commit.
    Identify unpublished checkpoint merges by their subjects and second parents.
    Otherwise, start the gate at the showrunner's current merge branch tip and merge and test the pending rows again.
@@ -1273,8 +1288,12 @@ A batch can contain one item.
    Retest if main changes the push tip, except for settings-only main moves.
    Fast-forward the showrunner checkout only after a push and only when the checkout is clean and its tip is an ancestor.
 7. Complete each item's branch cleanup, receipt, review record, scratch cleanup and director result.
-   Retire the batch record after completion, or after a stop with no green tip or saved drop.
-   Keep a green record after a failed push so the same gate can resume it.
+   Retire the batch record after completion.
+   Stop cleanup keeps a pending record if the run started a push or the cached origin branch contains a saved checkpoint.
+   Stop cleanup preserves the green tip and saved drop for a matching resend.
+   The direct Git push and the validation publisher inherit the descriptor from `main_push_lock.held_merge_lock_fds`.
+   The publisher holds the merge lock until it exits, including after the batch process dies.
+   The next batch checks refreshed origin before it retires a record for changed rows.
    If record removal fails, report a warning and continue.
 
 A stop during test preparation, a red test or a main conflict returns every pending item.
@@ -1316,7 +1335,9 @@ On a matching resend, keep the dropped row out of the batch and check that each 
 The resend restores a missing drop result and does not print the notice again.
 It rebuilds survivors in order and runs every configured merge command.
 A red survivor gate stops the batch. The existing main advance policy also applies to survivors.
-If a survivor rebuild stops before publication, resend the same full batch.
+After a stop, resend the same full batch to resume its survivors.
+Send changed rows for a new gate if refreshed origin contains none of the saved checkpoints.
+The batch verifies or restores the drop result before the new gate.
 A retained green batch or a batch with a recorded drop cannot drop another row.
 A matching resend with an exact green tip can resume the push.
 If a resumed gate reports red, the batch returns every pending row for retry.
@@ -1394,7 +1415,7 @@ Fast-track then uses gate recovery to stop any recorded groups that remain.
 An empty helper module can pass discovery. A failed package import stops the check.
 The fast check imports each changed Python module after the tests pass.
 `config/fast_track.conf` supplies the size, file, time, push-attempt, and refused-path limits.
-Imports of refused repository modules also refuse the fix, including indirect imports.
+Fast-track refuses matches against `refused_paths` in the paths named on the command line or changed by the patch.
 
 `GitRunner` is the only place in `fast_track.py` that starts Git.
 It keeps successful reads of objects addressed by full hash for one `reconcile` pass.

@@ -23,10 +23,10 @@ Error messages retain the hook's whole stripped stderr (including traceback),
 or "exit N" when stderr is blank. A timeout discards all output and decisions.
 With no JSON and no errors, stdout stays empty.
 
-Each child inherits the dispatcher's imports. The copy policy child uses its
-loaded entry point. Other children load their hooks as fresh __main__ modules
-through importlib's bytecode cache. Each child's streams, file descriptors,
-argv, environment, cwd and signals are isolated from later hooks.
+Each child inherits the dispatcher's imports. The copy policy and showrunner
+guard children call their loaded entry points. Other children load their hooks
+as fresh __main__ modules through importlib's bytecode cache. Each child
+isolates its streams, file descriptors, argv, environment, cwd, and signals.
 The parent enforces the hook deadline independently of alarms in the child.
 The settings.json timeout covers the largest sum of matching hook budgets.
 PreToolUse reserves part of its 30-second overhead for the procfd guard.
@@ -41,6 +41,7 @@ import gc
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import selectors
@@ -52,7 +53,7 @@ import time
 import traceback
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO, NoReturn, TextIO, TypedDict, cast
 
@@ -62,17 +63,26 @@ PROCFD_GUARD_TIMEOUT_SECONDS = 5
 PRE_TOOL_USE_OVERHEAD_SECONDS = DISPATCH_OVERHEAD_SECONDS - PROCFD_GUARD_TIMEOUT_SECONDS
 
 
+@dataclass(frozen=True, kw_only=True)
+class HookBehavior:
+    check_enrollment: bool = False
+    show_diagnostics: bool = False
+    missing_report_is_fault: bool = False
+    resolve_timeout_in_child: bool = False
+
+
 @dataclass(frozen=True)
-class HookSpec:
+class HookSpec(HookBehavior):
     filename: str
     matcher: str | None
     timeout: float = 600
 
 
 @dataclass(frozen=True)
-class CopyPolicyHook:
+class CopyPolicyHook(HookBehavior):
     """The combined copy/scratch front, with a budget read at dispatch time."""
 
+    resolve_timeout_in_child: bool = True
     filename: str = "../copies/copy_guard.py"
     matcher: str = "Bash|Write|NotebookEdit"
 
@@ -83,9 +93,13 @@ class CopyPolicyHook:
 
 
 @dataclass(frozen=True)
-class ShowrunnerGuardHook:
+class ShowrunnerGuardHook(HookBehavior):
     """The dispatcher gives the guard time to report its own policy deadline."""
 
+    resolve_timeout_in_child: bool = True
+    check_enrollment: bool = True
+    show_diagnostics: bool = True
+    missing_report_is_fault: bool = True
     filename: str = "showrunner_guard.py"
     matcher: str = "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"
 
@@ -95,12 +109,21 @@ class ShowrunnerGuardHook:
 
         return hook_timeout()
 
+    @property
+    def fault_timeout(self) -> float:
+        from scripts.hooks.showrunner_guard import fault_scope_timeout
+
+        return fault_scope_timeout()
+
 
 SHOWRUNNER_GUARD = ShowrunnerGuardHook()
 
 
 @dataclass(frozen=True)
-class ShowrunnerGuardPostHook:
+class ShowrunnerGuardPostHook(HookBehavior):
+    resolve_timeout_in_child: bool = True
+    check_enrollment: bool = True
+    show_diagnostics: bool = True
     filename: str = "showrunner_guard_writes.py"
     matcher: str = SHOWRUNNER_GUARD.matcher
 
@@ -112,6 +135,7 @@ class ShowrunnerGuardPostHook:
 
 
 SHOWRUNNER_GUARD_POST = ShowrunnerGuardPostHook()
+HookRegistration = HookSpec | CopyPolicyHook | ShowrunnerGuardHook | ShowrunnerGuardPostHook
 
 
 @dataclass(frozen=True)
@@ -120,6 +144,7 @@ class HookResult:
     exit_code: int
     stdout: str
     stderr: str
+    show_diagnostics: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,6 +163,7 @@ PRE_TOOL_USE = (
     HookSpec("pre-tool-use-checkpoint-doc-gate.py", "Bash"),
     HookSpec("pre-tool-use-git-guard.py", "Bash", 10),
     CopyPolicyHook(),
+    SHOWRUNNER_GUARD,
 )
 POST_TOOL_USE = (
     HookSpec("post-tool-use-basedpyright.py", "Edit|MultiEdit|Write"),
@@ -145,6 +171,7 @@ POST_TOOL_USE = (
     HookSpec("post-tool-use-context-usage.py", None),
     HookSpec("post-tool-use-push-delivered.py", "PushNotification"),
     HookSpec("post-tool-use-sendmessage-miss.py", "SendMessage"),
+    SHOWRUNNER_GUARD_POST,
 )
 STOP = (
     HookSpec("compaction-marker-clear.py", None, 10),
@@ -155,6 +182,7 @@ STOP = (
 EVENTS = {"pre_tool_use": PRE_TOOL_USE, "post_tool_use": POST_TOOL_USE, "stop": STOP}
 HOOKS = Path(__file__).resolve().parent
 COPY_POLICY_PATH = (HOOKS / CopyPolicyHook.filename).resolve()
+SHOWRUNNER_GUARD_PATH = (HOOKS / SHOWRUNNER_GUARD.filename).resolve()
 SHOWRUNNER_GUARD_POST_PATH = (HOOKS / SHOWRUNNER_GUARD_POST.filename).resolve()
 
 
@@ -191,10 +219,19 @@ class HookDeadlineExpired(Exception):
     """The parent did not receive the hook result within its budget."""
 
 
+class InvalidHookOutput(ValueError):
+    """The output does not match the event's hook fields."""
+
+
 def _execute(path: Path) -> None:
     if path == COPY_POLICY_PATH:
         from scripts.copies.copy_guard import main as copy_policy_main
         copy_policy_main()
+        return
+    if path == SHOWRUNNER_GUARD_PATH:
+        from scripts.hooks.showrunner_guard import claude_front, emit
+
+        emit(claude_front(sys.stdin.read()))
         return
     if path == SHOWRUNNER_GUARD_POST_PATH:
         from scripts.hooks.showrunner_guard import post_tool_front
@@ -275,7 +312,7 @@ def _report_hook(path: Path, payload: str, output: BinaryIO,
     os._exit(0)
 
 
-def _read_hook_report(descriptor: int, deadline: float, pending: bytearray) -> bytearray:
+def _read_hook_report(descriptor: int, deadline: float, pending: bytearray) -> bytearray | None:
     end = pending.find(b"\n")
     with selectors.DefaultSelector() as selector:
         _ = selector.register(descriptor, selectors.EVENT_READ)
@@ -285,7 +322,7 @@ def _read_hook_report(descriptor: int, deadline: float, pending: bytearray) -> b
                 raise HookDeadlineExpired()
             block = os.read(descriptor, 65536)
             if not block:
-                return bytearray()
+                return None
             end = block.find(b"\n")
             if end >= 0:
                 end += len(pending)
@@ -295,7 +332,8 @@ def _read_hook_report(descriptor: int, deadline: float, pending: bytearray) -> b
     return report
 
 
-def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 600) -> HookResult:
+def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 600, *,
+             missing_report_is_fault: bool = False) -> HookResult:
     """Execute a child and keep its report if it arrives within the budget."""
     path = path.resolve()
     deadline = time.monotonic() + (HOOK_SETUP_SECONDS if callable(timeout) else timeout)
@@ -305,27 +343,38 @@ def run_hook(path: Path, payload: str, timeout: float | Callable[[], float] = 60
         if pid == 0:
             input_pipe.close()
             _report_hook(path, payload, output_pipe, timeout, deadline)
-        report = bytearray()
+        report: bytearray | None = None
         try:
             output_pipe.close()
             pending = bytearray()
             if callable(timeout):
                 budget = _read_hook_report(reader, deadline, pending)
-                if budget:
-                    report = _read_hook_report(reader, cast(float, json.loads(budget)), pending)
+                if budget is not None:
+                    child_deadline = cast(object, json.loads(budget))
+                    if not isinstance(child_deadline, (int, float)) or isinstance(child_deadline, bool) or not math.isfinite(child_deadline):
+                        raise ValueError("Invalid hook deadline.")
+                    report = _read_hook_report(reader, child_deadline, pending)
             else:
                 report = _read_hook_report(reader, deadline, pending)
+            if report is not None:
+                code, stdout, stderr = cast(tuple[object, object, object], json.loads(report))
+                if type(code) is not int or not isinstance(stdout, str) or not isinstance(stderr, str):
+                    raise ValueError("Invalid hook result.")
+                return HookResult(path.name, code, stdout, stderr)
         except HookDeadlineExpired:
+            if missing_report_is_fault:
+                return HookResult(path.name, 1, "", "The hook exceeded its deadline.")
             return HookResult(path.name, 0, "", "")
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            return HookResult(path.name, 1, "", "Invalid hook report.")
         finally:
             if not report:
                 with suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
             _, status = os.waitpid(pid, 0)
-    if report:
-        code, stdout, stderr = cast(tuple[int, str, str], json.loads(report))
-        return HookResult(path.name, code, stdout, stderr)
     code = os.waitstatus_to_exitcode(status)
+    if code == 0 and missing_report_is_fault:
+        return HookResult(path.name, 1, "", "The hook exited without a report.")
     return HookResult(path.name, 128 - code if code < 0 else code, "", "")
 
 
@@ -373,6 +422,18 @@ def _reject_json_constant(value: str) -> NoReturn:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
+def _read_hook_output(stdout: str, event: str) -> dict[str, object]:
+    loaded = cast(object, json.loads(stdout, parse_constant=_reject_json_constant))
+    if not isinstance(loaded, dict):
+        raise InvalidHookOutput()
+    document = _mapping(cast(HookOutput, cast(object, loaded)))
+    if not _valid_output(document, event):
+        raise InvalidHookOutput()
+    # Check that the JSON encoder accepts the values and depth.
+    _ = json.dumps(document, allow_nan=False)
+    return document
+
+
 def _merge_fields(documents: Sequence[dict[str, object]]) -> dict[str, object]:
     merged: dict[str, object] = {}
     for document in documents:
@@ -400,7 +461,7 @@ def combine_results(event: str, results: Sequence[HookResult]) -> DispatchResult
     """Combine script outcomes using the explicit policy in this module's docstring."""
     guard_reports = [
         line for result in results
-        if result.filename in (SHOWRUNNER_GUARD.filename, SHOWRUNNER_GUARD_POST.filename) and result.exit_code == 0
+        if result.show_diagnostics and result.exit_code == 0
         for line in result.stderr.splitlines()
         if line.startswith(("showrunner guard: unknown ", "showrunner guard report: "))
     ]
@@ -415,17 +476,9 @@ def combine_results(event: str, results: Sequence[HookResult]) -> DispatchResult
         document: dict[str, object] = {}
         if result.exit_code == 0 and result.stdout.strip():
             try:
-                loaded = cast(object, json.loads(result.stdout, parse_constant=_reject_json_constant))
-                if not isinstance(loaded, dict):
-                    invalid = True
-                else:
-                    # Known JSON keys are described by HookOutput; the mapping also
-                    # retains extension keys whose first values must survive merging.
-                    document = _mapping(cast(HookOutput, cast(object, loaded)))
-                    invalid = not _valid_output(document, event)
-                    # Reject parser/encoder depth-limit disagreements per hook,
-                    # before they could prevent the other hooks' JSON rendering.
-                    _ = json.dumps(document, allow_nan=False)
+                document = _read_hook_output(result.stdout, event)
+            except InvalidHookOutput:
+                invalid = True
             except (ValueError, RecursionError):
                 invalid = True
                 debug.append(result.stdout.rstrip("\n"))
@@ -458,7 +511,37 @@ def combine_results(event: str, results: Sequence[HookResult]) -> DispatchResult
     return DispatchResult(0, json.dumps(merged) if merged else "", "\n".join(debug))
 
 
-def _shared_dependencies(hooks: Sequence[HookSpec | CopyPolicyHook]) -> list[str]:
+def _showrunner_result(result: HookResult, payload: str) -> HookResult:
+    if result.exit_code == 2:
+        return result
+    if result.exit_code == 0:
+        if not result.stdout.strip():
+            return result
+        try:
+            document = _read_hook_output(result.stdout, "pre_tool_use")
+        except (ValueError, RecursionError):
+            pass
+        else:
+            output = _mapping(document.get("hookSpecificOutput"))
+            reason = output.get("permissionDecisionReason")
+            if output.get("permissionDecision") == "deny" and isinstance(reason, str) and reason.strip():
+                return result
+        detail = "The hook returned an invalid result."
+    else:
+        detail = result.stderr.strip() or f"Exit {result.exit_code}."
+
+    from scripts.hooks import showrunner_guard
+
+    decision = showrunner_guard.after_child_fault(payload, detail)
+    if isinstance(decision, showrunner_guard.Deny):
+        return HookResult(result.filename, 2, "", decision.reason)
+    if isinstance(decision, showrunner_guard.Unknown):
+        warning = f"{result.filename} hook error: {detail}"
+        return HookResult(result.filename, 0, json.dumps({"systemMessage": warning}), decision.diagnostic())
+    return HookResult(result.filename, 1, "", detail)
+
+
+def _shared_dependencies(hooks: Sequence[HookRegistration]) -> list[str]:
     filenames = {hook.filename for hook in hooks}
     modules: list[str] = []
     if CopyPolicyHook.filename in filenames:
@@ -498,17 +581,45 @@ def _freeze_parent_heap() -> Generator[None]:
             gc.unfreeze()
 
 
-def _run_hooks(event: str, hooks: Iterable[HookSpec | CopyPolicyHook], payload: str) -> DispatchResult:
+def _run_hooks(event: str, hooks: Iterable[HookRegistration], payload: str, session: object) -> DispatchResult:
     with _freeze_parent_heap():
         results: list[HookResult] = []
         for spec in hooks:
-            timeout = (lambda spec=spec: spec.timeout) if isinstance(spec, CopyPolicyHook) else spec.timeout
-            results.append(run_hook(HOOKS / spec.filename, payload, timeout))
+            if spec.check_enrollment:
+                from scripts.hooks import showrunner_guard_deadline as enrollment_check
+
+                enrollment = enrollment_check.check_local_enrollment(session)
+                if enrollment is enrollment_check.GuardEnrollmentCheck.UNENROLLED:
+                    continue
+                if isinstance(enrollment, enrollment_check.Unknown):
+                    detail = " ".join(enrollment.reason.splitlines())
+                    diagnostic = (enrollment.diagnostic() if spec.missing_report_is_fault
+                                  else enrollment_check.GUARD_REPORT_PREFIX + detail)
+                    results.append(HookResult(spec.filename, 0, "", diagnostic, show_diagnostics=spec.show_diagnostics))
+                    continue
+                if enrollment is enrollment_check.GuardEnrollmentCheck.TIMED_OUT:
+                    detail = enrollment_check.ENROLLMENT_TIMEOUT
+                    if spec.missing_report_is_fault:
+                        result = _showrunner_result(HookResult(spec.filename, 1, "", detail), payload)
+                    else:
+                        result = HookResult(spec.filename, 0, "", enrollment_check.GUARD_REPORT_PREFIX + detail)
+                    results.append(replace(result, show_diagnostics=spec.show_diagnostics))
+                    continue
+            timeout = (lambda spec=spec: spec.timeout) if spec.resolve_timeout_in_child else spec.timeout
+            if spec.missing_report_is_fault:
+                try:
+                    result = run_hook(HOOKS / spec.filename, payload, timeout, missing_report_is_fault=True)
+                except Exception as error:
+                    result = HookResult(spec.filename, 1, "", f"{type(error).__name__}: {error}")
+                result = _showrunner_result(result, payload)
+            else:
+                result = run_hook(HOOKS / spec.filename, payload, timeout)
+            results.append(replace(result, show_diagnostics=spec.show_diagnostics))
     return combine_results(event, results)
 
 
-def _approved_hooks(hooks: Sequence[HookSpec | CopyPolicyHook],
-                    control: socket.socket) -> Generator[HookSpec | CopyPolicyHook]:
+def _approved_hooks(hooks: Sequence[HookRegistration],
+                    control: socket.socket) -> Generator[HookRegistration]:
     control.setblocking(False)
     for spec in hooks:
         # The dispatcher sends no data after approval. EOF means it exited.
@@ -520,8 +631,8 @@ def _approved_hooks(hooks: Sequence[HookSpec | CopyPolicyHook],
             return
 
 
-def _preloaded_dispatch(event: str, hooks: Sequence[HookSpec | CopyPolicyHook],
-                        payload: str, modules: Sequence[str]) -> DispatchResult:
+def _preloaded_dispatch(event: str, hooks: Sequence[HookRegistration],
+                        payload: str, session: object, modules: Sequence[str]) -> DispatchResult:
     deadline = time.monotonic() + HOOK_SETUP_SECONDS
     parent, child = socket.socketpair()
     with parent, child, tempfile.TemporaryFile() as report:
@@ -533,7 +644,7 @@ def _preloaded_dispatch(event: str, hooks: Sequence[HookSpec | CopyPolicyHook],
                 child.sendall(b"1")
                 # Wait for permission before a hook can change state.
                 if child.recv(1):
-                    result = _run_hooks(event, _approved_hooks(hooks, child), payload)
+                    result = _run_hooks(event, _approved_hooks(hooks, child), payload, session)
                     _write_frame(report, [result.exit_code, result.stdout, result.stderr])
             except BaseException:
                 os._exit(1)
@@ -557,7 +668,7 @@ def _preloaded_dispatch(event: str, hooks: Sequence[HookSpec | CopyPolicyHook],
             _ = report.seek(0)
             code, stdout, stderr = cast(tuple[int, str, str], json.load(report))
             return DispatchResult(code, stdout, stderr)
-    return _run_hooks(event, hooks, payload)
+    return _run_hooks(event, hooks, payload, session)
 
 
 def main() -> NoReturn:
@@ -567,13 +678,19 @@ def main() -> NoReturn:
     event = sys.argv[1]
     payload = sys.stdin.read()
     try:
-        parsed = cast(object, json.loads(payload))
-        tool_name = cast(ToolEventPayload, cast(object, parsed)).get("tool_name", "") if isinstance(parsed, dict) else ""
+        parsed = _mapping(cast(object, json.loads(payload)))
     except ValueError:
-        tool_name = ""
+        parsed = {}
+    session = parsed.get("session_id")
+    if event == "stop" and isinstance(session, str):
+        from scripts.hooks import staff_start
+
+        staff_start.record_hook_start(session, "claude")
+    tool_name = cast(ToolEventPayload, cast(object, parsed)).get("tool_name", "")
     hooks = [spec for spec in EVENTS[event] if spec.matcher is None or re.fullmatch(spec.matcher, tool_name)]
     modules = _shared_dependencies(hooks)
-    result = _preloaded_dispatch(event, hooks, payload, modules) if modules else _run_hooks(event, hooks, payload)
+    result = (_preloaded_dispatch(event, hooks, payload, session, modules) if modules
+              else _run_hooks(event, hooks, payload, session))
     if result.stdout:
         print(result.stdout)
     if result.stderr:

@@ -9,9 +9,10 @@ from subprocess import run as run_fixture_git
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator
 from contextlib import ExitStack, redirect_stderr
 from dataclasses import asdict, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from itertools import product
@@ -21,14 +22,16 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from scripts.for_you.action import ActionStore
+from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStoreError, WordDecision
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib import atomic_file
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import staff
+from scripts.production import staff, update_registration
+from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.rebuild import need
-from scripts.review_links import change_browser, change_page, console, for_you, review_items, review_page, staff_names
+from scripts.review_links import change_browser, change_page, console, for_you, for_you_page, review_items, review_page, staff_names
 from scripts.statusline import for_you_count, rebuild_row
+from scripts.whoami import github_unlock
 
 
 def comparison_cache_details(expected: rebuild_row.ExpectedSystems, observed: dict[str, str],
@@ -73,6 +76,9 @@ class ForYouTests(unittest.TestCase):
         self.store = ActionStore(self.root / "actions")
         self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.store.folder),
                                                "REBUILD_NEEDS_DIR": str(self.root / "needs"),
+                                               "SHOWRUNNER_STATE_DIR": str(self.root / "production"),
+                                               "NOTIFY_STATE_DIR": str(self.root / "notify"),
+                                               "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
                                                "CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}))
         members = staff.StaffSnapshot((staff.StaffRow(staff.StaffId("staff-a"), "producer", "Alice", staff.StaffRoot(),
                                                     current_session=staff.StaffId("session-a")),))
@@ -80,12 +86,75 @@ class ForYouTests(unittest.TestCase):
         _ = self.enterContext(patch("scripts.accounts.accounts.role_colors", return_value={}))
         _ = self.enterContext(patch("subprocess.run", side_effect=AssertionError("The reader executed a command.")))
 
+    def test_refusal_question_supplies_the_link_until_it_closes(self) -> None:
+        owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("owner")), "showrunner", "release", staff.StaffRoot(),
+                               current_session=staff.StaffId(fixture_runtime_id("owner-session")))
+        unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("unit")), "unit", "report", staff.ReportsTo(owner.id),
+                              current_session=staff.StaffId(fixture_runtime_id("unit-session")),
+                              unit_type=staff.UnitDetails("direct"))
+        members = staff.StaffSnapshot((owner, unit))
+        now = datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles"))
+        saved = update_registration.file_refusal_question(
+            owner, unit, now, {f"{unit.id}/{unit.current_session}/reset": "Bash git reset --hard"}, ready=True)
+        question = saved.open_question
+        assert isinstance(question, update_registration.QuestionRecord)
+        snapshot = for_you.read(self.config, members=members, include_running_revision=False)
+        row, = snapshot.open_rows
+        self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
+        self.assertIn(question.path.name, row.question_href)
+        self.assertEqual(self.store.list(), ())
+        with self.assertRaisesRegex(ValueError, "Answer the question"):
+            for_you.clear_card(row.clear_id)
+        update_registration.write_question_record(replace(question, status="closed"))
+        self.assertEqual(for_you.read(self.config, members=members, include_running_revision=False).open_rows, ())
+
+    def test_unreadable_refusal_source_marks_the_badge_partial(self) -> None:
+        owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("review-owner")), "showrunner", "release",
+                               staff.StaffRoot(), current_session=staff.StaffId(""))
+        unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("review-unit")), "unit", "report",
+                              staff.ReportsTo(owner.id), current_session=staff.StaffId(""),
+                              unit_type=staff.UnitDetails("direct"))
+        saved = update_registration.file_refusal_question(
+            owner, unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")),
+            {f"{unit.id}/session/reset": "- The permission check refused the tool."}, ready=True)
+        question = saved.open_question
+        assert isinstance(question, update_registration.QuestionRecord)
+        unreadable = question.path.parent.parent.parent / "second-owner" / "questions"
+        unreadable.mkdir(parents=True)
+        damaged = unreadable / "question-second-refusal-damaged.md"
+        _ = damaged.write_text("Unavailable record.")
+        iterdir = Path.iterdir
+        read_question = update_registration.read_question_record
+
+        def entries(folder: Path) -> Iterator[Path]:
+            if folder == unreadable:
+                raise PermissionError("Cannot read the question directory.")
+            return iterdir(folder)
+
+        def read_record(path: Path, identity: str) -> update_registration.QuestionRecord:
+            if path == damaged:
+                raise PermissionError("Cannot read the question record.")
+            return read_question(path, identity)
+
+        for target, method, failure in ((Path, "iterdir", entries),
+                                        (update_registration, "read_question_record", read_record)):
+            with self.subTest(method=method), patch.object(target, method, autospec=True, side_effect=failure):
+                snapshot = for_you.read(self.config, members=staff.StaffSnapshot((owner, unit)))
+                row, = snapshot.open_rows
+                self.assertIn(question.path.name, row.question_href)
+                self.assertEqual(snapshot.open_count, for_you.PartialOpenCount(
+                    1, (for_you.ForYouCountPart.REFUSAL_QUESTIONS,)))
+                markup = for_you_page._render(snapshot, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
+                self.assertIn('data-count="1" data-count-partial', markup)
+                self.assertNotIn(' data-count-confirmed', markup)
+
     def write_comparison(self, machines: str = "", due: str = "9999999999", *,
                          running_paths: dict[str, str] | None = None,
-                         probes: dict[str, bool] | None = None) -> None:
+                         probes: dict[str, bool] | None = None, revision: str = "a" * 40) -> None:
+        suffix = "" if revision == "a" * 40 else f"-{revision[:7]}"
         expected = rebuild_row.ExpectedSystems(
-            "a" * 40, (str(self.root / "nixos"), "main", "natedev", "MacBook-Pro"),
-            "/nix/store/expected-linux", "/nix/store/expected-mac")
+            revision, (str(self.root / "nixos"), "main", "natedev", "MacBook-Pro"),
+            f"/nix/store/expected-linux{suffix}", f"/nix/store/expected-mac{suffix}")
         outcomes = rebuild_row.RunningSystemProbes(True, True) if probes is None else rebuild_row.RunningSystemProbes.decode(probes)
         observed = {
             machine: f"/nix/store/older-{machine}" if f"rebuild {machine}" in machines else expected.path_for(machine)
@@ -106,10 +175,158 @@ class ForYouTests(unittest.TestCase):
         self.assertIn("darwinConfigurations.", expression)
         return json.dumps(mac)
 
-    def add_action(self, dedupe: str = "access") -> str:
+    def add_action(self, dedupe: str = "access", *, reason: str = "The login requires the user.") -> str:
         return self.store.add(title="Restore access", command="github-warmup", machine="mac", cwd="/fixture/repo",
-                              requested_by="staff-a", reason="The login requires the user.", waits="Release",
+                              requested_by="staff-a", reason=reason, waits="Release",
                               concerns="console", dedupe_key=dedupe).key
+
+    def github_observation_folder(self) -> Path:
+        folder = self.root / "github-unlock"
+        folder.mkdir()
+        _ = write_config_fixture(self.root / "accounts.conf", "github_unlock_remote_read_minutes=10\ngithub_unlock_days=1")
+        _ = self.enterContext(patch.object(github_unlock, "_state_dir", return_value=folder))
+        _ = self.enterContext(patch.object(github_unlock, "_machine_names", return_value=("natedev", "mac")))
+        return folder
+
+    def test_the_github_check_completes_the_card_for_its_machine(self) -> None:
+        folder = self.github_observation_folder()
+        key = self.add_action("github-access")
+        filed = datetime.fromisoformat(self.store.get(key).created_at)
+        warm = github_unlock.UnlockObservation(filed, 3600, github_unlock.SshCache.WARM, filed + timedelta(seconds=1))
+        _ = (folder / "natedev.json").write_text(warm.json_line())
+        self.assertEqual([row.key for row in for_you.read_for_console().open_rows], [key])
+        _ = (folder / "mac.json").write_text(warm.json_line())
+        self.assertEqual(for_you.read_for_console().open_rows, ())
+        self.assertEqual(self.store.get(key).status, "done")
+        self.assertNotEqual(self.add_action("github-access"), key)
+
+    def test_a_saved_warm_check_before_filing_keeps_the_card_open(self) -> None:
+        folder = self.github_observation_folder()
+        key = self.add_action("github-access")
+        filed = datetime.fromisoformat(self.store.get(key).created_at)
+        before = filed - timedelta(seconds=1)
+        warm = github_unlock.UnlockObservation(before, 3600, github_unlock.SshCache.WARM, before)
+        mac = folder / "mac.json"
+        for checked_at in (before, filed):
+            with self.subTest(checked_at=checked_at):
+                _ = mac.write_text(replace(warm, checked_at=checked_at).json_line())
+                self.assertEqual([row.key for row in for_you.read_for_console().open_rows], [key])
+        locked = replace(warm, checked_at=filed + timedelta(seconds=1), ssh_key_cached=github_unlock.SshCache.COLD)
+        _ = mac.write_text(locked.json_line())
+        self.assertEqual([row.key for row in for_you.read_for_console().open_rows], [key])
+        self.assertEqual(self.store.get(key).status, "open")
+
+    def test_clear_keeps_the_rebuild_need_and_hides_only_the_cleared_occurrence(self) -> None:
+        need.add_need("natedev", "b" * 40, "Apply the first change.", "console", "release")
+        before, = for_you.read_for_console().open_rows
+        for_you.clear_card(before.clear_id)
+        for_you.clear_card(before.clear_id)
+        after = for_you.read_for_console()
+        self.assertEqual((after.open_rows, after.open_count), ((), for_you.KnownOpenCount(0)))
+        self.assertEqual(len(need.read_needs()), 1)
+        self.assertEqual(self.read().open_rows, ())
+
+        need.add_need("natedev", "c" * 40, "Apply the next change.", "console", "release")
+        next_card, = for_you.read_for_console().open_rows
+        self.assertNotEqual(next_card.clear_id, before.clear_id)
+        for_you.clear_card(before.clear_id)
+        self.assertEqual(for_you.read_for_console().open_rows, (next_card,))
+
+    def test_cleared_request_stays_hidden_during_a_comparison_cache_failure(self) -> None:
+        need.add_need("natedev", "b" * 40, "Apply the change.", "console", "release")
+        before, = for_you.read_for_console().open_rows
+        for_you.clear_card(before.clear_id)
+
+        self.cache.unlink()
+        self.assertEqual(self.read().open_rows, ())
+        self.assertEqual(len(need.read_needs()), 1)
+        after = for_you.read_for_console()
+        self.assertEqual(after.open_rows, ())
+        self.assertEqual(after.count_with_current_stores(), for_you.KnownOpenCount(0))
+
+    def test_a_cleared_comparison_card_returns_as_a_new_card_after_rollback(self) -> None:
+        self.write_comparison("rebuild mac")
+        before, = for_you.read_for_console().open_rows
+        for_you.clear_card(before.clear_id)
+
+        self.cache.unlink()
+        self.assertEqual(for_you.read_for_console().open_rows, ())
+        self.write_comparison("rebuild mac")
+        self.assertEqual(for_you.read_for_console().open_rows, ())
+
+        self.write_comparison()
+        self.assertEqual(for_you.read_for_console().open_rows, ())
+
+        self.write_comparison("rebuild mac")
+        after, = for_you.read_for_console().open_rows
+        self.assertEqual(after.key, before.key)
+        self.assertNotEqual(after.clear_id, before.clear_id)
+        for_you.clear_card(before.clear_id)
+        self.assertEqual(for_you.read_for_console().open_rows, (after,))
+
+    def test_cleared_comparison_card_returns_when_the_expected_path_changes(self) -> None:
+        for machine, rebuilt in (("mac", False), ("natedev", True)):
+            with self.subTest(machine=machine, rebuilt=rebuilt):
+                old_need = f"rebuild {machine}"
+                self.write_comparison(old_need)
+                before, = for_you.read_for_console().open_rows
+                for_you.clear_card(before.clear_id)
+
+                running_paths: dict[str, str] = {}
+                if rebuilt:
+                    self.write_comparison()
+                    running_paths[machine] = "/nix/store/expected-linux"
+                self.write_comparison(old_need, running_paths=running_paths, revision="b" * 40)
+                after, = for_you.read_for_console().open_rows
+                self.assertEqual(after.key, before.key)
+                self.assertNotEqual(after.clear_id, before.clear_id)
+
+    def test_clear_rejects_the_card_seen_before_a_request_changed(self) -> None:
+        initial_reason = "The login requires the user."
+        initial_decision = WordDecision("The team can verify access.", "The team checks access.", "The release waits.")
+        initial_tab = "Release"
+
+        def file_action(reason: str, decision: WordDecision, tab: str) -> str:
+            return self.store.add(title="Restore access", command="go", machine="mac", cwd="/fixture/repo",
+                                  requested_by="staff-a", reason=reason, waits="Release",
+                                  concerns="console", dedupe_key="access", decision=decision, tab=tab).key
+
+        for field, reason, decision, tab in (
+            ("reason", "The login now blocks another step.", initial_decision, initial_tab),
+            ("decision", initial_reason, replace(initial_decision, if_nothing="The release checks wait."), initial_tab),
+            ("tab", initial_reason, initial_decision, "Hana"),
+        ):
+            with self.subTest(field=field):
+                key = file_action(initial_reason, initial_decision, initial_tab)
+                before, = for_you.read_for_console().open_rows
+                self.assertEqual(file_action(reason, decision, tab), key)
+                after, = for_you.read_for_console().open_rows
+                for clear_id in (before.clear_id, before.key):
+                    with self.subTest(clear_id=clear_id), self.assertRaisesRegex(ActionStoreError, "card changed"):
+                        for_you.clear_card(clear_id)
+                self.assertEqual(for_you.read_for_console().open_rows, (after,))
+                self.assertEqual((after.reason, after.decision, after.tab), (reason, decision, tab))
+                for_you.clear_card(after.clear_id)
+                self.assertEqual(self.store.get(key).status, "done")
+
+    def test_shared_reader_hides_and_excludes_a_cleared_rebuild(self) -> None:
+        need.add_need("natedev", "b" * 40, "Apply the change.", "console", "release")
+        row, = self.read().open_rows
+        for_you.clear_card(row.clear_id)
+        snapshot = self.read()
+        self.assertEqual(snapshot.rows, ())
+        self.assertEqual(snapshot.status_line_actions().rebuild_machines, ())
+        self.assertEqual(for_you_count.global_action_count(self.config), "0")
+        self.assertEqual(len(need.read_needs()), 1)
+
+    def test_word_card_names_the_tab_where_the_user_types(self) -> None:
+        record = self.store.add(title="Hana waits for your word", command="yes (type in the hana tab)",
+                                machine="natedev", cwd="/fixture/repo", requested_by="staff-a",
+                                reason="The user must answer.", waits="Release", concerns="hana",
+                                dedupe_key="hana-word-release")
+        row = for_you.action_row(record, "Alice")
+        self.assertEqual(row.card_kind.direction, "Type in the hana tab.")
+        self.assertEqual(row.card_kind.close_line(row.machine), "You clear this card when it is done.")
 
     def complete_need(self, machine: need.Machine = "natedev", *, commit: str = "c" * 40,
                       reason: str = "Apply completed settings.", at: str = "2026-11-17T12:00:00Z") -> Path:
@@ -133,17 +350,30 @@ class ForYouTests(unittest.TestCase):
 
     def test_agent_actions_preserve_status_evidence_and_display_name(self) -> None:
         first = self.add_action()
-        second = self.add_action("release")
+        decision = WordDecision("The team can publish the release.", "The team runs the release checks.",
+                                "The release waits.")
+        second = self.store.add(title="Release waits for your word", command="go", machine="mac", cwd="/fixture/repo",
+                                requested_by="staff-a", reason="Only you can approve the release.", waits="Release",
+                                concerns="console", dedupe_key="release", decision=decision, tab="release").key
         third = self.add_action("another")
+        service = self.store.add(title="Allow AWS price reads", command="allow", machine="natedev", cwd="/fixture/repo",
+                                 requested_by=PRICE_READ_REQUESTER, reason="AWS refused price reads.", waits="Price reads",
+                                 concerns="aws", dedupe_key="aws-price-read", completion="automatic",
+                                 decision=decision, tab="release")
         _ = self.store.mark_done(second, evidence="Confirmed by the user.")
         _ = self.store.withdraw(third, requested_by="staff-a", reason="The release was cancelled.")
+        _ = self.store.mark_done(service.key, evidence="Price reads work.")
         rows = {row.key: row for row in self.read().rows}
         self.assertEqual(rows[first].requested_by, "Alice")
         self.assertEqual(rows[first].command, "github-warmup")
+        self.assertEqual((rows[first].decision, rows[first].tab), (None, ""))
         self.assertEqual(rows[second].status, "done")
         self.assertEqual(rows[second].evidence, "Confirmed by the user.")
+        self.assertEqual((rows[second].decision, rows[second].tab), (decision, "release"))
         self.assertEqual(rows[third].status, "withdrawn")
         self.assertIn("cancelled", rows[third].evidence)
+        self.assertEqual((rows[service.key].decision, rows[service.key].tab), (None, ""))
+        self.assertEqual(rows[service.key].reason, service.reason)
         self.assertEqual(self.read().open_count, for_you.KnownOpenCount(1))
 
     def test_rebuild_needs_group_by_machine_and_include_every_request(self) -> None:
@@ -161,6 +391,7 @@ class ForYouTests(unittest.TestCase):
         self.assertIn("console", local.waits)
         self.assertEqual(local.command, "rebuild")
         self.assertEqual(local.cwd, str(self.root / "nixos"))
+        self.assertEqual((local.decision, local.tab), (None, ""))
         self.assertEqual(rows["rebuild/mac"].waits, "Not recorded")
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(2))
 

@@ -151,7 +151,7 @@ for saved in "$MAC_TEST_STATE_DIR/run.json" "$MAC_TEST_STATE_DIR"/claims/*.json;
     fi
     claim_file=$saved
 done
-{
+event=$(
     record_command "$@"
     if [[ -n $claim_file ]]; then
         IFS= read -r -d '' claim < "$claim_file" || :
@@ -169,8 +169,12 @@ done
             fi
         done
     fi
-    printf '}\n'
-} >> "$root/events.jsonl"
+    printf '}'
+)
+{
+    flock -x 1 || exit $?
+    printf '%s\n' "$event"
+} >> "$root/events.jsonl" || exit $?
 
 await_release() {
     # Open both ends so timeout covers the read, including a missing writer.
@@ -213,14 +217,16 @@ if [[ $remote == *sweep.sweep_workspace* && $remote != *'~/.claude/scripts/lint/
     printf '%s\n' "$run_cleanup_line"
     exit 0
 fi
-if [[ $remote == *'sweep.py --floor-only --host mac' ]]; then
+if [[ $remote == *'sweep.py --floor-only --host mac'* ]]; then
     printf 'called\n' >> "$root/sweeps"
     if [[ -p $root/continue-sweep ]]; then await_release continue-sweep; fi
     if [[ -f $root/sweep-failure ]]; then
         cat "$root/sweep-failure" >&2
-        exit 7
+        printf 'rc=7\n'
+        exit 0
     fi
     printf 'done\n' > "$root/sweep-finished"
+    printf 'rc=0\n'
     exit 0
 fi
 if [[ $remote == *fetch_kib=* ]]; then
@@ -254,7 +260,7 @@ if [[ $remote == *'select_leftovers()'* && $remote == *lsof* ]]; then
     for line in "${cleanup_lines[@]}"; do printf '%s\n' "$line"; done
     exit "$cleanup_status"
 fi
-if [[ $remote == *'lint nextest'* || $remote == *'lint check'* || $remote == *'lint clippy'* ||
+if [[ $remote == *'lint nextest'* || $remote == *'lint check'* || $remote == *'lint clippy'* || $remote == *'lint build'* ||
       $remote == *'lint mend-check'* || $remote == *'lint doc'* ]]; then
     exec 3>&2
     if [[ $remote == $'(\n'* && $remote == *$'\n) 2>&1' ]]; then
@@ -288,6 +294,8 @@ if [[ $remote == *'lint nextest'* || $remote == *'lint check'* || $remote == *'l
         if [[ $run_status_line == *$'\n'* ]]; then printf '%s\n' "${run_status_line%$'\n'*}"; fi
         report_verdict "$verdict" "$key"
         if [[ -n $run_cleanup_line ]]; then printf '%s\n' "$run_cleanup_line"; fi
+        # The fixed folder holder retires its fence.
+        if [[ $remote == *$'\ntest -f "$HOME"/'*'.folder || exit 75'* ]]; then exit "$run_ssh_status"; fi
         # The startup hook gives the settle start the dataclass code cache, as scripts/lib/py does.
         PYTHONPATH=''' + shlex.quote(startup_pythonpath("")) + r''' python3 - "$claim_file" <<'SETTLE_FENCE'
 ''' + python_tool_source(r'''
@@ -310,6 +318,10 @@ SETTLE_FENCE
     exit "$run_ssh_status"
 fi
 printf 'started\n' > "$root/probe-started"
+if [[ $remote == printf*'.build-target-script-commit'* ]]; then
+    /bin/bash -c "$remote"
+    exit 0
+fi
 if (( hold_probe )); then await_release continue-probe; fi
 if [[ -n $probe_error ]]; then printf '%s\n' "$probe_error" >&2; fi
 if [[ -f $root/sweep-finished && -f $root/free-after-sweep ]]; then

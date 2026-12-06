@@ -754,7 +754,7 @@ class HanaProviderTests(CostFixture):
         boot = self.root / 'boot-id'
         _ = boot.write_text('fixture-boot')
         paths = hana_guest.GuestPaths(folder, boot)
-        settings = hana_guest.read_settings(conf.read(self.workload))
+        settings = hana_guest.read_settings(conf.read(self.workload), enabled=True)
         descriptor: dict[str, object] = {'version': 1, 'deployment': IDENTITY.deployment, 'start_token': 'fixture-start',
             'expires': self.clock.now + conf.read(self.workload).whole('control_url_seconds')}
         control: dict[str, object] = {'deployment': IDENTITY.deployment, 'start_token': 'fixture-start', 'token': 'fixture-token',

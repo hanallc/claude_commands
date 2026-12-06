@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
@@ -17,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.agents import remote
 from scripts.hooks.showrunner_guard_writes import matched_tools
-from scripts.lib import git_files
+from scripts.lib import conf, git_files
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff, showrunners
@@ -279,16 +280,31 @@ def _enrolled_document(doc: Path, name: str, enrolled: _EnrolledGitCheckouts,
                               enrolled_main=main)
 
 
-def local_production_documents() -> tuple[staff.StaffRow, ...]:
-    """Read local showrunner rows with live production documents."""
+def _same_document_host(recorded: str, local: str) -> bool:
+    if recorded == local:
+        return True
+    try:
+        with conf.diagnostics(report=False):
+            return staff.worktree_host(recorded) == staff.worktree_host(local)
+    except (OSError, ValueError):
+        return False
+
+
+def _local_document_bindings() -> tuple[str, list[tuple[staff.StaffRow, staff.LiveDoc]]]:
     try:
         machine = remote.local_machine()
-        return tuple(row for row in staff.local_snapshot().find(kind="showrunner")
-                     if isinstance(row.doc, staff.LiveDoc) and row.doc.machine == machine)
-    except staff.StaffAbsent:
-        return ()
+        with suppress(staff.StaffAbsent):
+            return machine, [(row, row.doc) for row in staff.local_snapshot().find(kind="showrunner")
+                             if isinstance(row.doc, staff.LiveDoc)]
+        return machine, []
     except (OSError, ValueError) as error:
         raise ProductionPathsError(f"cannot read the local staff record: {error}") from error
+
+
+def local_production_documents() -> tuple[staff.StaffRow, ...]:
+    """Read local showrunner rows with live production documents."""
+    machine, bindings = _local_document_bindings()
+    return tuple(row for row, binding in bindings if binding.machine == machine)
 
 
 def _notes_path(main: Path, owner: staff.StaffRow) -> Path:
@@ -346,9 +362,15 @@ def remember_document_rename(main: Path, owner: staff.StaffId, source: Path, des
 
 
 def _bound_owner(doc: Path, *previous: Path) -> staff.StaffRow:
-    rows = [(row, row.doc.path.resolve()) for row in local_production_documents()
-            if isinstance(row.doc, staff.LiveDoc)]
-    owners = [row for row, path in rows if path == doc] or [row for row, path in rows if path in previous]
+    machine, bindings = _local_document_bindings()
+
+    def matching_owners(accept_host: Callable[[str], bool]) -> list[staff.StaffRow]:
+        rows = [(row, binding.path.resolve()) for row, binding in bindings if accept_host(binding.machine)]
+        return [row for row, path in rows if path == doc] or [row for row, path in rows if path in previous]
+
+    owners = matching_owners(lambda name: name == machine)
+    if not owners:
+        owners = matching_owners(lambda name: name != machine and _same_document_host(name, machine))
     if len(owners) != 1:
         raise ProductionPathsError(f"{doc}: expected one showrunner with this document")
     return owners[0]
@@ -746,7 +768,8 @@ def _hook_present(path: Path, event: str, matcher: str, command: str) -> bool:
     events = _fields(_json_fields(path)["hooks"])
     for value in _rows(events[event]):
         group = _fields(value)
-        if group.get("matcher") != matcher:
+        # The recorder reads a group with no matcher as "*"; Claude runs it for every tool.
+        if group.get("matcher", "*") != matcher:
             continue
         for row in _rows(group["hooks"]):
             hook = _fields(row)

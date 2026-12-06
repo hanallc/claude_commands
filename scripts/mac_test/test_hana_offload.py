@@ -36,8 +36,8 @@ from scripts.copies import copies
 from scripts.direct import runner_result
 from scripts.lib import conf, process_start
 from scripts.lib.helper_tree_test_support import verify_test_environment
-from scripts.lib.shell_test_support import refusing_bash_startup
-from scripts.lint.memory_test_support import config_environment
+from scripts.lib.shell_test_support import refusing_bash_startup, shell_functions
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test import eligibility, offload
 
 
@@ -67,11 +67,8 @@ class HanaOffloadTests(unittest.TestCase):
         _ = self.transport.settings.write_text("""\
 execution_transport=hana-control
 host=fixture-host
-enabled=on
 repository_identity=https://github.com/hanallc/hana
 kinds=check
-# whole: 1..
-max_steps=1
 # whole: 1..
 free_floor_gib=30
 # whole: 1..
@@ -322,12 +319,8 @@ source_forbidden_paths=*.key
 
     def pinned_verify(self) -> subprocess.CompletedProcess[str]:
         scripts = Path(__file__).resolve().parents[1]
-        verify = (scripts / 'direct' / 'verify.sh').read_text()
-        functions: list[str] = []
-        for name in ('pinned_target_refuse', 'route_test'):
-            header = f'{name}() {{'
-            body = verify.split(f'\n{header}', 1)[1].split('\n}\n', 1)[0]
-            functions.append(header + body + '\n}\n')
+        functions = shell_functions(scripts / 'direct' / 'verify.sh',
+                                    'finish_hana_gpu_cost', 'pinned_target_refuse', 'route_test')
         result = self.root / 'runner.result'
         target = target_config.SshTarget('hana-aws', 'linux', self.transport.settings)
         with (self.context(),
@@ -363,7 +356,7 @@ try_reserved_target() {
 route_test
 """
         # The shell uses the real runner decoder and the pinned refusal branch.
-        command = 'VERIFY_FIXTURE=("$@")\n' + ''.join(functions) + stubs
+        command = 'VERIFY_FIXTURE=("$@")\n' + functions + stubs
         return subprocess.run(['bash', '-c', command, 'verify.sh', sys.executable,
             str(scripts / 'direct' / 'runner_result.py'), str(result), str(status)],
             cwd=self.root, env=verify_test_environment(), check=False, capture_output=True, text=True, timeout=5)
@@ -1150,6 +1143,8 @@ route_test
     def assert_terminal_guest_refusal(self, code: CommandAdmissionRefusalCode, reason: str, *,
                                       refusal_in_fence_ack: bool, release_succeeds: bool) -> None:
         queue = self.enterContext(queue_fixtures.PlacementFixture())
+        _ = write_config_fixture(queue.root / 'build_targets.conf',
+                                 'enabled.configured-target=on\nlanes.configured-target.hana=1\n')
         _ = self.enterContext(mock.patch.object(admission_service, 'HostEvidenceWorker', queue_fixtures.ManualEvidenceWorker))
         target = target_config.SshTarget(self.request.target, 'linux', self.transport.settings)
         _ = self.enterContext(mock.patch.object(target_config, 'read_targets', return_value=(target,)))

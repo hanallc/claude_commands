@@ -1,7 +1,8 @@
 """Save all source work in Git before a caller resets or removes a checkout."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 import json
@@ -14,6 +15,7 @@ import tempfile
 from scripts.lib import git_files, git_index
 
 RESCUE_DESCRIPTORS: ContextVar[tuple[int, ...]] = ContextVar('rescue_descriptors', default=())
+_HELD_CHECKOUT: ContextVar[git_files.GitChildPaths | None] = ContextVar("rescue_checkout", default=None)
 _RESCUE_IDENTITY = {
     "GIT_AUTHOR_NAME": "git-rescue",
     "GIT_AUTHOR_EMAIL": "git-rescue@localhost",
@@ -71,10 +73,15 @@ def _git(work_tree: Path, *arguments: str, data: bytes = b"", index: Path | None
         environment.update(_RESCUE_IDENTITY)
     if index is not None:
         environment["GIT_INDEX_FILE"] = str(index)
+    held = _HELD_CHECKOUT.get()
+    descriptors = RESCUE_DESCRIPTORS.get()
+    if held is not None:
+        environment.update(held.environment())
+        descriptors = tuple(dict.fromkeys((*descriptors, *held.checkout.descriptors)))
     try:
-        result = subprocess.run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                env=environment, check=False,
-                                pass_fds=RESCUE_DESCRIPTORS.get())
+        with nullcontext() if held is None else held.checked():
+            result = subprocess.run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    env=environment, check=False, pass_fds=descriptors)
     except OSError as error:
         raise RescueError(command, str(error)) from error
     if result.returncode not in accepted:
@@ -135,13 +142,13 @@ def _status_has_source(work_tree: Path, status: bytes, generated: tuple[Path, ..
     return False
 
 
-def _operation_heads(checkout: git_files.Checkout) -> tuple[str, ...]:
+def _operation_heads(git_dir: Path) -> tuple[str, ...]:
     heads: list[str] = []
     for relative in _OPERATION_HEAD_FILES:
-        path = checkout.git_dir / relative
+        path = git_dir / relative
         if path.exists():
             heads.extend(path.read_text().splitlines())
-    todo = checkout.git_dir / "sequencer/todo"
+    todo = git_dir / "sequencer/todo"
     if todo.exists():
         for line in todo.read_text().splitlines():
             fields = line.split(maxsplit=2)
@@ -164,10 +171,10 @@ def _index_entries(work_tree: Path, index: Path, entries: Sequence[tuple[str, st
         _ = _git(work_tree, "update-index", "-z", "--index-info", data=data, index=index)
 
 
-def _snapshot(work_tree: Path, checkout: git_files.Checkout, head: str, generated: tuple[Path, ...],
+def _snapshot(work_tree: Path, git_dir: Path, head: str, generated: tuple[Path, ...],
               nested: dict[Path, _NestedRescue], temporary: Path) -> tuple[str, tuple[str, ...]]:
     staged = temporary / "staged"
-    original = checkout.git_dir / "index"
+    original = git_dir / "index"
     conflicts = _git(work_tree, "ls-files", "--unmerged", "-z").stdout
     metadata = (".rescue-conflicts",) if conflicts else ()
     if nested:
@@ -187,7 +194,7 @@ def _snapshot(work_tree: Path, checkout: git_files.Checkout, head: str, generate
         staged_tree = _oid(work_tree, "write-tree", index=staged)
         if staged_tree != _oid(work_tree, "rev-parse", "HEAD^{tree}"):
             parents.append(_commit(work_tree, staged_tree, (head,), "Saved staged index"))
-    parents.extend(_operation_heads(checkout))
+    parents.extend(_operation_heads(git_dir))
     parents.extend(saved.commit for saved in nested.values())
     index = temporary / "working"
     _ = _git(work_tree, "read-tree", "--empty", index=index)
@@ -231,21 +238,28 @@ def _local_ref_tips(work_tree: Path) -> dict[str, str]:
     return refs
 
 
-def _build_rescue(work_tree: Path, name: str, checkout: git_files.Checkout, excluded: tuple[Path, ...],
+def _build_rescue(work_tree: Path, name: str, git_dir: Path, excluded: tuple[Path, ...],
                   nested_paths: tuple[Path, ...], ref_tips: Sequence[str] = ()) -> _RescueCommit:
     head = _oid(work_tree, "rev-parse", "HEAD")
     nested: dict[Path, _NestedRescue] = {}
     for relative in nested_paths:
         folder = work_tree / relative
         nested_generated = tuple(path.relative_to(relative) for path in excluded if path.is_relative_to(relative))
-        refs = _local_ref_tips(folder)
-        saved = _build_rescue(folder, name, git_files.at(folder), nested_generated,
-                              _nested_repositories(folder, nested_generated), tuple(refs.values()))
-        _ = _git(work_tree, "fetch", "--no-tags", "--no-write-fetch-head", str(folder),
-                 *dict.fromkeys((saved.commit, *refs.values())))
+        with (nullcontext(None) if _HELD_CHECKOUT.get() is None else git_files.hold_checkout(folder)) as held:
+            with _rescue_checkout(held) as paths:
+                nested_tree = folder if paths is None else paths.work_tree
+                nested_git_dir = git_files.at(folder).git_dir if paths is None else paths.git_dir
+                refs = _local_ref_tips(nested_tree)
+                saved = _build_rescue(nested_tree, name, nested_git_dir, nested_generated,
+                                      _nested_repositories(nested_tree, nested_generated), tuple(refs.values()))
+            source = folder if paths is None else paths.common_dir
+            with (nullcontext() if paths is None else paths.checked(),
+                  _rescue_descriptors(() if held is None else held.descriptors)):
+                _ = _git(work_tree, "fetch", "--no-tags", "--no-write-fetch-head", str(source),
+                         *dict.fromkeys((saved.commit, *refs.values())))
         nested[relative] = _NestedRescue(saved.commit, refs)
-    with tempfile.TemporaryDirectory(prefix="rescue-", dir=checkout.git_dir) as directory:
-        tree, parents = _snapshot(work_tree, checkout, head, excluded, nested, Path(directory))
+    with tempfile.TemporaryDirectory(prefix="rescue-", dir=git_dir) as directory:
+        tree, parents = _snapshot(work_tree, git_dir, head, excluded, nested, Path(directory))
         if ref_tips:
             independent = set(_oid(work_tree, "merge-base", "--independent",
                                    *dict.fromkeys((*parents, *ref_tips))).splitlines())
@@ -253,14 +267,34 @@ def _build_rescue(work_tree: Path, name: str, checkout: git_files.Checkout, excl
         return _RescueCommit(_commit(work_tree, tree, parents, f"Rescue {name}"), tree)
 
 
-def rescue(work_tree: Path, name: str, *, generated: Sequence[Path] = (),
-           retain_local_refs: bool = False, pass_fds: Sequence[int] = ()) -> RescueResult:
-    """Retain the caller's maker descriptors through every rescue Git command."""
+@contextmanager
+def _rescue_checkout(held: git_files.HeldGitCheckout | None) -> Generator[git_files.GitChildPaths | None]:
+    paths = None if held is None else held.child_paths()
+    with nullcontext() if paths is None else paths.checked():
+        token = _HELD_CHECKOUT.set(paths)
+        try:
+            yield paths
+        finally:
+            _HELD_CHECKOUT.reset(token)
+
+
+@contextmanager
+def _rescue_descriptors(pass_fds: Sequence[int]) -> Generator[None]:
     token = RESCUE_DESCRIPTORS.set(tuple(dict.fromkeys((*RESCUE_DESCRIPTORS.get(), *pass_fds))))
     try:
-        return _rescue(work_tree, name, generated=generated, retain_local_refs=retain_local_refs)
+        yield
     finally:
         RESCUE_DESCRIPTORS.reset(token)
+
+
+def rescue(work_tree: Path | git_files.HeldGitCheckout, name: str, *, generated: Sequence[Path] = (),
+           retain_local_refs: bool = False, pass_fds: Sequence[int] = ()) -> RescueResult:
+    """Retain the caller's maker descriptors through every rescue Git command."""
+    held = work_tree if isinstance(work_tree, git_files.HeldGitCheckout) else None
+    with _rescue_descriptors(pass_fds), _rescue_checkout(held) as paths:
+        location = paths.work_tree if paths is not None else work_tree
+        assert isinstance(location, Path)
+        return _rescue(location, name, generated=generated, retain_local_refs=retain_local_refs)
 
 
 def _rescue(work_tree: Path, name: str, *, generated: Sequence[Path] = (),
@@ -269,14 +303,15 @@ def _rescue(work_tree: Path, name: str, *, generated: Sequence[Path] = (),
     work_tree = work_tree.absolute()
     command = ["git", "-C", str(work_tree), "rescue"]
     try:
-        checkout = git_files.at(work_tree)
+        held = _HELD_CHECKOUT.get()
+        git_dir = git_files.at(work_tree).git_dir if held is None else held.git_dir
         excluded = _excluded(work_tree, generated)
         status = _git(work_tree, "status", "--porcelain=v2", "--untracked-files=all", "--ignored=matching", "-z",
                       "--", ".", *(f":(top,exclude,literal){path.as_posix()}" for path in excluded)).stdout
         unheld = _git(work_tree, "rev-list", "--max-count=1", "HEAD", "--not",
                       "--branches", "--tags", "--remotes").stdout
         nested_paths = _nested_repositories(work_tree, excluded)
-        operation = any((checkout.git_dir / path).exists()
+        operation = any((git_dir / path).exists()
                         for path in (*_OPERATION_HEAD_FILES, "sequencer/todo", "rebase-merge", "rebase-apply"))
         flagged = any(entry[:1].islower() or entry[:1] == b"S"
                       for entry in _git(work_tree, "ls-files", "-v", "-z").stdout.split(b"\0") if entry)
@@ -286,7 +321,7 @@ def _rescue(work_tree: Path, name: str, *, generated: Sequence[Path] = (),
             return NothingToSave()
         base = f"refs/rescue/{name}"
         _ = _git(work_tree, "check-ref-format", base)
-        saved = _build_rescue(work_tree, name, checkout, excluded, nested_paths, tuple(refs.values()))
+        saved = _build_rescue(work_tree, name, git_dir, excluded, nested_paths, tuple(refs.values()))
         suffix = 1
         while True:
             ref = base if suffix == 1 else f"{base}-{suffix}"

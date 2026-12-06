@@ -174,6 +174,7 @@ An unmatched value refuses the command before any row changes.
 The refusal names the value and the production.
 Pause and exit record the time, caller, and reason in the staff row.
 A pause lets the director finish its current turn. It starts no new work.
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 An exit preserves the staff rows, tabs, and shells.
 Resume removes the record. A paused director receives one continuation message.
 An exited director starts on its configured role account.

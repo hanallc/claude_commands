@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict, cast
 from uuid import uuid4
 
 from scripts.lib import (
-    build_folder_lock, build_folders, cancellation, conf, conf_reads, copy_record, file_lock,
+    build_folder_lock, build_folders, cancellation, conf, conf_reads, copy_record, file_lock, finished_output,
     git_exclude, git_files, merged_branch, origin_branches, session_folder,
 )
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
@@ -786,7 +786,10 @@ def cleanup(path: Path) -> CleanupReady | Kept:
 
 def release_worktree_pair(path: Path) -> None:
     try:
-        result = build_folders.release_removed_folder(path)
+        with build_folders.authorized_removal_parent(path) as parent:
+            result = build_folders.release_removed_folder(path, parent=parent)
+    except FileNotFoundError:
+        return
     except (OSError, ValueError) as error:
         print(f"Worktree pair kept for {str(path)!r}: {str(error)!r}", file=sys.stderr)
         return
@@ -4022,26 +4025,6 @@ def _run_ssh(command: tuple[str, ...]) -> int:
         return subprocess.run(command, stdin=subprocess.DEVNULL, start_new_session=True, check=False).returncode
 
 
-def _hold_idle_target(target: Path, held: ExitStack) -> frozenset[int] | str:
-    """Hold every Cargo lock in the target folder and give their descriptors, or give the lock that is held."""
-    from scripts.lint import sweep
-
-    # A Cargo build folder holds no nested build folder, so the walk stops at one; its output folders are skipped.
-    skipped = {*sweep.HASHED_DIRS, sweep.INCREMENTAL_DIR, sweep.DOC_DIR}
-    trees: list[str] = []
-    for folder, children, files in os.walk(target):
-        if any(name in files for name in sweep.LOCK_NAMES):
-            trees.append(folder)
-            children.clear()
-        else:
-            children[:] = [child for child in children if child not in skipped]
-    locks = sweep.lock_trees(sorted(trees))
-    if isinstance(locks, sweep.TargetLockBusy):
-        return f"kept: {locks.path} held"
-    _ = held.callback(sweep.release, locks.held)
-    return frozenset(locks.held)
-
-
 def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *, dry_run: bool) -> bool:
     """Link the checkout's target to the output when no lock or process holds the target."""
     common = git_files.at(checkout).common_dir
@@ -4053,7 +4036,7 @@ def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *,
     with ExitStack() as held:
         if real:
             # The flocks come first: a cargo that waits on one keeps the lock file open, so the scan finds it.
-            locks = _hold_idle_target(target, held)
+            locks = finished_output.hold_idle_target(target, held)
             if isinstance(locks, str):
                 progress.kept[checkout] = locks
                 return False
