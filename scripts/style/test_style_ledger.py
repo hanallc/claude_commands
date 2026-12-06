@@ -31,6 +31,8 @@ from scripts.style.approved_renames import AppliedInCode
 
 from scripts.style.ledger_test_support import (remove_generation_schema, LedgerTestCase, LedgerStatus, PARENT_FILE, style_unit_id)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib import berth_board
+from scripts.style.style_plan_test_support import StylePlanFixture
 
 
 @final
@@ -2229,6 +2231,102 @@ class StyleLedgerRecordsTests(LedgerTestCase):
         self.assertEqual(reopened.ticket_merge("10001"), ())
         self.assertTrue(all(isinstance(f.state, style_ledger.Built)
                             for f in reopened.named_held((first.finding_id, second.finding_id))))
+
+@final
+class MergedBerthReservationTests(StylePlanFixture):
+    def checkpoint_ticket(self, ticket: str, path: str) -> style_ledger.TicketRecord:
+        rule = self.rule("merged-reservation")
+        with self.ledger() as ledger:
+            ledger.ticket_add(ticket, ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
+            ledger.ticket_assign(ticket, "demo-style-names")
+            _ = ledger.ticket_base(ticket)
+            _ = (self.unit / path).write_text(f"pub fn checkpoint_{ticket}() {{}}\n")
+            _ = self.git("add", "--", path, cwd=self.unit)
+            _ = self.git("commit", "-qm", f"Checkpoint ticket {ticket}", cwd=self.unit)
+            self.tip = self.git("rev-parse", "HEAD", cwd=self.unit)
+            self.record(rule, path, self.tip, ticket=ticket)
+            ledger.ticket_checkpoint(ticket, self.tip)
+            _ = self.git("merge", "-q", "--ff-only", self.tip, cwd=self.style)
+            ledger.set_tip(self.tip, "style/main")
+            return ledger.ticket_get(ticket)
+
+    def fake_berth_release(self, path: Path) -> Path:
+        journal = path / "journal.ndjson"
+        path.mkdir(parents=True)
+        executable = self.root / "bin/cargo-berth"
+        _ = executable.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+assert Path.cwd() == Path({str(self.unit)!r})
+verb, reservation, flag = sys.argv[1:]
+assert (verb, flag) == ('release', '--json')
+with Path({str(journal)!r}).open('a') as file:
+    file.write(json.dumps({{'op': 'release', 'reservation_id': reservation}}) + '\\n')
+print(json.dumps({{'status': 'integrated', 'reservations': [reservation]}}))
+""")
+        executable.chmod(0o755)
+        return journal
+
+    def claim(self, journal: Path, ticket: style_ledger.TicketRecord, reservation: str,
+              session: str, *, at_checkpoint: bool = False) -> None:
+        event = {
+            "op": "claim", "at": ticket["created_at"], "reservation_id": reservation,
+            "resolved_session": {"status": "available", "session_id": session},
+            "worktree_root": str(self.unit.resolve()),
+            "head_snapshot": {"kind": "branch", "full_ref": "refs/heads/" + ticket["branch"].removeprefix("refs/heads/")},
+            "phase_start_head": ticket["checkpoint"] if at_checkpoint else ticket["base"],
+            "scopes": [{"kind": "file", "path": path} for path in ticket["files"]],
+        }
+        with journal.open("a") as file:
+            _ = file.write(json.dumps(event) + "\n")
+
+    def released(self, journal: Path) -> list[str]:
+        events = (cast(dict[str, str], json.loads(line)) for line in journal.read_text().splitlines())
+        return [event["reservation_id"] for event in events if event["op"] == "release"]
+
+    def test_ticket_merge_releases_phase_and_director_claims_with_no_saved_record(self) -> None:
+        self.sync()
+        journal = self.fake_berth_release(self.repo / ".git/cargo-berth")
+        ledger = self.ledger()
+        session = ledger.unit_row(ticket_owner_id("names")).current_session
+        first = self.checkpoint_ticket("1583", self.sources[0])
+        self.claim(journal, first, "director", session)
+        self.claim(journal, first, "phase-1583", session + ".phase-1583", at_checkpoint=True)
+        self.claim(journal, first, "unrelated", "other-session")
+        for ticket in ("1583", "1589"):
+            if ticket == "1589":
+                second = self.checkpoint_ticket(ticket, self.sources[1])
+                self.claim(journal, second, "phase-1589", session + ".phase-1589")
+            with mock.patch.object(sys, "argv", ["style_ledger.py", "ticket", "merge", "--repo", str(self.repo), "--id", ticket]), redirect_stdout(io.StringIO()):
+                style_ledger.main()
+            self.assertEqual(ledger.ticket_get(ticket)["state"], "merged")
+        self.assertEqual(self.released(journal), ["director", "phase-1583", "phase-1589"])
+        self.assertEqual(ledger.release_merged_reservations(), ())
+
+    def test_refill_assigns_queued_ticket_after_releasing_a_merged_claim(self) -> None:
+        self.sync()
+        journal = self.fake_berth_release(self.repo / ".git/cargo-berth")
+        path = self.sources[0]
+        old = self.checkpoint_ticket("1589", path)
+        ledger = self.ledger()
+        holder = ledger.unit_row(ticket_owner_id("names"))
+        self.claim(journal, old, "phase-1589", holder.current_session + ".phase-1589")
+        _ = ledger.ticket_merge("1589")
+        with journal.open("a") as file:
+            _ = file.write(json.dumps({"op": "checkpoint", "reservation_id": "phase-1589",
+                                        "protected_tip": old["checkpoint"]}) + "\n")
+        rule = self.rule("queued-after-merge")
+        ledger.ticket_add("1603", str(holder.id), "read", "names", "crates/alpha", [path], [rule])
+
+        def board(_repo: Path) -> berth_board.Board:
+            return self.board() if self.released(journal) else self.board(path)
+
+        with mock.patch.object(berth_board, "read_board", side_effect=board):
+            code, output, errors = self.run_next()
+        self.assertEqual(code, 0, output + errors)
+        self.assertEqual(self.released(journal), ["phase-1589"])
+        self.assertEqual(ledger.ticket_get("1603")["state"], "assigned")
+
 
 if __name__ == "__main__":
     _ = unittest.main()

@@ -1542,6 +1542,81 @@ class HeldReservationRelease:
 
 
 @dataclass(frozen=True)
+class BerthClaim:
+    reservation: str
+    worktree: Path
+    branch: str
+    session: str
+    start: str
+    claimed_at: datetime
+    scopes: frozenset[str]
+    checkpoint: str = ""
+
+
+@dataclass(frozen=True)
+class MergedReservationTicket:
+    id: str
+    unit: str
+    branch: str
+    base: str
+    checkpoint: str
+    created: str
+    merged: str
+
+
+def _berth_claim_scopes(value: object) -> frozenset[str]:
+    if not isinstance(value, list):
+        return frozenset({""})
+    paths: set[str] = set()
+    for scope in cast(list[object], value):
+        if not isinstance(scope, dict):
+            return frozenset({""})
+        entry = cast(dict[str, object], scope)
+        path = entry.get("path")
+        if entry.get("kind") != "file" or not isinstance(path, str) or not path:
+            return frozenset({""})
+        paths.add(path)
+    return frozenset(paths)
+
+
+def _unreleased_berth_claims(journal: Path) -> tuple[BerthClaim, ...]:
+    """Read the claims and checkpoints for reservations that the journal has not released."""
+    claims: dict[str, BerthClaim] = {}
+    operations = re.compile(rb'"op"\s*:\s*"(?:claim|widen|checkpoint|release)"')
+    try:
+        with journal.open("rb") as events:
+            for line in events:
+                if not operations.search(line):
+                    continue
+                event = cast(dict[str, object], json.loads(line))
+                reservation = str(event["reservation_id"])
+                match event["op"]:
+                    case "claim":
+                        session = cast(dict[str, object], event.get("resolved_session", {}))
+                        head = cast(dict[str, object], event["head_snapshot"])
+                        start = event.get("phase_start_head") or head.get("head")
+                        if (session.get("status") == "available" and head.get("kind") == "branch"
+                                and isinstance(start, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", start)):
+                            claims[reservation] = BerthClaim(
+                                reservation, Path(str(event["worktree_root"])), str(head["full_ref"]),
+                                str(session["session_id"]), start,
+                                datetime.fromisoformat(str(event["at"])), _berth_claim_scopes(event["scopes"]))
+                    case "widen" if reservation in claims:
+                        claim = claims[reservation]
+                        claims[reservation] = replace(claim, scopes=claim.scopes | _berth_claim_scopes(event["added_scopes"]))
+                    case "checkpoint" if reservation in claims:
+                        claims[reservation] = replace(claims[reservation], checkpoint=str(event["protected_tip"]))
+                    case "release":
+                        _ = claims.pop(reservation, None)
+                    case _:
+                        pass
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+        # A partial journal cannot prove which claims still hold reservations.
+        return ()
+    return tuple(claims.values())
+
+
+@dataclass(frozen=True)
 class FindingNotBuilt:
     """A merged ticket's finding that stays filed for a later ticket."""
 
@@ -5813,6 +5888,95 @@ class Ledger:
         return HeldReservationRelease(f"ticket {id}: {answer or f'phase_reservation.py exited {result.returncode}'}",
                                       result.returncode != 0)
 
+    def release_merged_reservations(self, id: str = "") -> tuple[HeldReservationRelease, ...]:
+        """Release saved phase records and recover other berth claims for merged tickets."""
+        saved = cast(list[tuple[str]], self._connection.execute(
+            "SELECT id FROM tickets WHERE state='merged' AND reservation_session_dir!='' AND (?='' OR id=?) ORDER BY id",
+            (id, id)).fetchall())
+        recorded = [(ticket, release) for (ticket,) in saved if (release := self.release_held_reservation(ticket)) is not None]
+        # Read the journal after the saved releases so its settled claims do not need another call.
+        recovered = tuple(self._recover_merged_berth_claims(id))
+        if any(not release.still_held for release in recovered):
+            # A later merged tip can confirm a release that the recorded checkpoint could not make.
+            recorded = [(ticket, (self.release_held_reservation(ticket) or release) if release.still_held else release)
+                        for ticket, release in recorded]
+        return (*(release for _, release in recorded), *recovered)
+
+    def _recover_merged_berth_claims(self, id: str) -> Iterator[HeldReservationRelease]:
+        from scripts.direct import phase_reservation
+        from scripts.agents import remote
+
+        common = self.git_common_directory(self.repo)
+        claims = _unreleased_berth_claims(common / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE)
+        if not claims:
+            return
+        rows = cast(list[tuple[str, str, str, str, str, str, str]], self._connection.execute(
+            "SELECT id,unit,branch,base,checkpoint,created_at,updated_at FROM tickets WHERE state='merged' AND checkpoint!=''"
+        ).fetchall())
+        tickets = {row[0]: MergedReservationTicket(*row) for row in rows}
+        by_base: dict[str, list[MergedReservationTicket]] = defaultdict(list)
+        for ticket in tickets.values():
+            by_base[ticket.base].append(ticket)
+        staff_rows = self.staff_resolver().record.rows_by_id
+        local = remote.local_machine()
+        merged = self._style_branch_tip()[1]
+        if not merged:
+            return
+        for claim in claims:
+            session, sep, phase = claim.session.rpartition(phase_reservation.PHASE_SESSION_SUFFIX)
+            if sep:
+                owner = tickets.get(phase)
+                candidates = (owner,) if owner is not None else ()
+            else:
+                session = claim.session
+                candidates = tuple(by_base.get(claim.start, ()))
+            owners: list[MergedReservationTicket] = []
+            for ticket in candidates:
+                row = staff_rows.get(staff.StaffId(ticket.unit))
+                tree = row.worktree if row is not None else None
+                if (row is None or not isinstance(tree, staff.PresentWorktree) or tree.machine != local
+                        or tree.path.resolve() != claim.worktree or (not sep and row.current_session != session)
+                        or "refs/heads/" + ticket.branch.removeprefix("refs/heads/") != claim.branch
+                        or not datetime.fromisoformat(ticket.created) <= claim.claimed_at <= datetime.fromisoformat(ticket.merged)):
+                    continue
+                if not self._is_ancestor(claim.start, ticket.checkpoint) or not self._is_ancestor(ticket.checkpoint, merged):
+                    continue
+                if not sep and (not claim.scopes or not claim.scopes <= self._changed_since(ticket.base, ticket.checkpoint)):
+                    continue
+                owners.append(ticket)
+            if len(owners) == 1 and (not id or id == owners[0].id):
+                yield self._release_berth_claim(owners[0], claim, merged)
+
+    def _release_berth_claim(self, ticket: MergedReservationTicket, claim: BerthClaim,
+                             merged: str) -> HeldReservationRelease:
+        from scripts.direct import phase_reservation
+
+        prefix = f"ticket {ticket.id}: reservation {claim.reservation}"
+        try:
+            if self.git_common_directory(claim.worktree) != self.git_common_directory(self.repo):
+                return HeldReservationRelease(f"{prefix} stays held: its worktree changed repositories", True)
+            if claim.checkpoint:
+                if not self._is_ancestor(claim.checkpoint, merged):
+                    return HeldReservationRelease(f"{prefix} stays held: the style branch does not contain its berth checkpoint", True)
+            else:
+                head = _git(claim.worktree, "rev-parse", "--verify", "HEAD^{commit}")
+                if not self._is_ancestor(ticket.checkpoint, head) or not self._is_ancestor(head, merged):
+                    return HeldReservationRelease(f"{prefix} stays held: the style branch does not contain its worktree checkpoint", True)
+                scopes = sorted(claim.scopes) if "" not in claim.scopes else []
+                if _git(claim.worktree, "--literal-pathspecs", "status", "--porcelain", "--untracked-files=all", "--", *scopes):
+                    return HeldReservationRelease(f"{prefix} stays held: its worktree has uncommitted changes in the reservation", True)
+            result = subprocess.run(["cargo-berth", "release", claim.reservation, "--json"], cwd=claim.worktree,
+                                    capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
+                                    timeout=phase_reservation.CHECK_TIMEOUT_SECONDS)
+            reply = cast(dict[str, object], json.loads(result.stdout)) if result.stdout else {}
+            if (result.returncode == 0 and reply.get("reservations") == [claim.reservation]
+                    and reply.get("status") in ("integrated", "released")):
+                return HeldReservationRelease(f"{prefix}: {reply['status']}", False)
+            reason = str(reply.get("message") or result.stderr.strip() or "berth did not confirm release")
+        except (OSError, subprocess.TimeoutExpired, ValueError, GitReadFailed) as error:
+            reason = str(error)
+        return HeldReservationRelease(f"{prefix} stays held: {reason}", True)
+
     def wait_for_sync(self, unit: str) -> None:
         unit = str(self.unit_row(unit).id)
         with self._connection:
@@ -6892,6 +7056,11 @@ class Ledger:
         Workers judge outside this transaction. Their hold/record writes check pins and ticket state under
         their own write locks, so cancellation cannot race an old-body finding back into the ledger.
         """
+        # Refill uses this step before it reads the board or drops a queued ticket.
+        pending = tuple(release.line for release in self.release_merged_reservations() if release.still_held)
+        if pending:
+            raise LedgerError("\n".join(pending))
+
         def attempt() -> Withdrawal:
             plan = self._superseded(definitions)
             cancelled = self._obsolete_tickets(definitions, plan)
@@ -9239,9 +9408,10 @@ class Ledger:
                     if result.returncode == 1:
                         self.ticket_drop(id)
                         changes.append(f"ticket {id}: assigned -> dropped")
-        # Final tickets keep their reservation records until release is confirmed, also across cancellation or a crash.
+        changes.extend(release.line for release in self.release_merged_reservations())
+        # Dropped tickets keep their saved records until release is confirmed.
         held = cast(list[tuple[str]], self._connection.execute(
-            "SELECT id FROM tickets WHERE state IN ('merged','dropped') AND reservation_session_dir!='' ORDER BY id").fetchall())
+            "SELECT id FROM tickets WHERE state='dropped' AND reservation_session_dir!='' ORDER BY id").fetchall())
         for (id,) in held:
             with self.git_operation(f"ticket {id} reconcile"):
                 release = self.release_held_reservation(id)
@@ -10608,13 +10778,15 @@ def main() -> None:
                 elif args.action == "merge":
                     for item in ledger.ticket_merge(args.id):
                         print(not_built_line(ledger.repo, item))
-                    release = ledger.release_held_reservation(args.id)
+                    releases = ledger.release_merged_reservations(args.id)
                     if ledger.sync_waits():
                         _wake_sync_waiters(ledger.repo, args.id)
-                    if release is not None and release.still_held:
-                        raise LedgerError(f"{release.line}; rerun ticket merge")
-                    if release is not None:
-                        print(release.line)
+                    for release in releases:
+                        if not release.still_held:
+                            print(release.line)
+                    pending = tuple(release.line for release in releases if release.still_held)
+                    if pending:
+                        raise LedgerError("\n".join(f"{line}; rerun ticket merge" for line in pending))
                 elif args.action == "drop":
                     ledger.ticket_drop(args.id)
                 elif args.action == "yield":

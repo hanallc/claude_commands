@@ -613,7 +613,12 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   Other workers continue to edit their assigned paths.
   The ledger and approval documents stay in the original repository.
   Repeat the coordinator command to recover a retained publication record without another commit.
-  `ticket merge` and `reconcile` also recover retained reservation records.
+  `ticket merge` and `reconcile` release the saved phase reservation and recover other unreleased claims for the merged ticket.
+  Recovery uses the berth claim's phase session, holder worktree and branch to identify the ticket.
+  For a director claim without a phase, it also requires the ticket's base and file scopes in its checkpoint diff.
+  The claim must have started during the ticket. The holder's checkpoint must be in the style branch.
+  Berth runs from the holder's worktree and checks its own integration target.
+  Refill retries release before it reads the board. A failed release keeps queued tickets in place.
   Never stage plans, `docs/style-production/` or pinned rules.
 - **N=1 no-change ticket:** one assigned ticket with no tracked diff makes no commit.
   Verify `git merge-base --is-ancestor HEAD refs/heads/<receiving branch>`.

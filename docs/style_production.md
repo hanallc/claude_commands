@@ -599,7 +599,8 @@ The ledger saves the candidate, its parent and the full reservation before HEAD 
 The publication record prevents need, widen, yield and cancel changes for the ticket.
 Repeat the coordinator command to finish a pending publication.
 The coordinator records the checkpoint and confirms reservation release before it removes the publication record.
-`ticket merge` and `reconcile` also recover any retained reservation record.
+`ticket merge` and `reconcile` release every berth reservation they can link to a merged ticket.
+They use the saved phase record and recover claims from the berth journal when the record is missing or incomplete.
 After the merge, run `style_ledger.py ticket merge --repo <checkout> --id <ticket>`
 to recover any retained reservation and wake units waiting for sync. Send the owning director
 `ticket <id> merged; refill.`
@@ -609,11 +610,9 @@ of `ticket merge` on a merged ticket prints these lines again. A finding whose
 change is not there waits for a person, who makes the change and
 runs that command, or waives the finding with
 `style_ledger.py held waive --repo <checkout> --id <finding id> --person <name>`.
-A merge that cannot release the reservation (the unit worktree moved off the
-checkpoint, or berth did not confirm the release) exits 2 with
-`ticket <id>: ... stays held; rerun ticket merge` and keeps it held; fix the
-cause and run `ticket merge` again, or let the next `reconcile` retry it. A
-merge after the release is confirmed releases nothing more.
+A merge that cannot release a reservation exits 2 with `ticket <id>: ... stays held; rerun ticket merge`.
+Refill retries the release before it reads the berth board or changes any queued ticket.
+Run `ticket merge` again after you fix a release error, or let `reconcile` retry it.
 The ledger accepts only a checkpoint contained by its stored style merge branch.
 Then run
 `style_sync.py send-handoff --repo <checkout> --production <style showrunner name> --checkpoint <style branch tip>`.
