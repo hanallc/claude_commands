@@ -1,0 +1,35 @@
+"""Historical List write methods for the conversion tests."""
+from __future__ import annotations
+
+# Save method from 5a726f2385, before the receipt had a followup flag.
+def save_unflagged_request(self, item: ListItem, request: PageRequest, question: question_record.Question) -> None:
+    receipt = ItemChange(now(), QuestionRequestReceipt(request, question.question_id), PAGE_SOURCE)
+    _ = _save_page_request(_store(self.keeper), self.keeper, replace(item, log=(*item.log, receipt)), request)
+
+# Save method from a91e77c942, after the receipt gained a followup flag.
+def save_flagged_request(self, item: ListItem, request: PageRequest, question: question_record.Question) -> None:
+    moment = now()
+    if self.followup and item.state is ItemState.ANSWERED:
+        item = _move_question(item, QuestionMove.FOLLOW_UP, ItemState.WORKING, moment)
+    receipt = ItemChange(moment, QuestionRequestReceipt(request, question.question_id, self.followup), PAGE_SOURCE)
+    _ = _save_page_request(_store(self.keeper), self.keeper, replace(item, log=(*item.log, receipt)), request)
+
+# Converter from a91e77c942, before the log had a conversion entry.
+def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, source: str) -> ListItem:
+    """Make an open question item a Working item of the kind; it keeps its number, words and log."""
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        if not isinstance(item.question_kind, QuestionItemKind):
+            raise ListError("Only a question item can become a work item.")
+        if item.state is ItemState.CLOSED:
+            raise ListError("This question is closed.")
+        _require_filed_close_before_conversion(keeper, item, question_source)
+        tag = WORK_ITEM_TAGS.get(kind)
+        tags = item.tags if tag is None or tag in item.tags else (*item.tags, tag)
+        return replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING,
+                       native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
+
+    # The edit logs the tag change after this entry.
+    with _lock_question_for_conversion(keeper, identity) as question_source:
+        return _change(keeper, identity, edit,
+                       lambda item: FieldChange("Updated", {"title": item.title, "state": item.state}), source,
+                       unread=False, question_move=QuestionMove.MAKE_WORK_ITEM).item

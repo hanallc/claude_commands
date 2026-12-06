@@ -14,11 +14,12 @@ import threading
 import time
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import product
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, ThreadingMock, patch
@@ -5195,6 +5196,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual((restored.filed_exchanges, restored.log[-1].source), (exchanges, MORTY.name))
         review = self.root / "reviews"
         status = change_page.DeliveryStatus(review)
+        _ = self.enterContext(patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True))
 
         def detail(saved: the_list.ListItem) -> str:
             return list_page.render_item_detail(review, list_page.ListRecord(MORTY.id, saved),
@@ -5280,7 +5282,8 @@ window.fetch=()=>new Promise(resolve=>{
         review = self.root / "reviews"
         status = change_page.DeliveryStatus(review)
         fields = self.fields(item, "question", words="Do the controls fit on a phone?")
-        with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
+        with (patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True),
+              patch.object(change_page, "send_question", return_value=question_outcome()) as send):
             list_page.deliver(list_page.submit(review, urlencode(fields), status))
         self.assertEqual(send.call_args.args[0], OWNER.id)
         saved = list_page.saved_action_state(MORTY.id, item.id, status=status)
@@ -5289,6 +5292,410 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertNotIn("Producer", note)
         markup = without_scripts(self.render_card_fixture(review, include_counts=False, status=status).decode())
         self.assertIn(note, markup)
+
+    def test_question_to_nate_ask_uses_the_owner_after_mark_read(self) -> None:
+        item = self.answered_team_question()
+        current = the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE)
+        self.assertIs(current.state, the_list.ItemState.WORKING)
+        self.assertFalse(the_list.unread_answer_ids(current))
+        with patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True):
+            _ = self.submit_shown_question_to_nate_ask(current, OWNER)
+
+    def test_question_to_nate_ask_works_without_an_owner_and_with_an_unread_answer(self) -> None:
+        item = self.answered_team_question()
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(item.id)
+        store.write(item.id, {**fields, "owner": the_list.UnassignedOwner.NOT_RECORDED,
+                             "state": the_list.ItemState.WORKING.value}, body)
+        current = the_list.load(MORTY.id, item.id)
+        self.assertTrue(the_list.unread_answer_ids(current))
+        with patch.object(the_list.ListQuestionRouting, "_available", return_value=True):
+            _ = self.submit_shown_question_to_nate_ask(current, DWIGHT)
+
+    def test_question_to_nate_ask_falls_back_when_the_owner_is_unavailable(self) -> None:
+        item = self.answered_team_question()
+        with patch.object(session_pane, "session_place", side_effect=OSError("No live session.")):
+            saved = self.submit_shown_question_to_nate_ask(item, MORTY)
+        self.assertEqual(saved.questions[-1].recipient,
+                         question_record.KeeperForUnavailableProducer(MORTY.id, OWNER.id))
+
+    def test_question_to_nate_ask_falls_back_when_the_owner_exited(self) -> None:
+        item = self.answered_team_question()
+        members = staff.StaffSnapshot(tuple(
+            replace(row, exited=staff.Exited(NOW.isoformat(), MORTY.name, "Fixture exit."))
+            if row.id == OWNER.id else row for row in staff.snapshot().rows))
+        self.assertEqual(the_list.ListQuestionRouting(members, check_available=lambda _: True)
+                         .item_followup_receiver(MORTY.id, item).recipient,
+                         question_record.KeeperForUnavailableProducer(MORTY.id, OWNER.id))
+
+    def submit_shown_question_to_nate_ask(self, item: the_list.ListItem, recipient: staff.StaffRow) -> the_list.ListItem:
+        review = self.root / "reviews"
+        status = change_page.DeliveryStatus(review)
+        detail = list_page.render_item_detail(review, list_page.ListRecord(MORTY.id, item),
+                                             status=status, review_records={}).decode()
+        form = detail.split("data-feedback-form", 1)[1].split("</form>", 1)[0]
+        self.assertIn(f'data-send-receiver="{recipient.name}"', form)
+        fields = {match[1]: html.unescape(match[2]) for match in
+                  re.finditer(r'name="(keeper|id|request|token)" value="([^"]*)"', form)}
+        with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
+            list_page.deliver(list_page.submit(review, urlencode({
+                **fields, "action": "question", "words": "Do the controls fit on a phone?", "until": "",
+            }), status))
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertTrue(the_list.has_open_followup(saved))
+        self.assertEqual(send.call_args.args[0], recipient.id)
+        return saved
+
+    def converted_question_with_legacy_followup(self, recipient: staff.StaffRow = OWNER, *,
+                                               studio: bool = False) -> the_list.ListItem:
+        item = self.answered_team_question()
+        _ = the_list.update(MORTY.id, item.id, {"owner": recipient.id}, source=MORTY.name)
+        item = the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE)
+        self.assertFalse(the_list.unread_answer_ids(item))
+        with patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True):
+            _ = self.submit_shown_question_to_nate_ask(item, recipient)
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(item.id)
+        self.assertEqual(body.count(', "followup": true'), 1)
+        store.write(item.id, fields, body.replace(', "followup": true', "", 1))
+        if studio:
+            return the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.ENHANCEMENT,
+                                           source=the_list.PAGE_SOURCE)
+        return the_list.update(MORTY.id, item.id, {"item_type": the_list.ItemType.TASK}, source=DWIGHT.name)
+
+    def answer_converted_followup(self, item: the_list.ListItem, recipient: staff.StaffRow,
+                                  question_id: str = "Q1") -> None:
+        with (patch.object(staff, "caller_identity", return_value=recipient.current_session),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id, "--question", question_id,
+                                           "--text", "The controls fit."]), 0)
+
+    def test_legacy_ask_without_followup_flag_blocks_close_after_type_change(self) -> None:
+        item = self.converted_question_with_legacy_followup()
+        self.assertIs(item.item_type, the_list.ItemType.TASK)
+        with self.assertRaisesRegex(the_list.ListError, the_list.OPEN_FOLLOWUP_CLOSE_REFUSAL):
+            _ = the_list.close(MORTY.id, item.id, "Done.", source=DWIGHT.name)
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+
+        self.answer_converted_followup(item, OWNER)
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            delivery = the_list.ask_question(MORTY.id, item.id,
+                the_list.PageRequest("new-work-ask", "question", "When is the next check?"), status)
+            change_page.deliver(delivery, status)
+        closed = the_list.close(MORTY.id, item.id, "Done.", source=DWIGHT.name)
+        self.assertIs(closed.state, the_list.ItemState.CLOSED)
+
+    def add_followup_recipient_unit(self) -> staff.StaffRow:
+        identity = staff.StaffId("6c0c0a8e-3c1f-4d8e-9e43-0d51f0a7c2b1")
+        unit = staff.StaffRow(identity, "unit", "layout", staff.ReportsTo(OWNER.id),
+                             current_session=identity, unit_type=staff.UnitDetails("merge"))
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
+            row.to_json() for row in (*staff.snapshot().rows, unit)]}))
+        return unit
+
+    def test_unit_director_can_answer_the_assigned_followup_after_type_change(self) -> None:
+        unit = self.add_followup_recipient_unit()
+        item = self.converted_question_with_legacy_followup(unit)
+        item = the_list.update(MORTY.id, item.id, {"owner": OTHER.id}, source=DWIGHT.name)
+        with (patch.object(staff, "caller_identity", return_value=OTHER.current_session),
+              redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id, "--question", "Q1",
+                                           "--text", "The new owner cannot answer."]), 1)
+        self.assertIn("Only the question recipient or morty can answer.", error.getvalue())
+        self.answer_converted_followup(item, unit)
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertIs(saved.state, the_list.ItemState.WORKING)
+        reply, = (entry for entry in saved.log if isinstance(entry.what, the_list.QuestionAnswered))
+        self.assertEqual(reply.source, unit.name)
+        answer = saved.questions[0].answer
+        assert answer is not None
+        self.assertEqual(answer.text, "The controls fit.")
+
+    def reload_legacy_studio_conversion(self, item: the_list.ListItem) -> the_list.ListItem:
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        fields, body = store.read(item.id)
+        self.assertEqual(body.count(', "question_to_work": true'), 1)
+        del fields["converted_question_source_key"]
+        store.write(item.id, fields, body.replace(', "question_to_work": true', "", 1))
+        return the_list.load(MORTY.id, item.id)
+
+    def test_unit_director_can_answer_a_saved_followup_after_legacy_studio_conversion(self) -> None:
+        unit = self.add_followup_recipient_unit()
+        item = self.answered_team_question()
+        _ = the_list.update(MORTY.id, item.id, {"owner": unit.id}, source=MORTY.name)
+        item = the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE)
+        with patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True):
+            item = self.submit_shown_question_to_nate_ask(item, unit)
+        converted = the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.ENHANCEMENT,
+                                            source=the_list.PAGE_SOURCE)
+        legacy = self.reload_legacy_studio_conversion(converted)
+        question, = legacy.questions
+        self.assertEqual(question.recipient, unit.id)
+        self.assertIsNone(question.answer)
+        self.assertFalse(the_list.close_waits_for_followup(legacy))
+        root = self.root / "reviews"
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, legacy),
+                                             status=change_page.DeliveryStatus(root), review_records={}).decode()
+        self.assertIn(f'<h3>Question from nate · <time datetime="{question.asked_at}"', detail)
+        self.assertNotIn("Question Q1 — waiting for an answer", detail)
+        self.assertIn('value="remove">Close item</button>', detail)
+        receipts = [entry.what for entry in legacy.log if isinstance(entry.what, the_list.QuestionRequestReceipt)]
+        self.assertEqual([(receipt.question_id, receipt.followup) for receipt in receipts], [("Q1", True)])
+
+        self.answer_converted_followup(legacy, unit)
+        saved = the_list.load(MORTY.id, legacy.id)
+        self.assertIs(saved.state, the_list.ItemState.WORKING)
+        reply, = (entry for entry in saved.log if isinstance(entry.what, the_list.QuestionAnswered))
+        self.assertEqual(reply.source, unit.name)
+        answer = saved.questions[0].answer
+        assert answer is not None
+        self.assertEqual(answer.text, "The controls fit.")
+
+    def test_converted_item_hides_close_until_its_followup_has_an_answer(self) -> None:
+        item = self.converted_question_with_legacy_followup()
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        with self.assertRaisesRegex(the_list.ListError, the_list.OPEN_FOLLOWUP_CLOSE_REFUSAL):
+            _ = list_page.submit(root, urlencode(self.fields(item, "remove")), status)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item), status=status, review_records={})
+        self.assertNotIn(b'value="remove">Close item</button>', detail)
+        self.answer_converted_followup(item, OWNER)
+        answered = the_list.load(MORTY.id, item.id)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, answered),
+                                              status=status, review_records={})
+        self.assertIn(b'value="remove">Close item</button>', detail)
+
+    def test_converted_item_keeps_the_followup_heading(self) -> None:
+        item = self.converted_question_with_legacy_followup(studio=True)
+        self.assertIs(item.question_kind, the_list.NoQuestionItem.ORDINARY)
+        root = self.root / "reviews"
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                             status=change_page.DeliveryStatus(root), review_records={}).decode()
+        question, = item.questions
+        self.assertIn(f'<h3>Question from nate · <time datetime="{question.asked_at}"', detail)
+        self.assertNotIn("Question Q1", detail)
+
+    def test_studio_conversion_keeps_the_followup_with_both_question_sources(self) -> None:
+        unit = self.add_followup_recipient_unit()
+        item = self.answered_team_question()
+        item = the_list.update(MORTY.id, item.id, {"owner": unit.id}, source=DWIGHT.name)
+        key = "submission/question/linked-layout"
+        linked = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, "Does the wide layout print?", NOW - timedelta(minutes=2),
+            list_exchange.Nate.USER, OWNER.id,
+            list_exchange.ExchangeAnswer("Use landscape.", NOW - timedelta(minutes=1), list_exchange.AnswerRead.READ))
+        destination = investigation.ListDestination(MORTY.id, item.number)
+        with the_list.lock_exchange_source(key) as source:
+            self.assertEqual(the_list.file_exchanges(source, (linked,), item.title, linked=destination,
+                                                    owner=unit.id, members=staff.snapshot()), destination)
+        item = the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE)
+        with patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True):
+            item = self.submit_shown_question_to_nate_ask(item, unit)
+        item = the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.ENHANCEMENT,
+                                       source=the_list.PAGE_SOURCE)
+        self.assertIs(item.question_kind, the_list.NoQuestionItem.ORDINARY)
+        self.assertEqual({the_list.native_question_kind(exchange) for exchange in item.filed_exchanges},
+                         {the_list.QuestionItemKind.TO_NATE, the_list.QuestionItemKind.FROM_NATE})
+        receipts = [entry.what for entry in item.log if isinstance(entry.what, the_list.QuestionRequestReceipt)]
+        self.assertEqual([(receipt.question_id, receipt.followup) for receipt in receipts], [("Q1", True)])
+
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                             status=status, review_records={}).decode()
+        self.assertNotIn('value="remove">Close item</button>', detail)
+        question, = item.questions
+        self.assertIn(f'<h3>Question from nate · <time datetime="{question.asked_at}"', detail)
+        self.assertNotIn("Question Q1", detail)
+        self.assertIn(linked.question, detail)
+        with self.assertRaisesRegex(the_list.ListError, the_list.OPEN_FOLLOWUP_CLOSE_REFUSAL):
+            _ = list_page.submit(root, urlencode(self.fields(item, "remove")), status)
+
+        self.answer_converted_followup(item, unit)
+        saved = the_list.load(MORTY.id, item.id)
+        answer = saved.questions[0].answer
+        assert answer is not None
+        self.assertEqual(answer.text, "The controls fit.")
+        self.assertIs(saved.state, the_list.ItemState.WORKING)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, saved),
+                                             status=status, review_records={}).decode()
+        self.assertIn('value="remove">Close item</button>', detail)
+
+    def file_followup_matrix_question(self, kind: the_list.QuestionItemKind, suffix: str, *,
+                                      linked: investigation.ListDestination | the_list.NextNumber
+                                      ) -> investigation.ListDestination:
+        to_nate = kind is the_list.QuestionItemKind.TO_NATE
+        key = f"question/{OWNER.id}/{suffix}.md" if to_nate else f"submission/question/{suffix}"
+        nate = list_exchange.Nate.USER
+        answer = (list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ)
+                  if to_nate or isinstance(linked, investigation.ListDestination) else list_exchange.QuestionWithoutAnswer.OPEN)
+        exchange = list_exchange.Exchange(
+            list_exchange.Source.STAFF_QUESTION if to_nate else list_exchange.Source.SCOPED_REPLY,
+            key, "initial" if to_nate else "followup:1",
+            list_exchange.Direction.QUESTION_TO_NATE if to_nate else list_exchange.Direction.ANSWER_TO_NATE,
+            f"Which layout fits {suffix}?", NOW - timedelta(minutes=1), OWNER.id if to_nate else nate,
+            nate if to_nate else OWNER.id, answer)
+        with the_list.lock_exchange_source(key) as source:
+            return the_list.file_exchanges(source, (exchange,), exchange.question, linked=linked,
+                                           owner=OWNER.id, members=staff.snapshot())
+
+    def test_question_followup_rule_before_and_after_studio_conversion(self) -> None:
+        store = list_draft.list_records(MORTY.id, the_list.ListError)
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        to_nate, from_nate = the_list.QuestionItemKind
+        for index, (kind, flag, two_sources) in enumerate(product((to_nate, from_nate), (False, True), (False, True)), 1):
+            main = self.file_followup_matrix_question(kind, f"matrix-{index}", linked=the_list.NextNumber.AVAILABLE)
+            if two_sources:
+                other = from_nate if kind is to_nate else to_nate
+                _ = self.file_followup_matrix_question(other, f"linked-{index}", linked=main)
+            identity = f"L{main.number}"
+            _ = the_list.update(MORTY.id, identity, {"title": f"Check layout {index}", "state": the_list.ItemState.WORKING},
+                                source=the_list.PAGE_SOURCE)
+            with (patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True),
+                  patch.object(change_page, "send_question", return_value=question_outcome())):
+                delivery = the_list.ask_question(MORTY.id, identity,
+                    the_list.PageRequest(f"matrix-{index}", "question", "Does the layout fit?"), status)
+                change_page.deliver(delivery, status)
+            fields, body = store.read(identity)
+            marker = ', "followup": true'
+            if flag and marker not in body:
+                self.assertEqual(body.count('"question_id": "Q1"'), 1)
+                store.write(identity, fields, body.replace('"question_id": "Q1"', '"question_id": "Q1"' + marker, 1))
+            elif not flag and marker in body:
+                self.assertEqual(body.count(marker), 1)
+                store.write(identity, fields, body.replace(marker, "", 1))
+
+            before = the_list.load(MORTY.id, identity)
+            self.assertIs(before.question_kind, kind)
+            work_kind = the_list.WorkItemKind.INVESTIGATION if two_sources and not flag else the_list.WorkItemKind.ENHANCEMENT
+            after = the_list.make_work_item(MORTY.id, identity, work_kind, source=the_list.PAGE_SOURCE)
+            self.assertIs(after.question_kind, the_list.NoQuestionItem.ORDINARY)
+            self.assertEqual(after.converted_question_source_key, before.filed_exchanges[0].source_key)
+            reordered = replace(after, filed_exchanges=tuple(reversed(after.filed_exchanges)))
+            for stage, item in (("before", before), ("after", reordered)):
+                with self.subTest(kind=kind, flag=flag, sources=2 if two_sources else 1, stage=stage):
+                    self.assertEqual(the_list.close_waits_for_followup(item), kind is to_nate)
+                    self.assertEqual(the_list.question_to_nate_followup_ids(item),
+                                     frozenset({"Q1"}) if kind is to_nate else frozenset())
+                    if stage == "after":
+                        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                                             status=status, review_records={}).decode()
+                        self.assertEqual('value="remove">Close item</button>' in detail, kind is from_nate)
+                        self.assertIn('data-question="Q1"><h3>Question from nate · <time ', detail)
+            conversion, = (change for change in after.log if isinstance(change.what, the_list.QuestionWorkConversion))
+            assert isinstance(conversion.what, the_list.QuestionWorkConversion)
+            ordinary_update = replace(conversion, what=the_list.FieldChange("Updated", conversion.what.fields))
+            legacy_log = tuple(ordinary_update if change is conversion else change for change in after.log)
+            legacy_pending = replace(after, converted_question_source_key="", log=legacy_log)
+            self.assertFalse(the_list.close_waits_for_followup(legacy_pending))
+
+            self.answer_converted_followup(after, MORTY)
+            with patch.object(change_page, "send_question", return_value=question_outcome()):
+                delivery = the_list.ask_question(MORTY.id, identity,
+                    the_list.PageRequest(f"work-matrix-{index}", "question", "When is the next check?"), status)
+                change_page.deliver(delivery, status)
+            pending = the_list.load(MORTY.id, identity)
+            later_title = the_list.work_item_title(after.title, the_list.WorkItemKind.BUG)
+            updated = the_list.update(MORTY.id, identity, {"title": later_title, "state": the_list.ItemState.WORKING},
+                                      source=the_list.PAGE_SOURCE)
+            legacy_updated = self.reload_legacy_studio_conversion(updated)
+            for stage, item in (("work ask", pending), ("later update", updated), ("legacy later update", legacy_updated)):
+                with self.subTest(kind=kind, flag=flag, sources=2 if two_sources else 1, stage=stage):
+                    self.assertFalse(the_list.close_waits_for_followup(item))
+                    self.assertNotIn("Q2", the_list.question_to_nate_followup_ids(item))
+
+    def test_nate_question_heading_and_reply_across_legacy_conversions(self) -> None:
+        writers_path = Path(__file__).with_name("fixtures") / "list_question_writers.py.fixture"
+        writers: dict[str, object] = dict(vars(the_list))
+        exec(compile(writers_path.read_text(), str(writers_path), "exec"), writers)
+        old_converter = cast(Callable[..., the_list.ListItem], writers["make_work_item"])
+        unit = self.add_followup_recipient_unit()
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        for index, case in enumerate(product((False, True), repeat=6), 1):
+            flag, saved_conversion, exported_reply, change_title, change_tag, historical = case
+            with self.subTest(flag=flag, saved_conversion=saved_conversion, exported_reply=exported_reply,
+                              change_title=change_title, change_tag=change_tag, historical=historical):
+                destination = self.file_followup_matrix_question(the_list.QuestionItemKind.TO_NATE,
+                    f"legacy-writer-{index}", linked=the_list.NextNumber.AVAILABLE)
+                identity = f"L{destination.number}"
+                title = "Question: Check the layout" if change_title else "Check the layout"
+                item = the_list.update(MORTY.id, identity,
+                    {"title": title, "owner": unit.id, "state": the_list.ItemState.WORKING}, source=MORTY.name)
+                if not change_tag:
+                    item = the_list.add_tag(MORTY.id, identity, the_list.Tag("investigation"), source=MORTY.name)
+                receiver = the_list.ListQuestionReceiver(unit.id, unit.name, followup=flag)
+                writer = writers["save_flagged_request" if flag else "save_unflagged_request"]
+                use_writer = (patch("scripts.production.the_list._ListQuestionStore.save_request", new=writer)
+                              if historical else nullcontext())
+                with (patch.object(the_list.ListQuestionRouting, "ask_receiver", return_value=receiver),
+                      use_writer,
+                      patch.object(change_page, "send_question", return_value=question_outcome())):
+                    if exported_reply:
+                        earlier = the_list.PageRequest(f"earlier-{index}", "question", "Which layout did you test?")
+                        change_page.deliver(the_list.ask_question(MORTY.id, identity, earlier, status), status)
+                        self.answer_converted_followup(item, unit)
+                        item = the_list.mark_read(MORTY.id, identity, source=the_list.PAGE_SOURCE)
+                    request = the_list.PageRequest(f"legacy-writer-{index}", "question", "Does the layout fit?")
+                    change_page.deliver(the_list.ask_question(MORTY.id, identity, request, status), status)
+
+                convert = the_list.make_work_item if saved_conversion else old_converter
+                _ = convert(MORTY.id, identity, the_list.WorkItemKind.INVESTIGATION, source=the_list.PAGE_SOURCE)
+                converted = the_list.load(MORTY.id, identity)
+                self.assertEqual(converted.title != item.title, change_title)
+                self.assertEqual(converted.tags != item.tags, change_tag)
+                self.assertEqual(any(isinstance(entry.what, the_list.QuestionWorkConversion)
+                                     for entry in converted.log), saved_conversion)
+                question, = (question for question in converted.questions if question.answer is None)
+                receipt, = (entry for entry in converted.log if isinstance(entry.what, the_list.QuestionRequestReceipt)
+                            and entry.what.question_id == question.question_id)
+                assert isinstance(receipt.what, the_list.QuestionRequestReceipt)
+                self.assertEqual((receipt.source, receipt.what.followup), (the_list.PAGE_SOURCE, flag))
+                self.assertEqual(question.recipient, unit.id)
+                exchanges = [exchange for exchange in converted.filed_exchanges if exchange.source is list_exchange.Source.LIST]
+                self.assertEqual([(exchange.exchange_id, exchange.direction) for exchange in exchanges],
+                                 [("Q1", list_exchange.Direction.ANSWER_TO_NATE)] if exported_reply else [])
+
+                detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, converted),
+                                                     status=status, review_records={}).decode()
+                self.assertIn(f'data-question="{question.question_id}"><h3>Question from nate · '
+                              + f'<time datetime="{question.asked_at}"', detail)
+                self.assertEqual(the_list.close_waits_for_followup(converted), saved_conversion)
+                self.assertEqual('value="remove">Close item</button>' in detail, not saved_conversion)
+
+                self.answer_converted_followup(converted, unit, question.question_id)
+                answered = the_list.load(MORTY.id, identity)
+                exchange, = (exchange for exchange in answered.filed_exchanges
+                             if exchange.source is list_exchange.Source.LIST and exchange.exchange_id == question.question_id)
+                self.assertEqual((exchange.direction, exchange.asker, exchange.answerer),
+                                 (list_exchange.Direction.ANSWER_TO_NATE, list_exchange.Nate.USER, unit.id))
+
+    def test_legacy_same_title_and_tag_conversion_allows_close_after_work_ask(self) -> None:
+        item = self.answered_team_question()
+        item = the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE)
+        item = the_list.update(MORTY.id, item.id, {"title": "Check the layout"}, source=DWIGHT.name)
+        item = the_list.add_tag(MORTY.id, item.id, the_list.Tag("investigation"), source=DWIGHT.name)
+        converted = the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.INVESTIGATION,
+                                            source=the_list.PAGE_SOURCE)
+        self.assertEqual((converted.title, converted.tags), (item.title, item.tags))
+        _ = self.reload_legacy_studio_conversion(converted)
+
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            delivery = the_list.ask_question(MORTY.id, item.id,
+                the_list.PageRequest("legacy-work-ask", "question", "When is the next check?"), status)
+            change_page.deliver(delivery, status)
+        pending = the_list.load(MORTY.id, item.id)
+        question, = pending.questions
+        self.assertIsNone(question.answer)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, pending),
+                                             status=status, review_records={})
+        self.assertIn(b'value="remove">Close item</button>', detail)
+        _ = list_page.submit(root, urlencode(self.fields(pending, "remove")), status)
+        self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.CLOSED)
 
     def test_pending_followup_is_the_next_question_card(self) -> None:
         item = self.answered_team_question()
@@ -5319,9 +5726,9 @@ window.fetch=()=>new Promise(resolve=>{
                                             review_records={}).decode()
         heading = re.search(r'data-question="Q1"><h3>(.*?)</h3>', detail)
         assert heading is not None
-        self.assertIn("Question from ", heading[1])
-        self.assertRegex(heading[1], r'nate(?:</span>)? · <time ')
+        self.assertTrue(heading[1].startswith("Question from nate · <time "))
         self.assertIn(f'datetime="{question.asked_at}"', heading[1])
+        self.assertNotIn("Question Q1", detail)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_working_question_to_nate_keeps_its_unread_answer_filter(self) -> None:
@@ -11562,7 +11969,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             status_cell = opened.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
             self.assertRegex(status_cell, r'<small data-open-question-note><span[^>]*data-color-text="role.producer"'
                              + r' style="color:#90fe42">Producer</span> answering</small>')
-            self.assertIn('Question Q1 — waiting for an answer</h3>' + asked_time, opened)
+            self.assertIn('Question from nate · ' + asked_time + '</h3>', opened)
             self.assertIn("What changed in &lt;List&gt;?", opened)
             self.assertIn('name="action" value="question" disabled>Ask question</button>', opened)
             self.assertNotIn('data-unread="true"', opened)
@@ -11582,7 +11989,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertNotIn("<strong>Answer</strong> to question Q1 <small>", log)
         self.assertNotIn('What changed in &lt;List&gt;?', log)
         self.assertNotIn('The &lt;filter&gt; changed.', log)
-        self.assertIn('Question Q1</h3>' + asked_time + '<p>What changed in &lt;List&gt;?</p>', panel)
+        self.assertIn('Question from nate · ' + asked_time + '</h3><p>What changed in &lt;List&gt;?</p>', panel)
         self.assertIn('<h3>Answer <span class="question-unread">Unread</span></h3>'
                       + answer_time + '<p>The &lt;filter&gt; changed.</p>', panel)
 
@@ -11961,7 +12368,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 second = first_jobs[message_id]
                 self.assertEqual(list_page.saved_action_state(MORTY.id, second.id, status=recovering)["waiting_for_answer"], "true")
                 markup = without_scripts(self.render_card_fixture(root, include_counts=False, status=recovering).decode())
-                self.assertIn('Question Q1 — waiting for an answer', markup)
+                self.assertIn('Question from nate · <time ', markup)
                 self.assertNotIn("Question not delivered.", markup)
                 self.assertEqual(len(list_page.waiting_updates(console.NewsRequest(root))), 2)
             return transport.send(recipient, message, message_id)

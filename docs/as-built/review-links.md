@@ -3451,7 +3451,15 @@ After Nate answers, only the asker or the asking unit's parent showrunner can cl
 Clear the **Needs me** mark before you close a question outside **New**.
 An unread reply stays unread when the question closes.
 The List close and the legacy withdraw command refuse while nate waits for a follow-up answer.
-The close checks the saved source even when its Review log has no follow-up entry.
+The close checks an open source even when its Review log has no follow-up entry.
+Changing the type to work keeps the close guard for filed follow-ups and asks from the question item.
+Studio preserves the original question source when it makes the item a work item.
+The same save records the conversion in the item log.
+For older records, the close guard uses the direction recorded for each ask.
+If the direction is missing, Studio allows Close.
+The close guard uses the original source when the item also has linked questions.
+Studio hides **Close item** while the guard applies.
+The source saves the agent that runs Answer or Withdraw for the automatic List close.
 Production cleanup refuses to close the batch if a source or List item holds a pending follow-up.
 Review checks the List for a separate follow-up before Answer or Feedback closes the source.
 Review can supersede a follow-up saved in its own source.
@@ -3540,14 +3548,18 @@ The save sends no message. `the_list.make_work_item` refuses a closed item and a
 Question rules follow the item's current type (List 1102).
 An item with a type other than Question keeps its question record but follows the ordinary item rules.
 An answer does not set **Answered**, and **Mark read** does not close it. A reopen passes.
+The recipient can answer the follow-up after conversion. The work state stays the same.
 An open follow-up puts an unparked question item under **Answering** even when it has an unread reply.
 A question item that waits for its first reply also shows under **Answering**.
-A closed staff question with an open follow-up files in **Working**.
+A closed staff source ends its filed follow-up. A saved follow-up field on that source does not start a wait.
 An unread reply puts a question item under **Answered**.
 A question to nate with an open follow-up stays under **Answering** while it is unparked.
 The Sequence shows **Working** after the follow-up saves.
 The row names the saved recipient of the follow-up.
-The open follow-up card names nate and shows the question time and “waiting for an answer.”
+The question card uses the author from the List request receipt.
+If nate asked, the card shows “Question from nate” and the question time.
+An open question also shows “waiting for an answer.”
+The card keeps its heading after a legacy conversion.
 A supersession in the source log closes the matching filed follow-up.
 The last saved follow-up answer clears **Needs me** and moves the item to **Answered**, even without a recorded reply time.
 While the follow-up waits, an unread reply keeps the item in the **Answered** filter and keeps the **New answer** mark.
@@ -3557,13 +3569,15 @@ The reply mark stays when Nate answers the original question or when the asker o
 The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 An **Answered** Question offers **Mark read** after its unread mark clears.
-**Ask a follow-up** appears beside **Mark read** on **Answered** questions and **Working** questions with an unread reply.
-The button names the owner on a question to nate.
+**Ask a follow-up** appears beside **Mark read** when both actions are available.
+A **Working** question to nate can still ask a follow-up after **Mark read**.
+The button names the available owner or the List keeper if the assigned owner is unavailable.
+If the question has no owner, the button names the available producer or the List keeper.
 On other question items, it names the available producer or the record keeper.
-**Mark read** names the question owner and saves any words beside the button for delivery to that owner.
+**Mark read** saves words for the question owner or, when unassigned, the producer.
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
 When the action closes the question, its tooltip says “Mark read closes this question.”
-Studio refuses **Mark read** with words if the owner changed after the form opened.
+Studio refuses **Mark read** with words if the recipient changed after the form opened.
 If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
 The path checks the save receipt and files a Bug for morty if the save did not reach the server.
 After a restart interrupts a held Mark read, Studio checks the List receipt.

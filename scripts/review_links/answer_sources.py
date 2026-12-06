@@ -206,10 +206,10 @@ def _request_boundary(event: ReviewLog) -> bool:
 def _pending_native_followup(record: update_registration.QuestionRecord, log: tuple[ReviewLog, ...]
                              ) -> update_registration.PendingFollowup | None:
     pending = record.item.get("followup")
-    if pending is None:
+    if pending is None or record.status != "open":
         return None
     if "review_submission" in record.item:
-        return pending if record.status != "closed" else None
+        return pending
     latest = next((event for event in reversed(log) if _request_boundary(event)), None)
     if latest is not None:
         label, _, words = latest.words.partition(": ")
@@ -220,12 +220,7 @@ def _pending_native_followup(record: update_registration.QuestionRecord, log: tu
 
 def has_saved_staff_followup(record: update_registration.QuestionRecord) -> bool:
     """Check the open source even if the follow-up log write has not run."""
-    if "followup" not in record.item:
-        return False
-    if record.status == "open":
-        return True
-    log = review_items.dated_review_log(record.item.get("review_log", ""), user_zone())
-    return _pending_native_followup(record, log) is not None
+    return record.status == "open" and "followup" in record.item
 
 
 @contextmanager
@@ -931,11 +926,11 @@ class ExchangeVerifier:
                            binding=ExchangeBinding(QuestionRecord(identity), ReplyWithoutEvent.NO_ANSWER))
         elif (source is Source.STAFF_QUESTION and (saved := self.filed.get(identity)) is not None
               and saved.direction is Direction.ANSWER_TO_NATE and saved.answer is QuestionWithoutAnswer.OPEN
-              and isinstance(asked_at := saved.asked_at, datetime)
-              and any(event.who == Nate.USER and event.time >= asked_at
-                      and event.words.startswith("Superseded followup: ")
-                      and _same_prompt(event.words.removeprefix("Superseded followup: "), saved.question)
-                      for event in log)):
+              and (closed or isinstance(asked_at := saved.asked_at, datetime)
+                   and any(event.who == Nate.USER and event.time >= asked_at
+                           and event.words.startswith("Superseded followup: ")
+                           and _same_prompt(event.words.removeprefix("Superseded followup: "), saved.question)
+                           for event in log))):
             yield replace(_saved_scoped_exchange(saved, links, read_times, closed), answer=QuestionWithoutAnswer.CLOSED)
 
     def _native_positions(self) -> dict[int, VerifiedReply]:

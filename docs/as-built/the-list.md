@@ -63,7 +63,9 @@ Studio reuses each producer's availability check for `list.producer_availability
 A session change requires a new check.
 Ask checks live availability before it saves a new question.
 It uses the producer when available and the List keeper otherwise.
-Ask a follow-up sends to the owner of a question to nate.
+Ask a follow-up sends to the available owner of a question to nate, including after Mark read.
+It uses the List keeper when the assigned owner is unavailable.
+When there is no owner, it uses the available producer or the List keeper.
 On other question items, it uses the same route as Ask.
 The button names the recipient.
 A question to nate stays Working while nate waits for a follow-up answer.
@@ -153,15 +155,25 @@ Reading a linked change answer keeps the item state and saves no next-step notic
 When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
 After a title conflict, the next save uses the current title as its starting value.
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
-**Mark read** names the question owner as the recipient for its words.
+**Mark read** names the question owner or, when unassigned, the producer as the recipient for its words.
 The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
 
 The question close checks pending follow-ups in the source and List records under their locks.
+The close checks filed follow-ups and asks sent before conversion to work.
+The guard uses the saved original question to nate, even when an older ask lacks the follow-up flag.
+For a legacy conversion without a conversion entry, the guard requires a matching exchange to nate for the ask.
+An item that began as a question from nate does not get this guard.
+The recipient of a question from nate can answer after conversion. This applies even when the close guard allows Close.
+The reply leaves the work state in place.
+Studio hides **Close item** while a follow-up is pending.
+Filing a closed source ends its saved wait in the List.
 Production cleanup applies the same check before it closes questions.
 A close retry uses the saved caller when an old withdrawal credits nate, nate via Studio, or nate via List.
+An automatic List close from a command answer or withdrawal uses the agent saved on the source.
 The final saved follow-up answer clears **Needs me** and sets **Answered**, even without a recorded reply time.
 `the_list.py reopen` restores a closed question to nate as **Answered** when the native question or List has a saved answer.
+Without a saved answer, it restores the question as **New**.
 It clears the closing fields and preserves the question and answer history.
 Later filing ignores a saved withdrawal that predates the reopen.
 A new List close can save new words and replace that withdrawal.

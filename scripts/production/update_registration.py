@@ -311,7 +311,8 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
         fields = cast(dict[str, object], entry)
         check_keys(fields, {"since", "text", "after", "question", "parts", "reviewed", "review_unavailable", "urgency",
                             "due", "marked", "follows", "asked_by", "followup", "followups", "review_id", "review_log", "waiting_why",
-                            "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal"}, where)
+                            "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal",
+                            "closed_by"}, where)
         details: new_item_dialog.SubmissionOrigin = new_item_dialog.NoReviewSubmission()
         if "review_submission" in fields:
             try:
@@ -463,6 +464,7 @@ class OutstandingItem(TypedDict):
     followups: NotRequired[list[FollowupExchange]]
     reply_log_positions: NotRequired[dict[str, int]]
     answered_at: NotRequired[str]
+    closed_by: NotRequired[str]
     list_withdrawal: NotRequired[ListQuestionWithdrawalFields]
 
 
@@ -1293,6 +1295,9 @@ def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[Qu
         status = issue.value("status")
         if status not in {"open", "closed"}:
             raise RegistrationFailure("questions", f"{path}: question status must be open or closed")
+        closed_by = fields.get("closed_by", "")
+        if not isinstance(closed_by, str) or "\n" in closed_by or "\r" in closed_by:
+            raise RegistrationFailure("questions", f"{path}: invalid question closer")
         owner = record_store.record_owner(record_store.RecordKind.QUESTION, issue, legacy_owner)
         records.append(QuestionRecord(path, owner, staff.StaffId(asker), item, status, parsed))
     return records
@@ -2466,6 +2471,10 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
                 current = current_open_question(selected, action)
                 with (guard_staff_question_close((current,), action) if close else nullcontext()):
                     change(current.item, now)
+                    if close and action in ("answer", "withdraw") and "review_submission" not in current.item:
+                        caller = staff.snapshot().by_current_session(staff.caller_identity())
+                        if caller is not None:
+                            current.item["closed_by"] = caller.name
                     save_history = None if history is None else lambda: history(path, current.item, now)
                     saved = replace(current, status="closed") if close else current
                     _ = _publish_question(saved, record_history=save_history)
