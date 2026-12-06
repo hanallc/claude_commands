@@ -109,10 +109,14 @@ At the saved limit, a scan timeout or a decode that finishes after the deadline 
 After the scan at the saved limit, the release completes the current group on the same thread with the existing immediate lock checks.
 The release restores the caller's deadline before routing a message or reserving the next group.
 The release saves the expired group and its report mark in one durable archive write.
-The first archive write permits one report to the message log, standard error, and the timer's standard output.
-The log append and each sender notice get a fresh delivery deadline.
-The release attempts each notice with one key per sender staff ID.
-The mailbox skips a row when its archive marks the group as expired or the archive read fails.
+The release identifies the senders before it writes the archive mark.
+The mark permits at most one report attempt.
+The report includes the message log, standard error, the timer's standard output, and one notice per sender staff ID.
+The log append and each sender notice use a fresh deadline with the scan's timeout.
+A failed directory sync can leave the mark visible before the report starts.
+A later timer skips the report when it finds the mark.
+The mailbox skips a row if its archive marks the group as expired.
+The mailbox also skips the row if the archive lookup, read, or validation fails.
 The drain continues with the other rows.
 The release settles the group after queue cleanup succeeds.
 A later timer retries cleanup or settlement when either step fails.
