@@ -1982,7 +1982,7 @@ class DeliveryStatus:
         text = text.strip()
         if isinstance(self.question_for_reply(self.slots(page, row), question_id, text), AnsweredQuestion):
             return NO_ANSWER_TIME
-        key = console_text.draft_key("review-answer", str(page.review_list.resolve()), row, question_id)
+        key = console_text.key_for_identity("reply", f"{page.review_list}/{row}/{question_id}")
         console_text.require(text, "reply", identity=key, refusal=question_record.AnswerRefused)
         with self.locked():
             slots = self.slots(page, row)
@@ -4354,7 +4354,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
     selected = reply_target(record, slots)
     if not text:
         raise update_registration.RegistrationFailure("reply", "the reply is empty")
-    review_key = console_text.draft_key("review-answer", key, question_id)
+    review_key = update_registration.reply_review_key(record, question_id)
     unavailable = (update_registration.review_console_reply(record, text, question_id, key=review_key)
                    if isinstance(selected, OpenQuestion) else None)
     with status.locked(), update_registration.wrap_question_locks(record.owner):
@@ -4465,8 +4465,7 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
                 source.record.owner, source.record.id, words, question_id=question_id)
         else:
             save = decision_store.prepare_answer(item, words, who)
-            exchange = selected.question_id if isinstance(selected, OpenQuestion) else question_id
-            review_key = console_text.draft_key("review-answer", item.key, exchange)
+            review_key = console_text.key_for_identity("reply", f"{path}/{row}/{question_id}")
             console_text.require(words, "reply", identity=review_key, refusal=question_record.AnswerRefused)
 
         with status.locked():

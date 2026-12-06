@@ -681,8 +681,8 @@ def _prepare_answer(store: Investigations, identity: str, text: str, question_id
     if not text.strip():
         raise InvestigationError("answer must not be empty")
     selected_path, selected, repeated = _answer_target(store, identity, text, question_id, reply, source)
-    exchange = reply_tokens.digest(reply_tokens.RawReplyToken(reply.token)) if isinstance(reply, SubmissionReply) else question_id
-    key = console_text.draft_key("investigation-answer", str(selected_path.resolve()), exchange)
+    exchange = reply.key.request_id if isinstance(reply, SubmissionReply) else question_id
+    key = console_text.key_for_identity("investigation answer", f"{selected_path}/{exchange}")
     if not repeated:
         console_text.require(text, "investigation answer", identity=key,
                              refusal=InvestigationError)

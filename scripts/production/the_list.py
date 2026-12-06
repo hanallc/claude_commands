@@ -10141,7 +10141,7 @@ class _ListQuestionStore:
 
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
         _ = self.require_answerer(load(self.keeper, item), question_id)
-        key = console_text.draft_key("list-answer", self.keeper, item, question_id)
+        key = console_text.key_for_identity("reply", f"list/{self.keeper}/{item}/{question_id}")
         console_text.require(answer.text, "reply", identity=key,
                              refusal=question_record.AnswerRefused)
         store = _store(self.keeper)

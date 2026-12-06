@@ -140,6 +140,11 @@ def draft_key(name: str, *identity: str) -> review.QuestionKey:
     return review.QuestionKey(name, digest, request_key=digest)
 
 
+def key_for_identity(kind: Kind, identity: str) -> review.QuestionKey:
+    """Use the review key for a caller's existing identity."""
+    return review.QuestionKey(f"{kind}/{identity}", "")
+
+
 def _refusal_path(key: review.QuestionKey) -> Path:
     if key.request_key == key.text and re.fullmatch(r"[0-9a-f]{64}", key.text):
         # Keep the file name from draft_key.
@@ -210,7 +215,7 @@ def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.Que
             refusal: type[Exception] = ValueError, caption_layout: review.CaptionLayout | None = None) -> None:
     """Refuse a failed draft. Use a sequence for separate fields that need only the fast check."""
     if isinstance(identity, str):
-        key = review.QuestionKey(f"{kind}/{identity}", "") if identity else None
+        key = key_for_identity(kind, identity) if identity else None
     else:
         key = identity
     drafts = (text,) if isinstance(text, str) else text

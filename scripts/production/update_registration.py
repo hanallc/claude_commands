@@ -3013,9 +3013,8 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the reply and return a function that checks and saves it."""
     selected, repeated = _submission_reply_target(path, key, words, token, owner)
-    exchange = reply_tokens.digest(reply_tokens.RawReplyToken(token))
-    review_key = _console_reply_key(selected, exchange)
-    unavailable = None if repeated else review_console_reply(selected, words, exchange, key=review_key)
+    review_key = reply_review_key(selected, key.request_id)
+    unavailable = None if repeated else review_console_reply(selected, words, key.request_id, key=review_key)
 
     def save() -> bool:
         with (outstanding_lock(state_root() / "outstanding" / (owner + ".json")),
@@ -3068,7 +3067,7 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
         raise RegistrationFailure("reply", "the reply is empty")
     scope = question_scope(record.owner, identities.record)
     selected, exchange = _native_reply_target(record, text, question_id)
-    review_key = _console_reply_key(selected, question_id)
+    review_key = reply_review_key(selected, question_id)
     unavailable = review_console_reply(selected, text, question_id, key=review_key)
 
     def save() -> None:
@@ -3247,16 +3246,12 @@ def question_review_details(outcome: review.QuestionAwaitingFacts | review.Quest
     return reason
 
 
-def _console_reply_key(record: QuestionRecord, exchange: str) -> review.QuestionKey:
-    item = open_item_key(record)
-    if not item:
-        item = console_text.draft_key("legacy-question", record.owner, str(record.path.resolve()),
-                                      record.item["since"], record.item["text"]).text
-    if not exchange:
-        pending = record.item.get("followup")
-        stamp = pending["sent"] if pending is not None else ""
-        exchange = f"{stamp}/{len(record.item.get('followups', ()))}"
-    return console_text.draft_key("question-reply", item, exchange)
+def reply_review_key(record: QuestionRecord, exchange: str) -> review.QuestionKey:
+    """Use the saved review identity for a Question reply."""
+    from scripts.notify import review
+
+    item = open_item_key(record) or record.item["text"]
+    return review.QuestionKey("reply", f"{record.owner}/{item}/{exchange}")
 
 
 def review_console_reply(record: QuestionRecord, text: str, exchange: str, *,
@@ -3264,7 +3259,7 @@ def review_console_reply(record: QuestionRecord, text: str, exchange: str, *,
     """Hold a failed draft or return the reason the reviewer was unavailable."""
     from scripts.notify import review
 
-    outcome = console_text.check(text, "reply", key=key or _console_reply_key(record, exchange))
+    outcome = console_text.check(text, "reply", key=key or reply_review_key(record, exchange))
     if isinstance(outcome, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
         raise RegistrationFailure("reply", "reply held for review: " + question_review_details(outcome))
     return outcome.reason if isinstance(outcome, review.QuestionReviewUnavailable) else None

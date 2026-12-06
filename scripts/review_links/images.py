@@ -876,7 +876,7 @@ def ask_question(root: Path, identity: str, words: str, status: change_page.Deli
 class ImageReplyStore(image_store.ImageQuestionStore):
     @override
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
-        key = console_text.draft_key("image-answer", str(self.folder(item).resolve()), question_id)
+        key = console_text.key_for_identity("reply", f"image/{item}/{question_id}")
         console_text.require(answer.text, "reply", identity=key, refusal=question_record.AnswerRefused)
         super().set_answer(item, question_id, answer)
         console_text.clear_refusal(key)

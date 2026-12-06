@@ -5938,7 +5938,7 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
     if operation == "edit":
         options.change, options.check, options.see = text("change"), text("check"), text("see")
         options.image, options.output = text("image"), text("output")
-        key = console_text.draft_key("change-edit", str(path), target.row)
+        key = console_text.key_for_identity("change", f"{path}/{target.row}")
         item = (KeepRowText() if (options.image or options.output) and not any((options.change, options.check, options.see))
                 else _visible(options, key))
         existing = next((row for row in review_rows(path) if row["#"] == target.row), None)
@@ -6139,8 +6139,7 @@ def _run(options: CommandLine) -> int:
             if merged:
                 _require_main(repo, merged)
             path = _list(options)
-            key = console_text.draft_key("change-add", str(path.resolve()),
-                                         options.request_id or staff.caller_identity())
+            key = console_text.key_for_identity("change", f"{path.resolve()}/add")
             item, rank = _visible(options, key), _rank_option(options, path)
             record = staff.snapshot()
             production = production_doc(options.production, record=record)
@@ -6199,7 +6198,7 @@ def _run(options: CommandLine) -> int:
                 print(line)
         case "edit":
             target = _row_option(options)
-            key = console_text.draft_key("change-edit", str(target.path.resolve()), target.row)
+            key = console_text.key_for_identity("change", f"{target.path.resolve()}/{target.row}")
             edited_item = (KeepRowText() if (options.image or options.output) and not any((options.change, options.check, options.see))
                            else _visible(options, key))
             image = _register_image(options.image, options.output) if options.image or options.output else ""
