@@ -3016,6 +3016,7 @@ function bindDraft(dialog, fresh = false) {
     discardCapture(!onList);
     showSentDetails();
    } else if (failure?.definiteRefusal) {
+    if (!hadEarlierSend && !failure.filedId && captureSession) captureSession.sent = false;
     if (!failure.staleToken || !hadEarlierSend) {
      const recovering = isRecovering();
      clearSubmittedDraft();

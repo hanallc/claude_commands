@@ -5114,7 +5114,7 @@ def file_cli_investigation(owner: staff.StaffId, title: str, words: str, reason:
                            members: staff.StaffSnapshot) -> Generator[str]:
     """File the List report and retain its native ID until the CLI prints it."""
     _ = report_route(owner, members)
-    with investigation.cli_filing(owner, title, words, reason) as (path, report):
+    with investigation.cli_filing(owner, title, words, reason, check_title=require_title_limit) as (path, report):
         finish_cli_investigation(path, members)
         yield report.id
 

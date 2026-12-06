@@ -2948,7 +2948,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         with ExitStack() as claims:
             self.review_item_post(server, fields, token, valid_token, claims, limits=limits, size=size)
 
-    def new_item_title_refusal(self, fields: dict[str, object]) -> record_store.SubmissionError | None:
+    def new_item_title_refusal(self, fields: dict[str, object], limits: new_item_dialog.NewItemLimits
+                               ) -> review_submissions.FreshTitleRefusal | None:
         """Refuse a fresh title or let a pending draft recover its saved item."""
         if "page_capture" in fields or "discard_capture" in fields:
             return None
@@ -2962,12 +2963,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 new_item.require_submitted_title(words, fields.get("kind"))
             except the_list.ListError as error:
                 draft = fields.get("request_id")
-                refusal = record_store.SubmissionError(str(error))
-                if not (isinstance(draft, str) and review_submissions.is_draft_id(draft)
+                refusal = review_submissions.FreshTitleRefusal(str(error))
+                if (isinstance(draft, str) and review_submissions.is_draft_id(draft)
                         and new_item.has_filing_record(draft, receipt_only=False)):
-                    raise refusal from error
-                if not new_item.has_filing_record(draft, receipt_only=True):
-                    return refusal
+                    return None if new_item.has_filing_record(draft, receipt_only=True) else refusal
+                try:
+                    request = new_item_dialog.read_request(fields, has_capture="capture_key" in fields, limits=limits)
+                    if (review_submissions.may_recover_legacy_draft(request, limits)
+                            or new_item.has_filing_record(request.request_id, receipt_only=True)):
+                        return refusal
+                except (ValueError, RecursionError):
+                    pass
+                raise refusal from error
         return None
 
     def review_item_post(self, server: ReviewLinksServer, fields: dict[str, object], token: object,
@@ -3006,7 +3013,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server.page_captures.discard(new_item_dialog.read_capture_key(fields["discard_capture"]))
                 self.json_response(200, {})
                 return
-            title_refusal = self.new_item_title_refusal(fields) if valid_token else None
+            title_refusal = self.new_item_title_refusal(fields, limits) if valid_token else None
             has_capture_metadata = "defer_capture" in fields
             deferred: new_item_dialog.SubmissionCaptureIntent = new_item_dialog.NoDeferredCapture.ABSENT
             request: new_item_dialog.NewItemRequest | new_item_dialog.UnverifiedDraftRetry | None = None
@@ -3027,7 +3034,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
             if not list_draft_id:
                 try:
-                    if title_refusal is not None:
+                    if title_refusal is not None and browser_draft:
                         raise title_refusal
                     if not valid_token:
                         raise new_item_dialog.SubmissionScreenshotExpired()
@@ -3116,13 +3123,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     preview = (review_submissions.RequestedListPreview(preview_key) if preview_key
                                else review_submissions.NoRequestedListPreview.ABSENT)
 
-                    def check_first_send() -> None:
-                        if title_refusal is not None:
-                            raise title_refusal
-                        check_live_body_size()
-
                     submission = review_submissions.ListDraftSend(
-                        list_draft_id, prepare_list_draft, check_first_send=check_first_send, preview=preview)
+                        list_draft_id, prepare_list_draft, check_first_send=check_live_body_size, preview=preview,
+                        title_refusal=title_refusal)
                     created = server.review_cache.create_submission(
                         submission, limits=limits, capture_intent=deferred, capture_target=capture_target,
                         initial_delivery=initial_delivery)
@@ -3138,7 +3141,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     with (review_submissions.browser_draft_token(authorization)
                           if authorization is not None else nullcontext()):
                         created = server.review_cache.create_submission(
-                            request, limits=limits, screenshot=screenshot, capture_requested=capture_requested, refusal=refusal,
+                            request, limits=limits, screenshot=screenshot, capture_requested=capture_requested,
+                            refusal=refusal or title_refusal,
                             capture_intent=deferred, capture_target=capture_target, initial_delivery=initial_delivery)
                 saved = created.saved
                 details = saved.details
@@ -5003,7 +5007,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 fields = cast(dict[str, object], payload)
                 if self.valid_request_token(fields.get("token")):
                     try:
-                        _ = self.new_item_title_refusal(fields)
+                        _ = self.new_item_title_refusal(fields, limits)
                     except record_store.SubmissionError as error:
                         self.hold_admission_refusal(route.path, 400, str(error))
                         return
