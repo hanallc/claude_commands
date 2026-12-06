@@ -498,6 +498,44 @@ class SelectionCompareTests(SelectionCompareFixture):
             self.assertEqual(reader["refill_paths"], [])
             self.assertEqual(reader.get("failure"), {"exit_code": 137, "diagnostic": "stderr: trial scope killed a process"})
 
+    def test_batch_keeps_attempts_with_empty_or_broken_scope_measurements(self) -> None:
+        _ = self.approved_decision("global:rust/read.md", (self.sources[0],), "type")
+        report = self.root / "batch.json"
+        measured: list[str] = []
+
+        def scope(command: list[str], environment: dict[str, str], metrics: Path) -> subprocess.CompletedProcess[str]:
+            measured.append(environment["STYLE_TEST_SELECTION_SOURCE"])
+            number = len(measured)
+            if number in (1, 4):
+                _ = metrics.write_text("" if number == 1 else '{"seconds": "invalid"}')
+                return subprocess.CompletedProcess(command, 137, "", "trial scope killed a process\n")
+            readings: ScopeReadings = {"seconds": 0.5, "memory_peak": "200", "pids_peak": "10"}
+            _ = metrics.write_text(json.dumps(readings))
+            return selection_compare.selection_process(command, environment)
+
+        code = selection_compare.main(["batch", "--repo", str(self.repo), "--unit", "names", "--trials", "1",
+                                       "--report", str(report)], comparison_scope=scope)
+        self.assertEqual(code, 2, report.read_text())
+        batch = cast(ComparisonReport, json.loads(report.read_text()))
+        new_work, current = batch["runs"]
+        self.assertEqual(measured, ["python", "rust", "python", "rust"])
+        self.assertEqual(batch["status"], "unresolved")
+        self.assertEqual([new_work["status"], current["status"]], ["reader failed", "reader failed"])
+        self.assertEqual(batch["unresolved"], [
+            {"path": "new-work", "number": 1, "reason": "reader failed"},
+            {"path": "resume", "number": 1, "reason": "reader failed"},
+        ])
+        for reader in (new_work["python"], current["rust"]):
+            self.assertGreater(reader["seconds"], 0)
+            self.assertIsNone(reader["memory_peak_bytes"])
+            failure = reader.get("failure")
+            assert failure is not None
+            self.assertEqual(failure["exit_code"], 137)
+            self.assertIn("cannot read comparison scope measurements", failure["diagnostic"])
+        for reader in (new_work["rust"], current["python"]):
+            self.assertEqual(reader["seconds"], 0.5)
+            self.assertEqual(reader["memory_peak_bytes"], 200)
+
 
 
 def fake_next(repo: Path, database: Path, state_path: Path, ticket_id: str, initial_tip: str) -> None:

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.style.style_stage_times import StageReport
 
 LedgerRows = dict[str, list[tuple[object, ...]]]
@@ -237,7 +238,7 @@ def run_in_scope(report: Path, command: list[str], *, memory_limit: int = 2**31)
         "memory_peak": (cgroup / "memory.peak").read_text(),
         "pids_peak": (cgroup / "pids.peak").read_text(),
     }
-    _ = report.write_text(json.dumps(readings), encoding="utf-8")
+    write_text_atomic(report, json.dumps(readings))
     events = dict(line.split(maxsplit=1) for line in (cgroup / "memory.events").read_text().splitlines())
     if int(events["oom_kill"]):
         print(f"trial scope: the {memory_limit}-byte memory limit killed a process", file=sys.stderr)
@@ -246,9 +247,21 @@ def run_in_scope(report: Path, command: list[str], *, memory_limit: int = 2**31)
 
 
 def read_scope_measurement(report: Path) -> SelectionMeasurement:
-    readings = cast(ScopeReadings, json.loads(report.read_text(encoding="utf-8")))
-    return {"seconds": readings["seconds"], "memory_peak_bytes": int(readings["memory_peak"]),
-            "peak_tasks": int(readings["pids_peak"])}
+    payload = cast(object, json.loads(report.read_text(encoding="utf-8")))
+    if not isinstance(payload, dict):
+        raise ValueError("scope measurements must be a JSON object")
+    readings = cast(dict[str, object], payload)
+    seconds = readings.get("seconds")
+    memory = readings.get("memory_peak")
+    tasks = readings.get("pids_peak")
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds < math.inf:
+        raise ValueError("scope measurements need a finite nonnegative duration")
+    if not isinstance(memory, str) or not isinstance(tasks, str):
+        raise ValueError("scope measurements need memory and task peaks")
+    memory_peak, peak_tasks = int(memory), int(tasks)
+    if memory_peak < 0 or peak_tasks < 0:
+        raise ValueError("scope measurements need nonnegative peaks")
+    return {"seconds": seconds, "memory_peak_bytes": memory_peak, "peak_tasks": peak_tasks}
 
 
 def reply_kind(output: str, exit_code: int) -> TrialReply:

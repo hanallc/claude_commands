@@ -495,10 +495,12 @@ def run_selection(saved: SelectionSnapshot, folder: Path, source: style_config.R
     else:
         metrics = private / "scope.json"
         result = trial_scope(command, view.environment, metrics)
-        if not metrics.is_file():
-            diagnostic = f"the comparison scope did not record measurements ({failure_detail(result)})"
-            return FailedSelectionRun(result.returncode, diagnostic, time.monotonic() - started, None)
-        measurement = read_scope_measurement(metrics)
+        seconds = time.monotonic() - started
+        try:
+            measurement = read_scope_measurement(metrics)
+        except (OSError, ValueError) as error:
+            diagnostic = f"cannot read comparison scope measurements: {error} ({failure_detail(result)})"
+            return FailedSelectionRun(result.returncode, diagnostic, seconds, None)
         seconds = measurement["seconds"]
         memory_peak = measurement["memory_peak_bytes"]
         if result.returncode not in SELECTION_EXIT_CODES:
