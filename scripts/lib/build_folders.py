@@ -1093,6 +1093,9 @@ def _publication_state(roots: Iterable[Path] = ()) -> Path:
     shared = run is None and bool(checked_roots) and _publication_fixture(checked_roots[0], checked_roots) is None
     if shared or _host_publication_state.get():
         host_home = _gate_publication_home.get()
+        if host_home is None and module:
+            # A gate inside a test module keeps its host record in the module folder.
+            return Path(module).resolve() / "build-publication" / host
         if host_home is None:
             host_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
         return host_home / ".local/state/build-publication" / host
@@ -5611,7 +5614,8 @@ def removal_publication_names(parent: AuthorizedRemovalParent, *paths: Path,
         gate = gate_root_for(location) or _standalone_gate_root(location)
         guest = _guest_removal_root.get()
         if (gate is None and isinstance(guest, GuestRemovalRoot) and parent.root == guest.path
-                and not any(location.is_relative_to(root) for root in _configured_change_roots())):
+                and not any(location.is_relative_to(root) or root.is_relative_to(guest.path)
+                            for root in _configured_change_roots())):
             gate = guest.path
         if gate is None and parent.root == gate_module_boundary(parent.path, configured=False):
             gate = parent.root
