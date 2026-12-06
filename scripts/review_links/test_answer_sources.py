@@ -40,7 +40,7 @@ from scripts.review_links import (
     question_path, question_record, reply_proofs,
     reply_tokens, review_items, review_later, review_page, review_submissions, staff_names,
 )
-from scripts.review_links.review_events import ReviewLog, encode, rows
+from scripts.review_links.review_events import ReviewLog, decode, encode, rows
 
 
 def member(number: int, kind: staff.Kind, name: str) -> staff.StaffRow:
@@ -464,9 +464,57 @@ class AnswerSourceTests(unittest.TestCase):
             self.assertEqual(update_registration.main(), 0)
         saved = update_registration.read_question_record(record.path)
         self.assertEqual(saved.item.get("closed_by"), ASKER.name)
+        header = record_store.read_header(record.path, strict=True)
+        self.assertEqual(header["closed_by"], [ASKER.name])
+        self.assertNotIn('"closed_by":', header["registration"][0])
         item = the_list.load(KEEPER.id, row.id)
         self.assertIs(item.state, the_list.ItemState.CLOSED)
         self.assertEqual((item.closed_by, item.log[-1].source), (ASKER.name, ASKER.name))
+
+    def test_question_closer_name_round_trips_in_the_header(self) -> None:
+        for index, name in enumerate(("[build, west]", "[[build|west]]", '"build\\west"'), 1):
+            with self.subTest(name=name):
+                record = self.cut_native_question(f"header-closer-{index}")
+                item = record.item.copy()
+                item["closed_by"] = name
+                update_registration.write_question_record(replace(record, item=item, status="closed"))
+                saved = update_registration.read_question_record(record.path)
+                self.assertEqual(saved.item.get("closed_by"), name)
+
+                close = update_registration.ListQuestionWithdrawal(investigation.ListDestination(KEEPER.id, index),
+                    ASKER.id, name, "Close it.", FIRST_REPLY, update_registration.WithdrawalListState.NEW)
+                with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(OWNER.id)):
+                    _ = update_registration.save_list_question_withdrawal(saved, close)
+                rewritten = update_registration.read_question_record(record.path)
+                self.assertEqual(rewritten.item.get("closed_by"), name)
+                header = record_store.read_header(record.path, strict=True)
+                self.assertEqual(header["closed_by"], [name])
+                self.assertNotIn('"closed_by":', header["registration"][0])
+
+    def test_scoped_answer_command_records_the_staff_caller(self) -> None:
+        title = "Check the runner"
+        key = self.native("sent-question", {"since": FILED, "text": title, "question": "Which runner?", "review_id": "Q1",
+            "review_submission": new_item_dialog.stored_submission(origin("sent-question-caller")),
+            "followups": [{"followup": "Which runner?", "reply": "The local runner."}]}, asker=OWNER.id)
+        args = ["update_registration.py", "answer", "--production", OWNER.name, "--item", title]
+        with (patch.object(staff, "caller_identity", return_value=KEEPER.current_session),
+              patch.object(sys, "argv", args), redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(update_registration.main(), 0, output.getvalue())
+        path = record_store.default_question_folder(OWNER.id) / key.rsplit("/", 1)[-1]
+        record = update_registration.read_question_record(path)
+        self.assertEqual(record.status, "closed")
+        self.assertEqual([(event.who, event.words) for event in decode(record.item.get("review_log", ""))],
+                         [(KEEPER.name, "Marked read")])
+
+    def test_close_refusal_names_the_followup_and_receiver(self) -> None:
+        record = self.cut_native_question("Wait for the runner time", waiting=True, answered=True)
+        scope = update_registration.ProducerQuestions(OWNER)
+        for close in (update_registration.answer, update_registration.withdraw):
+            with self.subTest(action=close.__name__):
+                with self.assertRaises(update_registration.RegistrationFailure) as error:
+                    _ = close(scope, record.item["text"])
+                self.assertIn("How long?", str(error.exception))
+                self.assertIn(OWNER.name, str(error.exception))
 
     def test_command_close_checks_the_pending_studio_followup_on_its_row(self) -> None:
         scope = update_registration.ProducerQuestions(OWNER)
@@ -612,6 +660,36 @@ class AnswerSourceTests(unittest.TestCase):
                                                   assigned_to=the_list.ListCloseCaller(ASKER, True))
                     self.assertEqual((reclosed.state, reclosed.closing_words), (the_list.ItemState.CLOSED, "Close it again."))
 
+    def test_reopened_new_question_accepts_a_studio_followup_and_stays_open(self) -> None:
+        record = self.cut_native_question("Reopen the runner question")
+        answer_sources.file_saved_question(record, MEMBERS)
+        item, = the_list.records(KEEPER.id)
+        _ = the_list.close(KEEPER.id, item.id, "Close this question.", source=ASKER.name,
+                           assigned_to=the_list.ListCloseCaller(ASKER, True))
+        reopened = the_list.reopen(KEEPER.id, item.id, source=KEEPER.name)
+        self.assertIs(reopened.state, the_list.ItemState.NEW)
+        closed = update_registration.read_question_record(record.path)
+        self.assertEqual(closed.status, "closed")
+        answer_sources.file_saved_question(closed, MEMBERS)
+        self.assertIs(the_list.load(KEEPER.id, item.id).state, the_list.ItemState.NEW)
+
+        status = change_page.DeliveryStatus(self.review)
+        entry = list_page.ListRecord(KEEPER.id, reopened)
+        with patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True):
+            route = the_list.ListQuestionRouting(MEMBERS).ask_receiver(KEEPER.id, reopened, frozenset())
+            detail = list_page.render_item_detail(self.review, entry, status=status, review_records={}).decode()
+            request, token = list_page.signed_item_request(entry, list_page.form_secret(self.review),
+                                                           ask_signature=route.signature)
+            saved = list_page.submit(self.review, urlencode({"keeper": KEEPER.id, "id": item.id,
+                "request": request, "token": token, "action": "question", "words": "Is the local runner free?",
+                "until": ""}), status)
+        self.assertIn("Ask a follow-up", detail)
+        self.assertIsInstance(saved, list_page.ListQuestionDelivery)
+        answer_sources.file_saved_question(closed, MEMBERS)
+        waiting = the_list.load(KEEPER.id, item.id)
+        self.assertIs(waiting.state, the_list.ItemState.WORKING)
+        self.assertTrue(the_list.has_open_followup(waiting))
+
     def test_studio_works_close_and_review_answer_allow_another_question_to_wait(self) -> None:
         pending = self.cut_native_question("waiting", waiting=True, answered=True)
         answer_sources.file_saved_question(pending, MEMBERS)
@@ -669,8 +747,13 @@ class AnswerSourceTests(unittest.TestCase):
         prompt, followup = self.partly_filed_staff_question(key)
         item = the_list.load(KEEPER.id, "L1")
         self.assertIs(item.state, the_list.ItemState.WORKING)
-        self.assertTrue(the_list.closed_question_left_working(replace(item, filed_exchanges=(
-            list_exchange.FiledExchange.from_exchange(prompt), *item.filed_exchanges))))
+        filed = replace(item, filed_exchanges=(list_exchange.FiledExchange.from_exchange(prompt), *item.filed_exchanges))
+        self.assertTrue(the_list.closed_question_left_working(filed))
+        list_reply = answered_question("Q1", SECOND_ASK, SECOND_REPLY)
+        self.assertFalse(the_list.closed_question_left_working(replace(filed, questions=(list_reply,))))
+        returned = the_list.ReturnedAnswer(the_list.ReturnedAnswerId(key, "followup:1"), "Two minutes.")
+        self.assertFalse(the_list.closed_question_left_working(replace(
+            filed, log=(*filed.log, the_list.ItemChange(READ, returned, ASKER.name)))))
         with the_list.lock_exchange_source(key) as source:
             _ = the_list.file_exchanges(source, (prompt, followup), prompt.question, linked=the_list.NextNumber.AVAILABLE,
                                         owner=ASKER.id, members=staff.snapshot())

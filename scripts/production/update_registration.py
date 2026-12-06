@@ -1311,9 +1311,11 @@ def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[Qu
         status = issue.value("status")
         if status not in {"open", "closed"}:
             raise RegistrationFailure("questions", f"{path}: question status must be open or closed")
-        closed_by = fields.get("closed_by", "")
+        closed_by = issue.value("closed_by") or fields.get("closed_by", "")
         if not isinstance(closed_by, str) or "\n" in closed_by or "\r" in closed_by:
             raise RegistrationFailure("questions", f"{path}: invalid question closer")
+        if closed_by:
+            item["closed_by"] = closed_by
         owner = record_store.record_owner(record_store.RecordKind.QUESTION, issue, legacy_owner)
         records.append(QuestionRecord(path, owner, staff.StaffId(asker), item, status, parsed))
     return records
@@ -1665,6 +1667,16 @@ def _write_question_text(record: QuestionRecord, text: str | None,
             committed.append(record.path)
 
 
+def _serialized_registration(item: OutstandingItem) -> str:
+    fields = item.copy()
+    _ = fields.pop("closed_by", None)
+    return json.dumps(fields, ensure_ascii=False)
+
+
+def _closer_header(item: OutstandingItem) -> str:
+    return f"closed_by: {json.dumps(who, ensure_ascii=False)}" if (who := item.get("closed_by")) else ""
+
+
 def _question_text(record: QuestionRecord, *, new_record: bool = False) -> str | None:
     item = record.item
     stored = _question_records([Issue(record.path, record_store.read_header(record.path, strict=True))],
@@ -1702,10 +1714,11 @@ def _question_text(record: QuestionRecord, *, new_record: bool = False) -> str |
             raise RegistrationFailure("questions", "Move the question proof before editing this note.")
     if stored and replace(record, item=item) == stored[0]:
         return None
+    closer = [_closer_header(item)] if item.get("closed_by") else []
     return "\n".join([
         "---", "record_type: question", "tags: [question]", f"status: {record.status}",
-        f"production_id: {record.owner}", f"asked_by: {record.asker}",
-        "registration: " + json.dumps(item, ensure_ascii=False), "---", "",
+        f"production_id: {record.owner}", f"asked_by: {record.asker}", *closer,
+        "registration: " + _serialized_registration(item), "---", "",
         f"# {item['text']}", "", item["question"], "",
     ])
 
@@ -1730,7 +1743,12 @@ def _registration_text(record: QuestionRecord, item: OutstandingItem, text: str)
     fields = header.located_fields(frozenset(("registration",))).get("registration", [])
     if header.closing and fields and fields[-1].values:
         value = fields[-1].values[0]
-        return text[:value.start] + json.dumps(item, ensure_ascii=False) + text[value.start + len(value.text):]
+        end = len(header.opening) + sum(map(len, header.lines))
+        head = text[:value.start] + _serialized_registration(item) + text[value.start + len(value.text):end]
+        head = re.sub(r"(?m)^closed_by:[^\r\n]*(?:\r\n|\n|\r)", "", head)
+        newline = header.opening[len(header.opening.rstrip("\r\n")):]
+        closer = _closer_header(item)
+        return head + (closer + newline if closer else "") + text[end:]
     raise RegistrationFailure("questions", f"{record.path}: the registration field is missing")
 
 
@@ -2617,15 +2635,15 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
     with outstanding_lock(path), retained_history:
         now = datetime.now(zone)
         if isinstance(selected, QuestionRecord):
-            followup_check: AbstractContextManager[Callable[[OutstandingItem], bool] | None] = nullcontext(None)
+            followup_check: AbstractContextManager[Callable[[QuestionRecord], str] | None] = nullcontext(None)
             if protect_followup:
-                locked_followup = cast(Callable[[str], AbstractContextManager[Callable[[OutstandingItem], bool]]],
+                locked_followup = cast(Callable[[str], AbstractContextManager[Callable[[QuestionRecord], str]]],
                                        import_module("scripts.production.the_list").locked_staff_question_followup_check)
                 followup_check = locked_followup(f"question/{selected.owner}/{selected.path.name}")
-            with followup_check as waits_for_followup, _question_number_lock(selected.owner):
+            with followup_check as check_followup, _question_number_lock(selected.owner):
                 current = current_open_question(selected, action)
-                if waits_for_followup is not None and waits_for_followup(current.item):
-                    raise RegistrationFailure(action, "You cannot close this question while nate waits for a follow-up answer.")
+                if check_followup is not None and (reason := check_followup(current)):
+                    raise RegistrationFailure(action, reason)
                 change(current.item, now)
                 if close and closed_by:
                     current.item["closed_by"] = closed_by
@@ -2680,7 +2698,8 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
             if action not in ("answer", "mark-important"):
                 raise RegistrationFailure(action, "This command cannot change a sent Question. Use Review.")
             scope = production if selected.owner == production.owner.id else question_scope(selected.owner, identities.record)
-            review_sent_question(selected, scope, "read" if action == "answer" else "mark-important", "")
+            closer = "nate" if from_review else production.owner.name if closer_name is None else closer_name
+            review_sent_question(selected, scope, "read" if action == "answer" else "mark-important", "", read_by=closer)
             report(action, "ok", f"Marked {open_item_key(selected)} {'read' if action == 'answer' else 'important'}.")
             return _NO_QUESTION_RELAY
 
@@ -2933,7 +2952,7 @@ def record_followup_reply(entry: OutstandingItem, words: str, who: str, *,
 def review_sent_question(record: QuestionRecord, scope: QuestionScope,
                          action: Literal["answer", "feedback", "question", "read", "mark-important"], words: str,
                          new_reply_proof: reply_tokens.ReplyTokenProof | reply_tokens.MintReplyProof
-                         = reply_tokens.MINT_REPLY_PROOF) -> None:
+                         = reply_tokens.MINT_REPLY_PROOF, *, read_by: str = "nate") -> None:
     """Apply the user's action to the exact sent question under its locks."""
     with outstanding_lock(outstanding_path(scope)), _question_number_lock(record.owner):
         current = current_open_question(record, "mark-important" if action == "mark-important" else "answer")
@@ -2955,7 +2974,8 @@ def review_sent_question(record: QuestionRecord, scope: QuestionScope,
         else:
             current = replace(current, status="closed")
         label = "feedback sent" if action == "feedback" else action
-        event = review_events.ReviewLog(now, "nate", "Marked read" if action == "read" else label + ": " + words)
+        event = (review_events.ReviewLog(now, read_by, "Marked read") if action == "read"
+                 else review_events.ReviewLog(now, "nate", label + ": " + words))
         current.item["review_log"] = review_events.encode(review_events.append(events, event))
         if action == "question":
             proof = new_reply_proof if isinstance(new_reply_proof, reply_tokens.ReplyTokenProof) else reply_tokens.mint()

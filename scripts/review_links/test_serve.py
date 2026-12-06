@@ -12186,8 +12186,8 @@ addEventListener('DOMContentLoaded', async () => {
         positions = [detail.index(words, detail.index('data-question="Q1"'))
                      for exchange in zip(questions, answers, strict=True) for words in exchange]
         self.assertEqual(positions, sorted(positions))
-        for index in range(1, 4):
-            self.assertIn(f'data-log-index="Q{index}-answered"', detail)
+        for words in (*questions, *answers):
+            self.assertEqual(detail.count(words), 1)
 
     def test_studio_question_moves_to_answered_after_unlink(self) -> None:
         case = self.review_fixture()
@@ -12471,11 +12471,11 @@ addEventListener('DOMContentLoaded', async () => {
         detail = list_page.render_item_detail(case.root, list_page.ListRecord(keeper.id, first),
                                              status=case.status, review_records={})
         log = detail.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
-        self.assertRegex(log, rb'<strong>Answer</strong>[^<]*<small>[^<]*<span[^>]*>layout-owner</span>')
-        self.assertEqual(log.count(words.encode()), 1)
+        self.assertNotIn(words.encode(), log)
+        self.assertRegex(detail, rb'<h3>Answer from <span[^>]*>layout-owner</span>')
         questions = detail.partition(b'<h3>Answer from ')[2].partition(b'</section>')[0]
         self.assertEqual(questions.count(words.encode()), 1)
-        self.assertEqual(detail.count(words.encode()), 2)
+        self.assertEqual(detail.count(words.encode()), 1)
 
         self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
         self.assertEqual(the_list.load(keeper.id, item.id), first)
@@ -12499,7 +12499,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(body.get("unread_answer"), "false")
         detail = body.get("detail_html", "")
         self.assertNotIn('<small data-new-answer>New answer</small>', detail)
-        self.assertEqual(detail.count(words), 2)
+        self.assertEqual(detail.count(words), 1)
 
     def test_proposal_reply_retry_saves_the_missing_list_receipt(self) -> None:
         case = self.review_fixture()

@@ -5217,6 +5217,38 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual(detail.count("Will the controls fit?"), 1)
         self.assertEqual(detail.count("Yes, with the new spacing."), 1)
 
+    def test_question_from_nate_shows_each_reply_and_time_once(self) -> None:
+        key = "submission/question/two-exchanges"
+        words, reply = "Will the first screen fit?", "The first screen fits."
+        prompt = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+            list_exchange.Direction.ANSWER_TO_NATE, words, NOW - timedelta(minutes=9), list_exchange.Nate.USER,
+            OWNER.id, list_exchange.ExchangeAnswer(reply, NOW - timedelta(minutes=5), list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (prompt,), "Check the screens", linked=the_list.NextNumber.AVAILABLE,
+                                          owner=OWNER.id, members=staff.snapshot())
+        item = the_list.load(row.keeper, f"L{row.number}")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        _, fields = self.cut_question_form(item, status)
+        _ = fields.pop("change_read", None)
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            list_page.deliver(list_page.submit(status.root, urlencode({
+                **fields, "action": "question", "words": "Will the next screen fit?", "until": "",
+            }), status))
+        with patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO()):
+            self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", "The next screen fits."]), 0)
+        item = the_list.load(row.keeper, item.id)
+        question, = item.questions
+        assert question.answer is not None
+        detail = list_page.render_item_detail(status.root, list_page.ListRecord(row.keeper, item),
+                                             status=status, review_records={}).decode()
+        for value in (words, reply, question.words, question.answer.text):
+            with self.subTest(text=value):
+                self.assertEqual(detail.count(value), 1)
+        for stamp in (NOW - timedelta(minutes=9), NOW - timedelta(minutes=5),
+                      datetime.fromisoformat(question.asked_at), datetime.fromisoformat(question.answer.answered_at)):
+            with self.subTest(time=stamp):
+                self.assertEqual(detail.count(f'<time datetime="{stamp.isoformat()}"'), 1)
+
     def test_followup_keeps_nates_heading_and_time_after_answer(self) -> None:
         item = self.answered_team_question()
         status = change_page.DeliveryStatus(self.root / "reviews")
@@ -5469,6 +5501,15 @@ window.fetch=()=>new Promise(resolve=>{
             self.browser_studio_asks_after_update(initial, updated)
         with self.subTest(reply="lost reply"):
             self.browser_studio_retries_followup_after_answer(item)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_studio_keeps_a_followup_draft_if_the_updated_form_has_no_ask(self) -> None:
+        item = self.studio_question_with_followup()
+        root = self.root / "reviews"
+        initial = self.render_card_fixture(root, include_counts=False).decode()
+        self.answer_studio_followup(item)
+        updated = self.render_card_fixture(root, include_counts=False).decode()
+        self.browser_studio_asks_after_update(initial, updated, ask_available=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_ask_followup_names_the_owner(self) -> None:

@@ -2607,8 +2607,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                                  answer_links=answer_links)
     shown_cards, logged_rows = shown_question_cards(cards)
     to_nate = item.question_kind is the_list.QuestionItemKind.TO_NATE
-    shown_filed_answers = {card.filed_answer for card in cards if to_nate and card.filed_answer is not None}
-    show_list_questions = (to_nate and isinstance(schedule, the_list.NoSchedule)
+    shown_filed_answers = {card.filed_answer for card in cards if question and card.filed_answer is not None}
+    show_list_questions = (question and isinstance(schedule, the_list.NoSchedule)
                            and (item.state is not the_list.ItemState.CLOSED or bool(replies)))
     log = item_log(entry, today, names, replies.list_ids, extra_rows=logged_rows,
                    shown_filed_answers=shown_filed_answers, show_list_questions=show_list_questions)
@@ -8206,8 +8206,11 @@ function bindFeedbackForm(form,view=tableView){
    if(action==='question' && view===tableView && studioQuestionUpdateIsPending(current)){
     if(!words.value.trim()) return;
     showStudioQuestionUpdate(current);
-    const nextForm=recordDetails(current).querySelector('[data-feedback-form]');
-    if(nextForm!==form) nextForm?.submitFollowupAfterUpdate();
+    const nextForm=recordDetails(current).querySelector('[data-feedback-form]:has(button[value="question"]:enabled)');
+    if(nextForm===form || !nextForm?.submitFollowupAfterUpdate?.()){
+     view.showActionResult(current,undefined,'Item '+current.dataset.number,{kind:'failure',
+      message:'Studio could not send the follow-up. Your draft is still available.'});
+    }
     return;
    }
    const scheduleWrite=['schedule','unschedule','start-now'].includes(action);
@@ -8787,7 +8790,9 @@ function bindFeedbackForm(form,view=tableView){
    }
   };
   form.submitFollowupAfterUpdate=()=>{
-   if(ask && !ask.disabled) void submit(ask);
+   if(!ask || ask.disabled) return false;
+   void submit(ask);
+   return true;
   };
   form.addEventListener('submit',event=>{
    event.preventDefault();

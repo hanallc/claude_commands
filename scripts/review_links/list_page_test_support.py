@@ -2037,14 +2037,19 @@ window.fixtureRefreshList=async()=>{
         self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True,
                                      open_number=destination.number)
 
-    def browser_studio_asks_after_update(self, initial: str, updated: str) -> None:
+    def browser_studio_asks_after_update(self, initial: str, updated: str, *, ask_available: bool = True) -> None:
         steps = r"""
  const detail=()=>recordDetails(row);
  const toast=()=>detail().querySelector('[data-studio-question-update]');
  const words='Do the controls fit on mobile?';
  form.elements.words.value=words;form.elements.words.dispatchEvent(new Event('input'));
  refreshMarkup=UPDATED_PAGE;
- const updated=new DOMParser().parseFromString(refreshMarkup,'text/html').querySelector('[data-feedback-form]');
+ const nextPage=new DOMParser().parseFromString(refreshMarkup,'text/html');
+ const updated=nextPage.querySelector('[data-feedback-form]');
+ if(!ASK_AVAILABLE){
+  updated.querySelector('[value="question"]').remove();
+  refreshMarkup='<!doctype html>'+nextPage.documentElement.outerHTML;
+ }
  const content=document.querySelector('[data-list]');
  await new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
@@ -2056,15 +2061,21 @@ window.fixtureRefreshList=async()=>{
  const ask=detail().querySelector('[value="question"]');
  check(toast() && !ask.disabled,'Ask a follow-up stays enabled while the toast shows.');
  ask.click();
- const sent=requests[0];
- check(requests.length===1 && sent.get('action')==='question' && sent.get('words')===words,
-  'Ask a follow-up submits the draft once.');
- check(sent?.get('request').split('.')[0]===updated.elements.request.value &&
-  sent?.get('token')===updated.elements.token.value,'The follow-up sends the new signed fingerprint.');
- check(!toast() && detail().querySelector('[data-question="Q1"] .question-unread')?.textContent==='New' &&
-  detail().querySelector('textarea[name="words"]').value===words,'Ask draws the answer and keeps the draft during the save.');
- if(sent) finishPost({item_state:'Answered',parked:'false'});
-""".replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c'))
+ if(!ASK_AVAILABLE){
+  check(requests.length===0,'The updated form has no Ask button.');
+  check(document.body.innerText.includes('Studio could not send the follow-up.'),'Studio shows the send failure.');
+  check(detail().querySelector('textarea[name="words"]').value===words,'Studio keeps the draft.');
+ }else{
+  const sent=requests[0];
+  check(requests.length===1 && sent.get('action')==='question' && sent.get('words')===words,
+   'Ask a follow-up submits the draft once.');
+  check(sent?.get('request').split('.')[0]===updated.elements.request.value &&
+   sent?.get('token')===updated.elements.token.value,'The follow-up sends the new signed fingerprint.');
+  check(!toast() && detail().querySelector('[data-question="Q1"] .question-unread')?.textContent==='New' &&
+   detail().querySelector('textarea[name="words"]').value===words,'Ask draws the answer and keeps the draft during the save.');
+  if(sent) finishPost({item_state:'Answered',parked:'false'});
+ }
+""".replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c')).replace('ASK_AVAILABLE', json.dumps(ask_available))
         self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
 
     def browser_studio_retries_followup_after_answer(self, item: the_list.ListItem) -> None:

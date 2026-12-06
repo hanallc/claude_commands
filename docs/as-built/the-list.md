@@ -157,12 +157,16 @@ A parked item with an unread change answer appears under **Needs me**.
 The command to answer or withdraw a staff question checks for a pending follow-up on the source and its linked List row.
 A saved reply clears only its own follow-up. The command checks both records for that reply.
 Studio saves its follow-ups and their replies on the List row.
-The command refuses while the selected question has a pending follow-up.
+If a follow-up is pending, the command gives its words and who can answer it.
 Studio actions can still save while a follow-up is pending.
 A command close saves the name of the registered caller. Use `--source` to give a staff name or ID.
 A reopen clears the closing words, time, and caller.
 A closed question to nate reopens as **Answered** if it has a saved answer.
 Without a saved answer, it reopens as **New**.
+Ask a follow-up on a reopened New question moves it to Working.
+Filing the same closed source again keeps the item open.
+For both directions, Studio shows each question and answer once in the card or log.
+If an update removes the Ask button during a send, Studio shows an error and keeps the draft.
 
 `investigation.py file` files an Investigation on the List.
 The command prints the native ID for the answer command.

@@ -4310,6 +4310,7 @@ _QUESTION_TRANSITIONS: frozenset[QuestionTransition] = frozenset({
     (QuestionItemKind.TO_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.WORKING),
     (QuestionItemKind.TO_NATE, ItemState.CLOSED, QuestionMove.REOPEN, ItemState.NEW),
     (QuestionItemKind.TO_NATE, ItemState.CLOSED, QuestionMove.REOPEN, ItemState.ANSWERED),
+    (QuestionItemKind.TO_NATE, ItemState.NEW, QuestionMove.FOLLOW_UP, ItemState.WORKING),
     (QuestionItemKind.FROM_NATE, ItemState.ANSWERED, QuestionMove.READ, ItemState.CLOSED),
     (QuestionItemKind.FROM_NATE, ItemState.CLOSED, QuestionMove.REPLY, ItemState.ANSWERED),
     (QuestionItemKind.FROM_NATE, ItemState.CLOSED, QuestionMove.FILE, ItemState.ANSWERED),
@@ -4532,7 +4533,7 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
             changed = _record_marks(changed, changed.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
             moved = _move_question(changed, QuestionMove.NATE_ANSWER, ItemState.WORKING, moment, PAGE_SOURCE)
             return _clear_unread(moved) if not unread_answer_ids(moved) else moved
-        if answer is list_exchange.QuestionWithoutAnswer.CLOSED:
+        if answer is list_exchange.QuestionWithoutAnswer.CLOSED and not _reopened_closed_question(item):
             return _move_question(changed, QuestionMove.WITHDRAW, ItemState.CLOSED, now(), closing_source)
     if returns and (item.state is ItemState.WORKING or
                     item.state is ItemState.CLOSED and origin.kind is QuestionItemKind.FROM_NATE):
@@ -4542,12 +4543,22 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
     return changed
 
 
+def _reopened_closed_question(item: ListItem) -> bool:
+    if item.question_kind is not QuestionItemKind.TO_NATE or item.state is ItemState.CLOSED:
+        return False
+    native = question_item_exchanges(item)
+    return bool(native) and _native_prompt(native).answer is list_exchange.QuestionWithoutAnswer.CLOSED and any(
+        isinstance(change.what, Reopened) for change in item.log)
+
+
 def closed_question_left_working(item: ListItem) -> bool:
-    """Find a Working question with a closed prompt and no active follow-up."""
-    origin = item.native_question
-    if (item.state is not ItemState.WORKING or not isinstance(origin, NativeQuestionItem)
-            or origin.kind is not QuestionItemKind.TO_NATE or item.questions
-            or any(isinstance(change.what, (ReturnedAnswer, Reopened)) for change in item.log)):
+    """Find a Working question that still needs its source close applied.
+
+    Preserve a reopen, a pending ask, and a recorded reply on the List.
+    """
+    if (item.state is not ItemState.WORKING or item.question_kind is not QuestionItemKind.TO_NATE
+            or _reopened_closed_question(item) or item.questions
+            or any(isinstance(change.what, ReturnedAnswer) for change in item.log)):
         return False
     native = question_item_exchanges(item)
     return (bool(native) and _native_prompt(native).answer is list_exchange.QuestionWithoutAnswer.CLOSED
@@ -9258,8 +9269,9 @@ def question_can_mark_read(item: ListItem, unread_answers: frozenset[UnreadAnswe
 
 def question_can_ask_followup(item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
                               shown_linked_answer: bool = False) -> bool:
-    if (item.question_kind is QuestionItemKind.TO_NATE and item.state is ItemState.WORKING
-            and not has_open_question_to_nate(item)):
+    if item.question_kind is QuestionItemKind.TO_NATE and (
+            item.state is ItemState.WORKING and not has_open_question_to_nate(item)
+            or item.state is ItemState.NEW and _reopened_closed_question(item)):
         return True
     return (item.state in (ItemState.ANSWERED, ItemState.WORKING)
             and question_can_mark_read(item, unread_answers, shown_linked_answer=shown_linked_answer))
@@ -9647,31 +9659,47 @@ def has_open_followup(item: ListItem) -> bool:
             and _waits_for_question_followup(item))
 
 
-def _staff_question_followup_waits(item: ListItem | None, source: update_registration.OutstandingItem) -> bool:
-    pending = source.get("followup")
+def _followup_refusal(words: str, *recipients: str) -> str:
+    members = staff.snapshot()
+    names = tuple(dict.fromkeys(member.name if (member := members.by_member_reference(recipient)) else recipient
+                                for recipient in recipients))
+    who = " or ".join(names)
+    question = " ".join(words.split())
+    return f"You cannot close this question while nate waits for a follow-up answer. Ask {who} to answer “{question}”."
+
+
+def _staff_question_followup_refusal(item: ListItem | None, keeper: staff.StaffId,
+                                     source: update_registration.QuestionRecord) -> str:
+    pending = source.item.get("followup")
     if item is None:
-        return pending is not None
+        return _followup_refusal(pending["text"], pending.get("recipient", source.owner)) if pending is not None else ""
     # The List files native follow-ups in the order of the source pairs.
     replies = {f"followup:{index}": pair["followup"].split()
-               for index, pair in enumerate(source.get("followups", []), 1)}
+               for index, pair in enumerate(source.item.get("followups", []), 1)}
     if pending is not None:
         identity = f"followup:{len(replies) + 1}"
         words = pending["text"].split()
         if not any(exchange.exchange_id == identity and exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
                    and exchange.question.split() == words and isinstance(exchange.answer, list_exchange.ExchangeAnswer)
                    for exchange in question_item_exchanges(item)):
-            return True
+            return _followup_refusal(pending["text"], pending.get("recipient", source.owner))
     # Studio saves its own follow-ups and their replies on the List row.
-    return any(isinstance(ask, question_record.Question) or replies.get(ask.exchange_id) != ask.question.split()
-               for ask in _pending_question_followups(item))
+    for ask in _pending_question_followups(item):
+        if isinstance(ask, question_record.Question):
+            return _followup_refusal(ask.words, ask.recipient_id(keeper), keeper, "morty")
+        if replies.get(ask.exchange_id) != ask.question.split():
+            recipient = ask.answerer
+            return _followup_refusal(ask.question, recipient.name if isinstance(recipient, list_exchange.RecordedAnswerer)
+                                      else recipient)
+    return ""
 
 
 @contextmanager
-def locked_staff_question_followup_check(source_key: str) -> Generator[Callable[[update_registration.OutstandingItem], bool]]:
+def locked_staff_question_followup_check(source_key: str) -> Generator[Callable[[update_registration.QuestionRecord], str]]:
     """Check follow-ups under the lock for the saved List row."""
     reserved = exchange_reservation(source_key)
     if not isinstance(reserved, ExchangeDestination):
-        yield partial(_staff_question_followup_waits, None)
+        yield partial(_staff_question_followup_refusal, None, staff.StaffId(""))
         return
     keeper = reserved.destination.keeper
     identity = f"L{reserved.destination.number}"
@@ -9682,7 +9710,7 @@ def locked_staff_question_followup_check(source_key: str) -> Generator[Callable[
             saved = load(keeper, identity)
             if saved.native_question == NativeQuestionItem(QuestionItemKind.TO_NATE, source_key):
                 item = saved
-        yield partial(_staff_question_followup_waits, item)
+        yield partial(_staff_question_followup_refusal, item, keeper)
 
 
 def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
@@ -10095,7 +10123,7 @@ class _ListQuestionStore:
 
     def save_request(self, item: ListItem, request: PageRequest, question: question_record.Question) -> None:
         moment = now()
-        if self.followup and item.state is ItemState.ANSWERED:
+        if self.followup and item.state in (ItemState.NEW, ItemState.ANSWERED):
             item = _move_question(item, QuestionMove.FOLLOW_UP, ItemState.WORKING, moment, PAGE_SOURCE)
         receipt = ItemChange(moment, QuestionRequestReceipt(request, question.question_id, self.followup), PAGE_SOURCE)
         _ = _save_page_request(_store(self.keeper), self.keeper, replace(item, log=(*item.log, receipt)), request)
