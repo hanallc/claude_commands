@@ -1122,6 +1122,38 @@ def reserved_batch(key: BatchRecipientKey) -> ReservedMessageBatch | NoReservedM
         return _read_state(key.state_path).releasing
 
 
+def reserved_batch_path(group_id: str) -> Path | None:
+    """Read the reservation ID from the atomic batch records."""
+    read_error: Exception | None = None
+    for path in _batch_directory().iterdir():
+        if path.suffix != ".json":
+            continue
+        try:
+            release = _read_batch_record(path).get("releasing")
+        except (OSError, ValueError, RecursionError, AttributeError) as error:
+            read_error = error
+            continue
+        if isinstance(release, dict) and cast(dict[str, object], release).get("id") == group_id:
+            return path
+    if read_error is not None:
+        raise ValueError("A batch reservation is unreadable.") from read_error
+    return None
+
+
+def find_director_group_archive(name: str) -> Path | None:
+    """Find the exact archive when the reservation cannot identify its directory."""
+    for folder in _batch_directory().iterdir():
+        if not folder.name.startswith(DIRECTOR_BATCH_PREFIX) or folder.suffix != ".undeliverable":
+            continue
+        path = folder / name
+        try:
+            _ = path.stat()
+        except FileNotFoundError:
+            continue
+        return path
+    return None
+
+
 def director_batch_generation(key: BatchRecipientKey) -> DirectorBatchGeneration | NoDirectorBatchGeneration:
     with _locked(key.state_path):
         return _read_state(key.state_path).generation

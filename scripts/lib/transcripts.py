@@ -1,9 +1,10 @@
 """Find transcript folders and open plain and compressed transcripts."""
 from __future__ import annotations
 
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
+from stat import S_ISDIR
 import json
 import os
 import pwd
@@ -67,11 +68,42 @@ def uncompressed_path(path: Path) -> Path:
 
 def config_dirs() -> list[Path]:
     """List Claude config folders, including the configured override."""
-    directories = {path for path in Path.home().glob(".claude*") if path.is_dir()}
+    directories, _ = discover_claude_config_dirs()
+    return directories
+
+
+def discover_claude_config_dirs(*, check_deadline: Callable[[], None] | None = None
+                               ) -> tuple[list[Path], OSError | RuntimeError | None]:
+    """Return the readable Claude config folders and the first discovery error."""
+    directories: set[Path] = set()
+    first_error: OSError | RuntimeError | None = None
+    opened = False
+    try:
+        with os.scandir(Path.home()) as entries:
+            opened = True
+            for entry in entries:
+                if check_deadline is not None:
+                    check_deadline()
+                if not entry.name.startswith(".claude"):
+                    continue
+                path = Path(entry.path)
+                try:
+                    if S_ISDIR(path.stat().st_mode):
+                        directories.add(path)
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    first_error = first_error or error
+    except (OSError, RuntimeError) as error:
+        if opened or not isinstance(error, FileNotFoundError):
+            first_error = first_error or error
     override = os.environ.get("CLAUDE_CONFIG_DIR")
     if override:
-        directories.add(Path(override).expanduser())
-    return sorted(directories)
+        try:
+            directories.add(Path(override).expanduser())
+        except RuntimeError as error:
+            first_error = first_error or error
+    return sorted(directories), first_error
 
 
 def codex_transcript_homes(extra_homes: Iterable[Path] = ()) -> list[Path]:
@@ -107,8 +139,16 @@ def claude_transcript_candidates(config_dir: Path, session_id: str) -> Generator
     """Yield one logical path per project. Report directory read errors to the caller."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
         raise ValueError("invalid Claude session ID")
-    for project in (config_dir / "projects").iterdir():
-        yield project / f"{session_id}.jsonl"
+    opened = False
+    try:
+        with os.scandir(config_dir / "projects") as projects:
+            opened = True
+            for project in projects:
+                yield Path(project.path) / f"{session_id}.jsonl"
+    except FileNotFoundError as error:
+        if not opened:
+            raise
+        raise OSError(f"Cannot read the projects folder for {config_dir}. {error}") from error
 
 
 def transcript_stems(root: Path) -> list[str]:
@@ -135,24 +175,34 @@ def in_account_projects(source: Path) -> bool:
 
 
 def transcript_source(path: Path) -> Path:
-    if path.suffix != ".zst" and not path.exists():
-        compressed = path.with_suffix(path.suffix + ".zst")
-        if compressed.exists():
-            return compressed
-    return path
+    if path.suffix == ".zst":
+        return path
+    try:
+        _ = path.stat()
+        return path
+    except FileNotFoundError:
+        pass
+    compressed = path.with_suffix(path.suffix + ".zst")
+    try:
+        _ = compressed.stat()
+        return compressed
+    except FileNotFoundError:
+        return path
 
 
-def _decoder_command(source: Path) -> list[str]:
-    return ["zstd", "-q", "-d", "-c", "--", str(source)]
+def _decoder_command(source: Path | None = None) -> list[str]:
+    command = ["zstd", "-q", "-d", "-c"]
+    if source is not None:
+        command.extend(("--", str(source)))
+    return command
 
 
-def decompress_transcript(source: Path, output: BinaryIO, *, timeout: float | None = None) -> None:
+def decompress_transcript(source: Path | BinaryIO, output: BinaryIO, *, timeout: float | None = None) -> None:
     """Decode a compressed transcript to the caller's stream."""
-    command = _decoder_command(source)
-    if timeout is None:
-        _ = subprocess.run(command, stdout=output, stderr=subprocess.PIPE, check=True)
-    else:
-        _ = subprocess.run(command, stdout=output, stderr=subprocess.PIPE, check=True, timeout=timeout)
+    path = source if isinstance(source, Path) else None
+    archive = None if isinstance(source, Path) else source
+    _ = subprocess.run(_decoder_command(path), stdin=archive, stdout=output, stderr=subprocess.PIPE,
+                       check=True, timeout=timeout)
 
 
 def decompress_transcript_with_progress(source: Path, output: BinaryIO, stall_seconds: float) -> None:
@@ -181,21 +231,33 @@ def decompress_transcript_with_progress(source: Path, output: BinaryIO, stall_se
 
 
 @contextmanager
-def open_transcript(path: Path) -> Generator[BinaryIO]:
+def open_transcript(path: Path, *, decode_timeout: float | None = None) -> Generator[BinaryIO]:
     """Keep decompression outside memory and permit existing readers to seek."""
     source = transcript_source(path)
     if source.suffix != ".zst":
         with source.open("rb") as stream:
             yield stream
         return
-    with tempfile.TemporaryFile() as stream:
+    try:
+        storage = tempfile.TemporaryFile()
+    except FileNotFoundError as error:
+        raise OSError(f"Cannot create temporary storage for transcript {source}. {error}") from error
+    with storage as stream:
+        archive = source.open("rb")
         try:
-            decompress_transcript(source, stream)
-        except subprocess.CalledProcessError as error:
-            if not source.exists():
-                raise FileNotFoundError(source) from error
-            raise
-        _ = stream.seek(0)
+            with archive:
+                try:
+                    decompress_transcript(archive, stream, timeout=decode_timeout)
+                except FileNotFoundError as error:
+                    raise OSError(f"Cannot start zstd for transcript {source}. {error}") from error
+        except FileNotFoundError as error:
+            raise OSError(f"Cannot close transcript {source}. {error}") from error
+        except subprocess.TimeoutExpired as error:
+            raise TimeoutError(f"{source}: transcript decode timed out") from error
+        try:
+            _ = stream.seek(0)
+        except FileNotFoundError as error:
+            raise OSError(f"Cannot rewind the decoded transcript {source}. {error}") from error
         yield stream
 
 
