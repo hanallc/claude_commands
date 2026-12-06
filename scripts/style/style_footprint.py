@@ -12,6 +12,7 @@ from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Mapping
 from functools import lru_cache
+from itertools import batched
 import difflib
 import io
 import json
@@ -24,6 +25,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict, cast
+from unicodedata import normalize
 
 from scripts.lib import build_folders
 from scripts.lib import git_index
@@ -3425,8 +3427,7 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                                       + f"associated path in {item.title} can change")
 
     # A still binds each name its other code uses.
-    public_without_reexport: dict[str, str] = {}
-    modules_without_reexport: set[tuple[str, ...]] = set()
+    without_reexport = {name: pair for name, pair in pair_of.items() if name not in reexported}
     for path_a in sorted(sources_of):
         a_names = bare_names(afters[path_a].words, source_use_cuts[path_a])
         for item, _, source, _ in moved:
@@ -3436,29 +3437,6 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                 raise MoveRefused(f"{path_a} still names {item.name}, and no use brings it")
             if item.visibility == "" and item.name in source_uses:
                 raise MoveRefused(f"the private item {item.name} is still used outside {pair_of[item.name][1]}")
-            if item.name not in reexported:
-                modules_without_reexport.add(module_of[path_a])
-                if item.visibility == "pub":
-                    public_without_reexport[item.name] = path_a
-
-    # A re-export can expose a module through a private parent.
-    if public_without_reexport:
-        candidates = sorted(public_without_reexport.keys() | {"include"})
-        names_pattern = re.compile(rf"\b(?:{'|'.join(map(re.escape, candidates))})\b")
-        for path in sorted(sources.paths):
-            if not path.endswith(".rs") or sources.crate(path) == crate:
-                continue
-            source_text = sources.text(path)
-            if not names_pattern.search(source_text):
-                continue
-            words = set(plain_words(source_text))
-            if "include" in words:
-                raise MoveRefused(f"{path} may include Rust source the proof cannot read")
-            used = public_without_reexport.keys() & words
-            if used:
-                name = min(used)
-                raise MoveRefused(f"{name} leaves {public_without_reexport[name]} without a re-export, and {path} "
-                                  + "may use its old path")
 
     # Private members change who can see them. The kept code of A holds the items of A's other pairs.
     files = crate_files(sources, crate, changes)
@@ -3492,6 +3470,7 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
 
     # Every path to a moved item names A before and B after, or A through its re-export.
     sites: list[FileSpan] = []
+    proved_names: dict[str, set[FileSpan]] = {}
     heads: set[str] = set()
     cuts: dict[tuple[str, bool], frozenset[int]] = {}
     for path in sources_of:
@@ -3530,11 +3509,15 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                                               + f"uses its old path")
                     elif target != ("crate", *module_a):
                         raise MoveRefused(f"{path}: a path to {item.name} names {path_b} before the move")
-                    if path not in befores:
-                        continue
                     if blocked is None:
                         blocked = (*attribute_spans(text.words), *macro_spans(text.words, delimiter_ends(text.words)))
-                    if any(start <= index < end for start, end in blocked):
+                    in_expansion = any(start <= index < end for start, end in blocked)
+                    if current and item.name in without_reexport and not in_expansion and (
+                            path in befores or text.words[first:index - 1:2] == ("crate", *module_b)):
+                        proved_names.setdefault(path, set()).add(word_span(text, index, index + 1, " "))
+                    if path not in befores:
+                        continue
+                    if in_expansion:
                         raise MoveRefused(f"{path}: a path to {item.name} is inside a macro or an attribute")
                     if isinstance(module, OutsideCrate) and library is None:
                         raise MoveRefused(f"{path}: cannot read the library name")
@@ -3555,14 +3538,6 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                         ("mod",), (";",)):
                     raise MoveRefused(f"{text.path}: {head} is declared or bound outside a path")
 
-    if modules_without_reexport:
-        # An import of the root or a parent module can hide the old path.
-        old_modules = {module[:length] for module in modules_without_reexport for length in range(1, len(module) + 1)}
-        for path in files:
-            source_text = afters[path].text if path in afters else sources.text(path)
-            if "use" in source_text and imports_move_module(plain_words(source_text), old_modules, library):
-                raise MoveRefused(f"{path} may import a module of the old path")
-
     proof = ItemMoves(
         tuple(ItemMove(item.kind, item.name, source, destination,
                        word_span(afters[source.path], source_uses[item.name].start, source_uses[item.name].end)
@@ -3580,7 +3555,63 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                 raise MoveRefused(f"{change.path}: a new file holds more than the moved items and their uses")
         elif canonical_text(old, keywords) != canonical_text(new, keywords):
             raise MoveRefused(f"{change.path}: an edit is not a moved item, a re-pointed path or a use line")
+    if without_reexport:
+        new_modules = {name: ("crate", *module_of[path]) for name, (_, path) in without_reexport.items()}
+        for path, text in afters.items():
+            proved_names.setdefault(path, set()).update(
+                local_move_names(text, new_modules, cuts.get((path, True), frozenset())))
+        refuse_unproved_move_names(sources, afters, without_reexport, proved_names)
     return proof
+
+
+def local_move_names(text: MoveText, modules: Mapping[str, tuple[str, ...]], cut: frozenset[int]) -> tuple[FileSpan, ...]:
+    """Find bare code names and proved imports that bind to the new module."""
+    names = {name for name, module in modules.items() if bound_path(name, text.scope) == (*module, name)}
+    if not names:
+        return ()
+    words = text.words
+    context = import_context(words)
+    imports = use_trees(words, code_item_starts(words))
+    blocked = (*attribute_spans(words), *macro_spans(words, delimiter_ends(words)))
+    spans: list[FileSpan] = []
+    for index, name in enumerate(words):
+        if (name not in names or context.scopes[index].module or name in text.scope.blocks
+                or words[index + 1:index + 2] == ("!",) or any(start <= index < end for start, end in blocked)):
+            continue
+        if index in imports.keywords:
+            prefix = imports.prefixes.get(index)
+            if index not in cut or prefix is None or scoped_path(prefix, text.scope) != modules[name]:
+                continue
+        elif words[index - 1:index] in {("::",), (".",), ("'",)}:
+            continue
+        spans.append(word_span(text, index, index + 1, " "))
+    return tuple(spans)
+
+
+def refuse_unproved_move_names(sources: RevisionTree, afters: Mapping[str, MoveText],
+                              moves: Mapping[str, tuple[str, str]], proved: Mapping[str, set[FileSpan]]) -> None:
+    """Refuse a remaining name in any tracked file after the move."""
+    origins = {normalize("NFC", name): source for name, (source, _) in moves.items()}
+    pattern = re.compile("|".join(map(re.escape, sorted(origins, key=lambda name: (-len(name), name)))))
+
+    def check(path: str, text: str) -> None:
+        spans = tuple(sorted(proved.get(path, ()), key=lambda span: span.start))
+        match = pattern.search(normalize("NFC", edited_text(text, spans)))
+        if match:
+            name = match[0]
+            raise MoveRefused(f"{name} leaves {origins[name]} without a re-export, and {path} may use its old path")
+
+    for path, text in afters.items():
+        check(path, text.text)
+    for paths in batched(sorted(sources.paths - afters.keys()), 128):
+        unread = [f"{sources.revision}:{path}" for path in paths if path not in sources.cache]
+        try:
+            texts = revision_texts(sources.repo, unread)
+        except CheckCouldNotRun as failure:
+            raise MoveRefused(f"cannot read the workspace for the move: {failure}") from failure
+        for path in paths:
+            text = sources.cache[path] if path in sources.cache else texts[f"{sources.revision}:{path}"]
+            check(path, text)
 
 
 def item_level_expansion(words: tuple[str, ...], cut: frozenset[int], keywords: frozenset[str]) -> str | None:
@@ -3903,23 +3934,6 @@ def glob_module_problem(target: tuple[str, ...], files: Mapping[str, CrateModule
     if expansion is not None:
         return f"which has {expansion}"
     return None
-
-
-def imports_move_module(words: tuple[str, ...], modules: set[tuple[str, ...]], library: str | None) -> bool:
-    """Check whether a use can import a module on the old path."""
-    for index, prefix in use_trees(words, code_item_starts(words)).prefixes.items():
-        if words[index + 1:index + 2] not in {("as",), (",",), ("}",), (";",)}:
-            continue
-        path = prefix if words[index] == "self" and prefix else (*prefix, words[index])
-        while path and path[0] in PATH_ANCHORS:
-            path = path[1:]
-        paths = (path, path[1:]) if path and path[0] == library else (path,)
-        if any(not candidate for candidate in paths):
-            return True
-        # A relative use can omit the first parts of the module path.
-        if any(candidate == module[-len(candidate):] for candidate in paths for module in modules):
-            return True
-    return False
 
 
 def path_sites(text: MoveText, name: str,
