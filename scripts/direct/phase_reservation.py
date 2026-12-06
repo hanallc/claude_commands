@@ -62,10 +62,11 @@ import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from enum import Enum
+from importlib import import_module
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict, cast, overload
 from uuid import uuid4
@@ -300,6 +301,98 @@ def record_own_acquisition(answer: CheckAnswer, root: Path, phases: list[OpenPha
         return acquisition if isinstance(acquisition, Acquisition) else None
 
 
+def _style_director(session_id: str) -> staff.StaffRow | None:
+    """Find the current director of a style unit."""
+    row = staff.local_by_current_session(session_id) if session_id else None
+    return row if row is not None and row.kind == "unit" and row.unit_type == staff.UnitDetails("style") else None
+
+
+def log_style_claim_error(root: Path, detail: str) -> None:
+    line = f"phase reservation: could not record a style ticket claim: {detail}"
+    print(line, file=sys.stderr)
+    try:
+        common = _git_common_directory(root)
+        if common.returncode == 0:
+            log = Path(common.stdout.strip()) / LEDGER_DIRECTORY / "style-claim-errors.log"
+            with log.open("a", encoding="utf-8") as output:
+                _ = output.write(f"{datetime.now(timezone.utc).isoformat()} {line}\n")
+    except OSError:
+        pass  # Standard error still carries the failure.
+
+
+def _record_style_phase_claim(root: Path, phase: OpenPhase, acquisition: Acquisition) -> None:
+    """Use the ticket ID that the style planner passes as the phase title."""
+    run = phase.directory.parent.parent
+    try:
+        title = next((_string(entry.get("title")) for entry in recorder_state.read_open_phases(run)
+                      if entry.get("id") == phase.phase), "")
+        if not title.isdecimal():
+            return
+        owner = _style_director(unit_runs.director(run))
+        if owner is None:
+            return
+        ledger = import_module("scripts.style.style_ledger")
+        record = cast(Callable[[Path, staff.StaffId, str, str], None], ledger.record_phase_berth_claim)
+        record(root, owner.id, title, acquisition.reservation_id)
+    except Exception as error:
+        log_style_claim_error(root, f"phase {phase.phase}, reservation {acquisition.reservation_id}: {error}")
+
+
+class _DirectorEdit(NamedTuple):
+    root: Path
+    path: str
+    director: staff.StaffRow
+
+
+def _director_edit(payload: bytes) -> _DirectorEdit | None:
+    fields = _object(cast(object, json.loads(payload)))
+    session = _string(fields.get("session_id"))
+    if not session or PHASE_SESSION_SUFFIX in session:
+        return None
+    edit = _object(fields.get("tool_input"))
+    name = _string(fields.get("tool_name"))
+    if name not in ("Edit", "Write", "NotebookEdit"):
+        return None
+    path = Path(_string(edit.get("notebook_path" if name == "NotebookEdit" else "file_path")))
+    if not path.is_absolute():
+        return None
+    root = repository_root(Path(_string(fields.get("cwd")) or "."))
+    if root is None:
+        return None
+    root = root.resolve()
+    path = path.resolve()
+    if not path.is_relative_to(root) or path == root:
+        return None
+    director = _style_director(session)
+    if (director is None or not isinstance(director.worktree, staff.PresentWorktree)
+            or director.worktree.path.resolve() != root):
+        return None
+    return _DirectorEdit(root, path.relative_to(root).as_posix(), director)
+
+
+def _director_edit_hook() -> int:
+    """Return the native hook response and record any new style ticket claim."""
+    payload = sys.stdin.buffer.read()
+    command = ["cargo-berth", "hook", "pre-tool-use"]
+    try:
+        edit = _director_edit(payload)
+    except (ValueError, UnicodeError):
+        edit = None  # The native hook reports invalid input.
+    except Exception as error:
+        print(f"phase reservation: could not inspect the style ticket edit: {error}", file=sys.stderr)
+        edit = None
+    if edit is not None:
+        try:
+            ledger = import_module("scripts.style.style_ledger")
+            record = cast(Callable[[Path, str, staff.StaffRow, list[str], bytes], int],
+                          ledger.run_director_berth_hook)
+        except Exception as error:
+            log_style_claim_error(edit.root, str(error))
+        else:
+            return record(edit.root, edit.path, edit.director, command, payload)
+    return subprocess.run(command, input=payload, check=False).returncode
+
+
 def _record_own_acquisition_locked(answer: CheckAnswer, root: Path, phases: list[OpenPhase], session_id: str,
                                    phase: OpenPhase) -> Acquisition | _UnownedAcquisition | None:
     """Take the run lock after the phase lock for `left_unmapped` answers."""
@@ -310,7 +403,10 @@ def _record_own_acquisition_locked(answer: CheckAnswer, root: Path, phases: list
             worker_lifecycle.acquire_flock(lock)
         acquisition = _own_acquisition(answer, root, phases, session_id, phase)
         if isinstance(acquisition, Acquisition):
-            _ = _record_active_locked(phase.directory, acquisition)
+            try:
+                _ = _record_active_locked(phase.directory, acquisition)
+            finally:
+                _record_style_phase_claim(root, phase, acquisition)
         return acquisition
 
 
@@ -874,19 +970,27 @@ def committed(phase_dir: Path, commit: str, ticket: str = "", repo: Path | None 
         raise StateRefused(f"the phase is {kind or 'not open'}, not active")
 
 
-def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY) -> bool:
+def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY, *,
+          ticket_claim: tuple[str, str] | None = None) -> bool:
     """Delete the phase's state; True when deleted, False when there was none.
 
     A state that owns no reservation clears at once. The pending release state clears only with
     `released`, the checkpoint commit whose release was confirmed: the recorded string itself, or any
     name `repo` resolves to the recorded commit. The recorded commit remains in the release marker
     until enrollment restores the phase. `Active` clears only when berth's board in `repo` shows its
-    reservation released without a checkpoint; that clear writes no release marker."""
+    reservation released without a checkpoint; that clear writes no release marker.
+    Pass `ticket_claim` after Berth confirms a release. Clear only the matching pending claim."""
     if not (phase_dir / STATE_FILE).is_file() and not (phase_dir.parent.parent / STATE_FILE).is_file():
         return False
     with phase_lock(phase_dir):
         location, state = _read_located_phase_state(phase_dir)
         kind = _string(state.get("kind"))
+        if ticket_claim is not None:
+            pending = _object(state.get(PENDING_FIELD))
+            claimed = (_string(pending.get(HELD_FOR_TICKET)), _string(pending.get("reservation_id")))
+            if kind != PENDING or claimed != ticket_claim:
+                return False
+            released = _string(pending.get("checkpoint_commit"))
         if not kind:
             return False
         if kind == PENDING:
@@ -1525,6 +1629,7 @@ def _claim_files_locked(session_dir: Path, directory: Path, root: Path) -> int:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0] if __doc__ else None)
     commands = parser.add_subparsers(dest="command", required=True)
+    _ = commands.add_parser("director-edit-hook", help="record claims after the native edit hook runs")
     record = commands.add_parser("record-active", help="write Active for a first touch the hook did not see")
     _ = record.add_argument("--session-dir", required=True)
     _ = record.add_argument("--phase", required=True)
@@ -1557,6 +1662,9 @@ def main(argv: list[str]) -> int:
         _ = each.add_argument("--phase", required=True)
     args = parser.parse_args(argv)
     command = cast(str, args.command)
+    if command == "director-edit-hook":
+        code = _director_edit_hook()
+        return code if code >= 0 else 128 - code
     if command in ("enroll", "committed", "clear", "release-held"):
         return _state_command(command, args)
     try:

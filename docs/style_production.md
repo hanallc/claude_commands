@@ -583,14 +583,14 @@ remaining finding touches, rerun the gate and leave dropped cells stale.
 The parent merges each ticket checkpoint with the normal unit checkpoint command:
 `merge_checkpoint.py --production <parent showrunner name> <unit> <phase> <hash> --started <time>`.
 Then run `style_ledger.py ticket merge --repo <checkout> --id <ticket>`.
-Apply the `not built` and reservation recovery rules below.
+Apply the `not built` and reservation release rules below.
 Send the owning director `ticket <id> merged; refill.`
 This route needs no style hand-off.
 
 ### Style showrunner route
 
 Merge each unit checkpoint into the style merge branch when it arrives.
-Run `ticket merge` after the checkpoint merge to recover any retained reservation record.
+Run `ticket merge` after the checkpoint merge to release recorded berth claims.
 Use `merge_checkpoint.py --production <showrunner name> <unit> <phase> <hash> --started …`.
 The checkpoint does not filter code paths by responsibilities.
 The ticket gate and cargo-berth manage the ticket files and reservations.
@@ -599,11 +599,14 @@ The ledger saves the candidate, its parent and the full reservation before HEAD 
 The publication record prevents need, widen, yield and cancel changes for the ticket.
 Repeat the coordinator command to finish a pending publication.
 The coordinator records the checkpoint and confirms reservation release before it removes the publication record.
-`ticket merge` and `reconcile` release every berth reservation they can link to a merged ticket.
-They use the saved phase record and recover claims from the berth journal when the record is missing or incomplete.
-After the merge, run `style_ledger.py ticket merge --repo <checkout> --id <ticket>`
-to recover any retained reservation and wake units waiting for sync. Send the owning director
-`ticket <id> merged; refill.`
+The phase and director record exact berth claim IDs on assigned tickets when Berth grants the claims.
+The director's hook uses the payload session and worktree to find the assigned ticket.
+A record failure allows the edit and writes to `cargo-berth/style-claim-errors.log` in the common Git directory.
+`ticket merge` and `reconcile` release the exact berth claims of merged tickets.
+They also honor explicit phase records from older tickets.
+Berth can confirm a claim that it already settled.
+After the merge, run `style_ledger.py ticket merge --repo <checkout> --id <ticket>` to release the recorded claims and wake units waiting for sync.
+Send the owning director `ticket <id> merged; refill.`
 For each `has no applied check` line that merge prints, check the change in the
 code, and run the printed `held built` command when the change is there. A rerun
 of `ticket merge` on a merged ticket prints these lines again. A finding whose
@@ -611,7 +614,7 @@ change is not there waits for a person, who makes the change and
 runs that command, or waives the finding with
 `style_ledger.py held waive --repo <checkout> --id <finding id> --person <name>`.
 A merge that cannot release a reservation exits 2 with `ticket <id>: ... stays held; rerun ticket merge`.
-Refill retries the release before it reads the berth board or changes any queued ticket.
+Refill retries the release before it reads the berth board.
 Run `ticket merge` again after you fix a release error, or let `reconcile` retry it.
 The ledger accepts only a checkpoint contained by its stored style merge branch.
 Then run

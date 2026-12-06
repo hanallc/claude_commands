@@ -2,11 +2,7 @@
 # Authorize Claude Code file-writing tools against cargo-berth's exact-file check.
 # Bash writes are deliberately outside this hook and are observed after the fact.
 #
-# This wrapper decides one thing: whether the engine can be reached. Everything a
-# user reads is the engine's own text, delivered by `exec` so stdout, stderr, and
-# the exit status pass through byte for byte. A front end that rebuilt any of that
-# from typed facts is what let a newer engine and an older front end disagree
-# about what happened.
+# The engine writes the edit response. Record a style ticket claim after it runs.
 
 set -u
 
@@ -50,4 +46,5 @@ if ! command -v cargo-berth >/dev/null 2>&1; then
     exit 2
 fi
 
-exec cargo-berth hook pre-tool-use
+scripts="${BASH_SOURCE[0]%/*}/../../.."
+exec "$scripts/lib/py" "$scripts/direct/phase_reservation.py" director-edit-hook
