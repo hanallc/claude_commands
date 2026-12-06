@@ -3195,6 +3195,70 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
     def test_director_group_settles_a_receipt_match_that_finishes_late(self) -> None:
         self.check_director_receipt_at_deadline(late=True)
 
+    def test_director_group_settles_a_match_when_the_scan_crosses_its_limit(self) -> None:
+        self.check_director_scan_crosses_limit("match")
+
+    def test_director_group_reports_a_miss_when_the_scan_crosses_its_limit(self) -> None:
+        self.check_director_scan_crosses_limit("miss")
+
+    def test_director_group_reports_a_timeout_when_the_scan_crosses_its_limit(self) -> None:
+        self.check_director_scan_crosses_limit("timeout")
+
+    def test_director_group_keeps_the_reservation_after_a_scan_timeout_before_the_limit(self) -> None:
+        self.check_director_scan_crosses_limit("timeout", end=39)
+
+    def check_director_scan_crosses_limit(self, outcome: Literal["match", "miss", "timeout"], *,
+                                         end: int = 41) -> None:
+        at = self.director_batch()
+        self.session("second-sender", "Second sender")
+        with mock.patch.object(staff, "runtime_id", return_value="second-sender"):
+            self.assertEqual(self.send_director("Second report.").outcome, "kept")
+        key, batch, _ = self.pending_director_group(at)
+        self.assertEqual(self.send_director("Next report.").outcome, "kept")
+        saved_keys = (send.STATE / "keys.json").read_bytes()
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        real_monotonic = time.monotonic
+        second = 39
+
+        def scan(_receipt: send.RelayTranscriptReceipt) -> bool:
+            nonlocal second
+            second = end
+            if outcome == "timeout":
+                raise TimeoutError("Scan deadline passed")
+            return outcome == "match"
+
+        with (mock.patch.object(send, "now", side_effect=lambda: at + timedelta(seconds=second)),
+              mock.patch.object(time, "monotonic", side_effect=lambda: real_monotonic() + second - 39),
+              mock.patch.object(send, "director_relay_transcript_received", side_effect=scan) as scanned,
+              operation_deadline.within(real_monotonic() + 1), redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+            if end == 41:
+                with self.assertRaises(TimeoutError):
+                    operation_deadline.check()
+        scanned.assert_called_once()
+        self.assertTrue(review_hold.has_producer_batch(key))
+        if end == 39:
+            self.assertIn("Scan deadline passed", result.detail)
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            self.assertEqual((send.STATE / "keys.json").read_bytes(), saved_keys)
+            self.assertFalse(archive.exists())
+            self.assertEqual(self.relayed, [])
+            return
+        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY, result.detail)
+        if outcome == "match":
+            self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
+            self.assertTrue(send.once_accepted(batch.receipt))
+            self.assertFalse(archive.exists())
+            self.assertEqual(self.relayed, [])
+            return
+        self.assertIn(f"Group {batch.id} is undeliverable.", result.detail)
+        self.assertEqual(errors.getvalue().splitlines(), [result.detail])
+        self.assertEqual([entry["detail"] for entry in self.log() if entry.get("key") == batch.receipt],
+                         [result.detail])
+        self.assertEqual([notice.key for notice in self.relayed],
+                         [f"{batch.receipt}:undeliverable:staff:{sender}" for sender in ("fixture", "second-sender")])
+        self.assertTrue(archive.is_file())
+
     def check_director_receipt_at_deadline(self, *, late: bool) -> None:
         at = self.director_batch()
         key, batch, receipt = self.pending_director_group(at)
@@ -3384,12 +3448,34 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
     def test_a_malformed_group_archive_skips_only_its_queue_row(self) -> None:
         self.check_director_mailbox_archive("malformed")
 
-    def check_director_mailbox_archive(self, fault: Literal["read", "lookup", "malformed"]) -> None:
+    def test_a_nested_group_archive_skips_only_its_queue_row(self) -> None:
+        self.check_director_mailbox_archive("nested")
+
+    def test_an_unreadable_archive_folder_does_not_block_another_group(self) -> None:
+        self.check_director_mailbox_archive("unrelated")
+
+    def test_once_receipt_does_not_confirm_an_expired_group_after_a_queue_error(self) -> None:
+        _, key, batch, _, address = self.prepare_expired_director_queue()
+        for saved_claim in (True, False):
+            with self.subTest(saved_claim=saved_claim):
+                if not saved_claim:
+                    with send.key_states() as states:
+                        _ = states.pop(batch.receipt)
+                saved_keys = (send.STATE / "keys.json").read_bytes()
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(send.main(["once-receipt", batch.receipt]), send.EXIT["pending"])
+                self.assertEqual(output.getvalue().splitlines(), ["PENDING: no durable acceptance receipt"])
+                self.assertFalse(send.once_accepted(batch.receipt))
+                self.assertEqual((send.STATE / "keys.json").read_bytes(), saved_keys)
+                self.assertEqual(review_hold.reserved_batch(key), batch)
+                self.assertEqual([entry["key"] for entry in send.read_queue(send.queue_path(address))], [batch.receipt])
+
+    def prepare_expired_director_queue(self) -> tuple[datetime, review_hold.BatchRecipientKey,
+                                                     review_hold.ReservedMessageBatch, Path, str]:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at)
         archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
         address = send.staff_queue_key(self.staff_rows["recipient"].id)
-        queue = send.queue_path(address)
         expired = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
                                sent_header="", once_per_key=True, review_batch=True)
 
@@ -3405,8 +3491,20 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             result = send.release_director_batch("recipient", force=True)
         self.assertIn("Queue rewrite failed", result.detail)
         self.assertTrue(archive.is_file())
-        other = send.Message(address, "fixture", "Other message", "Other message.", None, sent_header="")
-        send.enqueue(other, "Fixture queue entry", at)
+        return at, key, batch, archive, address
+
+    def check_director_mailbox_archive(self, fault: Literal["read", "lookup", "malformed", "nested", "unrelated"]
+                                       ) -> None:
+        at, key, batch, archive, address = self.prepare_expired_director_queue()
+        with send.key_states() as states:
+            _ = states.pop(batch.receipt)
+        other_key = "producer-batch:unrelated" if fault == "unrelated" else None
+        other = send.Message(address, "fixture", "Other message", "Other message.", other_key, sent_header="",
+                             once_per_key=other_key is not None)
+        send.enqueue(other, "Fixture queue entry", at, director_group=True)
+        unreadable = archive.parent.with_name("director:other.undeliverable")
+        if fault == "unrelated":
+            unreadable.mkdir()
         read_text = Path.read_text
         scandir = os.scandir
 
@@ -3414,6 +3512,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                  newline: str | None = None) -> str:
             if fault == "read" and path == archive:
                 raise OSError(errno.EIO, "Archive read failed")
+            if fault == "unrelated" and path.parent == unreadable:
+                raise PermissionError(errno.EACCES, "Archive folder is unreadable")
             return read_text(path, encoding=encoding, errors=errors, newline=newline)
 
         def scan(path: str | os.PathLike[str]) -> object:
@@ -3423,13 +3523,16 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
         if fault == "malformed":
             _ = archive.write_text("{invalid JSON", encoding="utf-8")
+        if fault == "nested":
+            _ = archive.write_text("[" * 10_000 + "0" + "]" * 10_000, encoding="utf-8")
+            self.assertIn("too deeply nested", send.release_director_batch("recipient", force=True).detail)
         with (mock.patch.object(Path, "read_text", autospec=True, side_effect=read),
               mock.patch.object(os, "scandir", side_effect=scan),
               mock.patch.object(cast(object, getattr(Path, "_globber")), "scandir", side_effect=scan)):
             delivered = send.pending(address)
         self.assertIn("Other message.", delivered)
         self.assertNotIn("Original report.", delivered)
-        self.assertEqual([entry["key"] for entry in send.read_queue(queue)], [batch.receipt])
+        self.assertEqual([entry["key"] for entry in send.read_queue(send.queue_path(address))], [batch.receipt])
         self.assertEqual(review_hold.reserved_batch(key), batch)
         self.assertFalse(send.once_accepted(batch.receipt))
 

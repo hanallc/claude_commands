@@ -1122,6 +1122,20 @@ def reserved_batch(key: BatchRecipientKey) -> ReservedMessageBatch | NoReservedM
         return _read_state(key.state_path).releasing
 
 
+def reserved_director_batch_path(group_id: str) -> Path | None:
+    """Read the reservation ID from the atomic batch records."""
+    for path in _batch_directory().iterdir():
+        if not path.name.startswith(DIRECTOR_BATCH_PREFIX) or path.suffix != ".json":
+            continue
+        try:
+            release = _read_batch_record(path).get("releasing")
+        except (OSError, ValueError, RecursionError, AttributeError):
+            continue
+        if isinstance(release, dict) and cast(dict[str, object], release).get("id") == group_id:
+            return path
+    return None
+
+
 def director_batch_generation(key: BatchRecipientKey) -> DirectorBatchGeneration | NoDirectorBatchGeneration:
     with _locked(key.state_path):
         return _read_state(key.state_path).generation

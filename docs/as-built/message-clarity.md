@@ -105,17 +105,19 @@ At the saved limit, the release scans the transcripts for every pending claim, i
 The scan reads plain and compressed files and checks user records and queued prompts from peers.
 The scan skips damaged transcript lines.
 A matching receipt confirms delivery and settles the group, even if the match finishes after the deadline.
-At the saved limit, a scan timeout or a decode that finishes after the deadline counts as no receipt.
-After the scan at the saved limit, the release completes the current group on the same thread with the existing immediate lock checks.
+A scan timeout before the saved limit keeps the group reserved.
+When a scan ends at or after the saved limit, a miss or timeout ends the group.
+The release completes the group on the same thread with the existing immediate lock checks.
 The release restores the caller's deadline before routing a message or reserving the next group.
+After expiry, the release starts no further delivery of the group.
 The release saves the expired group and its report mark in one durable archive write.
 The release identifies the senders before it writes the archive mark.
-The mark permits at most one report attempt.
+The mark permits at most one report attempt. A stop after the mark can prevent that attempt.
 The report includes the message log, standard error, the timer's standard output, and one notice per sender staff ID.
 The log append and each sender notice use a fresh deadline with the scan's timeout.
 A failed directory sync can leave the mark visible before the report starts.
 A later timer skips the report when it finds the mark.
-The mailbox skips a row if its archive marks the group as expired.
+The mailbox and receipt recovery skip a group if its saved claim or archive marks it as expired.
 The mailbox also skips the row if the archive lookup, read, or validation fails.
 The drain continues with the other rows.
 The release settles the group after queue cleanup succeeds.
