@@ -1122,10 +1122,10 @@ def reserved_batch(key: BatchRecipientKey) -> ReservedMessageBatch | NoReservedM
         return _read_state(key.state_path).releasing
 
 
-def reserved_director_batch_path(group_id: str) -> Path | None:
+def reserved_batch_path(group_id: str) -> Path | None:
     """Read the reservation ID from the atomic batch records."""
     for path in _batch_directory().iterdir():
-        if not path.name.startswith(DIRECTOR_BATCH_PREFIX) or path.suffix != ".json":
+        if path.suffix != ".json":
             continue
         try:
             release = _read_batch_record(path).get("releasing")
@@ -1144,7 +1144,7 @@ def find_director_group_archive(name: str) -> Path | None:
         path = folder / name
         try:
             _ = path.stat()
-        except OSError:
+        except FileNotFoundError:
             continue
         return path
     return None

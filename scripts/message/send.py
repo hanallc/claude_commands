@@ -2110,17 +2110,13 @@ def read_director_group_archive(path: Path, group_id: str) -> DirectorGroupArchi
         raise ValueError(f"invalid director group message at {path}") from error
 
 
-def director_group_has_expired_claim(state: KeyState) -> bool:
-    for attempt in state.get("pending", {}).values():
-        if isinstance(attempt, dict) and attempt.get("once_per_key"):
-            claim = attempt.get("postmaster")
-            if (claim is not None and claim["stage"] == "resolved" and claim["outcome"] == "expired"
-                    and director_relay_limit_reached(attempt)):
-                return True
-    return False
+def director_group_has_pending_claim(state: KeyState, *, include_early: bool = False) -> bool:
+    return any(isinstance(attempt, dict) and attempt.get("once_per_key") and "postmaster" in attempt
+               and (include_early or director_relay_limit_reached(attempt))
+               for attempt in state.get("pending", {}).values())
 
 
-def director_group_receipt_blocked(key: str, states: KeyStates) -> bool:
+def director_group_receipt_blocked(key: str, states: KeyStates, *, receipt_query: bool = False) -> bool:
     if not key.startswith("producer-batch:") or key.count(":") != 1:
         return False
     group_id = key.removeprefix("producer-batch:")
@@ -2128,10 +2124,13 @@ def director_group_receipt_blocked(key: str, states: KeyStates) -> bool:
     try:
         if state.get("director_relay_expired"):
             return True
-        reservation = review_hold.reserved_director_batch_path(group_id)
+        reservation = review_hold.reserved_batch_path(group_id)
         name = file_name(key)
         if reservation is not None:
-            if director_group_has_expired_claim(state):
+            if not reservation.name.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
+                return False
+            if (not (state.get("once_accepted") or state.get("once_confirmed"))
+                    and director_group_has_pending_claim(state, include_early=receipt_query)):
                 return True
             archive = reservation.with_suffix(".undeliverable") / name
         else:
@@ -2477,9 +2476,13 @@ def recover_relay_refusal(states: KeyStates, key: str, recipient: str,
     return True
 
 
-def director_relay_limit_reached(pending: PendingDelivery) -> bool:
+def director_relay_seconds_left(pending: PendingDelivery) -> float:
     elapsed = (now() - datetime.fromisoformat(pending["started"])).total_seconds()
-    return elapsed >= pending["limit_seconds"]
+    return pending["limit_seconds"] - elapsed
+
+
+def director_relay_limit_reached(pending: PendingDelivery) -> bool:
+    return director_relay_seconds_left(pending) <= 0
 
 
 def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
@@ -2495,8 +2498,8 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
     if "postmaster" not in pending:
         return ClaimGranted()
     reservation = pending["postmaster"]
-    limit_reached = director_receipt_found is not None and director_relay_limit_reached(pending)
-    if limit_reached and not (reservation["stage"] == "resolved" and reservation["outcome"] in ("delivered", "queued")):
+    accepted = reservation["stage"] == "resolved" and reservation["outcome"] in ("delivered", "queued")
+    if director_receipt_found is not None and not accepted:
         if director_receipt_found:
             reservation = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
         else:
@@ -2528,8 +2531,8 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         batch = state.get("batch_submission")
         if reservation["stage"] == "relay-unconfirmed" and (
                 (batch is not None and batch["stage"] == "submitting") or "transcript_receipt" in reservation):
-            present = (director_receipt_found if director_batch else
-                       "transcript_receipt" in reservation and relay_transcript_received(reservation["transcript_receipt"]))
+            present = (not director_batch and "transcript_receipt" in reservation
+                       and relay_transcript_received(reservation["transcript_receipt"]))
             if present:
                 _ = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
                 state["last"][recipient] = pending["started"]
@@ -6693,20 +6696,21 @@ def director_completion_deadline() -> Generator[None]:
         operation.deadline = previous
 
 
-def once_relay_status(key: str, *, require_readable: bool = False,
+def once_relay_status(key: str, *, require_readable: bool = False, receipt_query: bool = False,
                       director: tuple[str, KeyState] | None = None,
                       completion: ExitStack | None = None) -> ClaimGranted | RepeatAccepted | RepeatPending:
-    scanned: dict[str, tuple[PendingDelivery, bool]] = {}
+    scanned: dict[str, tuple[PendingDelivery, bool | TimeoutError]] = {}
     scan_timeout: float | None = None
     scan_deadline = math.inf
-    receipt_matched = False
     if director is not None and not director[1].get("director_relay_expired"):
         session, director_state = director
         for address, attempt in pending_deliveries(director_state).items():
             claim = attempt.get("postmaster")
             if not attempt.get("once_per_key") or claim is None:
                 continue
-            at_limit = director_relay_limit_reached(attempt)
+            scan_started = time.monotonic()
+            seconds_left = director_relay_seconds_left(attempt)
+            at_limit = seconds_left <= 0
             receipt = claim.get("transcript_receipt") if claim["stage"] == "relay-unconfirmed" else None
             if at_limit and receipt is None:
                 target = attempt.get("recipient")
@@ -6716,34 +6720,35 @@ def once_relay_status(key: str, *, require_readable: bool = False,
                 relay_claim = DirectRelayClaim(key, address, claim["entry_id"])
                 receipt = RelayTranscriptReceipt(session=conversation, text=relay_batch_receipt_text(relay_claim))
             if at_limit or (claim["stage"] == "relay-unconfirmed" and _owner_released(claim)):
+                result: bool | TimeoutError
                 try:
                     if at_limit and scan_timeout is None:
                         scan_timeout = delivery_timeout()
                         scan_deadline = time.monotonic() + scan_timeout
-                    with operation_deadline.within(scan_deadline if at_limit else math.inf):
-                        receipt_found = receipt is not None and director_relay_transcript_received(receipt)
-                except TimeoutError:
-                    if not at_limit and not director_relay_limit_reached(attempt):
-                        raise
-                    receipt_found = False
+                    with operation_deadline.within(scan_deadline if at_limit else scan_started + seconds_left):
+                        result = receipt is not None and director_relay_transcript_received(receipt)
+                except TimeoutError as error:
+                    result = error
                 if scan_timeout is None and director_relay_limit_reached(attempt):
                     scan_timeout = delivery_timeout()
                     scan_deadline = time.monotonic() + scan_timeout
-                receipt_matched = receipt_matched or receipt_found
-                scanned[address] = (attempt, receipt_found)
+                scanned[address] = (attempt, result)
     with ExitStack() as check_scope:
         scope = completion if completion is not None else check_scope
-        if scan_timeout is not None or receipt_matched:
+        settling = scan_timeout is not None or any(result is True for _, result in scanned.values())
+        if settling:
             _ = scope.enter_context(director_completion_deadline())
-        status = check_once_relay_status(key, scanned, require_readable=require_readable, director=director is not None,
-                                        director_timeout=scan_timeout)
-        if isinstance(status, DirectorRelayLimitReached) and scan_timeout is None:
+        revalidate = not settling and any(isinstance(result, TimeoutError) for _, result in scanned.values())
+        with director_completion_deadline() if revalidate else nullcontext():
+            status = check_once_relay_status(key, scanned, require_readable=require_readable, director=director is not None,
+                                            director_timeout=scan_timeout, receipt_query=receipt_query)
+        if isinstance(status, DirectorRelayLimitReached) and not settling:
             _ = scope.enter_context(director_completion_deadline())
         return status
 
 
-def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, bool]], *,
-                           require_readable: bool, director: bool, director_timeout: float | None
+def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, bool | TimeoutError]], *,
+                           require_readable: bool, director: bool, director_timeout: float | None, receipt_query: bool
                            ) -> ClaimGranted | RepeatAccepted | RepeatPending:
     status: ClaimGranted | RepeatPending = ClaimGranted()
     with key_states(require_readable=require_readable) as states:
@@ -6754,12 +6759,19 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
                 return DirectorRelayLimitReached(DIRECTOR_RELAY_EXPIRED, timeout)
             if state.get("once_accepted") or state.get("once_confirmed"):
                 return RepeatAccepted(ONCE_ACCEPTED)
-        elif director_group_receipt_blocked(key, states):
+        elif director_group_receipt_blocked(key, states, receipt_query=receipt_query):
             return RepeatPending(POSTMASTER_UNCONFIRMED)
         pending = pending_deliveries(state)
-        # Check matching receipts before saving expiry.
-        addresses = sorted(pending, key=lambda address: scanned.get(address) != (pending[address], True)
-                           ) if scanned else pending
+        current_scans = {address: result for address, (attempt, result) in scanned.items()
+                         if pending.get(address) == attempt}
+        due = {address for address, attempt in pending.items() if director and attempt.get("once_per_key")
+               and "postmaster" in attempt and director_relay_limit_reached(attempt)}
+        due_scans = due.intersection(current_scans)
+        early_timeout = next((result for address, result in current_scans.items()
+                              if address not in due and isinstance(result, TimeoutError)), None)
+        # Check matches, then scans of due claims, then other claims.
+        addresses = sorted(pending, key=lambda address: (current_scans.get(address) is not True,
+                                                         address not in due_scans)) if current_scans else pending
         for address in addresses:
             attempt = pending[address]
             if not attempt.get("once_per_key"):
@@ -6768,11 +6780,14 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
                 if key.startswith("producer-batch:"):
                     return BatchSubmissionUnconfirmed(CODEX_PANE_UNCONFIRMED)
                 return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
-            scan = scanned.get(address)
-            receipt_found = scan[1] if scan is not None and scan[0] == attempt else None
-            if (director and receipt_found is None and "postmaster" in attempt
-                    and director_relay_limit_reached(attempt)):
+            scan = current_scans.get(address)
+            if early_timeout is not None and scan is not True and address not in due_scans:
+                raise early_timeout
+            if address in due and scan is None:
                 return RepeatPending(POSTMASTER_UNCONFIRMED)
+            receipt_found = None
+            if scan is True or address in due_scans:
+                receipt_found = scan is True
             prior = postmaster_claim(states, key, address, director_batch=director,
                                      director_receipt_found=receipt_found, director_timeout=director_timeout)
             if isinstance(prior, (RepeatAccepted, BatchSubmissionUnconfirmed, DirectorRelayLimitReached)):
@@ -7392,9 +7407,7 @@ def director_batch_receipt(batch: review_hold.ReservedMessageBatch, session: str
                            ) -> ClaimGranted | RepeatAccepted | RepeatPending | DirectorBatchUndeliverable:
     with locked():
         state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
-        at_limit = state.get("director_relay_expired") or any(
-            isinstance(attempt, dict) and attempt.get("once_per_key") and "postmaster" in attempt
-            and director_relay_limit_reached(attempt) for attempt in state.get("pending", {}).values())
+        at_limit = state.get("director_relay_expired") or director_group_has_pending_claim(state)
         if not at_limit:
             if director_batch_queues(session, owner, batch.receipt):
                 sync_folder(STATE / "queue")
@@ -8778,7 +8791,8 @@ def main(argv: list[str]) -> int:
             files = review_hold.PauseFiles.for_key(key)
             followup_pending = (files is not None and key == files.continuation_key
                                 and current_pause_followup_pending(files))
-            if not followup_pending and (recover_once(key) or isinstance(once_relay_status(key), RepeatAccepted)):
+            if not followup_pending and (recover_once(key) or isinstance(
+                    once_relay_status(key, receipt_query=True), RepeatAccepted)):
                 print(f"SKIPPED: {ONCE_ACCEPTED}")
                 return EXIT["skipped"]
             print("PENDING: no durable acceptance receipt")

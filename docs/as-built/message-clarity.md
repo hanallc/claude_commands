@@ -105,9 +105,13 @@ At the saved limit, the release scans the transcripts for every pending claim, i
 The release checks the claim before it reads the queue at the saved limit.
 The scan reads plain and compressed files and checks user records and queued prompts from peers.
 The scan skips damaged transcript lines.
-A matching receipt confirms delivery and settles the group, even if the match finishes after the deadline.
-A scan timeout before the saved limit keeps the group reserved.
-When a scan ends at or after the saved limit, a miss or timeout ends the group.
+Before the saved limit, each scan uses the earlier of the caller's deadline and the claim's saved limit.
+The release checks each scan result against the current claim under the message lock.
+A matching receipt settles the group, even if the match finishes after the deadline.
+If no current claim has a match, a miss or timeout at the saved limit ends the group.
+An early timeout alone keeps the group reserved.
+Receipt queries leave pending director claims for the release to check.
+Before the saved limit, a queue row or pause marker can confirm acceptance.
 The release completes the group on the same thread with the existing immediate lock checks.
 The release restores the caller's deadline before routing a message or reserving the next group.
 After expiry, the release starts no further delivery of the group.
@@ -122,6 +126,7 @@ A later timer skips the report when it finds the mark.
 The mailbox and receipt recovery skip a director group if its saved expiry decision or archive marks it as expired.
 The archive protects the group if the claim or reservation is unreadable.
 The mailbox also skips the row if the archive lookup, read, or validation fails.
+When a reservation identifies the owner, the lookup uses only that owner's archive.
 If an I/O error blocks a read of the `.batches` directory, the producer-batch row waits until the directory is readable.
 The drain continues with the other rows.
 The release settles the group after queue cleanup succeeds.
