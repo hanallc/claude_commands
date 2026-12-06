@@ -770,6 +770,47 @@ class ScheduledNoticeTests(unittest.TestCase):
 
 
 class NewItemServerTests(unittest.TestCase):
+    def test_each_type_files_words_that_fail_console_text_review(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        document = server.root.parent / "bob"
+        document.mkdir()
+        bob = fixture_member("producer", name="bob", doc=staff.LiveDoc(local_machine(), document))
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        address = for_you.ConsoleAddress("127.0.0.1", server.port)
+        words = "Check /tmp/layout.png.\n\nKeep the details as written."
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(for_you, "console_address", return_value=address),
+              mock.patch.object(change_page, "send_message"),
+              mock.patch.object(new_item, "_deliver_scheduled_notice", return_value=True),
+              mock.patch("platform.system", return_value="Linux")):
+            for item_type in (*new_item.ItemType, new_item_dialog.SCHEDULED_KIND):
+                with self.subTest(item_type=item_type):
+                    description = words + " Start 2099-11-30T09:00Z." if item_type == "scheduled" else words
+                    before = {item.id for item in the_list.records(keeper.id)}
+                    output, errors = io.StringIO(), io.StringIO()
+                    with redirect_stdout(output), redirect_stderr(errors):
+                        outcome = new_item.main([item_type, bob.name, description])
+                    server.finish_new_item_posts()
+                    self.assertEqual(outcome, new_item.Outcome.FILED, errors.getvalue())
+                    added, = (item for item in the_list.records(keeper.id) if item.id not in before)
+                    self.assertIn(f"List item {added.number}.", output.getvalue())
+                    if item_type == "scheduled":
+                        self.assertIsInstance(added.schedule, the_list.ScheduledRun)
+                        assert isinstance(added.schedule, the_list.ScheduledRun)
+                        self.assertEqual(added.schedule.words, words)
+                    else:
+                        expected = f"Efficiency: {words}" if item_type == new_item.ItemType.EFFICIENCY else words
+                        if item_type in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT):
+                            expected += "\n\n" + new_item_dialog.MOCKUP_FIRST
+                        self.assertEqual(the_list.item_description(added), expected)
+
     def test_scheduled_send_checks_the_live_words_limit_only_on_first_filing(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)

@@ -9,6 +9,8 @@ argument-hint: "<type> <assignee> <description> [extra, such as a time]"
 
 The CLI is `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/new_item.py"`. Run it with the sandbox off.
 
+The command files nate's words without Console text review. It still checks the type, assignee, and required words.
+
 If Send loses its reply, reopen New item in the same tab. Select Retry to recover the submitted item.
 
 ## Steps
