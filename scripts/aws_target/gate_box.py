@@ -1,8 +1,10 @@
 """Run the common trial and production guest on a disposable gate instance."""
 from __future__ import annotations
 
+from base64 import b64encode
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from gzip import compress
 import inspect
 import json
 import shlex
@@ -269,27 +271,31 @@ def timed(record, name):
         yield
     finally:
         record[name + '_finished_at'] = time.time()
+@contextmanager
+def transfer_command(name, arguments):
+    with tempfile.NamedTemporaryFile(mode='w', dir=root, encoding='utf-8') as config:
+        config.write('url = ' + json.dumps(links[name]) + '\n')
+        config.flush()
+        yield ['curl', '--disable', '--config', config.name, '--fail', '--silent',
+               '--write-out', '%{http_code}', *transfer_retries, *arguments]
+def check_transfer(stage, name, returncode, status):
+    if returncode:
+        http = status.decode() if len(status) == 3 and status.isdigit() else '000'
+        raise GuestTransferFailed(f'{stage} {name} failed (curl exit {returncode}, HTTP {http})')
 def transfer(stage, name, arguments, *, content=None):
     try:
-        with tempfile.NamedTemporaryFile(mode='w', dir=root, encoding='utf-8') as config:
-            config.write('url = ' + json.dumps(links[name]) + '\n')
-            config.flush()
-            answer = subprocess.run(['curl', '--disable', '--config', config.name, '--fail', '--silent',
-                                     '--write-out', '%{http_code}', *transfer_retries, *arguments],
-                                    input=content, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        with transfer_command(name, arguments) as command:
+            answer = subprocess.run(command, input=content, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         raise GuestTransferFailed(f'{stage} {name} failed (curl could not run)') from None
-    if answer.returncode:
-        status = answer.stdout
-        http = status.decode() if len(status) == 3 and status.isdigit() else '000'
-        raise GuestTransferFailed(f'{stage} {name} failed (curl exit {answer.returncode}, HTTP {http})')
+    check_transfer(stage, name, answer.returncode, answer.stdout)
+def get_arguments(destination):
+    return ['--max-time', '60', '-o', str(destination)]
 def get(name, destination):
-    transfer('GET', name, ['--max-time', '60', '-o', str(destination)])
+    transfer('GET', name, get_arguments(destination))
 def put(name, content):
     transfer('PUT', name, ['--max-time', '30', '-X', 'PUT', '--data-binary', '@-', '-o', '/dev/null'],
              content=safe_gate_record(content))
-def publish(name):
-    put(name, json.dumps(result).encode())
 '''
 
 
@@ -521,41 +527,82 @@ CURRENT_FILES_GUEST_SOURCE = (
     + inspect.getsource(restore_current_files))
 
 
-_SOURCE_COPY_SUPERVISOR = r'''import os, pathlib, signal, subprocess, sys, tempfile
+_SOURCE_COPY_SUPERVISOR = r'''from contextlib import ExitStack, suppress
+import ctypes, os, pathlib, selectors, signal, subprocess, sys, tempfile
+from signal import signal as set_supervisor_handler
+
+PR_SET_CHILD_SUBREAPER = 36
+
+def stop_group(process):
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    status = process.wait()
+    with suppress(ChildProcessError):
+        while True:
+            os.waitpid(-process.pid, 0)
+    return status
 
 def boot_with_source(bootstrap):
+    # Reap any descendants that the copy leaves when its process group stops.
+    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
     root = pathlib.Path(os.environ['box_dir'])
     path = os.environ['PATH']
     # Use the same order as the links that populate the tool profile.
     pinned = [folder for folder in path.split(os.pathsep) if folder.startswith('/nix/store/')]
     source_path = os.pathsep.join([*pinned, path])
-    read_fd, write_fd = os.pipe()
-    with os.fdopen(read_fd, 'rb') as ready, os.fdopen(write_fd, 'wb') as joined, \
-            tempfile.TemporaryFile(dir=root) as state, tempfile.TemporaryFile(dir=root) as script:
+    with ExitStack() as stack:
+        watch = stack.enter_context(selectors.DefaultSelector())
+        ready, joined = os.pipe()
+        cancel, cancel_copy = os.pipe()
+        signal_read, signal_write = os.pipe2(os.O_NONBLOCK)
+        for fd in (ready, joined, cancel, cancel_copy, signal_read, signal_write):
+            stack.callback(os.close, fd)
+        stack.callback(signal.set_wakeup_fd, signal.set_wakeup_fd(signal_write))
+        previous_handler = set_supervisor_handler(signal.SIGTERM, lambda *_: None)
+        stack.callback(set_supervisor_handler, signal.SIGTERM, previous_handler)
+        state = stack.enter_context(tempfile.TemporaryFile(dir=root))
+        script = stack.enter_context(tempfile.TemporaryFile(dir=root))
         script.write(bootstrap)
         script.seek(0)
-        copy = subprocess.Popen(['runuser', '-u', 'gate-trial', '--', 'env', 'HOME=/home/gate-trial',
-                                 'PATH=' + source_path, sys.executable, '-', '--copy-source'],
-                                stdin=script, stdout=state, start_new_session=True)
+        copy = boot = None
         try:
-            env = dict(os.environ, GATE_SOURCE_COPY=f'{ready.fileno()} {state.fileno()}')
-            boot = subprocess.Popen(sys.argv[1:], env=env, pass_fds=(ready.fileno(), state.fileno()))
-            pid, status = os.wait()
-            if pid == boot.pid:
-                boot.returncode = os.waitstatus_to_exitcode(status)
-                return boot.returncode
-            copy.returncode = os.waitstatus_to_exitcode(status)
-            state.seek(0)
-            # Release the guest only after the source process has been reaped.
-            joined.close()
-            return boot.wait()
+            copy = subprocess.Popen(['runuser', '-u', 'gate-trial', '--', 'env', 'HOME=/home/gate-trial',
+                                     'PATH=' + source_path, sys.executable, '-', '--copy-source'],
+                                    stdin=script, stdout=state, start_new_session=True)
+            descriptors = (ready, state.fileno(), cancel_copy)
+            env = dict(os.environ, GATE_SOURCE_COPY=' '.join(map(str, descriptors)))
+            boot = subprocess.Popen(sys.argv[1:], env=env, pass_fds=descriptors, start_new_session=True)
+            # Wait for a child, a guest cancellation byte, or SIGTERM.
+            copy_fd = os.pidfd_open(copy.pid)
+            stack.callback(os.close, copy_fd)
+            boot_fd = os.pidfd_open(boot.pid)
+            stack.callback(os.close, boot_fd)
+            watch.register(copy_fd, selectors.EVENT_READ, 'copy')
+            watch.register(boot_fd, selectors.EVENT_READ, 'boot')
+            watch.register(cancel, selectors.EVENT_READ, 'cancel')
+            watch.register(signal_read, selectors.EVENT_READ, 'signal')
+            while True:
+                events = watch.select()
+                if any(key.data == 'signal' for key, _ in events):
+                    return 128 + signal.SIGTERM
+                for key, _ in events:
+                    if key.data == 'boot':
+                        status = stop_group(boot)
+                        return status if status >= 0 else 128 - status
+                    if copy.returncode is None:
+                        status = stop_group(copy)
+                        state.seek(0)
+                        os.write(joined, str(status).encode() + b'\n')
+                        # The guest may continue only after the copy group has stopped.
+                        watch.unregister(copy_fd)
+                        watch.unregister(cancel)
         finally:
-            if copy.returncode is None:
-                try:
-                    os.killpg(copy.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                copy.wait()
+            if copy is not None and copy.returncode is None:
+                stop_group(copy)
+            if boot is not None and boot.returncode is None:
+                stop_group(boot)
 
 '''
 
@@ -573,15 +620,30 @@ _SOURCE_COPY_GUEST = r'''def copy_source(record):
 class GuestSourceCopyFailed(RuntimeError):
     pass
 
-def join_source_copy():
+def source_copy_reply(*, cancel=False):
     descriptors = os.environ.pop('GATE_SOURCE_COPY', '')
     if not descriptors:
+        return None
+    read_fd, state_fd, cancel_fd = map(int, descriptors.split())
+    with os.fdopen(read_fd, 'rb') as ready, os.fdopen(state_fd, 'rb') as state, os.fdopen(cancel_fd, 'wb') as request:
+        if cancel:
+            request.write(b'cancel')
+            request.flush()
+        status = int(ready.readline())
+        if cancel:
+            return None
+        if status:
+            raise GuestSourceCopyFailed(f'The source copy exited with status {status}')
+        try:
+            return json.load(state)
+        except json.JSONDecodeError:
+            raise GuestSourceCopyFailed(f'The source copy exited with status {status} without its record') from None
+
+def join_source_copy():
+    source = source_copy_reply()
+    if source is None:
         copy_source(result)
         return
-    read_fd, state_fd = map(int, descriptors.split())
-    with os.fdopen(read_fd, 'rb') as ready, os.fdopen(state_fd, 'rb') as state:
-        ready.read()
-        source = json.load(state)
     result.update(source['timestamps'])
     if source['error']:
         raise GuestSourceCopyFailed(source['error'])
@@ -629,6 +691,15 @@ for metadata_path in ('/etc/ec2-metadata/instance-identity-document', '/run/clou
 result = {**timestamps, 'verdict': 'ready', 'tests': 0, 'skips': 0, 'failed_modules': [], 'memory_peak_bytes': None}
 log = root / 'gate.log'
 boot_rejection = False
+timing_transfer = ExitStack()
+timing_get = None
+timing_path = root / '.module-seconds-prefetch'
+
+def finish_timing_process(process):
+    if process.returncode is None:
+        with suppress(ProcessLookupError):
+            process.kill()
+        process.communicate()
 try:
     if not (links.get('production') and gate_request.get('task') == 'paired'):
         result['tools'] = {}
@@ -660,6 +731,15 @@ try:
             repo = root / 'changed'
         else:
             if links.get('production'):
+                if 'module_seconds' in links and 'GATE_SOURCE_COPY' in os.environ:
+                    try:
+                        timing_command = timing_transfer.enter_context(
+                            transfer_command('module_seconds', get_arguments(timing_path)))
+                        timing_get = subprocess.Popen(timing_command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                        timing_transfer.callback(finish_timing_process, timing_get)
+                    except OSError:
+                        # The candidate uses its normal download if the prefetch cannot start.
+                        timing_transfer.close()
                 join_source_copy()
                 subprocess.run(['git', '-C', str(repo), 'update-ref', 'refs/remotes/origin/main', gate_request['origin_main']], check=True)
             else:
@@ -693,8 +773,15 @@ try:
         entry = getattr(candidate, 'run_guest', None)
         if not callable(entry):
             raise RuntimeError('candidate predates guest entry point')
+        if timing_get is not None:
+            status, _ = timing_get.communicate()
+            check_transfer('GET', 'module_seconds', timing_get.returncode, status)
+            # Keep the candidate's existing timing read and JSON check.
+            links['module_seconds'] = timing_path.as_uri()
         entry(root, links, result)
 except Exception as error:
+    source_copy_reply(cancel=True)
+    timing_transfer.close()
     result['verdict'] = 'error'
     rejected = isinstance(error, GuestSourceRejected) or str(error) == 'candidate predates guest entry point'
     boot_rejection = rejected and 'boot_error' in links
@@ -709,6 +796,7 @@ except Exception as error:
         (root / 'boot-error.json').write_bytes(record)
         put('boot_error', record)
 finally:
+    timing_transfer.close()
     if not (links.get('production') and gate_request.get('task') == 'paired'):
         try:
             with timed(result, 'log_collection'):
@@ -731,8 +819,13 @@ finally:
             result['log_error'] = str(error)
     if not boot_rejection:
         stage('result upload')
-        result['result_put_started_at'] = time.time()
-        publish('result' if links['step'] == 'size' else 'ready-' + links['boot'])
+        # Encode and filter the result before it gets the upload start time.
+        payload = safe_gate_record(json.dumps(result).encode()).rstrip()
+        started = time.time()
+        payload = payload[:-1] + f', "result_put_started_at": {started}}}'.encode()
+        name = 'result' if links['step'] == 'size' else 'ready-' + links['boot']
+        transfer('PUT', name, ['--max-time', '30', '-X', 'PUT', '--data-binary', '@-', '-o', '/dev/null'],
+                 content=payload)
         if links['step'] == 'start' and result['verdict'] == 'ready':
             (root / 'prepared').touch()
 '''.replace('__GATE_STARTUP_SOURCE__', repr(inspect.getsource(python_startup)))
@@ -1023,8 +1116,20 @@ export -f gate_profile
 exec python3 -I -c {shlex.quote(launch)} bash -ec 'gate_profile "$@"' gate-profile "$@"
 '''
     parallel = boot + shlex.quote(parallel_session) + suffix
-    # Keep the serial path when the overlap would exceed the EC2 user data limit.
-    return parallel if len(parallel.encode()) <= 16384 else serial
+    if len(parallel.encode()) <= 16384:
+        return parallel
+    # Repeated package references and signing fields compress to fit EC2 user data.
+    packed = b64encode(compress(parallel.encode(), mtime=0)).decode()
+    script = f'''#!/bin/sh
+set +x +v
+export PATH=$PATH:/run/current-system/sw/bin
+exec bash -o pipefail -c 'base64 -d | gzip -dc | sh' <<'GATE_BOOT'
+{packed}
+GATE_BOOT
+'''
+    if len(script.encode()) > 16384:
+        raise ValueError('The gate boot script exceeds the EC2 user data limit')
+    return script
 
 
 

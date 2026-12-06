@@ -1810,7 +1810,7 @@ class GateWorker:
                                     pass
                             return {'status': RetryableCloudFailure.BOX.value, 'reason': reason}
                         if result_key in etags and self.download(bucket, result_key, folder / RESULT_FILE):
-                            received_at = int(self.clock())
+                            received_at = self.clock()
                             result = read(folder / RESULT_FILE)
                             try:
                                 validate_result(result, request, instance=instance)
@@ -1824,7 +1824,10 @@ class GateWorker:
                             if request.get('task') == 'paired':
                                 # Validation names the box in each sample; the outcome reads this file.
                                 save(folder / RESULT_FILE, result)
-                            result_seen_at = received_at
+                            elif 'result_put_started_at' in result:
+                                result['result_received_at'] = received_at
+                                save(folder / RESULT_FILE, result)
+                            result_seen_at = int(received_at)
                             self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
                                                gate_s=float(str(result['gate_s'])))
                             row = result
