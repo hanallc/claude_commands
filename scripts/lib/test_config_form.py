@@ -962,6 +962,16 @@ class ConfigFormTests(unittest.TestCase):
             else:
                 problems.append(f"{entry.path}: key form: stale key exception for {entry.key}")
 
+        for pattern in exceptions.KEY_FORM_PATTERNS:
+            path = Path(pattern.path)
+            matches = [violation for violation in key_violations
+                       if violation.path == path and (row := _key_row(violation.line)) is not None
+                       and re.fullmatch(pattern.pattern, row.key)]
+            if matches:
+                covered.update(matches)
+            else:
+                problems.append(f"{pattern.path}: key form: stale key pattern exception")
+
         problems.extend(violation.diagnostic() for _, violations, _ in all_violations
                         for violation in violations if violation not in covered)
         problems.extend(_code_problems(root, code_files))
