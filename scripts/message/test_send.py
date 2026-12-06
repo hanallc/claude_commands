@@ -2994,7 +2994,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 if stage == "receipt":
                     relay["transcript_receipt"] = {"session": "recipient", "text": f"Batch receipt: {owner['entry_id']}"}
                 if stage in ("prepared", "receipt"):
-                    state["batch_submission"] = send.PreparedBatchSubmission(stage="prepared")
+                    state["batch_submission"] = send.PreparedBatchSubmission(stage="prepared", entry_id=owner["entry_id"])
                 elif stage == "submitting":
                     state["batch_submission"] = send.SubmittingBatch(stage="submitting", owner_pid=owner["owner_pid"],
                                                                       owner_start=owner["owner_start"])
@@ -3055,7 +3055,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_director_group_retries_stopped_prepared_and_ready_claims(self) -> None:
         at = self.director_batch()
-        key, batch, _ = self.pending_director_group(at, ready=True)
+        key, batch, receipt = self.pending_director_group(at, ready=True)
         with send.key_states() as states:
             state = states[batch.receipt]
             assert "pending" in state
@@ -3067,8 +3067,124 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 **ready, "started": (at + timedelta(seconds=10)).isoformat(), "postmaster": claim,
             }
         self.set_director_claim_stage(batch, "prepared")
-        self.check_stopped_director_claim_retries(key, batch, at)
+        with mock.patch.object(send, "director_relay_transcript_received",
+                               wraps=send.director_relay_transcript_received) as scan:
+            self.check_stopped_director_claim_retries(key, batch, at)
+        self.assertEqual([call.args[0]["text"] for call in scan.call_args_list],
+                         [receipt, "Batch receipt: " + claim["entry_id"]])
         self.assertEqual(send.pending_deliveries(send.read_key_states()[batch.receipt]), {})
+
+    def test_director_group_expires_with_an_unbound_younger_relay(self) -> None:
+        reserve = send._reserve_claude_delivery  # pyright: ignore[reportPrivateUsage]
+        at = self.director_batch()
+        for keyed in (False, True):
+            with self.subTest(keyed=keyed):
+                key, batch, _ = self.pending_director_group(at, ready=True, body=f"Original report. {keyed}")
+                address = "session:younger"
+                entry = "f" * 32
+                message = send.Message(address, "fixture", "", "Report", batch.receipt, once_per_key=keyed)
+                started = at + timedelta(seconds=10)
+                self.assertIsInstance(reserve(message, started, 40, entry, direct_relay=True), send.ClaimGranted)
+                self.assertTrue(send.complete_postmaster_fallback(
+                    message, send.StableRecipient(address), entry, started,
+                    send.UncertainRelayDelivery("failed", "The delivery reply was lost.")))
+                with send.key_states() as states:
+                    pending = send.pending_deliveries(states[batch.receipt])
+                    older = pending["session:recipient"]
+                    younger = pending[address]
+                    assert "postmaster" in older and "postmaster" in younger
+                    self.assertEqual(younger["postmaster"]["stage"], "relay-unconfirmed")
+                    younger["postmaster"]["owner_pid"] = older["postmaster"]["owner_pid"]
+                self.check_director_claim_expires(key, batch, at)
+
+    def test_director_group_expires_when_the_owner_check_crosses_the_limit_without_a_scan(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        self.set_director_claim_stage(batch, "prepared")
+        with send.key_states() as states:
+            states[batch.receipt]["batch_submission"] = send.PreparedBatchSubmission(stage="prepared")
+        second = 39
+        owner_released = send._owner_released  # pyright: ignore[reportPrivateUsage]
+
+        def release_owner(record: dict[str, object]) -> bool:
+            nonlocal second
+            second = 41
+            return owner_released(record)
+
+        with (mock.patch.object(send, "now", side_effect=lambda: at + timedelta(seconds=second)),
+              mock.patch.object(send, "_owner_released", side_effect=release_owner),
+              mock.patch.object(send, "director_relay_transcript_received",
+                                wraps=send.director_relay_transcript_received) as scan,
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+        scan.assert_not_called()
+        self.assertEqual(result.outcome, "failed", result.detail)
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        self.assertTrue(send.read_director_group_archive(archive, batch.id).relay_limit_reached)
+        self.assertEqual(errors.getvalue().splitlines(), [result.detail])
+        notice, = self.relayed
+        self.assertEqual(notice.key, f"{batch.receipt}:undeliverable:staff:fixture")
+
+    def test_director_group_expires_when_only_the_younger_transcript_has_the_receipt(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        with send.key_states() as states:
+            state = states[batch.receipt]
+            older = send.pending_deliveries(state)["session:recipient"]
+            assert "pending" in state and "postmaster" in older and older["postmaster"]["stage"] == "direct-relay-ready"
+            state["pending"]["session:younger"] = {
+                **older, "started": (at + timedelta(seconds=10)).isoformat(),
+                "postmaster": {**older["postmaster"], "entry_id": "f" * 32},
+            }
+        source = self.root / ".claude2/projects/original/younger.jsonl"
+        source.parent.mkdir(parents=True)
+        peer = stream({"type": "user", "origin": {"kind": "peer"},
+                       "message": {"role": "user", "content": "Batch receipt: " + "f" * 32}})
+        write_text_atomic(source, peer)
+        self.check_director_claim_expires(key, batch, at)
+
+    def test_director_group_ignores_scan_errors_only_for_removed_claims(self) -> None:
+        at = self.director_batch()
+        for replace_younger in (False, True):
+            with self.subTest(replace_younger=replace_younger):
+                key, batch, _ = self.pending_director_group(at, ready=True, body=f"Original report. {replace_younger}")
+                address = "session:younger"
+                with send.key_states() as states:
+                    state = states[batch.receipt]
+                    older = send.pending_deliveries(state)["session:recipient"]
+                    assert "pending" in state and "postmaster" in older
+                    claim = older["postmaster"]
+                    younger_claim: send.PostmasterReservation = send.DirectRelayReady(
+                        stage="direct-relay-ready", entry_id="f" * 32, owner_pid=claim["owner_pid"],
+                        owner_start=claim["owner_start"])
+                    if not replace_younger:
+                        younger_claim = send.RelayAcceptanceUnconfirmed(
+                            stage="relay-unconfirmed", entry_id="f" * 32, owner_pid=claim["owner_pid"],
+                            owner_start=claim["owner_start"],
+                            transcript_receipt={"session": "younger", "text": "Batch receipt: " + "f" * 32})
+                    state["pending"][address] = {
+                        **older, "started": (at + timedelta(seconds=10)).isoformat(), "postmaster": younger_claim,
+                    }
+
+                def scan(receipt: send.RelayTranscriptReceipt) -> bool | OSError:
+                    if receipt["session"] != "younger":
+                        return False
+                    with send.key_states() as states:
+                        state = states[batch.receipt]
+                        assert "pending" in state
+                        if replace_younger:
+                            younger = send.pending_deliveries(state)[address]
+                            assert "postmaster" in younger
+                            younger["postmaster"]["entry_id"] = "e" * 32
+                        else:
+                            del state["pending"][address]
+                    return False if replace_younger else OSError("The removed transcript was unreadable.")
+
+                with mock.patch.object(send, "director_relay_transcript_received", side_effect=scan):
+                    if replace_younger:
+                        self.check_director_claim_expires(key, batch, at)
+                    else:
+                        self.check_stopped_director_claim_retries(key, batch, at)
 
     def test_director_group_retries_a_stopped_resolved_claim(self) -> None:
         at = self.director_batch()
@@ -3198,6 +3314,73 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.check_director_claim_expires(key, batch, at)
                 self.assertFalse(queue.exists())
 
+    def test_director_group_expires_with_a_staff_copy_in_a_former_session_queue(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        row = self.staff_rows["recipient"]
+        native = send.ConversationRecipient(send.machine(), "recipient")
+        mailbox = send.StaffClaudeRecipient(row.id, native)
+        address = send.stable_mailbox_key(mailbox)
+        message = send.Message(address, "fixture", "", "Original report.", batch.receipt,
+                               once_per_key=True, review_batch=True)
+        send.enqueue(message, "Fixture queue entry", at, mailbox=mailbox, director_group=True)
+        former = send.queue_for("session:former")
+        _ = send.queue_path(address).rename(former)
+        before = former.read_bytes()
+        self.check_director_claim_expires(key, batch, at)
+        self.assertEqual(former.read_bytes(), before)
+
+    def test_director_group_expires_if_a_transcript_scan_is_incomplete(self) -> None:
+        at = self.director_batch()
+        source = self.root / ".claude2/projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        for disappears in (False, True):
+            with self.subTest(disappears=disappears):
+                key, batch, _ = self.pending_director_group(at, ready=True, body=f"Original report. {disappears}")
+                write_text_atomic(source, '{"type":"user"}\n{"type":"user"')
+                if not disappears:
+                    self.check_director_claim_expires(key, batch, at)
+                    continue
+                open_source = transcripts.open_transcript
+
+                def open_transcript(path: Path, *, decode_timeout: float | None = None) -> AbstractContextManager[BinaryIO]:
+                    if path == source:
+                        path.unlink()
+                    return open_source(path, decode_timeout=decode_timeout)
+
+                with mock.patch.object(transcripts, "open_transcript", side_effect=open_transcript):
+                    self.check_director_claim_expires(key, batch, at)
+
+    def test_director_group_retries_the_original_staff_claim_after_the_director_moves(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        row = self.staff_rows["recipient"]
+        with send.key_states() as states:
+            state = states[batch.receipt]
+            assert "pending" in state
+            attempt = send.pending_deliveries(state)["session:recipient"]
+            attempt["recipient"] = {"kind": "staff", "machine": send.machine(), "conversation": "recipient",
+                                    "staff_id": str(row.id)}
+            del state["pending"]["session:recipient"]
+            state["pending"][send.staff_queue_key(row.id)] = attempt
+        self.session("moved", "Moved", listen=True)
+        del self.staff_rows["moved"]
+        self.staff_rows["recipient"] = replace(row, current_session=staff.StaffId("moved"))
+        self.check_stopped_director_claim_retries(key, batch, at)
+        self.assertEqual(self.relayed[0].to, f"uds:{self.root / 'moved.sock'}")
+
+    def test_director_group_expires_if_the_director_role_changes_during_the_scan(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        row = self.staff_rows["recipient"]
+
+        def scan(_receipt: send.RelayTranscriptReceipt) -> bool:
+            self.staff_rows["recipient"] = replace(row, kind="showrunner", unit_type=staff.NotUnit())
+            return False
+
+        with mock.patch.object(send, "director_relay_transcript_received", side_effect=scan):
+            self.check_director_claim_expires(key, batch, at)
+
     def test_director_group_expires_after_an_unreadable_receipt_uses_the_extra_limit(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at, ready=True)
@@ -3264,7 +3447,8 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_director_group_expires_with_an_unproved_claim_recipient(self) -> None:
         at = self.director_batch()
-        for case in ("unknown kind", "wrong conversation", "false keyed flag", "missing keyed flag"):
+        for case in ("unknown kind", "wrong conversation", "false keyed flag", "missing keyed flag",
+                     "impossible generation PID", "blank generation start"):
             with self.subTest(case=case):
                 key, batch, _ = self.pending_director_group(at, ready=True, body=f"Original report. {case}")
                 with send.key_states() as states:
@@ -3275,6 +3459,12 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                         send.as_dict(due)["recipient"] = {
                             "kind": "unknown" if case == "unknown kind" else "conversation",
                             "machine": send.machine(), "conversation": "other",
+                        }
+                    elif case in ("impossible generation PID", "blank generation start"):
+                        due["recipient"] = {
+                            "kind": "conversation", "machine": send.machine(), "conversation": "recipient",
+                            "generation": {"pid": 4_194_304 if case == "impossible generation PID" else 42,
+                                           "started": " " if case == "blank generation start" else "1000", "socket": ""},
                         }
                     else:
                         younger: send.PendingDelivery = {**due, "started": (at + timedelta(seconds=10)).isoformat()}
@@ -3305,6 +3495,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             (False, "codex_pane_expires_at", None), (False, "codex_pane_logical_recipient", "recipient"),
             (False, "owner_pid", os.getpid()), (False, "owner_start", "1000"), (False, "clearing", {}),
             (True, "clearing", {}), (True, "acknowledged", at.isoformat()), (True, "clearings", []),
+            (True, "user_question", {}),
         )
         for on_key, field, value in cases:
             with self.subTest(on_key=on_key, field=field):
@@ -4766,11 +4957,13 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         def check(receipt_key: str, scanned: dict[str, tuple[send.PendingDelivery, bool | Exception]], *,
                   require_readable: bool,
                   director: tuple[str, staff.StaffId | review_hold.NoDirectorBatchOwner, send.KeyState] | None,
-                  director_timeout: float | None, receipt_query: bool, scan_failed: bool,
+                  director_timeout: float | None, receipt_query: bool,
+                  retry_misses: dict[str, send.PendingDelivery], director_kind: staff.Kind | None,
                   ) -> send.ClaimGranted | send.RepeatAccepted | send.RepeatPending:
             nonlocal elapsed
             result = check_claim(receipt_key, scanned, require_readable=require_readable, director=director,
-                                 director_timeout=director_timeout, receipt_query=receipt_query, scan_failed=scan_failed)
+                                 director_timeout=director_timeout, receipt_query=receipt_query,
+                                 retry_misses=retry_misses, director_kind=director_kind)
             if isinstance(result, send.RepeatAccepted) and not late:
                 elapsed = 41
             return result
