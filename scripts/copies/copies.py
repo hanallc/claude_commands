@@ -1457,9 +1457,19 @@ def _capture_worktree_registrations(source: Path, target: Path, ignored: Callabl
                 _ = shutil.copytree(entry, destination, symlinks=True, ignore=ignored)
             else:
                 _ = shutil.copy2(entry, destination, follow_symlinks=False)
-        except FileNotFoundError as error:
-            if cast(object, error.filename) != str(entry) or os.path.lexists(entry):
-                raise
+        except Exception:
+            try:
+                _ = entry.lstat()
+            except FileNotFoundError:
+                if not destination.is_symlink() and destination.is_dir():
+                    shutil.rmtree(destination)
+                else:
+                    destination.unlink(missing_ok=True)
+                continue
+            except OSError:
+                # Preserve the copy error if the source cannot be checked.
+                pass
+            raise
     shutil.copystat(source, target)
 
 
