@@ -123,6 +123,28 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["kind"], "read")
         self.assertIsInstance(ledger.proposal_findings(issue)[0].build_ticket, style_ledger.NoBuildTicket)
 
+    def test_refill_skips_a_refused_ticket_and_builds_the_other_finding(self) -> None:
+        rule = self.rule("read")
+        probe, gauge = "crates/alpha/src/probe.rs", "crates/alpha/src/gauge.rs"
+        issue = self.file_rename_decision(rule, ((probe, "Rename probe.rs to frame_log.rs and rename its tests too."),
+                                                 (gauge, "Rename gauge.rs to meter.rs.")))
+        with self.ledger() as ledger:
+            findings = {finding.path: finding for finding in ledger.proposal_findings(issue)}
+            unit = ticket_owner_id("names")
+            ledger.ticket_add("1", unit, "proposal", "names", "crates/alpha", [probe, gauge], [rule],
+                              proposal=str(issue), finding_ids=(findings[probe].finding_id, findings[gauge].finding_id))
+            output = self.refill_with_busy()
+            reason = f"{findings[probe].finding_id}: cannot parse all file renames in {probe}"
+            self.assertIn(f"skipped 1: {reason}\n", output)
+            self.assertIn(f"waiting {issue}: {probe} {reason} (1 finding)\n", output)
+            self.assertIn("phase written: 2\n", output)
+            self.assertEqual(ledger.ticket_get("1")["state"], "dropped")
+            ticket, = ledger.ticket_open(unit)
+            self.assertEqual(ticket["finding_ids"], [findings[gauge].finding_id])
+            parked = next(finding for finding in ledger.proposal_findings(issue) if finding.path == probe)
+            self.assertIsInstance(parked.state, style_ledger.Filed)
+            self.assertIsInstance(parked.build_ticket, style_ledger.NoBuildTicket)
+
     def test_decision_refill_holds_a_file_rename_whose_busy_file_names_it_only_at_the_unit_base(self) -> None:
         rule = self.rule("read")
         issue = self.file_rename_decision(rule, (("crates/alpha/src/probe.rs", "Rename probe.rs to frame_log.rs"),))
