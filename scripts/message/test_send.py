@@ -3201,6 +3201,59 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.check_director_claim_expires(key, batch, at)
                 self.assertFalse(queue.exists())
 
+    def test_director_group_expires_with_a_younger_claim_without_a_stage(self) -> None:
+        at = self.director_batch()
+        for once in (False, True):
+            with self.subTest(once=once):
+                key, batch, _ = self.pending_director_group(at, ready=True, body=f"Original report. Once {once}.")
+                with send.key_states() as states:
+                    state = states[batch.receipt]
+                    assert "pending" in state
+                    claim = {"entry_id": "fedcba9876543210fedcba9876543210", "owner_pid": 987654,
+                             "owner_start": "saved owner lifetime"}
+                    state["pending"]["session:younger"] = send.PendingDelivery(
+                        started=(at + timedelta(seconds=10)).isoformat(), limit_seconds=40, once_per_key=once,
+                        postmaster=cast(send.PostmasterReservation, cast(object, claim)))
+                self.check_director_claim_expires(key, batch, at)
+
+    def test_director_group_expires_with_a_submission_without_a_stage(self) -> None:
+        self.check_director_group_with_invalid_submission({})
+
+    def test_director_group_expires_with_an_unknown_submission_stage(self) -> None:
+        self.check_director_group_with_invalid_submission({"stage": "unknown"})
+
+    def check_director_group_with_invalid_submission(self, submission: object) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        with send.key_states() as states:
+            states[batch.receipt]["batch_submission"] = cast(send.BatchSubmission, submission)
+        self.check_director_claim_expires(key, batch, at)
+
+    def test_director_group_expires_with_a_deeply_nested_queue_row(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        queue = send.queue_path(send.staff_queue_key(self.staff_rows["recipient"].id))
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(queue, "[" * 10_000 + "0" + "]" * 10_000 + "\n")
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=41)),
+              redirect_stderr(io.StringIO()) as errors):
+            with self.assertRaises(RecursionError):
+                _ = send.release_director_batch("recipient", force=True)
+            self.assertTrue(archive.is_file())
+            self.assertTrue(send.read_director_group_archive(archive, batch.id).relay_limit_reached)
+            self.assertTrue(send.read_key_states()[batch.receipt].get("director_relay_expired"))
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            queue.unlink()
+            result = send.release_director_batch("recipient", force=True)
+            self.assertEqual(result.detail, "the archived group is settled")
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+        report, = errors.getvalue().splitlines()
+        self.assertIn(send.DIRECTOR_RELAY_EXPIRED, report)
+        self.assertEqual([entry["detail"] for entry in self.log() if entry.get("key") == batch.receipt], [report])
+        self.assertFalse(send.once_accepted(batch.receipt))
+        self.assertNotIn(batch.receipt, [delivery.key for delivery in self.relayed])
+
     def test_director_group_checks_the_live_owners_receipt_at_the_limit(self) -> None:
         at = self.director_batch()
         key, batch, text = self.pending_director_group(at, owner_alive=True)

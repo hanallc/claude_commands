@@ -6741,7 +6741,8 @@ def once_relay_status(key: str, *, require_readable: bool = False, receipt_query
             scan_started = time.monotonic()
             seconds_left = director_relay_seconds_left(attempt)
             at_limit = seconds_left <= 0
-            receipt = claim.get("transcript_receipt") if claim["stage"] == "relay-unconfirmed" else None
+            stage = claim.get("stage")
+            receipt = claim.get("transcript_receipt") if stage == "relay-unconfirmed" else None
             if at_limit and receipt is None:
                 target = attempt.get("recipient")
                 conversation = address.removeprefix(SESSION_PREFIX) if address.startswith(SESSION_PREFIX) else session
@@ -6749,7 +6750,7 @@ def once_relay_status(key: str, *, require_readable: bool = False, receipt_query
                     conversation = target["conversation"]
                 relay_claim = DirectRelayClaim(key, address, claim["entry_id"])
                 receipt = RelayTranscriptReceipt(session=conversation, text=relay_batch_receipt_text(relay_claim))
-            if at_limit or (claim["stage"] == "relay-unconfirmed" and _owner_released(claim)):
+            if at_limit or (stage == "relay-unconfirmed" and _owner_released(claim)):
                 caller_deadline = worker_lifecycle.effective_deadline()
                 if at_limit and scan_timeout is None:
                     scan_timeout = delivery_timeout()
@@ -6782,27 +6783,37 @@ def once_relay_status(key: str, *, require_readable: bool = False, receipt_query
 def release_stopped_director_claims(key: str, state: KeyState, pending: dict[str, PendingDelivery],
                                     session: str, owner: staff.StaffId | review_hold.NoDirectorBatchOwner) -> bool:
     """Release the group's claims under the keys lock if every attempt can retry."""
-    batch = state.get("batch_submission")
     if any(field in state for field in ("once_accepted", "once_confirmed", "once_remote", "once_delivery_interrupted",
                                        "director_relay_expired", "codex_batch_queue", "legacy_worker_pane")):
         return False
-    if batch is not None and batch["stage"] == "submitting":
-        return False
     try:
+        prepared = as_dict(state.get("batch_submission")) == {"stage": "prepared"}
+        if ("batch_submission" in state and not prepared) or not isinstance(as_dict(state).get("last"), dict):
+            return False
         for attempt in pending.values():
-            claim = attempt.get("postmaster")
-            if claim is None or attempt.get("codex_pane_unconfirmed"):
+            saved = as_dict(attempt)
+            limit = saved.get("limit_seconds")
+            if (not as_str(saved.get("started")) or not isinstance(limit, (int, float)) or isinstance(limit, bool)
+                    or "codex_pane_unconfirmed" in saved):
                 return False
-            if not (claim["stage"] == "direct-relay-ready"
-                    or (claim["stage"] == "relay-unconfirmed" and batch is not None and batch["stage"] == "prepared"
-                        and "transcript_receipt" not in claim)
-                    or (claim["stage"] == "resolved" and claim["outcome"] in ("failed", "withdrawn"))):
+            if "accepted_before" in saved and not isinstance(saved.get("accepted_before"), str):
+                return False
+            if "once_per_key" in saved and not isinstance(saved.get("once_per_key"), bool):
+                return False
+            claim = as_dict(saved.get("postmaster"))
+            if not as_str(claim.get("entry_id")) or not as_str(claim.get("owner_start")) or "transcript_receipt" in claim:
+                return False
+            stage = as_str(claim.get("stage"))
+            if not (stage == "direct-relay-ready" or (stage == "relay-unconfirmed" and prepared)
+                    or (stage == "resolved" and as_str(claim.get("outcome")) in ("failed", "withdrawn"))):
+                return False
+            if stage != "resolved" and "outcome" in claim:
                 return False
             if not _owner_released(claim):
                 return False
         if director_batch_queues(session, owner, key):
             return False
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return False
     for address, attempt in pending.items():
         release_postmaster_claim(state, address, attempt)
