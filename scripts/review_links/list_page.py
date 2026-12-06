@@ -8934,7 +8934,7 @@ function bindActionWordsRetries(item,view){
  host.append(controls);
 }
 function bindOpenActionWordsRetries(key){
- for(const view of [tableView,activeListCard?.view]){
+ for(const view of [tableView,activeListCard()?.view]){
   const item=view?.openItem;
   if(item?.dataset.key===key) bindActionWordsRetries(item,view);
  }

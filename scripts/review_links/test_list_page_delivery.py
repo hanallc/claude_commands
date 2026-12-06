@@ -2436,7 +2436,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         # Reload the detail while the card retains its notice.
         script = (list_page.SCRIPT.removesuffix("})();")
-                  + "\nwindow.reloadLinkedListDetail=()=>loadListDetail(activeListCard.item,activeListCard.view);\n})();")
+                  + "\nwindow.reloadLinkedListDetail=()=>loadListDetail(activeListCard().item,activeListCard().view);\n})();")
         for linked in (False, True):
             with self.subTest(linked=linked):
                 item = self.add("Fix the menu", item_type=the_list.ItemType.BUG)
