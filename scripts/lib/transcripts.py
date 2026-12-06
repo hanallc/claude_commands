@@ -77,8 +77,10 @@ def discover_claude_config_dirs(*, check_deadline: Callable[[], None] | None = N
     """Return the readable Claude config folders and the first discovery error."""
     directories: set[Path] = set()
     first_error: OSError | RuntimeError | None = None
+    opened = False
     try:
         with os.scandir(Path.home()) as entries:
+            opened = True
             for entry in entries:
                 if check_deadline is not None:
                     check_deadline()
@@ -92,10 +94,9 @@ def discover_claude_config_dirs(*, check_deadline: Callable[[], None] | None = N
                     continue
                 except OSError as error:
                     first_error = first_error or error
-    except FileNotFoundError:
-        pass
     except (OSError, RuntimeError) as error:
-        first_error = first_error or error
+        if opened or not isinstance(error, FileNotFoundError):
+            first_error = first_error or error
     override = os.environ.get("CLAUDE_CONFIG_DIR")
     if override:
         try:
@@ -189,17 +190,19 @@ def transcript_source(path: Path) -> Path:
         return path
 
 
-def _decoder_command(source: Path) -> list[str]:
-    return ["zstd", "-q", "-d", "-c", "--", str(source)]
+def _decoder_command(source: Path | None = None) -> list[str]:
+    command = ["zstd", "-q", "-d", "-c"]
+    if source is not None:
+        command.extend(("--", str(source)))
+    return command
 
 
-def decompress_transcript(source: Path, output: BinaryIO, *, timeout: float | None = None) -> None:
+def decompress_transcript(source: Path | BinaryIO, output: BinaryIO, *, timeout: float | None = None) -> None:
     """Decode a compressed transcript to the caller's stream."""
-    command = _decoder_command(source)
-    if timeout is None:
-        _ = subprocess.run(command, stdout=output, stderr=subprocess.PIPE, check=True)
-    else:
-        _ = subprocess.run(command, stdout=output, stderr=subprocess.PIPE, check=True, timeout=timeout)
+    path = source if isinstance(source, Path) else None
+    archive = None if isinstance(source, Path) else source
+    _ = subprocess.run(_decoder_command(path), stdin=archive, stdout=output, stderr=subprocess.PIPE,
+                       check=True, timeout=timeout)
 
 
 def decompress_transcript_with_progress(source: Path, output: BinaryIO, stall_seconds: float) -> None:
@@ -240,15 +243,17 @@ def open_transcript(path: Path, *, decode_timeout: float | None = None) -> Gener
     except FileNotFoundError as error:
         raise OSError(f"Cannot create temporary storage for transcript {source}. {error}") from error
     with storage as stream:
+        archive = source.open("rb")
         try:
-            decompress_transcript(source, stream, timeout=decode_timeout)
+            with archive:
+                try:
+                    decompress_transcript(archive, stream, timeout=decode_timeout)
+                except FileNotFoundError as error:
+                    raise OSError(f"Cannot start zstd for transcript {source}. {error}") from error
         except FileNotFoundError as error:
-            raise OSError(f"Cannot start zstd for transcript {source}. {error}") from error
+            raise OSError(f"Cannot close transcript {source}. {error}") from error
         except subprocess.TimeoutExpired as error:
             raise TimeoutError(f"{source}: transcript decode timed out") from error
-        except subprocess.CalledProcessError:
-            _ = source.stat()
-            raise
         try:
             _ = stream.seek(0)
         except FileNotFoundError as error:

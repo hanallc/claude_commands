@@ -3074,20 +3074,14 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         _ = compressed.write_bytes(result.stdout)
         opened: list[Path] = []
         open_file = Path.open
-        decode_file = transcripts.decompress_transcript
 
-        def open_plain(path: Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
-                       errors: str | None = None, newline: str | None = None) -> object:
-            if mode == "rb" and path.name == plain.name:
+        def open_transcript(path: Path, mode: str = "r", buffering: int = -1, encoding: str | None = None,
+                            errors: str | None = None, newline: str | None = None) -> object:
+            if mode == "rb" and path.name in (plain.name, compressed.name):
                 opened.append(path.resolve())
             return open_file(path, mode, buffering, encoding, errors, newline)
 
-        def decode(path: Path, output: BinaryIO, *, timeout: float | None = None) -> None:
-            opened.append(path.resolve())
-            decode_file(path, output, timeout=timeout)
-
-        with (mock.patch.object(Path, "open", autospec=True, side_effect=open_plain),
-              mock.patch.object(transcripts, "decompress_transcript", side_effect=decode)):
+        with mock.patch.object(Path, "open", autospec=True, side_effect=open_transcript):
             self.assertIs(send.director_relay_transcript_received(
                 {"session": "recipient", "text": "Missing peer receipt."}), False)
         self.assertCountEqual(opened, [plain.resolve(), compressed.resolve()])
@@ -3380,6 +3374,63 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(errors.getvalue(), "")
         self.assertEqual(self.relayed, [])
 
+    def test_director_timer_reads_the_account_returned_before_a_listing_error(self) -> None:
+        self.check_director_timer_partial_home_listing(receipt_found=True)
+
+    def test_director_timer_keeps_the_group_when_an_open_home_listing_reports_enoent(self) -> None:
+        self.check_director_timer_partial_home_listing(receipt_found=False)
+
+    def check_director_timer_partial_home_listing(self, *, receipt_found: bool) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at)
+        home = self.root / "receipt-home"
+        first, second = (home / name / "projects/original/recipient.jsonl" for name in (".claude2", ".claude3"))
+        for source in (first, second):
+            source.parent.mkdir(parents=True)
+        _ = (first if receipt_found else second).write_text(stream({
+            "type": "user", "origin": {"kind": "peer"}, "message": {"role": "user", "content": receipt},
+        }))
+        address = send.staff_queue_key(self.staff_rows["recipient"].id)
+        entry = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
+                             sent_header="", once_per_key=True, review_batch=True)
+        send.enqueue(entry, "Fixture queue entry", at, director_group=True)
+        queue = send.queue_path(address)
+        keys = send.STATE / "keys.json"
+        queued, saved = queue.read_bytes(), keys.read_bytes()
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        review_root = key.state_path.parent.parent
+        scandir = os.scandir
+
+        def home_entries(entries: Iterator[os.DirEntry[str]]) -> Iterator[os.DirEntry[str]]:
+            yield next(entry for entry in entries if entry.name == ".claude2")
+            raise FileNotFoundError(errno.ENOENT, "Fixture open home listing failed")
+
+        @contextmanager
+        def scan(path: str | os.PathLike[str]) -> Generator[Iterator[os.DirEntry[str]]]:
+            with scandir(path) as entries:
+                yield home_entries(entries) if Path(path) == home else entries
+
+        with (mock.patch.dict(os.environ, {"HOME": str(home), "CLAUDE_CONFIG_DIR": ""}),
+              mock.patch.object(review_hold, "_review_root", return_value=review_root),
+              mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(os, "scandir", side_effect=scan),
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+        if receipt_found:
+            self.assertEqual(result, send.Result("skipped", send.ONCE_ACCEPTED))
+            self.assertTrue(send.once_accepted(batch.receipt))
+            self.assertFalse(review_hold.has_producer_batch(key))
+        else:
+            self.assertEqual(result.outcome, "pending", result.detail)
+            self.assertIn("Fixture open home listing failed", result.detail)
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            self.assertEqual(keys.read_bytes(), saved)
+            self.assertEqual(queue.read_bytes(), queued)
+            self.assertFalse(any(row.get("key") == batch.receipt for row in self.log()))
+        self.assertFalse(archive.exists())
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+
     def test_director_timer_checks_later_accounts_after_a_transcript_symlink_loop(self) -> None:
         at = self.director_batch()
         key, batch, receipt = self.pending_director_group(at)
@@ -3613,6 +3664,46 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_director_timer_reads_the_project_returned_before_a_listing_error(self) -> None:
         self.check_director_timer_partial_project_listing(receipt_found=True)
+
+    def test_director_timer_keeps_the_group_when_decode_fails_after_archive_removal(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at)
+        source = self.root / ".claude2/projects/original/recipient.jsonl.zst"
+        source.parent.mkdir(parents=True)
+        content = b"Invalid compressed data"
+        _ = source.write_bytes(content)
+        address = send.staff_queue_key(self.staff_rows["recipient"].id)
+        entry = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
+                             sent_header="", once_per_key=True, review_batch=True)
+        send.enqueue(entry, "Fixture queue entry", at, director_group=True)
+        queue = send.queue_path(address)
+        keys = send.STATE / "keys.json"
+        queued, saved = queue.read_bytes(), keys.read_bytes()
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        decoder_input: bytes | None = None
+
+        def fail_decode(opened: Path | BinaryIO, _output: BinaryIO, *, timeout: float | None = None) -> None:
+            nonlocal decoder_input
+            self.assertIsNotNone(timeout)
+            source.unlink()
+            if not isinstance(opened, Path):
+                decoder_input = opened.read()
+            raise subprocess.CalledProcessError(1, "zstd")
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(transcripts, "decompress_transcript", side_effect=fail_decode),
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+        self.assertEqual(result.outcome, "pending", result.detail)
+        self.assertIn("zstd", result.detail)
+        self.assertEqual(decoder_input, content)
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        self.assertEqual(keys.read_bytes(), saved)
+        self.assertEqual(queue.read_bytes(), queued)
+        self.assertFalse(archive.exists())
+        self.assertFalse(any(row.get("key") == batch.receipt for row in self.log()))
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
 
     def test_director_timer_keeps_the_group_when_an_open_project_listing_reports_enoent(self) -> None:
         self.check_director_timer_partial_project_listing(receipt_found=False)
@@ -3888,7 +3979,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         elapsed = 39.8
         queued = b""
 
-        def decode(_source: Path, _output: BinaryIO, *, timeout: float | None = None) -> None:
+        def decode(_source: BinaryIO, _output: BinaryIO, *, timeout: float | None = None) -> None:
             nonlocal elapsed, queued
             self.assertIsNotNone(timeout)
             assert timeout is not None
@@ -4081,7 +4172,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         elapsed = 39.0
         budgets: list[float | None] = []
 
-        def decode(_source: Path, _output: BinaryIO, *, timeout: float | None = None) -> None:
+        def decode(_source: BinaryIO, _output: BinaryIO, *, timeout: float | None = None) -> None:
             nonlocal elapsed
             budgets.append(timeout)
             if timeout is not None:
