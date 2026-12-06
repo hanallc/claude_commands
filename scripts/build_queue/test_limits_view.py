@@ -3,13 +3,11 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import subprocess
 import tempfile
 import unittest
 from collections.abc import Mapping
 from concurrent.futures import Future
-from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -30,7 +28,7 @@ from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_targets import target_config, targets
 from scripts.build_targets.execution_transport import HanaControlTransport
-from scripts.buildlog import machine_facts, repository, store
+from scripts.buildlog import machine_facts, repository
 from scripts.lib import conf, process_start
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -44,6 +42,147 @@ def wait_names(groups: Mapping[str, limits_view.WaitGroup]) -> dict[str, list[st
 
 class BuildLimitsTests(unittest.TestCase):
     hana_origin: str = "https://example.invalid/team/hana"
+
+    def test_the_first_live_read_shows_the_same_repositories_as_the_one_time_read(self) -> None:
+        reading = head_reading()
+        now = reading.explanation.now
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "build_targets.conf"
+            _ = path.write_text("repositories=project quiet project\n")
+            config = conf.read(path)
+            with (mock.patch.object(conf, "read", return_value=config),
+                  mock.patch.object(limits_view, "aws_routes", return_value=limits_view.AwsRoutes()),
+                  mock.patch.object(limits_view, "spending", return_value=limits_view.Metric("money", None, None)),
+                  mock.patch.object(Thread, "start")):
+                once = limits_view.background_once(now, reading)
+                live = limits_view.LimitsRefresh(10, 10).current(reading, 0, now)
+            for saved in (once, live):
+                shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+                self.assertEqual([row.name for row in shown.repositories], ["project", "quiet"])
+                self.assertFalse(shown.repositories_unavailable)
+
+    def test_a_linked_worktree_counts_in_its_configured_repository_row(self) -> None:
+        base = head_reading()
+        origin = "https://example.invalid/team/upstream"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "rust/project"
+            linked = root / "rust/branch"
+            source.mkdir(parents=True)
+            env = fixture_git_environment(root)
+
+            def git(*arguments: str) -> None:
+                _ = subprocess.run(["git", "-C", str(source), *arguments], env=env,
+                                   check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+
+            git("init", "-q")
+            git("remote", "add", "origin", origin)
+            _ = commit_repository(source, "Fixture", allow_empty=True, env=env)
+            git("worktree", "add", "--detach", str(linked))
+            _ = (root / "build_targets.conf").write_text("repositories=project\n")
+            with mock.patch.dict(os.environ, {"HOME": str(root), "CONF_DIR": str(root)}):
+                keys = limits_view.read_repository_keys()
+                origins = limits_view.Origins().refresh((str(linked),))
+            self.assertEqual(keys, frozenset({"project"}))
+            self.assertEqual(origins.resolve("", str(linked)), origin)
+
+        reservation: records.Reservation = {**fixture_reservation(101, 0, step="gate", folder=str(linked)),
+                                            "repo": "project"}
+        policy = records.RepositoryRunLimits({"natedev.project": 2})
+        reading = replace(base, explanation=replace(base.explanation,
+            policy=replace(base.explanation.policy, repository_runs=policy),
+            local_occupancy=records.LocalAdmissionOccupancy((reservation,), {})))
+        saved = limits_view.Background(keys, limits_view.Metric("money", None, None), origins=origins)
+        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+        row, = shown.repositories
+        self.assertEqual((row.name, row.natedev.used, row.natedev.limit, shown.natedev.unattributed),
+                         ("project", 1, 2, 0))
+
+    def test_replacing_build_limits_keeps_the_hana_gpu_reading(self) -> None:
+        base = head_reading()
+        gpu = records.GpuTestSlots(2, frozenset({"hana"}))
+        reading = replace(base, explanation=replace(base.explanation,
+            policy=replace(base.explanation.policy, gpu_tests=gpu)))
+        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None))
+        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+        metric = shown.natedev_hana_gpu
+        assert isinstance(metric, limits_view.Metric)
+
+        copied = replace(shown, lane_read_at=1.0)
+        self.assertIs(copied.natedev_hana_gpu, metric)
+        payload = cast(dict[str, object], snapshot_codec.snapshot_value(copied))
+        self.assertEqual(payload["natedev_hana_gpu"], snapshot_codec.snapshot_value(metric))
+
+        empty = limits_view.BuildLimits(shown.natedev, shown.mac, shown.aws, (), False, {},
+                                       natedev_hana_gpu=None)
+        payload = cast(dict[str, object], snapshot_codec.snapshot_value(replace(empty)))
+        self.assertIsNone(payload["natedev_hana_gpu"])
+
+    def test_an_unreadable_repository_list_keeps_the_hana_gpu_row(self) -> None:
+        reading = head_reading()
+        gpu = records.GpuTestSlots(2, frozenset({"hana"}))
+        reservation: records.Reservation = {**fixture_reservation(101, 0, step="test"), "repo": "hana"}
+        reading = replace(reading, explanation=replace(reading.explanation,
+            policy=replace(reading.explanation.policy, gpu_tests=gpu),
+            local_occupancy=records.LocalAdmissionOccupancy((reservation,), {})))
+        saved = limits_view.Background(limits_view.ReadingState.UNAVAILABLE, limits_view.Metric("money", None, None),
+            hana_gpu=limits_view.HanaGpuCapacity(target_config.CappedLane(4), limits_view.HanaGpuClaims(2, 1)))
+        mac = limits_view.MacReading(limits={"hana": 1}, claims_readable=True, lanes_readable=True)
+        settings = {"natedev": {limits_view.HANA_GPU_TESTS:
+            limits_view.LaneSetting("lanes.natedev.hana.gpu_tests", "2", "0", None)},
+            "aws": {limits_view.HANA_GPU_TESTS:
+                limits_view.LaneSetting("lanes.hana-gpu.hana.gpu_tests", "4", "0", None)}}
+        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC, mac=mac, settings=settings)
+        self.assertEqual(shown.repositories, ())
+        self.assertTrue(shown.repositories_unavailable)
+        assert shown.natedev_hana_gpu is not None and shown.aws_hana_gpu is not None
+        self.assertEqual((shown.natedev_hana_gpu.used, shown.natedev_hana_gpu.limit), (1, 2))
+        self.assertEqual((shown.aws_hana_gpu.used, shown.aws_hana_gpu.limit), (1, 4))
+        html = test_memory_hover.MemoryHoverTests().page_expression("""(() => {
+            renderBuildLimits(data.build_limits);
+            return $('build-limits-content').innerHTML;
+        })()""", {"build_limits": snapshot_codec.snapshot_value(shown)}, limits=True)
+        assert isinstance(html, str)
+        self.assertIn('<p class="build-limit-note">Not available</p>', html)
+        table = ElementTree.fromstring(f"<root>{html}</root>")
+        row, = table.findall(".//tbody/tr")
+        self.assertEqual(row.findtext("th"), "hana GPU tests")
+        for machine, limit in (("natedev", "2"), ("aws", "4")):
+            cell = row.find(f"td[@data-tip='limit:gpu:{machine}:hana GPU tests']")
+            assert cell is not None
+            self.assertEqual(cell.findtext(".//span[@class='build-limit-value']"), limit)
+            self.assertEqual(len(cell.findall(".//button")), 2)
+            self.assertEqual(cell.findall(".//button[@disabled]"), [])
+
+    def test_hana_cpu_claims_count_in_the_aws_heading_without_a_repository_row(self) -> None:
+        reading = head_reading()
+        capacity = limits_view.HanaCapacity(self.hana_origin, 2, 1)
+        saved = limits_view.Background(limits_view.ReadingState.UNAVAILABLE,
+            limits_view.Metric("money", None, None), hana=(capacity,),
+            hana_gpu=limits_view.HanaGpuCapacity(target_config.CappedLane(4), limits_view.HanaGpuClaims(2, 2)))
+
+        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+        self.assertEqual(shown.repositories, ())
+        self.assertEqual(shown.aws.unattributed, 1)
+        assert shown.aws_hana_gpu is not None
+        self.assertEqual(shown.aws_hana_gpu.used, 2)
+        html = test_memory_hover.MemoryHoverTests().page_expression("""(() => {
+            renderBuildLimits(data.build_limits);
+            return $('build-limits-content').innerHTML;
+        })()""", {"build_limits": snapshot_codec.snapshot_value(shown)}, limits=True)
+        assert isinstance(html, str)
+        table = ElementTree.fromstring(f"<root>{html}</root>")
+        aws = next(cell for cell in table.findall(".//thead/tr/th") if cell.find("span[@data-machine='aws']") is not None)
+        self.assertIn("1 other running", "".join(aws.itertext()))
+
+        aliases = replace(saved, hana=(capacity, replace(capacity, limit=3)))
+        self.assertEqual(limits_view.build_limits(reading, (), (), {}, {}, aliases, UTC).aws.unattributed, 1)
+
+        available = replace(saved, repository_keys=frozenset({"hana"}))
+        shown = limits_view.build_limits(reading, (), (), {}, {}, available, UTC)
+        row, = shown.repositories
+        self.assertEqual((row.aws.used, shown.aws.unattributed), (1, 0))
 
     def test_a_gate_with_one_remote_target_waits_under_that_machine(self) -> None:
         base = head_reading()
@@ -83,7 +222,7 @@ class BuildLimitsTests(unittest.TestCase):
         guest = placement.PlacementDestination("mac", "mac-linux", "mac", claim_state.WHOLE_MAC)
         step = replace(base.view.waiting[0], route=target_config.PinnedTarget("mac-linux"),
             project="cargo-liner", reason=records.MachineChoiceWait(), placement_targets=("mac-linux", "claude-aws"))
-        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None),
+        saved = limits_view.Background(frozenset({"cargo-liner"}), limits_view.Metric("money", None, None),
                                        cloud_slots=target_config.CappedLane(8), hana=())
         for eligibility, expected in ((placement.TemporaryExclusion("busy"), True),
                                       (placement.FixedExclusion("not configured"), False)):
@@ -108,7 +247,8 @@ class BuildLimitsTests(unittest.TestCase):
             placement_candidates=(placement.CandidateEligibility(destination, placement.AllowedHost()),))
         running = records.ExplainedRunningStep(step, records.AdmissionTimeNotRecorded(), 0, 0, 0, owner="liner")
         base = replace(base, explanation=replace(base.explanation, running=(running, running)))
-        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None),
+        saved = limits_view.Background(frozenset({"claude_commands", "https://example.invalid/team/cargo-liner"}),
+            limits_view.Metric("money", None, None),
             cloud_slots=target_config.CappedLane(8),
             hana=(), origins=limits_view.Origins(resolved={step.folder: "https://example.invalid/team/cargo-liner"}))
         shown = limits_view.build_limits(base, (), (), {}, {}, saved, UTC)
@@ -116,6 +256,134 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(row.aws.used, 1)
         self.assertEqual(shown.shared_aws_gate_repositories, {"claude_commands", "cargo-liner"})
         self.assertIn(step.folder, {checkout.folder for checkout in limits_view.active_checkouts(base)})
+
+    def test_aws_run_matches_the_repository_with_no_main_checkout(self) -> None:
+        base = cloud_reading(head_reading())
+        folder = "/fixture/hana-worktree"
+        run = replace(base.cloud[0], identity=replace(base.cloud[0].identity, folder=folder),
+                      wait=records.ReadyForAdmission())
+        reading = replace(base, cloud=(run,), cloud_slots_used=1)
+        saved = limits_view.Background(frozenset({"hana"}), limits_view.Metric("money", None, None),
+            hana=(), origins=limits_view.Origins(resolved={folder: self.hana_origin}))
+        shown = limits_view.build_limits(reading, (), (), {run.owner: "Hana gate"}, {}, saved, UTC)
+        row, = shown.repositories
+        self.assertEqual((row.name, row.aws.used, row.aws.runs), ("hana", 1, ["Hana gate"]))
+        self.assertEqual(shown.aws.shared[0].used, 1)
+
+    def test_a_gate_in_a_worktree_lane_does_not_count_against_the_main_lane(self) -> None:
+        base = head_reading()
+        origin = "https://example.invalid/team/cargo-liner"
+        gate: records.Reservation = {**fixture_reservation(101, 0, step="gate"),
+                                     "repo": "cargo-liner", "repo_identity": origin}
+        clone: records.Reservation = {**fixture_reservation(102, 0, step="gate"),
+                                      "repo": "cargo-liner-port", "repo_identity": origin}
+        policy = records.RepositoryRunLimits({"natedev.cargo-liner": 1, "natedev.cargo-liner-port": None})
+        reading = replace(base, explanation=replace(base.explanation,
+            policy=replace(base.explanation.policy, repository_runs=policy),
+            local_occupancy=records.LocalAdmissionOccupancy((gate, clone, clone), {})))
+        saved = limits_view.Background(frozenset({origin}), limits_view.Metric("money", None, None))
+        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+        row, = shown.repositories
+        self.assertEqual((row.natedev.used, row.natedev.limit, row.natedev.other_used), (1, 1, 0))
+        self.assertEqual(shown.natedev.unattributed, 1)
+        self.assertFalse(any("cargo-liner" in meter.label for meter in shown.natedev.shared))
+
+    def test_a_check_outside_the_repository_lane_counts_in_the_machine_heading(self) -> None:
+        base = head_reading()
+        reservation: records.Reservation = {**fixture_reservation(101, 0, step="check"), "repo": "project"}
+        policy = records.RepositoryRunLimits({"natedev.project": 2}, configured=True)
+        reading = replace(base, explanation=replace(base.explanation,
+            policy=replace(base.explanation.policy, repository_runs=policy),
+            local_occupancy=records.LocalAdmissionOccupancy((reservation,), {})))
+        saved = limits_view.Background(frozenset({"project"}), limits_view.Metric("money", None, None))
+        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+        row, = shown.repositories
+        self.assertEqual((row.natedev.used, row.natedev.other_used, shown.natedev.unattributed), (0, 0, 1))
+
+    def test_an_unlisted_capped_lane_counts_in_the_machine_heading(self) -> None:
+        base = head_reading()
+        reservation: records.Reservation = {**fixture_reservation(101, 0, step="gate"), "repo": "unlisted"}
+        policy = records.RepositoryRunLimits({"natedev.project": 2, "natedev.unlisted": 1}, configured=True)
+        reading = replace(base, explanation=replace(base.explanation,
+            policy=replace(base.explanation.policy, repository_runs=policy),
+            local_occupancy=records.LocalAdmissionOccupancy((reservation,), {})))
+        saved = limits_view.Background(frozenset({"project"}), limits_view.Metric("money", None, None))
+        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+        self.assertEqual(shown.natedev.unattributed, 1)
+        self.assertEqual([metric.label for metric in shown.natedev.shared], ["memory"])
+
+    def test_a_worktree_lane_wait_counts_in_the_machine_heading(self) -> None:
+        base = head_reading()
+        policy = records.RepositoryRunLimits(
+            {"natedev.cargo-liner": 2, "natedev.cargo-liner-port": 1}, configured=True)
+        reason = records.RunLimitWait(1, 1, "cargo-liner-port", "natedev")
+        step = replace(base.view.waiting[0], project="cargo-liner-port", reason=reason)
+        reading = replace(base, explanation=replace(base.explanation,
+            policy=replace(base.explanation.policy, repository_runs=policy)))
+        saved = limits_view.Background(frozenset({"cargo-liner"}), limits_view.Metric("money", None, None),
+            origins=limits_view.Origins(resolved={step.folder: "https://example.invalid/team/cargo-liner"}))
+        waits = (limits_view.VisibleWait(queue_view.WaitingBuild(1, step), "Worktree wait"),)
+        shown = limits_view.build_limits(reading, (), waits, {}, {}, saved, UTC)
+        row, = shown.repositories
+        self.assertEqual(row.natedev.waits, {})
+        self.assertEqual(wait_names(shown.natedev.waits), {limits_view.wait_words(reason).one: ["Worktree wait"]})
+
+    def test_hana_gpu_waits_stay_on_the_gpu_row_without_the_repository_list(self) -> None:
+        base = head_reading()
+        gpu = records.GpuTestSlots(2, frozenset({"hana"}))
+        reading = replace(base, explanation=replace(base.explanation,
+            policy=replace(base.explanation.policy, gpu_tests=gpu)))
+        reason = records.GpuSlotWait(2, 2)
+        local = replace(base.view.waiting[0], project="hana", step="nextest", reason=reason)
+        remote = replace(local, pid=local.pid + 1, route=target_config.PinnedTarget("hana-gpu"))
+        waits = (limits_view.VisibleWait(queue_view.WaitingBuild(1, local), "Local test"),
+                 limits_view.VisibleWait(queue_view.WaitingBuild(2, remote), "AWS test"))
+        saved = limits_view.Background(limits_view.ReadingState.UNAVAILABLE, limits_view.Metric("money", None, None))
+        shown = limits_view.build_limits(reading, (), waits, {}, {}, saved, UTC)
+        assert shown.natedev_hana_gpu is not None and shown.aws_hana_gpu is not None
+        words = limits_view.wait_words(reason).one
+        self.assertEqual(wait_names(shown.natedev_hana_gpu.waits), {words: ["Local test"]})
+        self.assertEqual(wait_names(shown.aws_hana_gpu.waits), {words: ["AWS test"]})
+        self.assertEqual((shown.natedev.waits, shown.aws.waits, shown.unplaced), ({}, {}, {}))
+
+    def test_an_unrelated_check_keeps_the_hana_gpu_count(self) -> None:
+        base = head_reading()
+        gpu = records.GpuTestSlots(2, frozenset({"hana"}))
+        gate: records.Reservation = {**fixture_reservation(103, 0, step="gate"),
+                                     "repo": "hana", "repo_identity": self.hana_origin}
+        fork: records.Reservation = {**fixture_reservation(104, 0, step="check"),
+                                     "repo": "hana", "repo_identity": "https://fork.invalid/team/hana"}
+        reading = replace(base, explanation=replace(base.explanation,
+            policy=replace(base.explanation.policy, gpu_tests=gpu),
+            local_occupancy=records.LocalAdmissionOccupancy((gate, fork), {})))
+        saved = limits_view.Background(frozenset({self.hana_origin}), limits_view.Metric("money", None, None))
+        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+        row, = shown.repositories
+        assert row.natedev.gpu is not None
+        self.assertEqual((row.natedev.gpu.used, row.natedev.gpu.limit), (1, 2))
+        self.assertEqual(shown.natedev.unattributed, 1)
+        self.assertFalse(any(meter.label == "gpu" for meter in shown.natedev.shared))
+
+    def test_an_unlisted_aws_run_shows_in_the_machine_heading(self) -> None:
+        base = cloud_reading(head_reading())
+        folder = "/fixture/unlisted"
+        run = replace(base.cloud[0], identity=replace(base.cloud[0].identity, folder=folder),
+                      wait=records.ReadyForAdmission())
+        waiting = replace(base.cloud[1], wait=wire.CloudSlotWait(1, 2, ReservedCloudSlot()))
+        reading = replace(base, cloud=(run, waiting), cloud_slots_used=2)
+        saved = limits_view.Background(frozenset({"hana"}), limits_view.Metric("money", None, None), hana=(),
+            origins=limits_view.Origins(resolved={folder: "https://example.invalid/team/unlisted"}))
+        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
+        self.assertEqual([row.name for row in shown.repositories], ["hana"])
+        self.assertEqual((shown.aws.unattributed, shown.aws.shared[0].used), (1, 2))
+        html = test_memory_hover.MemoryHoverTests().page_expression("""(() => {
+            renderBuildLimits(data.build_limits);
+            return $('build-limits-content').innerHTML;
+        })()""", {"build_limits": snapshot_codec.snapshot_value(shown)}, limits=True)
+        assert isinstance(html, str)
+        table = ElementTree.fromstring(f"<root>{html}</root>")
+        heading = next(cell for cell in table.findall(".//thead/tr/th") if cell.find("span[@data-machine='aws']") is not None)
+        self.assertIn("1 other running", "".join(heading.itertext()))
 
     def test_aws_gpu_tests_show_their_configured_lane_limit(self) -> None:
         with (tempfile.TemporaryDirectory() as directory,
@@ -132,7 +400,8 @@ class BuildLimitsTests(unittest.TestCase):
                         "targets=hana-gpu\npinned_targets=hana-gpu\nenabled.hana-gpu=on\n" +
                         f"lanes.hana-gpu.hana=7\nlanes.hana-gpu.hana.gpu_tests={value}\n")
                     routes = limits_view.aws_routes()
-                    saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None),
+                    saved = limits_view.background(frozenset({"claude_commands", "hana"}),
+                        limits_view.Metric("money", None, None),
                         target_config.ClosedLane(),
                         routes, {}, limits_view.Origins())
                     shown = limits_view.build_limits(head_reading(), (), (), {}, {}, saved, UTC)
@@ -299,7 +568,8 @@ class BuildLimitsTests(unittest.TestCase):
                         + f"enabled.hana-gpu={enabled}\nlanes.hana-gpu.hana={total}\n"
                         + "lanes.hana-gpu.hana.gpu_tests=4\nlanes.claude-aws.claude_commands=8\n")
                     routes = limits_view.aws_routes()
-                    saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None),
+                    saved = limits_view.background(frozenset({"claude_commands", "hana"}),
+                        limits_view.Metric("money", None, None),
                         limits_view.read_cloud_slots(), routes, {}, limits_view.Origins())
                     reading = replace(cloud_reading(head_reading()), cloud_slots=8)
                     shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC,
@@ -488,10 +758,12 @@ class BuildLimitsTests(unittest.TestCase):
         empty = limits_view.MachineLimits("", (), {})
         section = limits_view.BuildLimits(empty, empty, empty,
             (limits_view.RepositoryRow("hana", natedev=cell),), False, {})
+        payload = cast(dict[str, object], snapshot_codec.snapshot_value(section))
+        self.assertIsNone(payload["natedev_hana_gpu"])
         rendered, tooltip = cast(list[str], test_memory_hover.MemoryHoverTests().page_expression("""(() => {
             renderBuildLimits(data.build_limits);
             return [$('build-limits-content').innerHTML, pageTooltipHtml('limit:cell:natedev:hana', data)];
-        })()""", {"build_limits": snapshot_codec.snapshot_value(section)}, limits=True))
+        })()""", {"build_limits": payload}, limits=True))
         self.assertIn("The admission service needs a restart.", tooltip)
         for output in (rendered, tooltip):
             self.assertNotIn("null", output)
@@ -507,7 +779,7 @@ class BuildLimitsTests(unittest.TestCase):
         reason = records.RunLimitWait(2, 2, "hana", "natedev")
         step = replace(base.view.waiting[0], project="hana", route=target_config.MAC_ONLY, reason=reason,
                        verify=records.VerifyCall("test", "fixture", 1, 1))
-        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None),
+        saved = limits_view.Background(frozenset({"hana"}), limits_view.Metric("money", None, None),
             origins=limits_view.Origins(mac_scopes={step.folder: "hana"}))
         wait = limits_view.VisibleWait(queue_view.WaitingBuild(1, step), "Verify")
         shown = limits_view.build_limits(base, (), (wait,), {}, {}, saved, UTC)
@@ -534,7 +806,8 @@ class BuildLimitsTests(unittest.TestCase):
             scope = claim_state.target_claim_scope(paths, str(source))
         claim = limits_view.MacClaim(scope, 1, "builder")
         mac = limits_view.MacReading((claim,), claims_readable=True)
-        saved = limits_view.Background(frozenset({origin}), limits_view.Metric("money", None, None), origins=scopes)
+        saved = limits_view.Background(frozenset({"hana", origin}), limits_view.Metric("money", None, None),
+                                       origins=scopes)
         wait = limits_view.VisibleWait(queue_view.WaitingBuild(1, step), "Mac step")
         shown = limits_view.build_limits(reading, (), (wait,), {}, {"builder": "Mac run"}, saved, UTC, mac=mac)
         rows = {row.name: row.mac for row in shown.repositories}
@@ -559,12 +832,17 @@ class BuildLimitsTests(unittest.TestCase):
             mac = limits_view.read_mac(snapshot)
         base = head_reading()
         step = records.RunningStep("guest", "guest", "gate", "/fixture", 0, records.MeasuredMemory(0),
-                                   pid=os.getpid(), assignment_target="mac-linux")
-        reading = replace(base, view=replace(base.view, running=(step,)))
-        saved = limits_view.Background(frozenset(), limits_view.Metric("money", None, None), guest_lanes=1)
-        shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC, mac=mac)
-        row = next(item for item in shown.repositories if item.name == "claude_commands")
-        self.assertEqual((row.mac.used, row.mac_linux.used), (0, 1))
+                                   pid=os.getpid(), project="claude_commands", assignment_target="mac-linux")
+        saved = limits_view.Background(frozenset({"claude_commands"}), limits_view.Metric("money", None, None),
+                                       guest_lanes=1)
+        for guest in (step, replace(step, project="", folder="", pid=records.PidNotRecorded())):
+            with self.subTest(project=guest.project):
+                reading = replace(base, view=replace(base.view, running=(guest,)))
+                shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC, mac=mac)
+                row, = shown.repositories
+                self.assertEqual((row.mac.used, row.mac_linux.used), (0, 1))
+                assert shown.mac_linux is not None
+                self.assertEqual(shown.mac_linux.unattributed, 0)
 
     def test_mac_rules_use_the_file_stamp_and_claim_counts_refresh(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -626,7 +904,7 @@ class BuildLimitsTests(unittest.TestCase):
             assert mac_heading is not None
             return shown, ElementTree.tostring(mac_heading, encoding="unicode")
 
-        background = limits_view.Background(frozenset(), limits_view.Metric("money", None, None))
+        background = limits_view.Background(frozenset({"hana"}), limits_view.Metric("money", None, None))
         kept_mark = 'class="build-limit-mark kept"'
         alone, alone_html = heading(kept)
         self.assertEqual((alone.mac.unattributed, alone.mac.unattributed_kept), (1, 1))
@@ -702,7 +980,7 @@ class BuildLimitsTests(unittest.TestCase):
         primary = "https://example.invalid/team/project"
         hana = "https://example.invalid/team/hana"
         fork = "https://fork.invalid/team/project"
-        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as index:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source"
             source.mkdir()
@@ -720,20 +998,7 @@ class BuildLimitsTests(unittest.TestCase):
             git(root, "clone", "-q", "--shared", str(source), str(scratch))
             git(root, "clone", "-q", "--shared", str(scratch), str(copied))
             git(scratch, "remote", "set-url", "origin", fork)
-            _ = index.execute("CREATE TABLE steps (repo_identity TEXT, repo_path TEXT, started_at TEXT)")
-            _ = index.executemany("INSERT INTO steps VALUES (?, ?, ?)", [
-                (primary, "", store.utc_iso(now)),
-                ("https://example.invalid/other/project", "", store.utc_iso(now)),
-                (fork, str(source), store.utc_iso(now)),
-                ("https://example.invalid/team/quiet", "", store.utc_iso(now - 29 * 86400)),
-                ("https://example.invalid/team/old", "", store.utc_iso(now - 31 * 86400)),
-                (str(source), str(source), store.utc_iso(now)),
-                ("unknown", str(scratch), store.utc_iso(now)),
-                ("unknown", str(root / "missing"), store.utc_iso(now)),
-            ])
             with mock.patch.object(repository, "output", wraps=repository.output) as git_read:
-                history = limits_view.recent_steps(index, now)
-                git_read.assert_not_called()
                 origins = limits_view.Origins().refresh((str(scratch),))
                 self.assertEqual(origins.resolve("", str(scratch)), fork)
                 self.assertEqual(origins.resolve(primary, str(scratch)), primary)
@@ -800,7 +1065,8 @@ class BuildLimitsTests(unittest.TestCase):
                  7: "Unplaced wait"}
         cloud_names = {cloud[0].owner: "Cloud wait", cloud[1].owner: "Starting wait"}
 
-        saved = limits_view.Background(history, limits_view.Metric("money", 2, 5, "USD", "estimate"),
+        saved = limits_view.Background(frozenset({primary, hana, "quiet"}),
+            limits_view.Metric("money", 2, 5, "USD", "estimate"),
             cloud_slots=target_config.CappedLane(9),
             hana=(limits_view.HanaCapacity(hana, 1, limits_view.ReadingState.OMITTED),),
             aws_targets=frozenset({"fixture-aws"}), origins=replace(origins, mac_scopes={str(copied): "project"}))
@@ -814,9 +1080,9 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual([(row.name, row.quiet) for row in shown.repositories], [
             ("hana", False), ("project", False), ("quiet", True),
         ])
-        extra_history = frozenset({"https://example.invalid/team/aaa", "https://example.invalid/team/claude_commands"})
+        extra_repositories = frozenset({primary, hana, "aaa", "claude_commands"})
         ordered = limits_view.build_limits(queue, (), limits_view.visible_waits(queue_view.QueueModel(queue, {}), names,
-            cloud_names), cloud_names, {}, replace(saved, history=extra_history), UTC)
+            cloud_names), cloud_names, {}, replace(saved, repository_keys=extra_repositories), UTC)
         self.assertEqual([row.name for row in ordered.repositories], ["claude_commands", "hana", "aaa", "project"])
         self.assertTrue(ordered.repositories[2].quiet)
         self.assertFalse(ordered.repositories[3].quiet)
@@ -824,31 +1090,31 @@ class BuildLimitsTests(unittest.TestCase):
         cell = project_row.natedev
         self.assertEqual((cell.used, cell.limit, cell.runs, cell.merge_above), (2, 1, ["regular"], ["merge-owner"]))
         self.assertEqual(wait_names(cell.waits), {"1 run waits because the run limit for project on natedev is full.": ["Run limit"]})
-        self.assertEqual(quiet.natedev, limits_view.Cell(policy=limits_view.CellPolicy.NO_LIMIT))
+        self.assertEqual(quiet.natedev, limits_view.Cell(used=0, policy=limits_view.CellPolicy.NO_LIMIT))
         self.assertEqual(shown.natedev.unattributed, 1)
         self.assertEqual(shown.natedev.waits, {})
         self.assertEqual(shown.mac.waits, {})
         self.assertEqual(wait_names(project_row.mac.waits), {"1 run can start at the queue's next check.": ["Mac wait"]})
-        with self.subTest(origin="unresolved natedev run"):
+        with self.subTest(lane="no natedev lane"):
             check_quiet: records.Reservation = {
                 **fixture_reservation(106, 0, step="check"), "repo": "quiet",
                 "repo_identity": "https://example.invalid/team/quiet", "unit": "quiet-check",
             }
             running = show(replace(queue, explanation=replace(explanation,
                 local_occupancy=records.LocalAdmissionOccupancy((*reservations, check_quiet), {}))))
-            self.assertEqual(running.natedev.unattributed, 1)
-            self.assertEqual(next(row.natedev for row in running.repositories if row.name == "quiet"), quiet.natedev)
+            self.assertEqual(running.natedev.unattributed, 2)
+            known = next(row.natedev for row in running.repositories if row.name == "quiet")
+            self.assertEqual((known.used, known.runs), (0, []))
         unbound = show(replace(queue, view=replace(queue.view, waiting=unbound_waits),
             explanation=replace(explanation,
                 local_occupancy=records.LocalAdmissionOccupancy((*reservations, unbound_reservation), {}))))
-        meters = {metric.label: (metric.used, metric.limit) for metric in unbound.natedev.shared}
-        self.assertEqual(meters["Repository run limit"], (1, 2))
-        self.assertEqual(meters["unmatched run limit"], (0, 1))
+        self.assertEqual(unbound.natedev.unattributed, 2)
+        self.assertEqual([metric.label for metric in unbound.natedev.shared], ["memory", "disk"])
         self.assertEqual(wait_names(unbound.natedev.waits), {
             "1 run waits because the repository run limit is full.": ["Run limit"],
             "1 run waits because the run limit for unmatched on natedev is full.": ["Disk wait"],
         })
-        self.assertEqual(next(row.natedev for row in unbound.repositories if row.name == "project"), limits_view.Cell())
+        self.assertEqual(next(row.natedev.used for row in unbound.repositories if row.name == "project"), 2)
         self.assertEqual((hana_row.aws.used, hana_row.aws.limit), (None, 1))
         disk = next(metric for metric in shown.natedev.shared if metric.label == "disk")
         self.assertEqual(wait_names(disk.waits),
@@ -880,7 +1146,7 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(copy_limits.natedev.waits, shown.natedev.waits)
         matching = replace(full, limit=2)
         check: records.Reservation = {**fixture_reservation(105, 0, step="check"), "repo": "project",
-                                      "repo_identity": fork, "unit": "check-owner"}
+                                      "repo_identity": primary, "unit": "check-owner"}
         within_limit = replace(queue,
             view=replace(queue.view, waiting=(replace(waiting[0], reason=matching), *waiting[1:])),
             explanation=replace(explanation,
@@ -891,7 +1157,7 @@ class BuildLimitsTests(unittest.TestCase):
         merge_cell = next(row.natedev for row in within.repositories if row.name == "project")
         self.assertEqual(merge_cell.merge_above, [])
         self.assertEqual(merge_cell.runs, ["regular", "merge-owner"])
-        self.assertEqual((merge_cell.used, merge_cell.other_used), (2, 1))
+        self.assertEqual((merge_cell.used, merge_cell.other_used, within.natedev.unattributed), (2, 0, 2))
         gpu = records.GpuTestSlots(2, frozenset({"hana"}))
         verify_wait = records.RunLimitWait(2, 2, "hana", "natedev")
         gpu_runs: tuple[records.Reservation, ...] = tuple(
@@ -1008,23 +1274,24 @@ class BuildLimitsTests(unittest.TestCase):
             mac_cells = {row.name: row.mac for row in shown.repositories}
             self.assertEqual((mac_cells["project"].used, mac_cells["project"].limit, mac_cells["project"].runs),
                              (1, 1, ["Build name"]))
-            self.assertEqual((mac_cells["cleanup"].used, mac_cells["cleanup"].runs), (1, []))
+            self.assertNotIn("cleanup", mac_cells)
+            self.assertEqual(shown.mac.unattributed, 1)
             self.assertEqual((mac_cells["quiet"].used, mac_cells["quiet"].limit), (0, 1))
         # A Mac claim with no repository key holds the whole Mac, so the heading counts it.
         self.assertEqual((keyless.mac.unattributed, keyless.mac.unattributed_note, keyless.mac.waits),
-                         (1, "", normal.mac.waits))
+                         (2, "", normal.mac.waits))
         keyless_cells = {row.name: row.mac for row in keyless.repositories}
-        self.assertEqual((keyless_cells["project"].used, keyless_cells["cleanup"].used), (None, 1))
-        self.assertEqual(unresolved.mac.unattributed, 0)
+        self.assertIsNone(keyless_cells["project"].used)
+        self.assertEqual(unresolved.mac.unattributed, 1)
         self.assertEqual(unresolved.mac.waits, normal.mac.waits)
         unresolved_cells = {row.name: row.mac for row in unresolved.repositories}
-        self.assertEqual((unresolved_cells["project"].used, unresolved_cells["cleanup"].used), (2, 1))
+        self.assertEqual(unresolved_cells["project"].used, 2)
         self.assertNotIn("other", unresolved_cells)
         self.assertTrue(mac_test.run_holds_work(cleanup))
-        self.assertEqual(full_mac.mac.unattributed, 1)
+        self.assertEqual(full_mac.mac.unattributed, 2)
         self.assertEqual(full_mac.mac.unattributed_note, "")
         self.assertTrue(all(row.mac.limit is None and row.mac.used != 0 for row in full_mac.repositories))
-        self.assertEqual(sum(row.mac.used or 0 for row in full_mac.repositories), 2)
+        self.assertEqual(sum(row.mac.used or 0 for row in full_mac.repositories), 1)
         self.assertTrue(all(row.mac == limits_view.Cell(waits=row.mac.waits) for row in bad_claims.repositories))
         self.assertEqual(full_mac.mac.waits, bad_claims.mac.waits)
 
@@ -1032,142 +1299,49 @@ class BuildLimitsTests(unittest.TestCase):
                               admitted: records.Reservation, primary: str, fork: str) -> None:
         root_key = "git-root:fixture"
         policy = records.RepositoryRunLimits({
-            "natedev.project": 2, "natedev.other": 2, "natedev.project-local": 1, f"natedev.{root_key}": 1,
+            "natedev.project": 2, "natedev.project-local": 1, f"natedev.{root_key}": 1,
         }, "merge-owner")
-        run = LiveBuildRun(501, "fixture", 0)
-        first: records.Reservation = {**admitted, "build_run": run}
-        unrelated: records.Reservation = {**first, "repo": "unrestricted", "repo_identity": fork}
-        second_origin = "https://example.invalid/team/other"
-        second: records.Reservation = {**first, "repo_identity": second_origin, "queue_waiter": {
-            "pid": 502, "start_time": "502", "since": 0, "need": 0, "repository_name": "other",
-        }}
 
-        def show(*reservations: records.Reservation, waits: tuple[limits_view.VisibleWait, ...] = (),
-                 origins: limits_view.Origins = saved.origins,
-                 run_limits: records.RepositoryRunLimits = policy,
-                 history: frozenset[str] | limits_view.ReadingState = saved.history,
-                 ordered: list[tuple[Path, records.RankedWaiter]] = queue.ordered) -> limits_view.BuildLimits:
-            reading = replace(queue, ordered=ordered, explanation=replace(queue.explanation,
-                policy=replace(queue.explanation.policy, repository_runs=run_limits),
+        def show(*reservations: records.Reservation,
+                 waits: tuple[limits_view.VisibleWait, ...] = ()) -> limits_view.BuildLimits:
+            reading = replace(queue, explanation=replace(queue.explanation,
+                policy=replace(queue.explanation.policy, repository_runs=policy),
                 local_occupancy=records.LocalAdmissionOccupancy(reservations, {})))
-            return limits_view.build_limits(reading, (), waits, {}, {}, replace(saved, origins=origins, history=history), UTC)
+            return limits_view.build_limits(reading, (), waits, {}, {}, saved, UTC)
 
         def project(shown: limits_view.BuildLimits) -> limits_view.Cell:
             return next(row.natedev for row in shown.repositories if row.name == "project")
 
-        def limit_wait(position: int, key: str, limit: int, name: str, *, folder: str = "") -> limits_view.VisibleWait:
-            step = replace(queue.view.waiting[0], folder=folder, reason=records.RunLimitWait(limit, limit, key, "natedev"))
+        matching: records.Reservation = {**admitted, "repo_identity": primary}
+        origin_only: records.Reservation = {**fixture_reservation(501, 0, step="check"), "repo_identity": primary}
+        shown = show(matching, origin_only)
+        self.assertEqual((project(shown).used, project(shown).limit, project(shown).other_used), (1, 2, 0))
+        self.assertEqual(shown.natedev.unattributed, 1)
+
+        unknown: records.Reservation = {**origin_only, "repo": "project", "repo_identity": fork}
+        unmatched = show(matching, unknown)
+        self.assertEqual(unmatched.natedev.unattributed, 1)
+        self.assertEqual([row.name for row in unmatched.repositories], [row.name for row in shown.repositories])
+        self.assertEqual(project(unmatched).other_used, 0)
+
+        alias: records.Reservation = {**fixture_reservation(502, 0, step="gate"), "repo": "project-local",
+                                      "repo_identity": primary}
+        separate = show(matching, alias)
+        self.assertEqual((project(separate).used, project(separate).limit), (1, 2))
+        self.assertEqual(separate.natedev.unattributed, 1)
+        meters = {metric.label: (metric.used, metric.limit) for metric in separate.natedev.shared}
+        self.assertNotIn("project run limit", meters)
+        self.assertNotIn("project-local run limit", meters)
+
+        def limit_wait(position: int, key: str, name: str) -> limits_view.VisibleWait:
+            step = replace(queue.view.waiting[0], folder="", project="",
+                           reason=records.RunLimitWait(1, 1, key, "natedev"))
             return limits_view.VisibleWait(queue_view.WaitingBuild(position, step), name)
 
-        one_key = project(show(first, unrelated))
-        self.assertEqual((one_key.used, one_key.limit), (1, 2))
-        shown = show(first, unrelated, second)
-        self.assertEqual((project(shown).used, project(shown).limit), (1, 2))
-        other = next(row.natedev for row in shown.repositories if row.name == "other")
-        self.assertEqual((other.used, other.limit), (1, 2))
-        self.assertEqual(sum(row.natedev.other_used for row in shown.repositories), 0)
-        self.assertEqual(shown.natedev.unattributed, 0)
-        self.assertEqual(shown.natedev.shared[-1].label, "Repository run limit")
-        self.assertEqual(limits_view.wait_words(records.RunLimitWait(1, 1, root_key, "natedev")).one,
-                         "1 run waits because the repository run limit is full.")
-        history_key = "https://example.invalid/other/project"
-        with_history_key = replace(policy, by_machine_and_repository={
-            **policy.by_machine_and_repository, f"natedev.{history_key}": 1,
-        })
-        for history in (saved.history, frozenset[str](), limits_view.ReadingState.UNAVAILABLE):
-            with self.subTest(history=history):
-                historical = show(first, run_limits=with_history_key, history=history)
-                self.assertIsNone(project(historical).limit)
-                meters = {metric.label: (metric.used, metric.limit) for metric in historical.natedev.shared}
-                self.assertEqual(meters["project run limit"], (1, 2))
-                self.assertEqual(meters["example.invalid/other/project run limit"], (0, 1))
-        origin_only = records.RepositoryRunLimits({f"natedev.{history_key}": 1})
-        origin_cell = project(show(first, run_limits=origin_only, history=limits_view.ReadingState.OMITTED))
-        self.assertEqual((origin_cell.policy, origin_cell.used, origin_cell.limit),
-                         (limits_view.CellPolicy.CONFIGURED, 0, 1))
-
-        folder = queue.view.waiting[0].folder
-        wait_only = limit_wait(1, "project-local", 1, "Alias wait", folder=folder)
-        assert isinstance(wait_only.source, queue_view.WaitingBuild)
-        waiting_read = replace(queue, view=replace(queue.view, waiting=(wait_only.source.step,)))
-        self.assertIn(limits_view.WaitingCheckout(folder, wait_only.source.step.pid, wait_only.source.step.since),
-                      limits_view.active_checkouts(waiting_read))
-        only_wait = show(first, waits=(wait_only,))
-        self.assertIsNone(project(only_wait).limit)
-        self.assertIs(project(only_wait).policy, limits_view.CellPolicy.CONFIGURED)
-        self.assertEqual(wait_names(project(only_wait).waits), {
-            "1 run waits because the run limit for project-local on natedev is full.": ["Alias wait"],
-        })
-        meters = {metric.label: (metric.used, metric.limit) for metric in only_wait.natedev.shared}
-        self.assertEqual(meters["project run limit"], (1, 2))
-        ranked: records.RankedWaiter = {**queue.ordered[0][1], "folder": folder, "repo_identity": primary}
-        ordered = [(Path("waiter"), ranked)]
-        recorded = show(first, waits=(wait_only,), ordered=ordered, origins=limits_view.Origins())
-        self.assertEqual(project(recorded).waits, project(only_wait).waits)
-        changed_origin = limits_view.Origins(resolved={folder: second_origin})
-        conflict = show(first, waits=(wait_only,), ordered=ordered, origins=changed_origin)
-        self.assertEqual(conflict.natedev.waits, project(only_wait).waits)
-        self.assertFalse(any(row.natedev.waits for row in conflict.repositories))
-        fork_gate: records.Reservation = {**fixture_reservation(505, 0, step="gate"), "repo": "project",
-                                          "repo_identity": fork, "unit": "fork-owner"}
-        joined = project(show(first, fork_gate))
-        self.assertEqual((joined.used, joined.limit, joined.runs), (2, 2, ["regular", "fork-owner"]))
-        separate = show(first, {**fork_gate, "repo": "project-local"})
-        self.assertIsNone(project(separate).limit)
-        meters = {metric.label: (metric.used, metric.limit) for metric in separate.natedev.shared}
-        self.assertEqual(meters["project run limit"], (1, 2))
-        self.assertEqual(meters["project-local run limit"], (1, 1))
-        alias_check: records.Reservation = {**fork_gate, "step": "check", "repo": "project-local"}
-        checked = show(first, alias_check)
-        self.assertIsNone(project(checked).limit)
-        self.assertEqual(project(checked).other_used, 1)
-        meters = {metric.label: (metric.used, metric.limit) for metric in checked.natedev.shared}
-        self.assertEqual(meters["project run limit"], (1, 2))
-        self.assertEqual(meters["project-local run limit"], (0, 1))
-        alias_gate: records.Reservation = {**fixture_reservation(506, 0, step="gate"), "repo": "project-local",
-                                           "repo_identity": fork}
-        full = project(show(first, fork_gate, alias_gate, waits=(
-            limit_wait(1, "project", 2, "project", folder=folder),
-            limit_wait(2, "project-local", 1, "project-local", folder=folder),
-        )))
-        self.assertEqual(wait_names(full.waits), {
-            "1 run waits because the run limit for project on natedev is full.": ["project"],
-            "1 run waits because the run limit for project-local on natedev is full.": ["project-local"],
-        })
-        private = show(first, waits=(
-            limit_wait(1, root_key, 1, "First"), limit_wait(2, root_key + "-other", 1, "Second"),
+        private = show(matching, waits=(
+            limit_wait(1, root_key, "First"), limit_wait(2, root_key + "-other", "Second"),
         ))
         self.assertEqual([group.names for group in private.natedev.waits.values()], [["First"], ["Second"]])
-        for known in (False, True):
-            with self.subTest(alias_resolved=known):
-                folder = "/fixture/pending"
-                pending: records.Reservation = {**alias_check, "repo_identity": "", "worktree": folder}
-                origins = limits_view.Origins(resolved={folder: fork} if known else {})
-                quiet = next(row.natedev for row in show(first, pending, origins=origins).repositories
-                             if row.name == "quiet")
-                self.assertIs(quiet.policy, limits_view.CellPolicy.NO_LIMIT if known
-                              else limits_view.CellPolicy.UNRESOLVED)
-        for origin in ("", second_origin):
-            with self.subTest(origin=origin):
-                conflicting: records.Reservation = {**fixture_reservation(503, 0, step="gate"), "repo": "project",
-                                                    "repo_identity": origin}
-                shown = show(first, conflicting)
-                self.assertIsNone(project(shown).limit)
-                meter = next(metric for metric in shown.natedev.shared if metric.label == "project run limit")
-                self.assertEqual((meter.used, meter.limit), (2, 2))
-                third: records.Reservation = {**fixture_reservation(504, 0, step="gate"), "repo": "project",
-                                              "repo_identity": primary}
-                without_exempt = show(first, conflicting, third)
-                meter = next(metric for metric in without_exempt.natedev.shared if metric.label == "project run limit")
-                self.assertEqual((meter.used, meter.limit, meter.exempt_runs), (3, 2, 0))
-                with_exempt = show(first, conflicting, {**third, "unit": "merge-owner"})
-                meter = next(metric for metric in with_exempt.natedev.shared if metric.label == "project run limit")
-                self.assertEqual((meter.used, meter.limit, meter.exempt_runs), (3, 2, 1))
-        unrestricted = next(row.natedev for row in show({
-            **first, "step": "check", "repo": "project-local", "repo_identity": "https://example.invalid/team/upstream",
-        }).repositories if row.name == "upstream")
-        self.assertEqual((unrestricted.used, unrestricted.limit, unrestricted.other_used, unrestricted.policy),
-                         (None, None, 1, limits_view.CellPolicy.CONFIGURED))
 
     def check_page(self, shown: limits_view.BuildLimits, *, quiet_aws_limit: str) -> None:
         current, previous = cast(list[str], test_memory_hover.MemoryHoverTests().page_expression("""(() => {
@@ -1278,7 +1452,8 @@ class BuildLimitsTests(unittest.TestCase):
                          occupancy: Mapping[limits_view.HanaRoute, int | limits_view.ReadingState]
                          | limits_view.ReadingState, *,
                          current: wire.CloudQueueRead = cloud_queue) -> limits_view.BuildLimits:
-            saved = limits_view.background(frozenset[str](), shown.aws_money, target_config.CappedLane(1),
+            saved = limits_view.background(frozenset({origin, "https://example.invalid/team/other"}),
+                                           shown.aws_money, target_config.CappedLane(1),
                                            routes, occupancy, origins)
             return limits_view.build_limits(current, (), (), {}, {}, saved, UTC)
 
@@ -1324,21 +1499,15 @@ class BuildLimitsTests(unittest.TestCase):
                 cell = hana_cell(hidden)
                 cpu_confirmed = known_routes is routes
                 self.assertEqual((cell.used, cell.runs, cell.other_used, cell.other),
-                                 (1 if cpu_confirmed else None, [], 0, []))
+                                 (1, [], 1, ["hana"]) if cpu_confirmed else (1, ["hana"], 0, []))
                 self.assertEqual(hidden.aws.shared[0].used, 2)
                 self.assertEqual(cell.limit, 1 if cpu_confirmed else None)
                 rendered = test_memory_hover.MemoryHoverTests().page_expression(
                     "limitCell(data.cell, data.words, 'aws')",
                     {"cell": snapshot_codec.snapshot_value(cell), "words": limits_view.PAGE_WORDS}, limits=True)
                 assert isinstance(rendered, str)
-                if cpu_confirmed:
-                    self.assertIn('data-lane-mark="run"', rendered)
-                    self.assertIn("lucide-loader-circle", rendered)
-                    self.assertIn('aria-label="1 running"', rendered)
-                else:
-                    self.assertNotIn('class="build-limit-mark ', rendered)
-                    self.assertNotIn("lucide-loader-circle", rendered)
-                    self.assertNotIn("running", rendered)
+                self.assertIn('data-lane-mark="run"', rendered)
+                self.assertIn("lucide-loader-circle", rendered)
 
 
 class MachineFactsLineTests(unittest.TestCase):
