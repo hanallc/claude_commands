@@ -367,40 +367,43 @@ def _follow_matches(claim: Mapping[str, object], outcome: style_ledger.Declarati
             return False
 
 
-def _follow_declarations(ledger: style_ledger.Ledger, effect: Mapping[str, object]) -> None:
-    identities = _texts(effect["finding_ids"])
-    tip = json_text(effect["tip"])
-    approved = style_proposals.approved_decision
-    if "outcomes" not in effect:
-        reading = ledger.follow_declarations(identities, tip, approved)
-        followed = tuple(outcome.finding.finding_id for outcome in reading.outcomes)
-        if reading.tip != tip or followed != identities:
-            raise StaleSelection(f"stale selection: follow read {followed} at {reading.tip}, "
-                                 + f"but cargo style read {identities} at {tip}")
-        return
+class _FollowApprovalChanged(Exception):
+    """The follow effect needs a new reading of all candidates."""
 
-    claims = reply_list(effect, "outcomes")
+
+def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str, ...], tip: str,
+                              claims: Sequence[Mapping[str, object]]) -> None:
     if (tuple(json_text(claim["finding_id"]) for claim in claims) != identities
             or len(set(identities)) != len(identities)):
         raise StaleSelection("stale selection: the follow outcomes do not match the candidate IDs")
     if ledger.synced_commit() != tip:
         raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
     mutations = {json_text(claim["finding_id"]): claim for claim in claims if _follow_mutates_finding(claim)}
+    if any(json_object(claim["declaration"])["status"] == "approval_unobserved" for claim in claims):
+        raise _FollowApprovalChanged
+    approvals = tuple(dict.fromkeys(
+        (Path(json_text(approval["path"])), json_text(approval["answer"]))
+        for claim in claims for approval in reply_list(claim, "approvals")
+    ))
+    approved = style_proposals.approved_decision
+
+    def check_approvals() -> None:
+        for issue, answer in approvals:
+            if answer not in ("approved", "unanswered") or approved(issue) != (answer == "approved"):
+                raise _FollowApprovalChanged
+
+    check_approvals()
     if not mutations:
         return
 
     def validate(reading: style_ledger.DeclarationReading) -> None:
+        check_approvals()
         if reading.tip != tip or tuple(outcome.finding.finding_id for outcome in reading.outcomes) != tuple(mutations):
             raise StaleSelection("stale selection: the ledger read different follow candidates or a different tip")
         for outcome in reading.outcomes:
             finding = outcome.finding
             identity = finding.finding_id
             claim = mutations[identity]
-            for approval in reply_list(claim, "approvals"):
-                issue = Path(json_text(approval["path"]))
-                answer = approval["answer"]
-                if answer not in ("approved", "unanswered") or approved(issue) != (answer == "approved"):
-                    raise StaleSelection(f"stale selection: the approval for {issue} changed before follow")
             if ledger.finding_anchor(finding) != _follow_anchor(claim["anchor"]) or not _follow_matches(claim, outcome):
                 raise StaleSelection(f"stale selection: the follow proof for {identity} changed")
             if isinstance(finding.state, style_ledger.Filed) and not isinstance(outcome, style_ledger.DeclarationRenamed):
@@ -413,6 +416,22 @@ def _follow_declarations(ledger: style_ledger.Ledger, effect: Mapping[str, objec
                         raise StaleSelection(f"stale selection: {error}") from error
 
     _ = ledger.follow_declarations(mutations, tip, approved, validate=validate)
+
+
+def _follow_declarations(ledger: style_ledger.Ledger, effect: Mapping[str, object]) -> None:
+    identities = _texts(effect["finding_ids"])
+    tip = json_text(effect["tip"])
+    if "outcomes" in effect:
+        try:
+            _follow_claimed_mutations(ledger, identities, tip, reply_list(effect, "outcomes"))
+            return
+        except _FollowApprovalChanged:
+            pass
+    reading = ledger.follow_declarations(identities, tip, style_proposals.approved_decision)
+    followed = tuple(outcome.finding.finding_id for outcome in reading.outcomes)
+    if reading.tip != tip or followed != identities:
+        raise StaleSelection(f"stale selection: follow read {followed} at {reading.tip}, "
+                             + f"but cargo style read {identities} at {tip}")
 
 
 def _refresh_decision(writer: style_proposals.DecisionWriter, effect: Mapping[str, object]) -> None:

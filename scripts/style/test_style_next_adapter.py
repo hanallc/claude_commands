@@ -387,17 +387,51 @@ class FollowEffectTests(LedgerTestCase):
             self.assertEqual(tuple(args[0]), mutations)
         self.assertEqual(self.held_rows(ledger.database), self.held_rows(baseline))
 
-    def test_follow_refuses_a_stale_approval_or_finding_without_writing(self) -> None:
-        ledger, effect, (move_id, _, _, _) = self.mixed_follow()
+    def follow_matches_full_read(self, ledger: style_ledger.Ledger, effect: dict[str, object]) -> style_ledger.DeclarationReading:
+        baseline = self.root / "python.sqlite"
+        style_ledger.backup_ledger(ledger.database, baseline)
+        identities = tuple(map(style_reader.json_text, style_reader.json_list(effect["finding_ids"])))
+        tip = style_reader.json_text(effect["tip"])
         context = style_next_adapter.EffectContext(ledger, self.repo)
+        with mock.patch.object(style_ledger, "_now", return_value="2026-12-05T15:00:00+00:00"):
+            with style_ledger.Ledger(self.repo, baseline) as python:
+                reading = python.follow_declarations(identities, tip, style_proposals.approved_decision)
+            with ledger.selection_write():
+                style_next_adapter.apply_effects(context, [effect])
+        self.assertEqual(self.held_rows(ledger.database), self.held_rows(baseline))
+        return reading
+
+    def test_follow_builds_a_rename_approved_after_the_reply(self) -> None:
+        ledger, effect, (move_id, rename_id, _, _) = self.mixed_follow()
         issue = self.root / "decision.md"
         approved = issue.read_text()
         _ = issue.write_text(approved.replace("unit: names\n", ""))
-        before = self.held_rows(ledger.database)
-        with self.assertRaisesRegex(StaleSelection, "approval .* changed"), ledger.selection_write():
-            style_next_adapter.apply_effects(context, [effect])
-        self.assertEqual(self.held_rows(ledger.database), before)
+        reading = ledger.declaration_reading((rename_id,), style_proposals.approved_decision)
+        outcome, = reading.outcomes
+        self.assertIsInstance(outcome, style_ledger.RenameAwaitingApproval)
+        claims = style_next_adapter.reply_list(effect, "outcomes")
+        effect["outcomes"] = [
+            {**claim, "declaration": {"status": "rename_awaiting_approval"},
+             "approvals": [{"path": str(issue), "answer": "unanswered"}]}
+            if claim["finding_id"] == rename_id else claim for claim in claims
+        ]
         _ = issue.write_text(approved)
+        _ = self.follow_matches_full_read(ledger, effect)
+        moved, renamed = ledger.named_held((move_id, rename_id))
+        self.assertEqual(moved.path, self.sources[1])
+        self.assertIsInstance(renamed.state, style_ledger.Built)
+
+    def test_follow_rereads_all_findings_when_approval_is_removed(self) -> None:
+        ledger, effect, (_, rename_id, _, _) = self.mixed_follow()
+        issue = self.root / "decision.md"
+        _ = issue.write_text(issue.read_text().replace("unit: names\n", ""))
+        _ = self.follow_matches_full_read(ledger, effect)
+        renamed, = ledger.named_held((rename_id,))
+        self.assertIsInstance(renamed.state, style_ledger.Filed)
+
+    def test_follow_refuses_a_stale_finding_without_writing(self) -> None:
+        ledger, effect, (move_id, _, _, _) = self.mixed_follow()
+        context = style_next_adapter.EffectContext(ledger, self.repo)
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("UPDATE held_findings SET anchor_commit=? WHERE finding_id=?",
                                    (self.initial_tip, move_id))
@@ -405,6 +439,21 @@ class FollowEffectTests(LedgerTestCase):
         with self.assertRaisesRegex(StaleSelection, f"follow proof for {move_id} changed"), ledger.selection_write():
             style_next_adapter.apply_effects(context, [effect])
         self.assertEqual(self.held_rows(ledger.database), before)
+
+    def test_follow_reads_only_the_requested_finding_facts_on_a_cold_ledger(self) -> None:
+        ledger, effect, (_, rename_id, _, _) = self.mixed_follow()
+        finding, = ledger.named_held((rename_id,))
+        anchor = ledger.finding_anchor(finding)
+        assert isinstance(anchor, style_ledger.FindingAnchor)
+        tip = style_reader.json_text(effect["tip"])
+        expected = {self.git("rev-parse", f"{commit}:{finding.path}") for commit in (anchor.commit, tip)}
+        with (mock.patch.object(style_config, "refill_reader", return_value=style_config.ReaderSource.RUST),
+              mock.patch.object(style_reader, "read_blob_facts", wraps=style_reader.read_blob_facts) as facts,
+              style_ledger.Ledger(self.repo, ledger.database) as cold):
+            reading = cold.follow_declarations((rename_id,), tip, style_proposals.approved_decision)
+        self.assertIsInstance(reading.outcomes[0], style_ledger.DeclarationRenamed)
+        requested = {blob for call in facts.call_args_list for blob in cast(tuple[Path, tuple[str, ...]], call.args)[1]}
+        self.assertEqual(requested, expected)
 
     def test_follow_validates_candidate_ids_and_keeps_the_legacy_read(self) -> None:
         ledger, effect, mutations = self.mixed_follow()

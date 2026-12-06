@@ -3188,6 +3188,7 @@ class Ledger:
         self.reader_module_declarations: dict[str, approved_renames.ModuleDeclarations | approved_renames.UnreadableDeclarationText] = {}
         self.crate_root_folders: dict[PurePosixPath, bool] = {}
         self._reader_prepared_commits: set[str] = set()
+        self._tip_facts: TipFacts = TipFacts.PREPARE
         self._withdrawing_superseded: bool = False
         self._reader_name_sites: dict[str, tuple[declarations.NameSites | declarations.UnreadableBody, ...]] = {}
         self._ancestors: dict[tuple[str, str], bool] = {}
@@ -3440,6 +3441,16 @@ class Ledger:
     def _synced_tip(self) -> RepositoryTip:
         return self._tip(self.synced_commit())
 
+    @contextmanager
+    def _on_demand_tip_facts(self) -> Generator[None]:
+        """Read facts only when a source proof needs them."""
+        previous = self._tip_facts
+        self._tip_facts = TipFacts.ON_DEMAND
+        try:
+            yield
+        finally:
+            self._tip_facts = previous
+
     def _tip(self, commit: str, *, facts: TipFacts = TipFacts.PREPARE) -> RepositoryTip:
         # Only full object names are immutable; resolve branch names before either cache.
         if not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -3451,7 +3462,7 @@ class Ledger:
                 self._tips[commit] = (_tip(self.repo, commit, reader_source=self._reader_source) if self._reader_source == style_config.ReaderSource.RUST
                                       else _read_tip(self.repo, commit))
             tip = self._tips[commit]
-        if (facts == TipFacts.PREPARE and self.reader_source == style_config.ReaderSource.RUST
+        if (facts == self._tip_facts == TipFacts.PREPARE and self.reader_source == style_config.ReaderSource.RUST
                 and not self._withdrawing_superseded
                 and tip.commit not in self._reader_prepared_commits):
             self.prepare_blob_facts(tuple(blob for path, blob in tip.blobs.items() if path.endswith(".rs")))
@@ -8938,7 +8949,7 @@ class Ledger:
 
         approved tells whether the user approved the decision at a path.
         """
-        with self._finding_observation():
+        with self._on_demand_tip_facts(), self._finding_observation():
             return self._declaration_reading(tuple(finding_ids), self._synced_tip(), approved)
 
     def _coordinate_commit(self, finding: HeldFinding) -> str:
@@ -9013,7 +9024,8 @@ class Ledger:
                 self._check_ticket_pipelines()
             return plan
 
-        return retry_on_change(attempt)
+        with self._on_demand_tip_facts():
+            return retry_on_change(attempt)
 
     def mark_built(self, finding_id: str) -> None:
         """Mark a filed finding built after a person checked that its change is in the code.
