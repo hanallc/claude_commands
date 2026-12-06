@@ -221,7 +221,7 @@ def check_current(observed: Observation, live: Observation) -> None:
 class DecisionInput:
     path: Path
     store: Path
-    production: Path
+    production: Path | None
 
 
 def _absolute_path(path: Path) -> str:
@@ -230,20 +230,23 @@ def _absolute_path(path: Path) -> str:
 
 def decisions_match(value: object, inputs: Sequence[DecisionInput]) -> bool:
     """Check the decision paths, owners, and bytes against the current Python inputs."""
-    reported: dict[str, tuple[str, str, str]] = {}
+    reported: dict[str, tuple[str, str | None, str]] = {}
     try:
         for item in json_list(value):
             fields = json_object(item)
             path = json_text(fields["path"])
             if path in reported:
                 return False
-            reported[path] = (json_text(fields["store"]), json_text(fields["production"]), json_text(fields["sha256"]))
+            production_value = fields["production"]
+            reported[path] = (json_text(fields["store"]), None if production_value is None else json_text(production_value),
+                              json_text(fields["sha256"]))
         expected = [(_absolute_path(item.path), item) for item in inputs]
         if reported.keys() != {path for path, _ in expected}:
             return False
         for path, item in expected:
             store, production, sha256 = reported[path]
-            if store != _absolute_path(item.store) or production != _absolute_path(item.production):
+            expected_production = None if item.production is None else _absolute_path(item.production)
+            if store != _absolute_path(item.store) or production != expected_production:
                 return False
             with item.path.open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:

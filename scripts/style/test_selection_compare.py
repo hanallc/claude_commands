@@ -554,7 +554,7 @@ def fake_next(repo: Path, database: Path, state_path: Path, ticket_id: str, init
     reply: dict[str, object] = {"schema": 1, "observed": {
         "main_tip": observed.main_tip, "synced_tip": observed.synced_tip, "unit_tip": observed.unit_tip,
         "rule_pins": observed.rule_pins, "ledger_revision": {"revision": revision.value},
-    }, "notes": [], "families": []}
+    }, "notes": [], "families": [], "decisions_read": []}
     if assigned:
         resumed, = assigned
         reply.update({"status": "resume", "ticket": resumed, "effects": []})

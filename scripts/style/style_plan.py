@@ -4206,7 +4206,7 @@ def _refill_decisions(folder: Path, unit: str, *, reads: list[style_next_adapter
     paths: dict[Path, tuple[Path, staff.StaffRow | None, bool]] = {}
 
     def scan(root: Path, row: staff.StaffRow | None, *, local: bool) -> None:
-        for path in record_store.stored_paths((root,), strict=reads is not None):
+        for path in record_store.stored_paths((root,)):
             _ = paths.setdefault(path, (root, row, local))
 
     for root in sorted(roots):
@@ -4220,9 +4220,8 @@ def _refill_decisions(folder: Path, unit: str, *, reads: list[style_next_adapter
     if reads is not None:
         for path, (root, row, _) in paths.items():
             document = row.doc if row is not None else None
-            if not isinstance(document, (staff.LiveDoc, staff.WrappedDoc)):
-                raise Refusal(f"{path}: no production document for the proposal store")
-            reads.append(style_next_adapter.DecisionInput(path, root, document.path))
+            production = document.path if isinstance(document, (staff.LiveDoc, staff.WrappedDoc)) else None
+            reads.append(style_next_adapter.DecisionInput(path, root, production))
         return ()
 
     owned = style_proposals.owned_decision_rules(unit)

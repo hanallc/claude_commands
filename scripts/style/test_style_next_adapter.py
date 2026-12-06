@@ -24,7 +24,7 @@ from unittest import mock
 
 from scripts.lib import berth_board
 from scripts.production.issues import Issue
-from scripts.production import staff
+from scripts.production import record_store, staff
 from scripts.style import rules, unit_files
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
 from scripts.style.ledger_test_support import LedgerTestCase, PARENT_FILE, ticket_owner_id
@@ -498,8 +498,8 @@ def without_approval(source: str) -> str:
     return "".join(line for line in source.splitlines(keepends=True) if not line.startswith("unit: "))
 
 
-def decision_reads(store: Path, production: Path, *paths: Path) -> list[dict[str, str]]:
-    return [{"path": str(path), "store": str(store), "production": str(production),
+def decision_reads(store: Path, production: Path | None, *paths: Path) -> list[dict[str, str | None]]:
+    return [{"path": str(path), "store": str(store), "production": None if production is None else str(production),
              "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
             for path in sorted(paths)]
 
@@ -821,12 +821,42 @@ class InstalledBinaryTests(StylePlanFixture):
     def test_a_dangling_markdown_symlink_restarts_refill(self) -> None:
         rule = self.rule("read")
         issue = self.approved_decision(rule, (), "rename")
+        link = issue.with_name("link.md")
+        link.symlink_to(issue)
+        self.sync()
+        reads = decision_reads(issue.parent, self.doc, issue, link)
+
+        def change() -> None:
+            link.unlink()
+            link.symlink_to("missing.md")
+
+        self.check_decision_reply({"decisions_read": reads}, change=change)
+
+    def test_a_file_named_dot_md_restarts_refill(self) -> None:
+        rule = self.rule("read")
+        issue = self.approved_decision(rule, (), "rename")
         self.sync()
 
         def change() -> None:
-            issue.with_name("dangling.md").symlink_to("missing.md")
+            _ = issue.with_name(".md").write_bytes(issue.read_bytes())
 
         self.check_decision_reply({"decisions_read": decision_reads(issue.parent, self.doc, issue)}, change=change)
+
+    def test_a_store_without_a_production_document_accepts_null(self) -> None:
+        rule = self.rule("read")
+        local = self.approved_decision(rule, (), "rename")
+        former = self.root / "former-issues"
+        former.mkdir()
+        issue = former / "decision.md"
+        _ = issue.write_bytes(local.read_bytes())
+        registry = record_store.state_root() / "review-folders" / ".unowned" / "proposal.json"
+        registry.parent.mkdir(parents=True)
+        _ = registry.write_text(json.dumps([str(former)]))
+        self.sync()
+
+        reads = decision_reads(local.parent, self.doc, local)
+        self.check_decision_reply({"decisions_read": reads + decision_reads(former, self.doc, issue)})
+        self.check_decision_reply({"decisions_read": reads + decision_reads(former, None, issue)}, matches=True)
 
     def test_the_observation_and_effects_share_the_ledger_write_lock(self) -> None:
         self.proposals_field(self.root / "proposals")
