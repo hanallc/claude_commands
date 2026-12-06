@@ -32,7 +32,7 @@ from scripts.style.approved_renames import AppliedInCode
 from scripts.style.ledger_test_support import (remove_generation_schema, LedgerTestCase, LedgerStatus, PARENT_FILE, style_unit_id)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.direct import phase_reservation, recorder_state
-from scripts.lib import berth_board
+from scripts.lib import berth_board, unit_runs
 from scripts.lib.berth_board import read_board as read_berth_board
 from scripts.production import staff
 from scripts.style.style_plan_test_support import StylePlanFixture
@@ -2775,6 +2775,53 @@ else:
             ledger.ticket_checkpoint("1583", checkpoint, str(directory.parent.parent), directory.name)
             self.assertEqual(ledger.release_merged_reservations(), ())
         self.assertEqual(self.released(calls), [])
+
+    def test_holder_retry_preserves_a_merged_tickets_phase_after_phase_release_refuses(self) -> None:
+        directory = self.checkpoint_phase_in_names_worktree()
+        path = self.sources[2]
+        types = self.root / "types"
+        _ = self.git("worktree", "add", "-q", "-b", "demo-style-types", str(types), "style/main")
+        rule = self.rule("berth-claim-1590")
+        with self.ledger() as ledger:
+            ledger.ticket_add("1590", ticket_owner_id("types"), "read", "types", "crates/beta", [path], [rule])
+            ledger.ticket_assign("1590", "demo-style-types")
+            _ = ledger.ticket_base("1590")
+        self.checkpoint_ticket("1590", path, rule, worktree=types)
+        run = self.root / "ticket-run-1590"
+        peer = phase_reservation.phase_directory(run, "7")
+        _ = phase_reservation.enroll(peer, "7", "board_ready")
+        peer_record = peer / phase_reservation.STATE_FILE
+        original = peer_record.read_text()
+        _ = peer_record.write_text("{")
+        calls = self.fake_berth_release(directors=("phase-1583", "director", "unlinked-phase"))
+        with self.ledger() as ledger, mock.patch.object(berth_board, "read_board", side_effect=read_berth_board):
+            ledger.ticket_checkpoint("1590", self.tip, str(run), "7")
+            self.assertIsInstance(ledger.ticket_merge("1589"), style_ledger.MergedWithPendingHolderRelease)
+            with closing(sqlite3.connect(ledger.database)) as connection:
+                candidates = cast(list[tuple[str]], connection.execute(
+                    "SELECT reservation FROM ticket_berth_releases ORDER BY reservation").fetchall())
+            self.assertEqual(candidates, [("director",), ("phase-1583",), ("unlinked-phase",)])
+            self.assertEqual(ledger.ticket_merge("1583"), ())
+            self.assertEqual(ledger.ticket_get("1583")["state"], "merged")
+            releases = ledger.release_merged_reservations("1583")
+            self.assertTrue(any(release.still_held and "not checkpoint" in release.line for release in releases))
+            self.assertEqual(self.released(calls), [])
+
+        _ = peer_record.write_text(original)
+        runs = self.root / "runs"
+        active = phase_reservation.phase_directory(runs / "another-run", "7")
+        _ = phase_reservation.enroll(active, "7", "board_ready")
+        _ = (active / phase_reservation.WORKTREE_FILE).write_text(str(self.unit) + "\n")
+        self.assertTrue(phase_reservation.record_active(
+            active, phase_reservation.Acquisition("unlinked-phase", "run", self.tip)))
+        with (self.ledger() as ledger,
+              mock.patch.object(unit_runs, "run_roots", return_value=(runs,)),
+              mock.patch.object(berth_board, "read_board", side_effect=AssertionError("read the holder board"))):
+            releases = ledger.release_merged_reservations()
+            self.assertTrue(any(release.still_held and "not checkpoint" in release.line for release in releases))
+            self.assertEqual(self.released(calls), ["director"])
+            self.assertEqual(phase_reservation.saved_ticket_claim(directory, "1583"), "phase-1583")
+            self.assertEqual(phase_reservation.read_state(active)["kind"], phase_reservation.ACTIVE)
 
     def test_reconcile_continues_after_a_pending_release(self) -> None:
         self.sync()

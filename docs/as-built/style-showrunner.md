@@ -623,21 +623,20 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   The merge saves the IDs and marks the ticket merged in one transaction.
   If the lookup fails, the ticket stays checkpointed and the merge reports a pending release.
   The merge validates its ticket's phase record before it changes the ticket state.
-  The merge excludes claims from live tickets' exact rows and phase records.
-  A pending checkpoint publication also protects the claim in its phase record.
+  Merge capture and retry use the same phase claim check.
+  The check reads the claims named by unmerged tickets and pending checkpoint publications.
+  It also reads the phase records on the holder worktree, including records from merged tickets.
+  Only a phase release can send a claim named by a phase record to Berth.
   If a peer phase record is unreadable, the merge saves the candidate IDs and reports a pending release.
-  Before release, the retry checks those IDs against the peer records.
-  A final ticket's saved phase reference on the same worktree defers a holder release until the phase release clears.
-  Reconcile records the pending result and continues with the tickets that can merge independently.
+  A retry reads the phase records again before it sends a saved claim to Berth.
+  An unreadable phase record keeps the release pending.
+  The retry deletes the saved release if a live ticket uses the worktree or a phase record names the claim.
+  Reconcile continues with tickets that can merge independently.
+  Refill retries saved IDs. This preserves claims acquired after the merge.
   The director's edit hook runs Berth directly.
   A phase record failure permits the edit and writes to `cargo-berth/style-claim-errors.log` in the common Git directory.
   A release refusal keeps the saved claim ID pending.
-  Before each saved holder release, check for an assigned or checkpointed ticket on the worktree.
-  Also check whether a live ticket names the claim in an exact row or a phase record.
-  If either check finds a live ticket, delete the saved release and keep the claim.
-  An unreadable live phase record keeps a saved holder release pending.
   Refill retries saved releases under its lock before it reads the board for selection.
-  A claim acquired after the merge is outside the saved IDs.
   Refill leaves queued tickets in place if Berth cannot confirm release.
   Never stage plans, `docs/style-production/` or pinned rules.
 - **N=1 no-change ticket:** one assigned ticket with no tracked diff makes no commit.

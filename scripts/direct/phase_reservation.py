@@ -1106,6 +1106,13 @@ def _read_release_state(path: Path) -> object:
         raise StateRefused(f"{path}: the phase reservation record is unreadable: {error}") from error
 
 
+def _active_claim(path: Path, fields: dict[str, object]) -> str:
+    claim = _recorded(fields)
+    if not claim.strip():
+        raise StateRefused(f"{path}: the active phase record needs a reservation ID")
+    return claim
+
+
 def saved_ticket_claim(phase_dir: Path, ticket: str, *, publishing: bool = False) -> str:
     """Read the claim in the phase record that a checkpoint or publication names."""
     path = phase_dir / STATE_FILE
@@ -1115,16 +1122,78 @@ def saved_ticket_claim(phase_dir: Path, ticket: str, *, publishing: bool = False
         return ""
     fields = _object(state)
     if publishing and fields.get("kind") == ACTIVE:
-        claim = _recorded(fields)
-        if not claim.strip():
-            raise StateRefused(f"{path}: the active phase record needs a reservation ID")
-        return claim
+        return _active_claim(path, fields)
     record = _pending_release_record(path, state)
     if not isinstance(record, PendingPhaseRelease):
         return ""
     if record.ticket != ticket:
         raise StateRefused(f"{path}: the pending phase record does not name ticket {ticket}")
     return record.reservation_id
+
+
+def _phase_record_worktree(directory: Path | None, run: Path, record: staff.StaffSnapshot) -> Path | None:
+    if directory is not None:
+        checkout = phase_worktree_override(directory)
+        if checkout is not None:
+            return checkout.resolve()
+    owner = unit_runs.recorded_run_owner(unit_runs.read_run_fields(run), record)
+    if isinstance(owner, unit_runs.RunOwnerUnrecorded):
+        owner = next((row for row in record.rows if unit_runs.points_to_run(row, run)), owner)
+    if isinstance(owner, staff.StaffRow) and not isinstance(owner.worktree, staff.WorktreeUnfilled):
+        return owner.worktree.path.resolve()
+    return None
+
+
+def _worktree_phase_claim(path: Path, run: Path, worktree: Path, record: staff.StaffSnapshot) -> str:
+    directory = path.parent if path.parent != run else None
+    try:
+        state = _read_release_state(path)
+    except FileNotFoundError:
+        return ""
+    except StateRefused:
+        if directory is None or _phase_record_worktree(directory, run, record) in (None, worktree):
+            raise
+        return ""
+
+    fields = _object(state)
+    if directory is None and (phase := _state_phase(fields)):
+        directory = phase_directory(run, phase)
+    if fields.get("kind") == ACTIVE:
+        checkout = _phase_record_worktree(directory, run, record)
+        return _active_claim(path, fields) if checkout in (None, worktree) else ""
+
+    try:
+        pending = _pending_release_record(path, state)
+    except StateRefused:
+        if _phase_record_worktree(directory, run, record) in (None, worktree):
+            raise
+        return ""
+    if pending == "inactive":
+        return ""
+    checkout = (worktree_records.resolve_saved_path(pending.worktree).resolve() if pending.worktree is not None
+                else _phase_record_worktree(directory, run, record))
+    return pending.reservation_id if checkout in (None, worktree) else ""
+
+
+def worktree_phase_claims(worktree: Path, checked: set[Path]) -> set[str]:
+    """Read the phase claims on the holder worktree."""
+    record = staff.local_snapshot()
+    runs = {run.resolve() for run in unit_runs.run_folders()}
+    runs.update(row.run.path.resolve() for row in record.rows if isinstance(row.run, staff.OpenRun))
+    runs.update(directory.parent.parent.resolve() for directory in checked)
+    claims: set[str] = set()
+    for run in sorted(runs):
+        try:
+            directories = tuple((run / PHASES_DIR).iterdir())
+        except FileNotFoundError:
+            directories = ()
+        for directory in (run, *(path for path in directories if path.is_dir())):
+            if directory in checked:
+                continue
+            claim = _worktree_phase_claim(directory / STATE_FILE, run, worktree, record)
+            if claim:
+                claims.add(claim)
+    return claims
 
 
 def release_held(phase_dir: Path, ticket: str, merged: str) -> str:

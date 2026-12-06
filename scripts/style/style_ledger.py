@@ -1560,8 +1560,8 @@ class MergedWithPendingHolderRelease:
 TicketMergeResult = tuple[FindingNotBuilt, ...] | HeldReservationRelease | MergedWithPendingHolderRelease
 
 
-class _LivePhaseRecordUnreadable(Exception):
-    """A live ticket's phase record cannot identify its claim."""
+class _PeerPhaseRecordUnreadable(Exception):
+    """A peer phase record cannot identify its claim."""
 
 
 @dataclass(frozen=True)
@@ -5393,7 +5393,7 @@ class Ledger:
                 if target == "merged":
                     try:
                         pending = self._capture_holder_releases(ticket)
-                    except _LivePhaseRecordUnreadable as error:
+                    except _PeerPhaseRecordUnreadable as error:
                         holder_release_pending = f"ticket {id}: holder releases stay pending: {error}"
                     else:
                         if pending is not None:
@@ -5902,9 +5902,6 @@ class Ledger:
         return row.path.resolve() if isinstance(row, staff.PresentWorktree | staff.RemovedWorktree) else None
 
     def _holder_has_live_ticket(self, id: str, unit: str, worktree: Path) -> bool:
-        return self._holder_has_ticket(id, unit, worktree, "t.state IN ('assigned','checkpointed')")
-
-    def _holder_has_ticket(self, id: str, unit: str, worktree: Path, condition: str) -> bool:
         if self._has_berth_table("ticket_berth_worktrees"):
             join = "LEFT JOIN ticket_berth_worktrees w ON w.ticket=t.id "
             column = "coalesce(w.worktree,'')"
@@ -5913,7 +5910,7 @@ class Ledger:
             column = "''"
         rows = cast(list[tuple[str, str]], self._connection.execute(
             f"SELECT DISTINCT t.unit,{column} FROM tickets t {join}"
-            + f"WHERE t.id<>? AND {condition}", (id,)).fetchall())
+            + "WHERE t.id<>? AND t.state IN ('assigned','checkpointed')", (id,)).fetchall())
         for owner, path in rows:
             if path:
                 if path == str(worktree):
@@ -5922,31 +5919,35 @@ class Ledger:
                 return True
         return False
 
-    def _pending_phase_claim_ids(self) -> set[str]:
-        if not self._has_berth_table("ticket_berth_claims"):
-            return set()
-        return {reservation for (reservation,) in cast(list[tuple[str]], self._connection.execute(
-            "SELECT c.reservation FROM ticket_berth_claims c JOIN tickets t ON t.id=c.ticket "
-            + "WHERE c.released=0 OR t.state NOT IN ('merged','dropped')").fetchall())}
-
-    def _live_phase_record_claim_ids(self, id: str) -> set[str]:
+    def _holder_release_exclusions(self, worktree: Path) -> set[str]:
+        """Read the claims that only a phase may release."""
         from scripts.direct import phase_reservation
 
+        claims: set[str] = set()
+        if self._has_berth_table("ticket_berth_claims"):
+            claims.update(reservation for (reservation,) in cast(list[tuple[str]], self._connection.execute(
+                "SELECT c.reservation FROM ticket_berth_claims c JOIN tickets t ON t.id=c.ticket "
+                + "WHERE c.released=0 OR t.state NOT IN ('merged','dropped')").fetchall()))
         rows = cast(list[tuple[str, str, str, int]], self._connection.execute(
             "SELECT ticket,session_dir,phase,max(publishing) FROM ("
             + "SELECT id AS ticket,reservation_session_dir AS session_dir,reservation_phase AS phase,0 AS publishing "
-            + "FROM tickets WHERE id<>? AND state NOT IN ('merged','dropped') AND reservation_session_dir!='' "
-            + "UNION ALL SELECT ticket,session_dir,phase,1 FROM ticket_publications WHERE ticket<>? AND session_dir!=''"
-            + ") GROUP BY ticket,session_dir,phase", (id, id)).fetchall())
-        claims: set[str] = set()
+            + "FROM tickets WHERE reservation_session_dir!='' "
+            + "UNION ALL SELECT ticket,session_dir,phase,1 FROM ticket_publications WHERE session_dir!=''"
+            + ") GROUP BY ticket,session_dir,phase").fetchall())
+        checked: set[Path] = set()
         for ticket, session, phase, publishing in rows:
-            directory = phase_reservation.phase_directory(Path(session), phase)
+            directory = phase_reservation.phase_directory(Path(session).resolve(), phase)
             try:
                 claim = phase_reservation.saved_ticket_claim(directory, ticket, publishing=bool(publishing))
             except (OSError, ValueError) as error:
-                raise _LivePhaseRecordUnreadable(f"ticket {ticket}: {error}") from error
+                raise _PeerPhaseRecordUnreadable(f"ticket {ticket}: {error}") from error
+            checked.add(directory)
             if claim:
                 claims.add(claim)
+        try:
+            claims.update(phase_reservation.worktree_phase_claims(worktree, checked))
+        except (OSError, ValueError, RecursionError) as error:
+            raise _PeerPhaseRecordUnreadable(str(error)) from error
         return claims
 
     def _capture_holder_releases(self, ticket: TicketRecord) -> HeldReservationRelease | None:
@@ -5956,10 +5957,9 @@ class Ledger:
         id, unit = ticket["id"], ticket["unit"]
         try:
             session, phase = self._ticket_reservation(id)
-            phase_claim = ""
             if session:
                 directory = phase_reservation.phase_directory(Path(session), phase)
-                phase_claim = phase_reservation.saved_ticket_claim(directory, id)
+                _ = phase_reservation.saved_ticket_claim(directory, id)
             journal = self.git_common_directory(self.repo) / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE
             try:
                 _ = journal.stat()
@@ -5981,26 +5981,18 @@ class Ledger:
                 raise LedgerError(board.reason)
             if not board.configured:
                 raise LedgerError("the Berth journal exists but the repository is unconfigured")
-            phase_claims = self._pending_phase_claim_ids()
-            phase_claims.add(phase_claim)
             claims = [claim.reservation_id for claim in board.reservations()
-                      if claim.lifecycle in ("active", "outstanding")
-                      and claim.holder_worktree_root.resolve() == worktree
-                      and claim.reservation_id not in phase_claims]
+                      if claim.lifecycle in ("active", "outstanding") and claim.holder_worktree_root.resolve() == worktree]
             if not claims:
                 return None
             try:
-                live_claims = self._live_phase_record_claim_ids(id)
-            except _LivePhaseRecordUnreadable:
+                excluded = self._holder_release_exclusions(worktree)
+            except _PeerPhaseRecordUnreadable:
                 self._save_holder_releases(id, worktree, claims)
                 raise
-            claims = [claim for claim in claims if claim not in live_claims]
-            if not claims:
-                return None
-            if self._holder_has_ticket(id, unit, worktree,
-                                       "t.state IN ('merged','dropped') AND t.reservation_session_dir!=''"):
-                raise LedgerError(f"{worktree}: another ticket still has a saved phase release")
-            self._save_holder_releases(id, worktree, claims)
+            claims = [claim for claim in claims if claim not in excluded]
+            if claims:
+                self._save_holder_releases(id, worktree, claims)
             return None
         except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, staff.StaffRefused) as error:
             return HeldReservationRelease(f"ticket {id}: berth holder release stays pending: {error}", True)
@@ -6070,14 +6062,10 @@ class Ledger:
                         (reservation, ticket)).fetchone() is None:
                         continue
                     try:
-                        needed = (self._holder_has_live_ticket(ticket, unit, Path(worktree))
-                                  or reservation in self._pending_phase_claim_ids()
-                                  or reservation in self._live_phase_record_claim_ids(ticket))
-                        if not needed and self._holder_has_ticket(
-                                ticket, unit, Path(worktree),
-                                "t.state IN ('merged','dropped') AND t.reservation_session_dir!=''"):
-                            raise LedgerError(f"{worktree}: another ticket still has a saved phase release")
-                    except _LivePhaseRecordUnreadable as error:
+                        holder = Path(worktree)
+                        needed = (self._holder_has_live_ticket(ticket, unit, holder)
+                                  or reservation in self._holder_release_exclusions(holder))
+                    except _PeerPhaseRecordUnreadable as error:
                         pending = HeldReservationRelease(f"ticket {ticket}: holder releases stay pending: {error}", True)
                         if pending not in releases:
                             releases.append(pending)

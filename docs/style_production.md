@@ -610,15 +610,16 @@ This includes claims without a session mapping.
 The merge saves the IDs in the same transaction that marks the ticket merged.
 A lookup failure reports a pending release and leaves the ticket checkpointed.
 The merge validates its ticket's phase record before it changes the ticket state.
-The merge excludes claims from live tickets' exact rows and phase records.
-A pending checkpoint publication also protects the claim in its phase record.
+Merge capture and retry use the same phase claim check.
+The check reads the claims named by unmerged tickets and pending checkpoint publications.
+It also reads the phase records on the holder worktree, including records from merged tickets.
+Only a phase release can send a claim named by a phase record to Berth.
 If a peer phase record is unreadable, the merge saves the candidate IDs and reports a pending release.
-Before release, the retry checks those IDs against the peer records.
-A final ticket's saved phase reference on the same worktree defers a holder release until the phase release clears.
-Reconcile records the pending result and continues with the tickets that can merge independently.
+A retry reads the phase records again before it sends a saved claim to Berth.
+An unreadable phase record keeps the release pending.
+The retry deletes the saved release if a live ticket uses the worktree or a phase record names the claim.
+Reconcile continues with tickets that can merge independently.
 Refill retries saved IDs. This preserves claims acquired after the merge.
-The retry deletes the saved holder release if a live ticket uses the worktree or names the claim.
-An unreadable live phase record keeps a saved holder release pending.
 After the merge, run `style_ledger.py ticket merge --repo <checkout> --id <ticket>` to release claims and wake units waiting for sync.
 Send the owning director `ticket <id> merged; refill.`
 For each `has no applied check` line that merge prints, check the change in the
