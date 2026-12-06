@@ -145,6 +145,34 @@ class StylePlanTests(StylePlanFixture):
             self.assertIsInstance(parked.state, style_ledger.Filed)
             self.assertIsInstance(parked.build_ticket, style_ledger.NoBuildTicket)
 
+    def test_refill_skips_a_refused_rename_before_it_can_block_on_a_checkpoint(self) -> None:
+        rule = self.rule("read")
+        probe, gauge = "crates/alpha/src/probe.rs", "crates/alpha/src/gauge.rs"
+        issue = self.file_rename_decision(rule, ((probe, "Rename probe.rs to frame_log.rs and rename its tests too."),))
+        with self.ledger() as ledger:
+            unit = ticket_owner_id("names")
+            finding, = ledger.proposal_findings(issue)
+            ledger.ticket_add("1", unit, "read", "names", "crates/alpha", [probe], [rule])
+            ledger.ticket_assign("1", "demo-style-names")
+            _ = ledger.ticket_base("1")
+            _ = (self.unit / probe).write_text("pub fn checkpoint_work() {}\n")
+            _ = self.git("commit", "-qam", "Waiting ticket", cwd=self.unit)
+            checkpoint = self.git("rev-parse", "HEAD", cwd=self.unit)
+            self.record(rule, probe, checkpoint, "1")
+            ledger.ticket_checkpoint("1", checkpoint)
+            ledger.ticket_add("2", unit, "proposal", "names", "crates/alpha", [probe], [rule],
+                              proposal=str(issue), finding_ids=(finding.finding_id,))
+            ledger.ticket_add("3", unit, "read", "names", "crates/alpha", [gauge], [rule])
+            with mock.patch.object(style_proposals, "proposal_command"):
+                code, output, errors = self.run_next()
+            self.assertEqual(code, 0, output + errors)
+            self.assertIn(f"skipped 2: {finding.finding_id}: cannot parse all file renames in {probe}\n", output)
+            self.assertIn("phase written: 3\n", output)
+            self.assertEqual(ledger.ticket_get("1")["state"], "checkpointed")
+            self.assertEqual(ledger.ticket_get("2")["state"], "dropped")
+            self.assertEqual(ledger.ticket_get("3")["state"], "assigned")
+            self.assertEqual(ledger.ticket_get("3")["base"], checkpoint)
+
     def test_decision_refill_holds_a_file_rename_whose_busy_file_names_it_only_at_the_unit_base(self) -> None:
         rule = self.rule("read")
         issue = self.file_rename_decision(rule, (("crates/alpha/src/probe.rs", "Rename probe.rs to frame_log.rs"),))

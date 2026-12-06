@@ -5435,6 +5435,20 @@ class Ledger:
         branch = "refs/heads/" + branch.removeprefix("refs/heads/")
         _ = self._ticket_transition(id, "assigned", branch=branch)
 
+    def assign_refill_ticket(self, id: str, branch: str) -> bool:
+        """Assign the ticket or report a refused reservation."""
+        try:
+            self.ticket_assign(id, branch)
+        except TicketReservationRefused as error:
+            self.skip_refused_ticket(id, str(error))
+            return False
+        return True
+
+    def skip_refused_ticket(self, id: str, reason: str) -> None:
+        """Release a refused queued ticket and report its reason."""
+        self.ticket_drop(id, queued_only=True)
+        print(f"skipped {id}: {reason}")
+
     @_ticket_operation("base")
     def ticket_base(self, id: str) -> str:
         """Remember the assigned branch's start before publishing its first phase."""

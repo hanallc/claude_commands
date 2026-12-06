@@ -3476,18 +3476,15 @@ def _select_observed_phase(
     saved_waits: list[WaitingForMerge | WaitingForSync] = []
     refused_tickets: set[str] = set()
 
-    def skip_refused_ticket(ticket_id: str, error: style_ledger.TicketReservationRefused) -> None:
-        ledger.ticket_drop(ticket_id, queued_only=True)
+    def skip_refused_ticket(ticket_id: str, reason: str) -> None:
+        ledger.skip_refused_ticket(ticket_id, reason)
         refused_tickets.add(ticket_id)
-        print(f"skipped {ticket_id}: {error}")
 
     def assign_for_refill(ticket_id: str) -> bool:
-        try:
-            ledger.ticket_assign(ticket_id, branch)
-        except style_ledger.TicketReservationRefused as error:
-            skip_refused_ticket(ticket_id, error)
-            return False
-        return True
+        if ledger.assign_refill_ticket(ticket_id, branch):
+            return True
+        refused_tickets.add(ticket_id)
+        return False
 
     def wait_for_destination(ticket: style_ledger.TicketRecord) -> bool:
         try:
@@ -3496,7 +3493,7 @@ def _select_observed_phase(
             print(f"waiting {ticket['id']}: {error}")
             return True
         except style_ledger.TicketReservationRefused as error:
-            skip_refused_ticket(ticket["id"], error)
+            skip_refused_ticket(ticket["id"], str(error))
             return True
         return False
 
@@ -3519,12 +3516,16 @@ def _select_observed_phase(
             if in_scope and ticket["kind"] == "proposal" and structure_files.intersection(edits.of_ticket(ticket)):
                 continue
             if in_scope and isinstance(predecessor, WaitingCheckpoint):
+                origin = ledger.ticket_origin(ticket["id"])
+                findings = edits.ticket_findings(origin) if isinstance(origin, style_ledger.ApprovedProposal) else ()
+                rename_plan = style_ledger.ticket_file_renames(findings)
+                if isinstance(rename_plan, style_ledger.RefusedReservation):
+                    skip_refused_ticket(ticket["id"], rename_plan.reason)
+                    continue
                 if uncertain:
                     if build_turn:
                         continue
                     raise style_ledger.LedgerError("selected footprint is uncertain")
-                origin = ledger.ticket_origin(ticket["id"])
-                findings = edits.ticket_findings(origin) if isinstance(origin, style_ledger.ApprovedProposal) else ()
                 checkpoint = checkpoint_selection(predecessor, ledger, changes, edits.of_ticket(ticket), findings)
                 if isinstance(checkpoint, WaitingForMerge):
                     if not build_turn:
@@ -4037,8 +4038,12 @@ def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch)
             for ticket in assigned:
                 restore_ticket_worker(run, row.worktree, plan, ticket["id"], ticket_paths(ledger, ticket, row.worktree))
         if style_config.refill_selection() == style_config.ReaderSource.RUST:
-            return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
-                                    resolver.record)
+            try:
+                return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
+                                        resolver.record)
+            except style_next_adapter.RefillNeedsReselection:
+                # The Python selector parks refused findings before it creates a new ticket.
+                pass
         waiting = tuple(ticket for ticket in opened if ticket["state"] == "checkpointed")
         if len(waiting) >= 2:
             ticket = waiting[0]
