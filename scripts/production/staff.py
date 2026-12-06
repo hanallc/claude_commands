@@ -2852,7 +2852,8 @@ class _PublicationFiles(Protocol):
     def reserve_publication(self, operation: UUID, purpose: str, names: tuple[_PublicationName, ...],
                             destination: _PublicationName, /, *,
                             destination_is_managed: bool = True) -> _PublicationReservation: ...
-    def pending_publication(self, purpose: str, /) -> _PublicationReservation | None: ...
+    def pending_publication(self, purpose: str, names: tuple[_PublicationName, ...], /, *,
+                            operation: UUID | None = None) -> _PublicationReservation | None: ...
     def settle_publication(self, reservation: _PublicationReservation, /) -> None: ...
     def publication_proof(self, operation: UUID, purpose: str, destination: _PublicationName,
                           names: tuple[_PublicationName, ...], /, *,
@@ -2896,12 +2897,34 @@ def _staff_publication_proof(peer: PeerStaffPublication, purpose: str) -> StaffP
     return StaffPublication(peer.operation, purpose)
 
 
-def _names_for_paths(files: _PublicationFiles, paths: tuple[Path, ...]) -> tuple[_PublicationName, ...]:
+def _names_for_paths(files: _PublicationFiles, paths: tuple[Path, ...], *,
+                     verify_assignments: bool = True) -> tuple[_PublicationName, ...]:
     try:
         return tuple(dict.fromkeys(name for path in paths
-                                   for name in files.checkout_publication_names(path, verify_assignments=True)))
+                                   for name in files.checkout_publication_names(
+                                       path, verify_assignments=verify_assignments)))
     except (OSError, ValueError) as error:
         raise StaffRefused(str(error)) from error
+
+
+def _recovery_names(
+    *locations: SessionLaunchFolder | PresentWorktree | RemovedWorktree | WorktreeUnfilled,
+) -> tuple[_PublicationName, ...]:
+    from scripts.agents import remote
+
+    local = remote.local_machine()
+    paths = tuple(location.path for location in locations if not isinstance(location, WorktreeUnfilled)
+                  and same_worktree_host(location.machine, local))
+    return _names_for_paths(_publication_files(), paths, verify_assignments=False)
+
+
+def _require_publication_owner() -> None:
+    try:
+        reply = _remote(["--publication", "", "show", "--snapshot", "--gzip"])
+    except StaffUnreadable as error:
+        raise StaffRefused("the staff owner did not confirm publication support") from error
+    if not isinstance(reply, dict) or cast(dict[str, object], reply).get("completeness") != StaffCompleteness.COMPLETE:
+        raise StaffRefused("the staff owner did not confirm a complete publication snapshot")
 
 
 def _require_unmanaged_peer(machine: str, paths: tuple[Path, ...]) -> None:
@@ -2927,15 +2950,15 @@ def _publication_receipt(publication: StaffPublication) -> tuple[StaffSnapshot, 
     return record, receipt if receipt is not None else MissingPublicationReceipt.ABSENT
 
 
-def _recover_committed_location(purpose: str, recover: Callable[[StaffSnapshot], StaffRow | None],
+def _recover_committed_location(purpose: str, pending: _PublicationReservation | None,
+                                recover: Callable[[StaffSnapshot], StaffRow | None],
                                 *, wait: bool, lock_row: StaffId | None = None) -> StaffRow | None:
-    files = _publication_files()
-    pending = files.pending_publication(purpose)
     if pending is None:
         return None
+    files = _publication_files()
     with (files.hold_publication_names(pending.protected_names, wait=wait),
           row_operation(lock_row) if lock_row is not None else nullcontext()):
-        current = files.pending_publication(purpose)
+        current = files.pending_publication(purpose, pending.protected_names, operation=pending.operation)
         if current is None:
             return None
         if current != pending:
@@ -2998,6 +3021,8 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
         if prepare is not None:
             _ = prepare()
         return write() if is_owner() else _remote_row(command)
+    if not is_owner():
+        _require_publication_owner()
     with files.hold_publication_names(names, wait=wait):
         if names != _names_for_paths(files, paths):
             raise StaffRefused("the managed output changed during staff publication")
@@ -3174,17 +3199,19 @@ def recover_clone_publication(name: str, identity: StaffId, folder: SessionLaunc
                               home: SessionHome, provenance: ProducerClone | NotAClone) -> StaffRow | None:
     """Confirm the saved fork at the staff authority before another admission."""
     purpose = _publication_purpose(_clone_command(name, identity, folder, home, provenance))
+    names = _recovery_names(folder)
+    files = _publication_files()
 
     def recover(record: StaffSnapshot) -> StaffRow | None:
         return _confirmed_clone(record, name, identity, folder, home, provenance)
 
-    if row := _recover_committed_location(purpose, recover, wait=True):
+    if row := _recover_committed_location(purpose, files.pending_publication(purpose, names), recover, wait=True):
         return row
     record = authority_snapshot()
     if record.completeness is StaffCompleteness.INCOMPLETE:
         raise StaffUnreadable("the staff authority snapshot is incomplete")
     if row := recover(record):
-        if _publication_files().pending_publication(purpose) is not None:
+        if files.pending_publication(purpose, names) is not None:
             raise StaffUnreadable("the saved clone publication is unconfirmed")
         return row
     if any(identity in (row.id, row.current_session) or row.name.casefold() == name.casefold()
@@ -3387,20 +3414,40 @@ def _transfer_producer_command(identity: StaffId, session: StaffId, home: Sessio
             "--machine", folder.machine, "--path", str(folder.path)]
 
 
+def _pending_transfer(files: _PublicationFiles, row: StaffRow | None, session: StaffId,
+                      home: SessionHome, folder: PresentWorktree, purpose: str) -> _PublicationReservation | None:
+    names = _recovery_names(row.worktree if row is not None else WORKTREE_UNFILLED, folder)
+    if names or row is None or (row.current_session, row.home, row.worktree) != (session, home, folder):
+        return files.pending_publication(purpose, names)
+    record = authority_snapshot()
+    if record.completeness is StaffCompleteness.INCOMPLETE:
+        raise StaffUnreadable("the staff authority snapshot is incomplete")
+    matches = [pending for operation, receipt in record.publication_receipts.items()
+               if receipt.purpose == purpose and receipt.outcome is PublicationOutcome.COMMITTED
+               and (pending := files.pending_publication(purpose, names, operation=operation)) is not None]
+    if len(matches) > 1:
+        raise StaffRefused("several staff publication journals match this transfer")
+    return matches[0] if matches else None
+
+
 @contextmanager
 def hold_producer_transfer(row: StaffRow, session: StaffId, home: SessionHome,
                            folder: PresentWorktree) -> Generator[None]:
     """Hold the transfer names before the caller takes the producer row lock."""
     files = _publication_files()
     purpose = _publication_purpose(_transfer_producer_command(row.id, session, home, folder))
-    pending = files.pending_publication(purpose)
+    pending = _pending_transfer(files, row, session, home, folder, purpose)
     if pending is not None:
         with files.hold_publication_names(pending.protected_names, wait=False):
+            if not is_owner():
+                _require_publication_owner()
             yield
         return
     paths = ((row.worktree.path, folder.path) if isinstance(row.worktree, (PresentWorktree, RemovedWorktree))
              else (folder.path,))
     with files.hold_checkout_publication(*paths):
+        if not is_owner() and _recovery_names(row.worktree, folder):
+            _require_publication_owner()
         yield
 
 
@@ -3432,7 +3479,9 @@ def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, fo
         return changed
     try:
         if not isinstance(_peer_staff_publication.get(), PeerStaffPublication):
-            result = _recover_committed_location(_publication_purpose(command), recover, wait=False, lock_row=identity)
+            purpose = _publication_purpose(command)
+            pending = _pending_transfer(_publication_files(), current, session, home, folder, purpose)
+            result = _recover_committed_location(purpose, pending, recover, wait=False, lock_row=identity)
             if result is not None:
                 return result
         return _publish_staff_location(command, folder, edit, previous=previous, lock_row=identity, wait=False)

@@ -19,14 +19,16 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
-from scripts.agents import remote
+from scripts.agents import remote, staff_record
 from scripts.copies import shell_syntax
 from scripts.hooks import showrunner_guard
 from scripts.lib.fork_test_support import forked_main
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import production_doc, production_lifecycle as lifecycle, showrunners, staff
 from scripts.production.production_names import CARGO_LINER_PRODUCTION, MERGE_CHECKOUT_FIELD, MOVE_RECORD
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
+from scripts.production.staff_test_support import (
+    fixture_member, fixture_runtime_id, isolated_staff_file, previous_main_guard_member,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 CLAUDE_MATCHER = "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"
@@ -457,6 +459,17 @@ class GuardFixture(unittest.TestCase):
 
 class ShowrunnerGuardTests(GuardFixture):
     codex_front: str = str(ROOT / "scripts/hooks/pre-tool-use-showrunner-guard-codex.py")
+
+    def test_guard_reads_complete_p2_snapshots_after_the_upgrade(self) -> None:
+        path = Path(self.environment["STAFF_FILE"])
+        snapshot = json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))))
+        snapshot["completeness"] = "complete"
+        snapshot["publication_receipts"] = {"e742c272-6414-4fbf-84ef-d27e077f4bbb": ["transfer", "committed"]}
+        _ = path.write_text(json.dumps(snapshot), encoding="utf-8")
+        self.assertIs(previous_main_guard_member(snapshot, self.session_id), staff_record.GuardMembership.NEEDS_AUTHORITY)
+        self.assertIsInstance(staff_record.guard_member(snapshot, self.session_id), staff_record.MatchingShowrunner)
+        self.assertIn("Git add changes a protected checkout",
+                      self.assert_deny(self.run_front("claude", "Bash", {"command": "git add source.py"})))
 
     def test_incomplete_staff_snapshot_cannot_prove_no_enrollment(self) -> None:
         path = Path(self.environment["STAFF_FILE"])

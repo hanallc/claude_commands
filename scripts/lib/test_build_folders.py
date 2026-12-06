@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import datetime, timezone
 import os
 import errno
@@ -13,6 +13,7 @@ import select
 import signal
 import shutil
 from pathlib import Path
+import pwd
 import stat
 import subprocess
 import sys
@@ -21,12 +22,14 @@ import threading
 import time
 import unittest
 from uuid import uuid4
-from typing import Never, cast, final, override
+from typing import ClassVar, Never, cast, final, override
 from unittest import mock
 from contextlib import AbstractContextManager, ExitStack, chdir, nullcontext, redirect_stdout
 from contextvars import Context, ContextVar
+from dataclasses import replace
 
 from scripts.build_hold import cargo_folder
+from scripts.copies.copies_test_support import copy_fixture_snapshot
 from scripts.direct import verify_temp
 from scripts.worktree import worktrees
 from scripts.lib.process_supervisor import launch
@@ -136,23 +139,296 @@ class FolderFormTests(unittest.TestCase):
                 self.assertFalse(leaf.exists())
                 self.assertFalse(variant.exists())
 
-    def test_restored_gate_case_uses_its_private_home_for_publication_state(self) -> None:
+    def test_callers_with_different_homes_contend_for_the_same_publication_name(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        names = (folders.PublicationName(root, root / "repo"),)
+        home = self.root / "account-home"
+        home.mkdir()
+        alias = self.root / "home-alias"
+        alias.symlink_to(home)
+        account = pwd.struct_passwd(("fixture", "", os.getuid(), os.getgid(), "", str(home), ""))
+        with (mock.patch.dict(os.environ, {"HOME": str(home)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+              mock.patch.object(pwd, "getpwuid", return_value=account)):
+            with folders.hold_publication_names(names):
+                with mock.patch.dict(os.environ, {"HOME": str(alias)}):
+                    with self.assertRaises(folders.PublicationNameHeld):
+                        with folders.hold_publication_names(names, borrow=False):
+                            self.fail("the first caller holds the publication name")
+        record, = (home / ".local/state/build-publication").glob("*/roots.json")
+        info = root.stat()
+        self.assertEqual(json.loads(record.read_text()), {str(root): [info.st_dev, info.st_ino]})
+
+    def test_private_config_with_live_build_root_uses_account_publication_state(self) -> None:
+        home = self.root / "account-home"
+        home.mkdir()
+        account = pwd.struct_passwd(("fixture", "", os.getuid(), os.getgid(), "", str(home), ""))
+        root = Path("/build").resolve()
+        _ = write_config_fixture(self.config, f"roots.build={root}\nroots.build.natedev={root}\n"
+                                 + f"roots.workspace={self.root / 'worktrees'}\n")
+        names = (folders.PublicationName(root, root / "publication-test"),)
+        with (mock.patch.dict(os.environ, {"HOME": str(home)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+              mock.patch.object(pwd, "getpwuid", return_value=account)):
+            with folders.hold_publication_names(names):
+                pending = folders.reserve_publication(uuid4(), "adopt unit", names, names[0])
+                with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+                    self.assertEqual(folders.publication_names((names[0].path,)), names)
+                    with self.assertRaises(folders.PublicationNameHeld):
+                        with folders.hold_publication_names(names, borrow=False):
+                            self.fail("the account holds the publication name")
+                    self.assertEqual(folders.publication_proof(pending.operation, pending.purpose, names[0], names), pending)
+                    with mock.patch.dict(os.environ, {folders.GATE_MODULE_TEMP_DIR: str(self.root / "run")}):
+                        with self.assertRaises(folders.LiveBuildRootInTest):
+                            with folders.hold_publication_names(names, borrow=False):
+                                self.fail("the run cannot publish to the live root")
+            with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+                self.assertEqual(folders.pending_publication(pending.purpose, names), pending)
+                self.assertIn(str(pending.operation), folders.publication_removal_use(names))
+        self.assertFalse((self.root / folders.FIXTURE_PUBLICATION_DIR).exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux bind mounts have distinct mount IDs.")
+    def test_publication_refuses_live_roots_bind_mounted_under_a_fixture(self) -> None:
+        live = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        mounted = self.root / "mounted"
+        mounted.mkdir()
+        (live / "output").mkdir()
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            self.fail("the publication mount test requires bwrap")
+        probe = """
+import os
+from pathlib import Path
+from unittest.mock import patch
+from scripts.lib import build_folders as folders
+
+fixture = Path(os.environ['CONF_DIR'])
+state = folders._publication_state
+assert state((fixture / 'private',)).is_relative_to(fixture)
+for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
+    with patch.object(folders, '_account_publication_state', side_effect=AssertionError('used account state')):
+        try:
+            state((root,))
+        except ValueError as error:
+            assert 'crosses a mount' in str(error), error
+        else:
+            raise AssertionError(f'{root}: a bind mount received private publication state')
+"""
+        result = subprocess.run([bwrap, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/",
+                                 "--proc", "/proc", "--ro-bind", str(live), str(mounted),
+                                 sys.executable, "-B", "-c", probe], env={**os.environ, "CONF_DIR": str(self.root)},
+                                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_account_recovery_ignores_an_invalid_private_journal(self) -> None:
+        home = self.root / "account-home"
+        home.mkdir()
+        account = pwd.struct_passwd(("fixture", "", os.getuid(), os.getgid(), "", str(home), ""))
+        root = Path("/build").resolve()
+        names = (folders.PublicationName(root, root / "publication-test"),)
+        fixture_root = self.root / "fixture"
+        fixture_root.mkdir()
+        fixture_names = (folders.PublicationName(fixture_root, fixture_root / "publication-test"),)
+        with (mock.patch.dict(os.environ, {"HOME": str(home), "CONF_DIR": str(self.root)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+              mock.patch.object(pwd, "getpwuid", return_value=account)):
+            with folders.hold_publication_names(fixture_names):
+                invalid = folders.reserve_publication(uuid4(), "adopt unit", fixture_names, fixture_names[0])
+            journal, = (self.root / folders.FIXTURE_PUBLICATION_DIR).glob(f"*/*/pending/{invalid.operation}.json")
+            _ = journal.write_text("{}", encoding="utf-8")
+            with folders.hold_publication_names(names):
+                saved = folders.reserve_publication(uuid4(), "adopt unit", names, names[0])
+            self.assertEqual(folders.pending_publication(saved.purpose, names), saved)
+            with self.assertRaisesRegex(ValueError, "invalid staff publication journal"):
+                _ = folders.pending_publication(invalid.purpose, fixture_names)
+
+    def test_publication_hold_requires_state_only_for_locked_names(self) -> None:
+        name = folders.PublicationName(self.root, self.root / "output")
+        with folders.hold_publication_names(()) as empty:
+            self.assertIsInstance(empty, folders.EmptyPublicationHold)
+            with self.assertRaisesRegex(ValueError, "outside its outer hold"), folders.hold_publication_names((name,)):
+                self.fail("the empty hold cannot lend a lock")
+        with folders.hold_publication_names((name,)) as locked:
+            assert isinstance(locked, folders.LockedPublicationHold)
+            self.assertTrue(locked.state.is_dir())
+            with self.assertRaisesRegex(ValueError, "requires protected names"):
+                _ = replace(locked, keys=frozenset())
+
+    def test_cleared_environment_keeps_the_inherited_publication_state_private(self) -> None:
+        output = self.root / "output"
+        output.mkdir()
+        run = self.root / "test-run"
+        names = (folders.PublicationName(output, output / "repo"),)
+        with (mock.patch.dict(os.environ, {"HOME": str(self.root)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", str(run)),
+              mock.patch.object(pwd, "getpwuid") as lookup):
+            with folders.hold_publication_names(names):
+                record, = (run / folders.FIXTURE_PUBLICATION_DIR).glob("*/*/roots.json")
+                self.assertTrue(record.is_file())
+            lookup.assert_not_called()
+
+    def test_marked_fixtures_cannot_lock_the_same_outside_root(self) -> None:
+        other = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+        names = (folders.PublicationName(root, root / "repo"),)
+        for fixture in (self.root, other):
+            config = fixture / "configuration"
+            config.mkdir()
+            environment = {"HOME": str(fixture), "CONF_DIR": str(config), folders.GATE_MODULE_TEMP_DIR: str(fixture)}
+            with (self.subTest(fixture=fixture), mock.patch.dict(os.environ, environment, clear=True),
+                  mock.patch.object(folders, "active_test_run_folder", return_value=None),
+                  mock.patch.object(folders, "_publication_inherited_run", None),
+                  mock.patch.object(pwd, "getpwuid", side_effect=AssertionError("test reached the account")),
+                  self.assertRaises(folders.LiveBuildRootInTest), folders.hold_publication_names(names)):
+                self.fail("a fixture cannot publish to a separate tree")
+            self.assertFalse((config / folders.FIXTURE_PUBLICATION_DIR).exists())
+        self.assertFalse((root / folders.FIXTURE_PUBLICATION_DIR).exists())
+
+    def test_fixture_snapshot_excludes_publication_state(self) -> None:
+        case = self.root / "case"
+        config = case / "config"
+        output = case / "output"
+        output.mkdir(parents=True)
+        config.mkdir()
+        _ = shutil.copy2(self.config, config / self.config.name)
+        names = (folders.PublicationName(output, output / "repo"),)
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config),
+                                          folders.GATE_MODULE_TEMP_DIR: str(self.root / "run")}):
+            state = cast(Callable[[Collection[Path]], Path], getattr(folders, "_publication_state"))
+            with folders.hold_publication_names(names):
+                saved = state((output,)) / "roots.json"
+                self.assertTrue(saved.is_file())
+                pending = folders.reserve_publication(uuid4(), "adopt unit", names, names[0])
+                self.assertIn(str(pending.operation), folders.publication_removal_use(names))
+            seed = self.root / "seed"
+            copy_fixture_snapshot(case, seed)
+            self.assertFalse((seed / "config" / folders.FIXTURE_PUBLICATION_DIR).exists())
+            _ = case.rename(self.root / "old-case")
+            copy_fixture_snapshot(seed, case)
+
+            restored = state((output,)) / "roots.json"
+            self.assertFalse(restored.exists())
+            with folders.hold_publication_names(names):
+                info = output.stat()
+                self.assertEqual(json.loads(restored.read_text()), {str(output): [info.st_dev, info.st_ino]})
+                self.assertEqual(folders.publication_removal_use(names), "")
+
+    def test_gate_restore_excludes_saved_publication_state(self) -> None:
+        from scripts.production.gate_test_support import MergeGateFixture, restore_seed
+
+        case = self.root / "case"
+        config = case / "config"
+        config.mkdir(parents=True)
+        output = case / "build"
+        output.mkdir()
+        (case / "tools/bin").mkdir(parents=True)
+
+        @final
+        class SnapshotFixture(MergeGateFixture):
+            fixture_root: ClassVar[Path] = case
+
+        names = (folders.PublicationName(output, output / "repo"),)
+        publication = config / folders.FIXTURE_PUBLICATION_DIR
+        seed = self.root / "seed"
+        seed_publication = seed / publication.relative_to(case)
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}):
+            with folders.hold_publication_names(names):
+                saved = folders.reserve_publication(uuid4(), "adopt unit", names, names[0])
+                self.assertIn(str(saved.operation), folders.publication_removal_use(names))
+            SnapshotFixture().save_fixture_seed(seed)
+            self.assertFalse(seed_publication.exists())
+            # An older seed can still contain publication state.
+            _ = shutil.copytree(publication, seed_publication)
+            _ = case.rename(self.root / "old-case")
+            restore_seed(seed, case)
+
+            self.assertFalse(publication.exists())
+            with folders.hold_publication_names(names):
+                record, = publication.glob("*/*/roots.json")
+                info = output.stat()
+                self.assertEqual(json.loads(record.read_text()), {str(output): [info.st_dev, info.st_ino]})
+                self.assertEqual(folders.publication_removal_use(names), "")
+
+    def test_gate_child_without_run_markers_shares_the_fixture_publication_state(self) -> None:
+        output = self.root / "output"
+        output.mkdir()
+        home = self.root / "home"
+        home.mkdir()
+        names = (folders.PublicationName(output, output / "repo"),)
+        environment = {"HOME": str(home), "CONF_DIR": str(self.root), "GATE_FIXTURE_TMP": str(self.root)}
+        with (mock.patch.dict(os.environ, {**environment, folders.GATE_MODULE_TEMP_DIR: str(self.root / "run")},
+                              clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=True),
+              mock.patch.object(pwd, "getpwuid") as lookup):
+            with folders.hold_publication_names(names):
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    with self.assertRaises(folders.PublicationNameHeld):
+                        with folders.hold_publication_names(names, borrow=False):
+                            self.fail("the parent holds the publication name")
+            lookup.assert_not_called()
+
+    def test_gate_without_a_private_run_refuses_before_reading_the_account_home(self) -> None:
+        output = self.root / "output"
+        output.mkdir()
+        names = (folders.PublicationName(output, output / "repo"),)
+        with (mock.patch.dict(os.environ, {"HOME": str(self.root)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=True),
+              mock.patch.object(pwd, "getpwuid") as lookup):
+            with self.assertRaisesRegex(folders.LiveBuildRootInTest, "publication requires a private test run"):
+                with folders.hold_publication_names(names):
+                    self.fail("the gate has no private publication state")
+            lookup.assert_not_called()
+
+    def test_private_home_without_private_config_cannot_use_account_publication_state(self) -> None:
+        account_home = self.root / "account-home"
+        account = pwd.struct_passwd(("fixture", "", os.getuid(), os.getgid(), "", str(account_home), ""))
+        state = cast(Callable[[Collection[Path]], Path], getattr(folders, "_publication_state"))
+        with (mock.patch.dict(os.environ, {"HOME": str(self.root)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+              mock.patch.object(pwd, "getpwuid", return_value=account)):
+            with self.assertRaisesRegex(folders.LiveBuildRootInTest, "HOME differs from the process account home"):
+                _ = state(())
+
+    def test_restored_gate_case_uses_its_private_config_for_publication_state(self) -> None:
         cases = self.root / "cases"
         case = cases / "case"
         root = case / "build"
         home = case / "home"
+        config = case / "config"
         names = (folders.PublicationName(root, root / "repo"),)
         root.mkdir(parents=True)
         home.mkdir()
+        config.mkdir()
         with mock.patch.dict(os.environ, {"GATE_FIXTURE_TMP": str(cases), "HOME": str(home),
+                                          "CONF_DIR": str(config),
                                           folders.GATE_MODULE_TEMP_DIR: str(self.root / "gate-state")}):
+            state = cast(Callable[[Collection[Path]], Path], getattr(folders, "_publication_state"))
             with folders.hold_publication_names(names):
-                pass
+                record = state((root,)) / "roots.json"
+                self.assertTrue(record.is_file())
             _ = case.rename(cases / "old-case")
+            self.assertFalse(record.exists())
             root.mkdir(parents=True)
             home.mkdir()
+            config.mkdir()
             with folders.hold_publication_names(names):
-                self.assertTrue(root.is_dir())
+                record = state((root,)) / "roots.json"
+                info = root.stat()
+                self.assertEqual(json.loads(record.read_text()), {str(root): [info.st_dev, info.st_ino]})
 
     def test_publication_root_change_preserves_the_prior_namespace(self) -> None:
         root = self.root / "output"
@@ -160,11 +436,16 @@ class FolderFormTests(unittest.TestCase):
         names = (folders.PublicationName(root, root / "repo"),)
         with folders.hold_publication_names(names):
             pass
-        _ = root.rename(self.root / "old-output")
+        original = root.rename(self.root / "old-output")
         root.mkdir()
-        with self.assertRaisesRegex(ValueError, "publication root identity changed"):
+        with self.assertRaisesRegex(ValueError, "publication root identity changed") as refused:
             with folders.hold_publication_names(names):
                 self.fail("the prior root still owns the publication namespace")
+        self.assertIn("Restore the original root", str(refused.exception))
+        root.rmdir()
+        _ = original.rename(root)
+        with folders.hold_publication_names(names):
+            self.assertTrue(root.is_dir())
 
     def test_unsettled_publication_protects_the_saved_name_after_release(self) -> None:
         root = self.root / "output"
@@ -173,12 +454,195 @@ class FolderFormTests(unittest.TestCase):
         name = folders.PublicationName(root, leaf)
         names = (name,)
         operation = uuid4()
-        with folders.hold_publication_names(names):
-            pending = folders.reserve_publication(operation, "adopt unit", names, name)
-        with folders.hold_publication_names(names):
-            self.assertIn(str(operation), folders.publication_removal_use(names))
-            folders.settle_publication(pending)
-            self.assertEqual(folders.publication_removal_use(names), "")
+        with (mock.patch.dict(os.environ, {"HOME": str(self.root), "CONF_DIR": str(self.root)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+              mock.patch.object(pwd, "getpwuid", side_effect=AssertionError("fixture reached account publication state"))):
+            with folders.hold_publication_names(names):
+                pending = folders.reserve_publication(operation, "adopt unit", names, name)
+            with folders.hold_publication_names(names):
+                self.assertIn(str(operation), folders.publication_removal_use(names))
+                folders.settle_publication(pending)
+                self.assertEqual(folders.publication_removal_use(names), "")
+
+    def test_publication_recovery_refuses_a_redirected_journal_directory(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        name = folders.PublicationName(root, root / "repo")
+        names = (name,)
+        with folders.hold_publication_names(names) as hold:
+            assert isinstance(hold, folders.LockedPublicationHold)
+            reservation = folders.reserve_publication(uuid4(), "adopt unit", names, name)
+            pending = hold.state / "pending"
+            redirected = pending.rename(self.root / "redirected")
+            journal = redirected / f"{reservation.operation}.json"
+            original = journal.read_bytes()
+            pending.symlink_to(redirected, target_is_directory=True)
+
+            with self.assertRaisesRegex(ValueError, "invalid staff publication journal directory"):
+                _ = folders.pending_publication(reservation.purpose, names, operation=reservation.operation)
+            with self.assertRaisesRegex(ValueError, "invalid staff publication journal directory"):
+                _ = folders.publication_proof(reservation.operation, reservation.purpose, name, names)
+            with self.assertRaisesRegex(ValueError, "invalid staff publication journal directory"):
+                folders.settle_publication(reservation)
+            self.assertEqual(journal.read_bytes(), original)
+
+    def test_publication_settlement_uses_the_open_directory_after_replacement(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        name = folders.PublicationName(root, root / "repo")
+        names = (name,)
+        outside = self.root / "outside"
+        outside.mkdir()
+        real_unlink = os.unlink
+        with folders.hold_publication_names(names) as hold:
+            assert isinstance(hold, folders.LockedPublicationHold)
+            reservation = folders.reserve_publication(uuid4(), "adopt unit", names, name)
+            pending = hold.state / "pending"
+            moved = hold.state / "moved-pending"
+            journal = pending / f"{reservation.operation}.json"
+            original = journal.read_bytes()
+            outside_journal = outside / journal.name
+            _ = outside_journal.write_bytes(original)
+
+            def replace_before_unlink(path: str | Path, *, dir_fd: int | None = None) -> None:
+                if Path(path).name == journal.name:
+                    _ = pending.rename(moved)
+                    pending.symlink_to(outside, target_is_directory=True)
+                real_unlink(path, dir_fd=dir_fd)
+
+            with (mock.patch.object(os, "unlink", side_effect=replace_before_unlink),
+                  self.assertRaisesRegex(ValueError, "staff publication journal directory changed")):
+                folders.settle_publication(reservation)
+
+            self.assertEqual((moved / journal.name).read_bytes(), original)
+            self.assertEqual(outside_journal.read_bytes(), original)
+
+    def test_publication_operations_check_the_live_pending_directory(self) -> None:
+        cases = (
+            ("reserve", "mkdir", "after", 1),
+            ("reserve", "open directory", "after", 1),
+            ("reserve", "open temporary", "after", 1),
+            ("reserve", "sync file", "after", 1),
+            ("reserve", "link", "before", 1),
+            ("reserve", "link", "after", 1),
+            ("reserve", "unlink temporary", "after", 1),
+            ("reserve", "sync directory", "after", 1),
+            ("reuse", "index", "after", 1),
+            ("settle", "open journal", "after", 1),
+            ("settle", "unlink journal", "before", 1),
+            ("settle", "unlink journal", "after", 1),
+            ("settle", "sync directory", "after", 1),
+            ("index", "generation", "after", 1),
+            ("index", "parse", "before", 1),
+            ("index", "generation", "after", 2),
+            ("cached index", "generation", "after", 1),
+            ("lookup by purpose", "parse", "before", 1),
+            ("lookup by ID", "open journal", "after", 1),
+            ("lookup with no match", "open journal", "before", 1),
+            ("proof", "open journal", "after", 1),
+        )
+        for number, (operation, step, when, occurrence) in enumerate(cases):
+            with self.subTest(operation=operation, step=step, when=when, occurrence=occurrence):
+                case = self.root / f"case-{number}"
+                root = case / "output"
+                root.mkdir(parents=True)
+                _ = shutil.copyfile(self.config, case / self.config.name)
+                with (mock.patch.dict(os.environ, {"CONF_DIR": str(case)}),
+                      folders.hold_publication_names((name := folders.PublicationName(root, root / "repo"),)) as hold):
+                    assert isinstance(hold, folders.LockedPublicationHold)
+                    names = (name,)
+                    purpose = "adopt unit"
+                    operation_id = uuid4()
+                    reservation = (None if operation == "reserve" else
+                                   folders.reserve_publication(operation_id, purpose, names, name))
+                    pending = hold.state / "pending"
+                    moved = hold.state / "moved-pending"
+                    journal = pending / f"{operation_id}.json"
+                    original = journal.read_bytes() if reservation is not None else b""
+                    if operation == "cached index":
+                        self.assertIn(str(operation_id), folders.publication_removal_use(names))
+
+                    owner, attribute = {
+                        "mkdir": (os, "mkdir"),
+                        "open directory": (os, "open"),
+                        "open journal": (os, "open"),
+                        "open temporary": (os, "open"),
+                        "sync file": (os, "fsync"),
+                        "sync directory": (os, "fsync"),
+                        "link": (os, "link"),
+                        "unlink temporary": (os, "unlink"),
+                        "unlink journal": (os, "unlink"),
+                        "generation": (folders, "_pending_generation"),
+                        "index": (folders, "_read_publication_index"),
+                        "parse": (folders.PendingPublicationIndex, "read"),
+                    }[step]
+                    perform = cast(Callable[..., object], getattr(owner, attribute))
+                    seen = 0
+
+                    def move_pending() -> None:
+                        _ = pending.rename(moved)
+                        pending.mkdir()
+
+                    def intercept(first: object, *args: object, **kwargs: object) -> object:
+                        nonlocal seen
+                        match step:
+                            case "mkdir" | "open directory":
+                                selected = first == pending.name
+                            case "open journal" | "unlink journal":
+                                selected = isinstance(first, str) and first.endswith(".json")
+                            case "open temporary" | "unlink temporary":
+                                selected = isinstance(first, str) and first.endswith(".tmp")
+                            case "sync file" | "sync directory":
+                                assert isinstance(first, int)
+                                selected = stat.S_ISDIR(os.fstat(first).st_mode) == (step == "sync directory")
+                            case _:
+                                selected = True
+                        if selected:
+                            seen += 1
+                        move = selected and seen == occurrence
+                        if move and when == "before":
+                            move_pending()
+                        result = perform(first, *args, **kwargs)
+                        if move and when == "after":
+                            move_pending()
+                        return result
+
+                    refused = False
+                    try:
+                        with mock.patch.object(owner, attribute, side_effect=intercept):
+                            match operation:
+                                case "reserve" | "reuse":
+                                    _ = folders.reserve_publication(operation_id, purpose, names, name)
+                                case "settle":
+                                    assert reservation is not None
+                                    folders.settle_publication(reservation)
+                                case "index" | "cached index":
+                                    _ = folders.publication_removal_use(names)
+                                case "proof":
+                                    _ = folders.publication_proof(operation_id, purpose, name, names)
+                                case "lookup by purpose":
+                                    _ = folders.pending_publication(purpose, names)
+                                case "lookup by ID":
+                                    _ = folders.pending_publication(purpose, names, operation=operation_id)
+                                case _:
+                                    _ = folders.pending_publication(purpose, names, operation=uuid4())
+                    except ValueError as error:
+                        self.assertRegex(str(error), "staff publication journal directory changed")
+                        refused = True
+
+                    self.assertTrue(moved.is_dir())
+                    if operation == "reserve":
+                        self.assertEqual(list(moved.iterdir()), [])
+                        if refused:
+                            self.assertFalse(journal.exists())
+                        else:
+                            self.assertIn(str(operation_id), folders.publication_removal_use(names))
+                    else:
+                        self.assertTrue(refused)
+                        self.assertEqual((moved / journal.name).read_bytes(), original)
+                        self.assertFalse(journal.exists())
 
     def test_a_new_process_indexes_original_and_staged_names_and_refuses_an_unreadable_journal(self) -> None:
         root = self.root / "output"
@@ -204,11 +668,38 @@ for path in (original, staged, original.parent, staged / "child"):
         self.assertEqual(len(recovered.stdout.splitlines()), 4)
         for line in recovered.stdout.splitlines():
             self.assertIn(str(pending.operation), line)
-        journal = cast(Callable[[object], Path], getattr(folders, "_publication_journal"))(pending.operation)
+        journal, = (self.root / folders.FIXTURE_PUBLICATION_DIR).glob(f"*/*/pending/{pending.operation}.json")
         _ = journal.with_name(f"{uuid4()}.json").write_text("invalid recovery state")
         refused = subprocess.run(command, capture_output=True, text=True, timeout=15)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("JSONDecodeError", refused.stderr)
+
+    def test_publication_index_uses_the_open_directory_during_state_replacement(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        name = folders.PublicationName(root, root / "repo")
+        names = (name,)
+        with folders.hold_publication_names(names) as hold:
+            assert isinstance(hold, folders.LockedPublicationHold)
+            state = hold.state
+            reservation = folders.reserve_publication(uuid4(), "adopt unit", names, name)
+            replacement = state.with_name("replacement-state")
+            (replacement / "pending").mkdir(parents=True)
+            saved = state.with_name("saved-state")
+            read = cast(Callable[..., folders.PendingPublicationIndex], folders.PendingPublicationIndex.read)
+
+            def read_with_replaced_state(*args: object) -> folders.PendingPublicationIndex:
+                _ = state.rename(saved)
+                _ = replacement.rename(state)
+                try:
+                    return read(*args)
+                finally:
+                    _ = state.rename(replacement)
+                    _ = saved.rename(state)
+
+            with mock.patch.object(folders.PendingPublicationIndex, "read", side_effect=read_with_replaced_state) as parse:
+                self.assertIn(str(reservation.operation), folders.publication_removal_use(names))
+            parse.assert_called_once()
 
     def test_cached_publication_index_refuses_an_edited_journal(self) -> None:
         root = self.root / "output"
@@ -218,7 +709,7 @@ for path in (original, staged, original.parent, staged / "child"):
         with folders.hold_publication_names(names):
             pending = folders.reserve_publication(uuid4(), "adopt unit", names, name)
         self.assertIn(str(pending.operation), folders.publication_removal_use(names))
-        journal = cast(Callable[[object], Path], getattr(folders, "_publication_journal"))(pending.operation)
+        journal, = (self.root / folders.FIXTURE_PUBLICATION_DIR).glob(f"*/*/pending/{pending.operation}.json")
         before = journal.parent.stat()
         _ = journal.write_text("invalid recovery state")
         self.assertEqual(journal.parent.stat().st_mtime_ns, before.st_mtime_ns)
