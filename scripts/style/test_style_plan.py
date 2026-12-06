@@ -492,6 +492,48 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(tickets["assigned"]["files"], list(self.sources[2:]))
         self.assertEqual(ledger.queued_tickets(owner), ())
 
+    def test_refill_selects_structure_work_after_another_ticket_releases_a_blocked_need(self) -> None:
+        self.style_units((StyleUnitAssignment("names", ("names", "modules")),
+                          *(row for row in DEFAULT_STYLE_ASSIGNMENTS if row.unit not in ("names", "modules"))))
+        proposal_rule = self.rule("read")
+        structure_rule = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: file\n")
+        self.sync()
+        edited, released = self.sources[:2]
+        issue = self.approved_decision(proposal_rule, (edited,), "type")
+        owner = ticket_owner_id("names")
+        ledger = self.ledger()
+        finding, = ledger.proposal_findings(issue)
+        ledger.ticket_add("1", owner, "proposal", "names", "crates/alpha", [edited], [proposal_rule],
+                          proposal=str(issue), finding_ids=(finding.finding_id,))
+        ledger.ticket_assign("1", "demo-style-names")
+        _ = ledger.ticket_base("1")
+        _ = (self.unit / edited).write_text("pub fn checkpoint_work() {}\n")
+        _ = self.git("commit", "-qm", "Waiting proposal", "--", edited, cwd=self.unit)
+        checkpoint = self.git("rev-parse", "HEAD", cwd=self.unit)
+        ledger.ticket_checkpoint("1", checkpoint)
+
+        holder = ledger.next_ticket_id()
+        ledger.ticket_add(holder, ticket_owner_id("judging"), "read", "names", "crates/alpha", [released], [proposal_rule])
+        ledger.ticket_assign(holder, "main")
+        ledger.finding_need(finding.finding_id, released)
+        self.assertEqual(ledger.finding_needs(finding.finding_id), (released,))
+        self.assertEqual(ledger.finding_needs(finding.finding_id, acquired_only=True), ())
+        ledger.ticket_drop(holder)
+        for commit in (self.tip, checkpoint):
+            for path in self.sources:
+                self.record(proposal_rule, path, commit)
+                if path != released:
+                    self.record(structure_rule, path, commit)
+
+        code, output, errors = self.run_next()
+
+        self.assertEqual((code, errors), (0, ""), output)
+        tickets = {ticket["state"]: ticket for ticket in ledger.ticket_open(owner)}
+        self.assertEqual(tickets["checkpointed"]["id"], "1")
+        self.assertIn("assigned", tickets, output)
+        self.assertEqual(tickets["assigned"]["kind"], "structure")
+        self.assertEqual(tickets["assigned"]["files"], [released])
+
     def test_structure_resume_keeps_waived_findings_after_the_pinned_rule_leaves_the_catalog(self) -> None:
         rule = self.rule("structure", "tier: D\nfamily: modules\ninput_scope: manifest\n")
         self.sync()
