@@ -2567,6 +2567,65 @@ else:
             self.assertEqual(ledger.release_merged_reservations(), ())
         self.assertEqual(self.released(calls), [])
 
+    def test_merge_validates_all_required_fields_in_a_pending_phase_record(self) -> None:
+        self.sync()
+        path = self.sources[0]
+        rule = self.assign_ticket("1583", path)
+        directory = self.phase_edit(self.style_director(), "1583", "phase-1583", path)
+        calls = self.fake_berth_release(directors=("phase-1583",))
+        self.checkpoint_ticket("1583", path, rule, directory)
+        state = phase_reservation.read_state(directory)
+        field = phase_reservation.PENDING_FIELD
+        pending = cast(dict[str, object], state[field])
+        with self.ledger() as ledger:
+            for key in ("kind", field, "reservation_id", "coordination_run_id", "phase", "phase_start_head",
+                        "checkpoint_commit", phase_reservation.HELD_FOR_TICKET, phase_reservation.WORKTREE):
+                for missing in (True, False):
+                    with self.subTest(key=key, missing=missing):
+                        record = {**state, field: dict(pending)}
+                        fields = record if key in ("kind", field) else cast(dict[str, object], record[field])
+                        if missing:
+                            del fields[key]
+                        else:
+                            fields[key] = 123
+                        _ = (directory / phase_reservation.STATE_FILE).write_text(json.dumps(record))
+                        result = ledger.ticket_merge("1583")
+                        self.assertIsInstance(result, style_ledger.HeldReservationRelease)
+                        assert isinstance(result, style_ledger.HeldReservationRelease)
+                        self.assertTrue(result.still_held)
+                        self.assertIn(key, result.line)
+                        self.assertEqual(ledger.ticket_get("1583")["state"], "checkpointed")
+                        with self.assertRaisesRegex(phase_reservation.StateRefused, key):
+                            _ = phase_reservation.release_held(directory, "1583", self.tip)
+            self.assertEqual(ledger.release_merged_reservations(), ())
+            self.assertEqual(self.released(calls), [])
+        _ = (directory / phase_reservation.STATE_FILE).write_text(json.dumps(state))
+        with mock.patch.object(berth_board, "read_board", side_effect=read_berth_board):
+            self.merge_ticket("1583")
+        self.assertEqual(self.released(calls), ["phase-1583"])
+
+    def test_invalid_phase_record_does_not_block_another_worktree(self) -> None:
+        self.sync()
+        first, second = self.sources[:2]
+        rule = self.assign_ticket("1583", first)
+        directory = self.phase_edit(self.style_director(), "1583", "phase-1583", first)
+        calls = self.fake_berth_release(directors=("phase-1583",))
+        self.checkpoint_ticket("1583", first, rule, directory)
+        _ = (directory / phase_reservation.STATE_FILE).write_text("{")
+        _ = self.modules_unit()
+        modules = self.root / "modules"
+        _ = self.git("merge", "-q", "--ff-only", "style/main", cwd=modules)
+        rule = self.assign_ticket("1589", second, unit="modules")
+        self.checkpoint_ticket("1589", second, rule, worktree=modules)
+        with self.ledger() as ledger, mock.patch.object(berth_board, "read_board", side_effect=read_berth_board) as board:
+            changes = ledger.reconcile("main", "style/main")
+            board.assert_called_once_with(self.repo)
+            self.assertTrue(any(line.startswith("ticket 1583: berth holder release stays pending:") for line in changes))
+            self.assertIn("ticket 1589: checkpointed -> merged", changes)
+            self.assertEqual(ledger.ticket_get("1583")["state"], "checkpointed")
+            self.assertEqual(ledger.ticket_get("1589")["state"], "merged")
+        self.assertEqual(self.released(calls), [])
+
     def test_reconcile_continues_after_a_pending_release(self) -> None:
         self.sync()
         first, second = self.sources[:2]

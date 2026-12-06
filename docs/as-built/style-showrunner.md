@@ -622,7 +622,9 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   This includes director claims without a session mapping.
   The merge saves the IDs and marks the ticket merged in one transaction.
   If the lookup fails, the ticket stays checkpointed and the merge reports a pending release.
-  A pending phase record without a reservation ID causes a lookup failure.
+  The merge reads only its ticket's phase record and validates all required fields.
+  A malformed phase record causes a lookup failure.
+  Another saved phase reference on the same worktree defers a holder release until the phase release clears.
   Reconcile records the pending result and continues with the tickets that can merge independently.
   The director's edit hook runs Berth directly.
   A phase record failure permits the edit and writes to `cargo-berth/style-claim-errors.log` in the common Git directory.

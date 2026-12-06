@@ -1048,28 +1048,74 @@ def _held_commit(worktree: Path, role: str, name: str, reservation: str) -> str:
         raise StateRefused(f"{role} {refused}; reservation {reservation} stays held") from None
 
 
-def _pending_ticket_release(phase_dir: Path, ticket: str) -> dict[str, object]:
+class PendingPhaseRelease(NamedTuple):
+    reservation_id: str
+    checkpoint_commit: str
+    ticket: str
+    worktree: Path | None
+
+
+def _pending_release_record(path: Path, state: object) -> PendingPhaseRelease | Literal["inactive"]:
+    def required(fields: dict[str, object], key: str) -> str:
+        value = fields.get(key)
+        if key not in fields:
+            raise StateRefused(f"{path}: the pending phase record has no {key}")
+        if not isinstance(value, str) or not value.strip():
+            raise StateRefused(f"{path}: the pending phase record has an invalid {key}")
+        return value
+
+    fields = _object(state)
+    kind = required(fields, "kind")
+    if kind in BOARD_STATES.values() and PENDING_FIELD not in fields:
+        _ = required(fields, "phase")
+        return "inactive"
+    if kind != PENDING:
+        raise StateRefused(f"{path}: expected a pending phase record, found {kind!r}")
+    raw_pending = fields.get(PENDING_FIELD)
+    if not isinstance(raw_pending, dict):
+        raise StateRefused(f"{path}: the pending phase record needs a {PENDING_FIELD} object")
+    pending = cast(dict[str, object], raw_pending)
+    reservation = required(pending, "reservation_id")
+    checkpoint = required(pending, "checkpoint_commit")
+    for key in ("coordination_run_id", "phase", "phase_start_head"):
+        _ = required(pending, key)
+    if "scopes" in pending:
+        scopes = pending["scopes"]
+        if not isinstance(scopes, list):
+            raise StateRefused(f"{path}: the pending phase record has invalid scopes")
+        for scope in cast(list[object], scopes):
+            scope_fields = _object(scope)
+            if required(scope_fields, "kind") not in ("file", "tree"):
+                raise StateRefused(f"{path}: the pending phase record has an invalid scope kind")
+            _ = required(scope_fields, "path")
+    if HELD_FOR_TICKET not in pending and WORKTREE not in pending:
+        return PendingPhaseRelease(reservation, checkpoint, "", None)
+    owner = required(pending, HELD_FOR_TICKET)
+    worktree = Path(required(pending, WORKTREE))
+    if not worktree.is_absolute():
+        raise StateRefused(f"{path}: the pending phase record needs an absolute worktree path")
+    return PendingPhaseRelease(reservation, checkpoint, owner, worktree)
+
+
+def _read_pending_release(phase_dir: Path) -> PendingPhaseRelease | Literal["inactive"] | None:
     path = phase_dir / STATE_FILE
     try:
         state = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
-        return {}
-    fields = _object(state)
-    if not fields:
-        raise StateRefused(f"{path}: the phase reservation record is unreadable")
-    if _string(fields.get("kind")) != PENDING:
-        return {}
-    pending = _object(fields.get(PENDING_FIELD))
-    if not _string(pending.get("reservation_id")).strip():
-        raise StateRefused(f"{path}: the pending phase record has no reservation_id")
-    if _string(pending.get(HELD_FOR_TICKET)) == ticket:
-        return pending
-    return {}
+        return None
+    except (OSError, ValueError) as error:
+        raise StateRefused(f"{path}: the phase reservation record is unreadable: {error}") from error
+    return _pending_release_record(path, state)
 
 
 def saved_ticket_claim(phase_dir: Path, ticket: str) -> str:
-    """Return the reservation in this ticket's pending phase record."""
-    return _string(_pending_ticket_release(phase_dir, ticket).get("reservation_id"))
+    """Read the claim in the phase record that this checkpoint names."""
+    record = _read_pending_release(phase_dir)
+    if not isinstance(record, PendingPhaseRelease):
+        return ""
+    if record.ticket != ticket:
+        raise StateRefused(f"{phase_dir / STATE_FILE}: the pending phase record does not name ticket {ticket}")
+    return record.reservation_id
 
 
 def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
@@ -1081,12 +1127,10 @@ def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
     later commit that `merged` contains. Only an `active` reservation is released. berth's
     release snapshots its worktree's HEAD, so a worktree that moved off the checkpoint keeps the
     reservation held, as does a board that shows another lifecycle or does not confirm the release."""
-    pending = _pending_ticket_release(phase_dir, ticket)
-    if not pending:
+    pending = _read_pending_release(phase_dir)
+    if not isinstance(pending, PendingPhaseRelease) or pending.ticket != ticket or pending.worktree is None:
         return ""
-    reservation = _string(pending.get("reservation_id"))
-    commit = _string(pending.get("checkpoint_commit"))
-    worktree = Path(_string(pending.get(WORKTREE)))
+    reservation, commit, worktree = pending.reservation_id, pending.checkpoint_commit, pending.worktree
     # A record may name its checkpoint in short form (cargo-liner ticket 59); berth and git answer in full.
     checkpoint = _held_commit(worktree, "checkpoint", commit, reservation)
     merged_commit = _held_commit(worktree, "merged commit", merged, reservation)

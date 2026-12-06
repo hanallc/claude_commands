@@ -5879,6 +5879,9 @@ class Ledger:
         return row.path.resolve() if isinstance(row, staff.PresentWorktree | staff.RemovedWorktree) else None
 
     def _holder_has_live_ticket(self, id: str, unit: str, worktree: Path) -> bool:
+        return self._holder_has_ticket(id, unit, worktree, "t.state IN ('assigned','checkpointed')")
+
+    def _holder_has_ticket(self, id: str, unit: str, worktree: Path, condition: str) -> bool:
         if self._has_berth_table("ticket_berth_worktrees"):
             join = "LEFT JOIN ticket_berth_worktrees w ON w.ticket=t.id "
             column = "coalesce(w.worktree,'')"
@@ -5887,7 +5890,7 @@ class Ledger:
             column = "''"
         rows = cast(list[tuple[str, str]], self._connection.execute(
             f"SELECT DISTINCT t.unit,{column} FROM tickets t {join}"
-            + "WHERE t.id<>? AND t.state IN ('assigned','checkpointed')", (id,)).fetchall())
+            + f"WHERE t.id<>? AND {condition}", (id,)).fetchall())
         for owner, path in rows:
             if path:
                 if path == str(worktree):
@@ -5897,18 +5900,10 @@ class Ledger:
         return False
 
     def _pending_phase_claim_ids(self) -> set[str]:
-        from scripts.direct import phase_reservation
-
-        claims: set[str] = set()
-        if self._has_berth_table("ticket_berth_claims"):
-            claims.update(reservation for (reservation,) in cast(list[tuple[str]], self._connection.execute(
-                "SELECT reservation FROM ticket_berth_claims WHERE released=0").fetchall()))
-        for ticket, session, phase in cast(list[tuple[str, str, str]], self._connection.execute(
-                "SELECT id,reservation_session_dir,reservation_phase FROM tickets "
-                + "WHERE reservation_session_dir!=''").fetchall()):
-            directory = phase_reservation.phase_directory(Path(session), phase)
-            claims.add(phase_reservation.saved_ticket_claim(directory, ticket))
-        return claims
+        if not self._has_berth_table("ticket_berth_claims"):
+            return set()
+        return {reservation for (reservation,) in cast(list[tuple[str]], self._connection.execute(
+            "SELECT reservation FROM ticket_berth_claims WHERE released=0").fetchall())}
 
     def _capture_holder_releases(self, ticket: TicketRecord) -> HeldReservationRelease | None:
         """Save idle holder claims before the merge transaction commits."""
@@ -5917,9 +5912,10 @@ class Ledger:
         id, unit = ticket["id"], ticket["unit"]
         try:
             session, phase = self._ticket_reservation(id)
+            phase_claim = ""
             if session:
                 directory = phase_reservation.phase_directory(Path(session), phase)
-                _ = phase_reservation.saved_ticket_claim(directory, id)
+                phase_claim = phase_reservation.saved_ticket_claim(directory, id)
             journal = self.git_common_directory(self.repo) / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE
             try:
                 _ = journal.stat()
@@ -5942,12 +5938,15 @@ class Ledger:
             if not board.configured:
                 raise LedgerError("the Berth journal exists but the repository is unconfigured")
             phase_claims = self._pending_phase_claim_ids()
+            phase_claims.add(phase_claim)
             claims = tuple(claim.reservation_id for claim in board.reservations()
                            if claim.lifecycle in ("active", "outstanding")
                            and claim.holder_worktree_root.resolve() == worktree
                            and claim.reservation_id not in phase_claims)
             if not claims:
                 return None
+            if self._holder_has_ticket(id, unit, worktree, "t.reservation_session_dir!=''"):
+                raise LedgerError(f"{worktree}: another ticket still has a saved phase release")
             self._save_ticket_berth_worktree(id, worktree)
             _ = self._connection.execute(
                 "CREATE TABLE IF NOT EXISTS ticket_berth_releases ("
