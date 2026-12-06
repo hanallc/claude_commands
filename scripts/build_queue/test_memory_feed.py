@@ -7222,7 +7222,7 @@ const refresh = createPageRefresh(tick);
                 assert limits is not None
                 self.assertEqual(limits.mac.state, "Held")
                 self.assertEqual([(row.name, row.mac.used, row.mac.limit) for row in limits.repositories],
-                                 [("hana", 0, 1), ("fixture", None, None)])
+                                 [("hana", 0, 1)])
                 self.assertEqual(page["targets"], [{"target": "mac", "state": "Blocked", "reason": "P15 F11 L0 run",
                     "holder": "research", "unit": "research", "showrunner": "hana", "since": "since " + since.strftime("%H:%M UTC"),
                     "until": "until released"}])

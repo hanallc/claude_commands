@@ -1810,6 +1810,10 @@ class TicketPathOverlap(LedgerError):
         super().__init__(f"overlap: {', '.join(sorted(paths))} held by ticket {holder}")
 
 
+class TicketReservationRefused(LedgerError):
+    """The ticket cannot reserve its proposed paths."""
+
+
 class TicketRecord(TypedDict):
     id: str
     unit: str
@@ -4815,7 +4819,7 @@ class Ledger:
     def _plan_assignment(self, ticket: TicketRecord, base: str) -> TicketReservation:
         plan = self.reservation_plan(ticket, base, self._reservation_commits(ticket, base))
         if isinstance(plan, RefusedReservation):
-            raise LedgerError(plan.reason)
+            raise TicketReservationRefused(plan.reason)
         return plan
 
     def _save_reservation(self, ticket: str, plan: TicketReservation) -> None:
@@ -5276,6 +5280,7 @@ class Ledger:
     def _ticket_transition(self, id: str, target: TicketState, commit: str = "", branch: str = "",
                            reservation: tuple[str, str] = ("", ""), *,
                            required_owner: BatchOwner | UnrestrictedTicketOwner = _UNRESTRICTED_TICKET_OWNER,
+                           queued_only: bool = False,
                            ) -> tuple[FindingNotBuilt, ...]:
         """Move the ticket to target. A proposal merge returns each of its findings that stays filed.
 
@@ -5288,6 +5293,8 @@ class Ledger:
         def arrived(ticket: TicketRecord) -> bool:
             """Whether the ticket is already at target; refuses a move its state does not allow."""
             nonlocal assignment_tip
+            if queued_only and ticket["state"] != "queued":
+                return True
             if target in ("dropped", "merged"):
                 self._check_publication_mutation(id)
             if target == "checkpointed":
@@ -5427,6 +5434,20 @@ class Ledger:
     def ticket_assign(self, id: str, branch: str) -> None:
         branch = "refs/heads/" + branch.removeprefix("refs/heads/")
         _ = self._ticket_transition(id, "assigned", branch=branch)
+
+    def assign_refill_ticket(self, id: str, branch: str) -> bool:
+        """Assign the ticket or report a refused reservation."""
+        try:
+            self.ticket_assign(id, branch)
+        except TicketReservationRefused as error:
+            self.skip_refused_ticket(id, str(error))
+            return False
+        return True
+
+    def skip_refused_ticket(self, id: str, reason: str) -> None:
+        """Release a refused queued ticket and report its reason."""
+        self.ticket_drop(id, queued_only=True)
+        print(f"skipped {id}: {reason}")
 
     @_ticket_operation("base")
     def ticket_base(self, id: str) -> str:
@@ -5852,8 +5873,8 @@ class Ledger:
                      and not self._is_ancestor(ticket["checkpoint"], commit))
 
     @_ticket_operation("drop")
-    def ticket_drop(self, id: str) -> None:
-        _ = self._ticket_transition(id, "dropped")
+    def ticket_drop(self, id: str, *, queued_only: bool = False) -> None:
+        _ = self._ticket_transition(id, "dropped", queued_only=queued_only)
 
     @_ticket_operation("recover")
     def ticket_drop_batch(self, id: str, owner: BatchOwner) -> None:

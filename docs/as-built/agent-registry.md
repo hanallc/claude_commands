@@ -1,7 +1,6 @@
 # Model registry
 
 Codex code reviews use the unit's persistent `review` and `review2` workers through `assign.sh --role review`.
-The [daily simplify run](simplify-lens.md) uses a fresh Claude review.
 Pool maintenance paths do not dispatch new reviews.
 
 ## What it is
@@ -60,7 +59,8 @@ producer=300000
 
 Options sections hold launch flags instead of agent rows.
 `[<function>.options]` can set `codex_service_tier` and `codex_service_tier.<subtask>`.
-It can also set `claude_account` and `claude_account.<subtask>`: the Claude launch account, `workers` (the default) or `caller`. `agent_exec.sh` runs a `caller` task on the caller's own account; `[direct.options] claude_account.simplify=caller` keeps the /simplify review there.
+`claude_account` and `claude_account.<subtask>` select the Claude launch account.
+The default is `workers`. `agent_exec.sh` runs a `caller` task on the caller's account.
 The editor excludes options sections from family enumeration.
 
 A family is `codex` or `claude`.
@@ -74,7 +74,7 @@ A direct change to an unsupported family refuses without writing.
 
 | Function | Sub-tasks |
 | --- | --- |
-| `direct` | `impl`, `test`, `fix`, `review`, plus the Claude `simplify` task |
+| `direct` | `impl`, `test`, `fix`, `review` |
 | `cli` | `merge_branch`, `interactive` |
 | `production` | `director` |
 | `design_roles` | `designer`, `reviewer` |

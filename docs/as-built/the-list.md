@@ -63,8 +63,10 @@ Studio reuses each producer's availability check for `list.producer_availability
 A session change requires a new check.
 Ask checks live availability before it saves a new question.
 It uses the producer when available and the List keeper otherwise.
-Ask a follow-up uses the same route and names its recipient on the button.
-An open follow-up puts the item under Working.
+Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List keeper.
+Mark read with words and Tell use the same recipient in the same box.
+A question stays Working while it waits for the reply.
+The saved recipient can answer from the List command.
 
 The producer starts work in Working.
 After testing, the producer sets Delivered and records one line on how to check the result.
@@ -163,6 +165,20 @@ A Scheduled item uses the instruction as its title.
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
 The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
+
+The command to answer or withdraw a staff question checks for a pending follow-up on the source and its linked List row.
+A saved reply clears only its own follow-up. The command checks both records for that reply.
+Studio saves its follow-ups and their replies on the List row.
+If a follow-up is pending, the command gives its words and who can answer it.
+Studio actions can still save while a follow-up is pending.
+A command close saves the name of the registered caller. Use `--source` to give a staff name or ID.
+A reopen clears the closing words, time, and caller.
+A closed question to nate reopens as **Answered** if it has a saved answer.
+Without a saved answer, it reopens as **New**.
+Ask a follow-up on a reopened New question moves it to Working.
+Filing the same closed source again keeps the item open.
+For both directions, Studio shows each question and answer once in the card or log.
+If an update removes the Ask button during a send, Studio shows an error and keeps the draft.
 
 `investigation.py file` files an Investigation on the List.
 The command prints the native ID for the answer command.

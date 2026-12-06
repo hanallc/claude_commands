@@ -6,6 +6,8 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -21,7 +23,6 @@ _HANA_URL = re.compile(
     r"|(?:[^/@:\s]+@)?github\.com:)/*hanallc/hana(?:\.git)?/?",
     re.IGNORECASE,
 )
-_WHAT_ITEM = re.compile(r"`([^`]+)`")
 _DECLARATIONS = frozenset(("fn", "struct", "enum", "trait", "type", "const", "static", "mod", "union"))
 _TYPE_KINDS = frozenset(("struct", "enum", "type", "union"))
 _EXCLUDED_FOLDERS = frozenset(("tests", "examples", "benches"))
@@ -449,30 +450,29 @@ def _approval_names(name: PublicName) -> set[str]:
 
 
 def _studio_approvals(accepted_names: Collection[set[str]]) -> set[str]:
-    from scripts.production import change_routing, the_list
-    from scripts.review_links import go_ledger
-
-    root = change_routing.review_root()
+    """Read Studio approvals in a child process while the caller holds the push lock."""
+    root = Path(__file__).resolve().parents[2]
+    python = root / "scripts/lib/py"
+    reader = root / "scripts/review_links/public_item_approvals.py"
+    environment = os.environ.copy()
+    # Let the child select its checkout from its own entry script.
+    _ = environment.pop("VERIFY_PY_ENTRY", None)
+    result = subprocess.run([str(python), "-P", str(reader)],
+                            input=json.dumps([sorted(names) for names in accepted_names]),
+                            env=environment, capture_output=True, encoding="utf-8", check=False)
+    if result.returncode:
+        detail = result.stderr.strip().rpartition("\n")[2]
+        raise PublicCheckError(f"Cannot read Studio approvals. {detail or f'Exit status {result.returncode}.'}")
+    try:
+        value = cast(object, json.loads(result.stdout))
+    except ValueError as error:
+        raise PublicCheckError("Studio returned invalid approvals.") from error
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in cast(list[object], value)):
+        raise PublicCheckError("Studio returned invalid approvals.")
+    approved = set(cast(list[str], value))
     wanted = {name for names in accepted_names for name in names}
-    approved: set[str] = set()
-    for path in (root / go_ledger.LEDGER_FOLDER).glob("*.json"):
-        try:
-            entry = go_ledger.read(root, path.stem)
-        except (OSError, ValueError):
-            continue
-        matches = wanted.intersection(_WHAT_ITEM.findall(entry["what"])) - approved
-        if not matches or entry.get("origin") != "Studio" or entry["go_id"] != path.stem:
-            continue
-        found = go_ledger.closed_ask(entry)
-        if found is None:
-            continue
-        _, item, ask = found
-        if (ask.kind is the_list.AskKind.APPROVAL and isinstance(ask.status, the_list.AskGiven)
-                and any(isinstance(change.what, the_list.GoGiven) and change.what.ask == ask and change.source == "nate"
-                        for change in item.log)):
-            approved.update(matches)
-            if all(not approved.isdisjoint(names) for names in accepted_names):
-                break
+    if not approved <= wanted:
+        raise PublicCheckError("Studio returned an approval for a name outside the request.")
     return approved
 
 
