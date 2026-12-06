@@ -4195,7 +4195,8 @@ class RustRefill:
     limit: int
 
 
-def _refill_decisions(folder: Path, unit: str, *, reads: list[style_next_adapter.DecisionInput] | None = None) -> tuple[Issue, ...]:
+def _refill_decisions(folder: Path, unit: str, *, reads: list[style_next_adapter.DecisionInput] | None = None,
+                      direct: Iterable[Path] = ()) -> tuple[Issue, ...]:
     """Find the decisions for refill or collect the files that refill reads."""
     members = staff.snapshot()
     parent = members.parent_of(staff_reference(unit, "unit"))
@@ -4203,9 +4204,11 @@ def _refill_decisions(folder: Path, unit: str, *, reads: list[style_next_adapter
     kind = record_store.RecordKind.PROPOSAL
     roots = record_store.known_folders(kind, owner, (folder,), document=record_store.local_document(parent))
     stores = DecisionStores(owner, members, strict=False)
+    store_rows: dict[Path, staff.StaffRow | None] = {}
     paths: dict[Path, tuple[Path, staff.StaffRow | None, bool]] = {}
 
     def scan(root: Path, row: staff.StaffRow | None, *, local: bool) -> None:
+        _ = store_rows.setdefault(root, row)
         for path in record_store.stored_paths((root,)):
             _ = paths.setdefault(path, (root, row, local))
 
@@ -4218,10 +4221,20 @@ def _refill_decisions(folder: Path, unit: str, *, reads: list[style_next_adapter
                     scan(root, members.by_id(identity), local=False)
 
     if reads is not None:
-        for path, (root, row, _) in paths.items():
+        def record(path: Path, root: Path | None, row: staff.StaffRow | None) -> None:
             document = row.doc if row is not None else None
             production = document.path if isinstance(document, (staff.LiveDoc, staff.WrappedDoc)) else None
             reads.append(style_next_adapter.DecisionInput(path, root, production))
+
+        for path, (root, row, _) in paths.items():
+            record(path, root, row)
+        for path in set(direct).difference(paths):
+            if not path.is_file():
+                continue
+            absolute = Path(os.path.abspath(path))
+            root = next((root for root in store_rows if absolute.parent == root or any(
+                absolute.is_relative_to(archive) for archive in record_store.archive_folders((root,)))), None)
+            record(path, root, store_rows[root] if root is not None else None)
         return ()
 
     owned = style_proposals.owned_decision_rules(unit)
@@ -4277,8 +4290,13 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
         if reported is None:
             raise _DecisionReadsDiffer
         reads: list[style_next_adapter.DecisionInput] = []
+        unit = str(row.staff_id)
+        families = refill.config.assignment(row.unit).families
+        direct = (issue for ticket in ledger.queued_tickets(unit)
+                  if ticket["family"] in families and ticket["kind"] == "proposal" and ticket["finding_ids"]
+                  for issue in ledger.ticket_proposals(ticket["id"]))
         try:
-            _ = _refill_decisions(style_config.proposals_folder(refill.doc), ledger.unit_name(str(row.staff_id)), reads=reads)
+            _ = _refill_decisions(style_config.proposals_folder(refill.doc), ledger.unit_name(unit), reads=reads, direct=direct)
         except (OSError, Refusal, UnicodeError) as error:
             raise _DecisionReadsDiffer from error
         if not style_next_adapter.decisions_match(reported, reads):

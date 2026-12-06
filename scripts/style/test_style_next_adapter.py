@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
@@ -498,8 +498,9 @@ def without_approval(source: str) -> str:
     return "".join(line for line in source.splitlines(keepends=True) if not line.startswith("unit: "))
 
 
-def decision_reads(store: Path, production: Path | None, *paths: Path) -> list[dict[str, str | None]]:
-    return [{"path": str(path), "store": str(store), "production": None if production is None else str(production),
+def decision_reads(store: Path | None, production: Path | None, *paths: Path) -> list[dict[str, str | None]]:
+    return [{"path": str(path), "store": None if store is None else str(store),
+             "production": None if production is None else str(production),
              "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
             for path in sorted(paths)]
 
@@ -858,6 +859,28 @@ class InstalledBinaryTests(StylePlanFixture):
         self.check_decision_reply({"decisions_read": reads + decision_reads(former, self.doc, issue)})
         self.check_decision_reply({"decisions_read": reads + decision_reads(former, None, issue)}, matches=True)
 
+    def test_queued_decision_outside_stores_compares_the_bytes(self) -> None:
+        rule = self.rule("read")
+        proposal = self.approved_decision(rule, (), "rename")
+        folder = self.root / "unregistered-decisions"
+        folder.mkdir()
+        issue = proposal.rename(folder / proposal.name)
+        path = self.sources[0]
+        finding = self.tracked_finding(rule, path, "rename", "value", "fresh")
+        self.sync()
+        with self.ledger() as ledger:
+            ledger.file_held(finding, issue)
+            ticket = ledger.next_ticket_id()
+            ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha", [path], [rule],
+                              proposal=str(issue), finding_ids=(finding,))
+
+        def change() -> None:
+            _ = issue.write_bytes(issue.read_bytes() + b"\n")
+
+        self.check_decision_reply({"decisions_read": []})
+        self.check_decision_reply({"decisions_read": decision_reads(None, None, issue)}, change=change)
+        self.check_decision_reply({"decisions_read": decision_reads(None, None, issue)}, matches=True)
+
     def test_the_observation_and_effects_share_the_ledger_write_lock(self) -> None:
         self.proposals_field(self.root / "proposals")
         self.sync()
@@ -876,12 +899,13 @@ class InstalledBinaryTests(StylePlanFixture):
         decisions = style_plan._refill_decisions  # pyright: ignore[reportPrivateUsage]
         checks: list[bool] = []
 
-        def read_paths(folder: Path, unit: str, *, reads: list[style_next_adapter.DecisionInput] | None = None) -> tuple[Issue, ...]:
+        def read_paths(folder: Path, unit: str, *, reads: list[style_next_adapter.DecisionInput] | None = None,
+                       direct: Iterable[Path] = ()) -> tuple[Issue, ...]:
             with self.assertRaises(sqlite3.OperationalError) as locked:
                 move_revision()
             self.assertEqual(locked.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
             checks.append(True)
-            return decisions(folder, unit, reads=reads)
+            return decisions(folder, unit, reads=reads, direct=direct)
 
         def check(expected: Observation, live: Observation) -> None:
             check_current(expected, live)
