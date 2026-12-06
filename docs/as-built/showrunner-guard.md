@@ -2,6 +2,8 @@
 
 The guard protects the main checkouts of enrolled showrunners from direct tool writes.
 It permits the production's live document, LOG, notes folder, and approved client files.
+It permits the live document of a new production beside the showrunner's own, so a showrunner can create a showrunner.
+It refuses a live document that another showrunner owns.
 It checks each destination in a tool call.
 The guard also refuses built-in Claude `Agent` calls for enrolled showrunners.
 Use a read-only review worker for reviews.

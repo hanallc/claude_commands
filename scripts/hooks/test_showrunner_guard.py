@@ -598,6 +598,7 @@ class ShowrunnerGuardTests(GuardFixture):
     def test_claude_checks_enrollment_and_each_protected_checkout(self) -> None:
         for label, session, target, denied in (
             ("own main", self.session_id, self.main / "source.py", True),
+            ("live document of another showrunner", self.session_id, self.main / "legacy-production-live.md", True),
             ("other main", self.session_id, self.other_main / "source.py", True),
             ("other live document", self.session_id, self.other_main / "other-production-live.md", True),
             ("outside", self.session_id, self.outside / "source.py", False),
@@ -621,6 +622,7 @@ class ShowrunnerGuardTests(GuardFixture):
         for target in (
             self.main / "owner-production-live.md",
             self.main / "owner-LOG.md",
+            self.main / "child-production-live.md",
             self.owner_notes / "decision.md",
             self.project / "memory/context.md",
             self.main / "plans" / f"{session}.md",

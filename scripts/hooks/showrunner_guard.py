@@ -44,6 +44,7 @@ READ_ONLY_GIT = frozenset(("status", "log", "diff", "show", "rev-parse", "grep",
                           "ls-tree", "ls-remote", "rev-list", "describe", "show-ref", "for-each-ref",
                           "merge-base", "blame", "name-rev", "check-ignore", "check-attr", "check-ref-format"))
 GIT_PATHS = {"--git-dir": "GIT_DIR", "--work-tree": "GIT_WORK_TREE"}
+NEW_PRODUCTION_SUFFIX = "-production-live.md"
 GIT_ENV_PATHS = frozenset(("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CONFIG"))
 GIT_WORKTREE_WRITES = frozenset(("checkout", "switch", "reset", "restore", "clean", "merge", "pull", "rebase",
                                 "cherry-pick", "revert", "am", "stash", "apply", "mv", "rm"))
@@ -59,6 +60,7 @@ AGENT_REFUSAL = (
 PERMITTED_ROUTES = (
     "Permitted paths and routes:\n"
     "- Your live production document, LOG, and production notes folder.\n"
+    "- The live production document of a new production, beside your own.\n"
     "- Your exact Claude runtime files and the authorized settings route.\n"
     "- Existing lifecycle, launch, sync, and question or review routes.\n"
     "- The serving merge unit for publication.\n"
@@ -535,6 +537,19 @@ def _approved_move(enrolled: Enrolled, call: MoveFiles) -> Allow | Deny:
     return Allow()
 
 
+def _new_production_document(path: Path, paths: EnrolledPaths) -> bool:
+    """A showrunner can write the live document of a production that no showrunner owns."""
+    if path.parent != paths.live_doc.parent or not path.name.endswith(NEW_PRODUCTION_SUFFIX):
+        return False
+    try:
+        from scripts.production import staff
+
+        return not any(isinstance(row.doc, staff.LiveDoc) and Path(row.doc.path).expanduser().resolve() == path
+                       for row in staff.find(kind="showrunner"))
+    except Exception:
+        return False
+
+
 def decide(enrolled: Enrolled, operations: tuple[Operation, ...]) -> Allow | Deny:
     """Apply the policy to resolved operations in the guard's scope."""
     paths = enrolled.paths
@@ -542,7 +557,8 @@ def decide(enrolled: Enrolled, operations: tuple[Operation, ...]) -> Allow | Den
         if isinstance(operation, FileWrite):
             path = operation.path
             if (operation.permitted_runtime_file or path in (paths.live_doc, paths.log)
-                    or path != paths.notes and path.is_relative_to(paths.notes)):
+                    or path != paths.notes and path.is_relative_to(paths.notes)
+                    or _new_production_document(path, paths)):
                 continue
         if isinstance(operation, MoveFiles):
             approval = _approved_move(enrolled, operation)
