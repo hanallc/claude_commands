@@ -536,7 +536,7 @@ class RefusedAssignmentTests(StylePlanFixture):
             reply: dict[str, object] = {
                 "observed": {"main_tip": OBSERVED.main_tip, "synced_tip": OBSERVED.synced_tip,
                              "unit_tip": OBSERVED.unit_tip, "rule_pins": OBSERVED.rule_pins,
-                             "ledger_revision": OBSERVED.ledger_revision},
+                             "ledger_revision": "absent"},
                 "status": "selected", "ticket": {"id": "1"},
                 "effects": [{"kind": "ticket_assign", "ticket": "1", "branch": "demo-style-names"},
                             {"kind": "start", "issue": str(issue)}],
