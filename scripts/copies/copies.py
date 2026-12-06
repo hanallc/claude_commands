@@ -1430,10 +1430,10 @@ def _capture_checkout_files(checkout: git_files.Checkout, target: Path,
             _ = shutil.copy2(path, destination, follow_symlinks=False)
 
 
-def _capture_git_metadata(source: Path, target: Path, excluded_file: Path) -> None:
+def _capture_git_metadata(source: Path, target: Path, excluded_file: Path, *, registrations: Path | None = None) -> None:
     def ignored(directory: str, names: list[str]) -> set[str]:
         path = Path(directory)
-        return {name for name in names if name.endswith(".lock") or path / name == excluded_file
+        return {name for name in names if name.endswith(".lock") or path / name in (excluded_file, registrations)
                 or (path == source and name == "objects")}
 
     _ = shutil.copytree(source, target, symlinks=True, ignore=ignored)
@@ -1484,8 +1484,10 @@ class LiveWorktreeCapture:
                     continue
                 with _git_source_use(checkout.toplevel):
                     _capture_checkout_files(checkout, mount(checkout.toplevel), documents, excluded_file)
+                    registrations = (checkout.common_dir / "worktrees").resolve()
                     if checkout.common_dir not in mounts:
-                        _capture_git_metadata(checkout.common_dir, mount(checkout.common_dir), excluded_file)
+                        _capture_git_metadata(checkout.common_dir, mount(checkout.common_dir), excluded_file,
+                                              registrations=registrations)
                         live = checkout.common_dir / "objects"
                         stores, _, unreadable = git_files.object_stores(
                             live, alternates, time.monotonic() + build_folders.repository_git_timeout(),
@@ -1500,8 +1502,16 @@ class LiveWorktreeCapture:
                                 _capture_object_store(directory, saved)
                                 saved_stores[directory] = saved
                         objects.append(CapturedGitObjects(live, tuple(saved_stores[store] for store in directories)))
-                    if checkout.git_dir not in mounts and not checkout.git_dir.is_relative_to(checkout.common_dir):
-                        _capture_git_metadata(checkout.git_dir, mount(checkout.git_dir), excluded_file)
+                    git_dir = checkout.git_dir
+                    if not git_dir.is_relative_to(checkout.common_dir):
+                        if git_dir not in mounts:
+                            _capture_git_metadata(git_dir, mount(git_dir), excluded_file)
+                    elif git_dir.is_relative_to(registrations):
+                        # Keep the registration at the path recorded in the checkout.
+                        common = self.root / "before" / mounts[checkout.common_dir].stored
+                        target = common / git_dir.relative_to(checkout.common_dir)
+                        if not target.exists():
+                            _capture_git_metadata(git_dir, target, excluded_file)
         return CapturedWorktrees(tuple(mounts.values()), tuple(objects))
 
     def copy_trial_mounts(self, target: Path, checkouts: CapturedWorktrees) -> None:

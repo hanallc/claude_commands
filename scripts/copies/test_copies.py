@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import shutil
@@ -1579,6 +1580,23 @@ source_check_seconds=1
                     _ = (tree / "tracked.txt").write_text(f"{name} result\n")
         self.assertFalse(capture.root.exists())
         self.assertEqual(tracked.read_text(), "new live change\n")
+
+    def test_live_capture_refuses_a_vanished_required_registration(self) -> None:
+        linked = self.base / "linked"
+        _ = self.git(self.source, "worktree", "add", "-q", "--detach", str(linked))
+        registration = git_files.at(linked).git_dir
+        copy_file = shutil.copy2
+
+        def copy_then_remove(source: str | Path, target: str | Path, *, follow_symlinks: bool = True) -> str | Path:
+            copied = copy_file(source, target, follow_symlinks=follow_symlinks)
+            if source == linked / ".git":
+                shutil.rmtree(registration)
+            return copied
+
+        with (copies.live_worktree_capture() as capture,
+              mock.patch.object(shutil, "copy2", new=copy_then_remove),
+              self.assertRaisesRegex(FileNotFoundError, re.escape(str(registration)))):
+            _ = capture.save_checkouts({linked}, set(), self.base / "staff.json")
 
     def test_live_capture_releases_its_lease_on_term(self) -> None:
         with self.assertRaises(copies.RunTerminated), copies.term_ends_run(), copies.live_worktree_capture() as capture:

@@ -13,8 +13,8 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Iterable
-from contextlib import closing, redirect_stderr, redirect_stdout
+from collections.abc import Callable, Generator, Iterable, Iterator
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal, cast, override
@@ -211,6 +211,42 @@ class SelectionCompareFixture(StylePlanFixture):
         self.addCleanup(style_reader.reset_reader_cache)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"STYLE_READER_BINARY": binary})))
         return rule
+
+
+class SelectionCaptureTests(StylePlanFixture):
+    def test_capture_survives_a_vanished_unrelated_worktree(self) -> None:
+        self.proposals_field(self.style / "proposals")
+        self.sync()
+        temporary = self.root / "temporary-gate"
+        _ = self.git("worktree", "add", "-q", "--detach", str(temporary))
+        common = self.repo / ".git"
+        registrations = common / "worktrees"
+        scan = os.scandir
+        listed: list[os.DirEntry[str]] | None = None
+
+        @contextmanager
+        def scan_during_capture(path: str | os.PathLike[str] | int | None = None) -> Generator[Iterator[os.DirEntry[str]]]:
+            nonlocal listed
+            directory = Path(path) if isinstance(path, (str, os.PathLike)) else None
+            if directory == common and listed is None:
+                # Leave the copier with the listing from before Git removed the worktree.
+                with scan(registrations) as entries:
+                    listed = list(entries)
+                _ = self.git("worktree", "remove", str(temporary))
+            if directory == registrations and listed is not None:
+                yield iter(listed)
+            else:
+                with scan(path) as entries:
+                    yield entries
+
+        with (mock.patch.object(os, "scandir", new=scan_during_capture),
+              mock.patch.object(style_reader, "reader_binary", return_value=Path(sys.executable)),
+              selection_compare.private_snapshot(self.repo, "names") as (_, saved, _)):
+            self.assertFalse(temporary.exists())
+            metadata = saved.private_path(saved.capture.root / "before", common)
+            self.assertFalse((metadata / "worktrees" / temporary.name).exists())
+            for tree in (self.style, self.unit):
+                self.assertTrue((metadata / "worktrees" / tree.name / "HEAD").is_file())
 
 
 class SelectionCompareTests(SelectionCompareFixture):
