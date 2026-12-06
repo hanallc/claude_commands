@@ -20,7 +20,7 @@ from scripts.production import staff
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
 from scripts.review_links import (
-    accounts_page, change_page, console_theme, for_you, for_you_page, new_item_dialog, page_frame, record_table, review_link,
+    change_page, console_theme, for_you, for_you_page, new_item_dialog, page_frame, quota_badge, record_table, review_link,
     review_legacy, review_submissions,
 )
 from scripts.review_links.settings_page import PAGE_PATH as SETTINGS_PATH
@@ -472,8 +472,8 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
                               + SETTINGS_ICON + '<span class="entry-label">Settings</span></a>')
     notifier = NAV_BADGES_SCRIPT
     if any(page.identity == "accounts" and isinstance(page.destination, AvailablePage) for page in pages):
-        icons = {level: accounts_page.quota_icon(level)
-                 for level in (accounts_page.QuotaLevel.WARNING, accounts_page.QuotaLevel.URGENT)}
+        icons = {level: quota_badge.quota_icon(level)
+                 for level in (quota_badge.QuotaLevel.WARNING, quota_badge.QuotaLevel.URGENT)}
         notifier = notifier.replace("/* Quota icons. */ {}", json.dumps(icons))
     if any(page.identity == "alerts" and isinstance(page.destination, AvailablePage) for page in pages):
         notifier = notifier.replace("/* Alert icon. */ ''", json.dumps(page_frame.icon_svg("octagon-alert")))

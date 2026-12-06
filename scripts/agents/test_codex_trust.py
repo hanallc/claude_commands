@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
 
-from scripts.agents.codex_trust import trust_arguments
+from scripts.agents.member_launch import codex_command
 from scripts.lib import git_files
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -38,7 +38,7 @@ class CodexTrustTests(unittest.TestCase):
 
     def assert_trust(self, folder: Path, *trusted: Path) -> None:
         arguments = ["resume", "thread"]
-        command = trust_arguments("codex", str(folder), arguments)
+        command = codex_command(arguments, trust_folder=folder).arguments
         self.assertEqual(command[:3], ["-C", str(folder), "-c"])
         self.assertEqual(command[4:], arguments)
         self.assertEqual(cast(object, tomllib.loads(command[3])),

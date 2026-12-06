@@ -471,7 +471,10 @@ class MergeCheckpointFixture(unittest.TestCase):
 
     @property
     def gate_checkout(self) -> Path:
-        return Path(self.env["MERGE_CHECKPOINT_GATE_ROOT"]) / "example"
+        owner = staff.snapshot().by_path("example")
+        merge_unit = staff.serving_merge_unit(owner.id) if owner is not None else None
+        name = merge_unit.name if merge_unit is not None else "example"
+        return Path(self.env["MERGE_CHECKPOINT_GATE_ROOT"]) / name
 
     def showrunner_state(self) -> ShowrunnerCheckoutState:
         untracked = self.git("-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard")

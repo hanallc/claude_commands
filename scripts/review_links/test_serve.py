@@ -11989,7 +11989,8 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertIsInstance(answered.unread_since, datetime)
             self.assertEqual(answered.log[-1].what, the_list.FieldChange("Updated", {"state": answered.state}))
             self.assertEqual(sum(isinstance(entry.what, the_list.ReturnedAnswer) for entry in answered.log), 1)
-            address = self.studio_mark_read_fields(keeper.id, answered)
+            with patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True):
+                address = self.studio_mark_read_fields(keeper.id, answered)
             words = "I will use that layout."
             body = urlencode({**address, "action": "read", "words": words, "until": ""})
             send.reset_mock()
@@ -12070,7 +12071,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(self.hold_states(), [])
         self.assertFalse(the_list.unread_answer_ids(the_list.load(keeper.id, answered.id)))
 
-    def test_studio_followup_on_a_unit_item_goes_to_the_producer(self) -> None:
+    def test_studio_followup_on_a_unit_item_goes_to_the_owner(self) -> None:
         keeper = self.configure_list_keeper()
         showrunner = fixture_member("showrunner", name="layout")
         owner = fixture_member("unit", name="layout-check", parent=showrunner.id)
@@ -12078,10 +12079,11 @@ addEventListener('DOMContentLoaded', async () => {
         item = self.working_studio_question(keeper.id, owner.id)
         _ = the_list.update(keeper.id, item.id, {"producer": producer.id}, source="fixture")
         status = self.server.delivery_status
-        with (patch.object(the_list.ListQuestionRouting, "_available", return_value=True) as available,
+        with (patch.object(the_list.ListQuestionRouting, "_available", return_value=True),
+              patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True) as available,
               patch.object(change_page, "send_question", return_value=question_outcome()) as send,
               redirect_stdout(StringIO())):
-            for index, (online, recipient) in enumerate(((True, producer), (True, producer), (False, keeper)), 1):
+            for index, (online, recipient) in enumerate(((True, producer), (True, owner), (False, keeper)), 1):
                 available.return_value = online
                 request = the_list.PageRequest(uuid4().hex, "question", f"Which layout fits for case {index}?")
                 change_page.deliver(the_list.ask_question(keeper.id, item.id, request, status), status)
@@ -12090,7 +12092,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(saved.questions[-1].recipient_id(keeper.id), recipient.id)
                 if not online:
                     self.assertEqual(saved.questions[-1].recipient,
-                                     question_record.KeeperForUnavailableProducer(keeper.id, producer.id))
+                                     question_record.KeeperForUnavailableProducer(keeper.id, owner.id))
                 self.assertEqual(send.call_args.args[0], recipient.id)
                 self.assertEqual(the_list.has_open_followup(saved), index > 1)
                 with patch.object(staff, "caller_identity", return_value=recipient.current_session):
@@ -12138,7 +12140,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
         marked = {send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
-        with (patch.object(the_list.ListQuestionRouting, "_available", return_value=True),
+        with (patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True),
               patch.object(change_page, "send_question", return_value=question_outcome()) as send,
               redirect_stdout(StringIO())):
             initial_words = "Which layout fits?"
@@ -12155,7 +12157,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(self.list_filter_markup("?show=answered")[0], [str(item.number)])
                 if index + 1 == len(questions):
                     break
-                route = the_list.ListQuestionRouting(staff.snapshot()).followup_receiver(keeper.id, answered.producer)
+                route = the_list.ListQuestionRouting(staff.snapshot()).item_followup_receiver(keeper.id, answered)
                 request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, answered),
                     list_page.form_secret(self.root), ask_signature=route.signature)
                 body = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
@@ -12184,8 +12186,8 @@ addEventListener('DOMContentLoaded', async () => {
         positions = [detail.index(words, detail.index('data-question="Q1"'))
                      for exchange in zip(questions, answers, strict=True) for words in exchange]
         self.assertEqual(positions, sorted(positions))
-        for index in range(1, 4):
-            self.assertIn(f'data-log-index="Q{index}-answered"', detail)
+        for words in (*questions, *answers):
+            self.assertEqual(detail.count(words), 1)
 
     def test_studio_question_moves_to_answered_after_unlink(self) -> None:
         case = self.review_fixture()
@@ -12469,11 +12471,11 @@ addEventListener('DOMContentLoaded', async () => {
         detail = list_page.render_item_detail(case.root, list_page.ListRecord(keeper.id, first),
                                              status=case.status, review_records={})
         log = detail.partition(b'class="list-log-scroll"')[2].partition(b'</ol>')[0]
-        self.assertRegex(log, rb'<strong>Answer</strong>[^<]*<small>[^<]*<span[^>]*>layout-owner</span>')
-        self.assertEqual(log.count(words.encode()), 1)
+        self.assertNotIn(words.encode(), log)
+        self.assertRegex(detail, rb'<h3>Answer from <span[^>]*>layout-owner</span>')
         questions = detail.partition(b'<h3>Answer from ')[2].partition(b'</section>')[0]
         self.assertEqual(questions.count(words.encode()), 1)
-        self.assertEqual(detail.count(words.encode()), 2)
+        self.assertEqual(detail.count(words.encode()), 1)
 
         self.assertFalse(change_page.answer_item(reply, words, origin.reply_token, case.status))
         self.assertEqual(the_list.load(keeper.id, item.id), first)
@@ -12497,7 +12499,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(body.get("unread_answer"), "false")
         detail = body.get("detail_html", "")
         self.assertNotIn('<small data-new-answer>New answer</small>', detail)
-        self.assertEqual(detail.count(words), 2)
+        self.assertEqual(detail.count(words), 1)
 
     def test_proposal_reply_retry_saves_the_missing_list_receipt(self) -> None:
         case = self.review_fixture()

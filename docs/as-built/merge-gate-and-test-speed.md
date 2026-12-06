@@ -687,7 +687,12 @@ If tracked changes block the tree update, it restores the affected files to the 
 If rollback still fails, it reports `merge NOT undone; merge commit <hash>; blocking files: ...`.
 After SIGTERM or `KeyboardInterrupt`, the gate keeps the pending rollback in the recovery record.
 
-**Showrunner checkpoint checkout.** `merge_checkpoint.py` uses a private worktree per production under the merge lock.
+**Showrunner checkpoint checkout.** `merge_checkpoint.py` keeps one private gate worktree per repository and serving merge unit.
+The gate path is `<worktree root>/<repo word>/<merge unit>/gate`.
+Productions served by the same merge unit reuse the gate when their checkouts share a Git repository.
+The gate records the Git common directory and merge unit name as its owner.
+A production without a serving merge unit keeps its own gate under the production name.
+Each production keeps its own green records in a shared gate.
 The gate starts from the showrunner's committed merge branch tip and fast-forwards if origin is ahead.
 The command fetches the merge branch, then resolves checkpoint revisions in the invocation checkout.
 The command saves a creation intent before the shared checkout service registers the detached gate with a Git worktree lock.
@@ -695,7 +700,7 @@ If creation stops before it saves the owner record, the intent and the matching 
 The command refuses an unowned worktree and preserves its files.
 The gate checks checkpoint ancestry and runs merges and tests in the private worktree.
 Validation can test a formatter commit in a private copy and fast-forward the gate to that commit.
-Fixtures set `MERGE_CHECKPOINT_GATE_ROOT` to keep the gate inside the fixture.
+`MERGE_CHECKPOINT_GATE_ROOT` sets the gate path to `<root>/<owner name>`.
 A failed or stopped run before publication leaves the showrunner checkout and origin unchanged.
 A rerun starts from the showrunner tip unless the retained gate has a matching exact green record.
 The push names the tested commit, with the approved exception for a settings-only main move.

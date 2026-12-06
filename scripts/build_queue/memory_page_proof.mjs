@@ -1655,6 +1655,7 @@ try {
             const cargoAws = 'limit:cell:aws:cargo-liner';
             const hanaAws = 'limit:cell:aws:hana';
             const gpuAws = 'limit:gpu:aws:hana GPU tests';
+            const gpuLocal = 'limit:gpu:natedev:hana GPU tests';
             const macNateroids = 'limit:cell:mac:nateroids';
             const limits = proofData.build_limits;
             const unavailable = ${JSON.stringify(readings.lane_limits_mac_unavailable.build_limits)};
@@ -1665,8 +1666,17 @@ try {
             const activeGpuValues = values(gpuAws);
             const activeGpuMarks = marks(gpuAws);
             const activeCpuMarks = marks(hanaAws);
+            const legacy = structuredClone(limits);
+            delete legacy.natedev_hana_gpu;
+            delete legacy.lane_settings.natedev['hana GPU tests'];
+            legacy.repositories.find(row => row.name === 'hana').natedev.gpu.used = 2;
+            renderBuildLimits(legacy);
+            const legacyGpu = {values:values(gpuLocal), marks:marks(gpuLocal),
+              wait:cell(gpuLocal).querySelector('[data-wait-count]')?.dataset.waitCount,
+              tip:pageTooltipHtml(gpuLocal, {...proofData, build_limits:legacy})};
             renderBuildLimits(limits);
             const {top, bottom} = section.getBoundingClientRect();
+            const repositories = [...section.querySelectorAll('tbody th[scope="row"]')].map(cell => cell.textContent);
             const battery = section.querySelector('.build-limit-battery.on-mains');
             const gpu = cell('limit:gpu:natedev:hana GPU tests');
             const hana = cell('limit:cell:natedev:hana');
@@ -1676,7 +1686,7 @@ try {
               text:section.textContent, battery:battery.textContent.trim(), batteryTip:pageTooltipHtml(battery.dataset.tip, proofData),
               editable:[...section.querySelectorAll('[data-lane-key]')].map(cell => cell.dataset.laneKey),
               states:[...section.querySelectorAll('.build-limit-state')].map(state => state.textContent),
-              off, unknown,
+              off, unknown, repositories, legacyGpu,
               claudeMarks:marks(claudeAws), claudeTip:tip(claudeAws), shared:cell(claudeAws).textContent,
               cargoMarks:marks(cargoAws), cargoShared:cell(cargoAws).textContent, cargoTip:tip(cargoAws),
               hanaAws:values(hanaAws), gpuAws:values(gpuAws), hanaMarks:marks(hanaAws), gpuMarks:marks(gpuAws),
@@ -1694,6 +1704,8 @@ try {
           assert.deepEqual(fixtureCard.states, ['In use','On','In use']);
           assert.deepEqual(fixtureCard.off, [['0',true],['0',true],['0',true]]);
           assert.equal(fixtureCard.unknown, '—');
+          assert.deepEqual(fixtureCard.repositories,
+            ['claude_commands', 'hana', 'hana GPU tests', 'bevy_brp', 'cargo-liner', 'nateroids', 'obsidian_knife']);
           assert.deepEqual(fixtureCard.claudeMarks, ['1 running']);
           assert.deepEqual(fixtureCard.cargoMarks, ['1 running']);
           assert.match(fixtureCard.shared, /Shared/);
@@ -1714,6 +1726,10 @@ try {
           assert.equal(fixtureCard.hanaWait, '2');
           assert.equal(fixtureCard.gpuWait, '1');
           assert.match(fixtureCard.gpuTip, /all GPU test places are in use/);
+          const {tip:legacyGpuTip, ...legacyGpu} = fixtureCard.legacyGpu;
+          assert.deepEqual(legacyGpu, {values:['4'], marks:['2 running'], wait:'1'});
+          assert.match(legacyGpuTip, /In use<\/dt><dd>2<\/dd>/);
+          assert.match(legacyGpuTip, /all GPU test places are in use/);
           assert.deepEqual(fixtureCard.editable,
             ['lanes.natedev.claude_commands','lanes.claude-aws.claude_commands',
               'lanes.natedev.hana','lanes.natedev.hana.gpu_tests','lanes.hana-gpu.hana.gpu_tests',

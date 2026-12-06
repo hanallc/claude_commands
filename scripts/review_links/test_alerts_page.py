@@ -15,7 +15,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.review_links import alerts_page, console_tune
 from scripts.review_links.browser_test_support import firefox_probe_results
-from scripts.review_links.test_setting_controls import assert_shared_switches
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 SPEND = active.ActiveAlert("AWS spend reached the daily limit: $21 of $20.", 1_000.0, "New AWS work drains to natedev.",
