@@ -14,7 +14,7 @@ from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import console_theme, console_tune, settings_page
 from scripts.review_links.browser_test_support import firefox_probe_results
-from scripts.review_links.test_setting_controls import assert_shared_switches
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
 from scripts.whoami import github_unlock
 
 UNLOCK_DAYS = 12

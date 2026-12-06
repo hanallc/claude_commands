@@ -26,17 +26,24 @@ def card(row: for_you.ForYouRow) -> str:
         reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
         reason = "\n".join(reasons) or row.reason
         details = f'<p>{html.escape(reason)}</p>'
-    where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
-             or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
-    close_line = html.escape(row.card_kind.close_line(row.machine))
-    body = (f'<div><h2>{html.escape(row.title)}</h2>{details}'
-            + f'<div class="for-you-close"><span>{close_line}</span>'
-            + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div></div>'
-            + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
-            + page_frame.copy_code_block(row.command) + '</div>')
+    body = f'<div><h2>{html.escape(row.title)}</h2>{details}'
+    clear_attr = ""
+    if row.question_href:
+        label = "Open Go ask" if row.key.startswith("list-go/") else "Open question"
+        href = html.escape(row.question_href, quote=True)
+        body += f'</div><div><a href="{href}" target="_top">{label}</a></div>'
+    else:
+        where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
+                 or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
+        close_line = html.escape(row.card_kind.close_line(row.machine))
+        body += (f'<div class="for-you-close"><span>{close_line}</span>'
+                 + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div></div>'
+                 + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
+                 + page_frame.copy_code_block(row.command) + '</div>')
+        clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
     revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
     return (f'<article class="for-you-card" data-action="{html.escape(row.key, quote=True)}"'
-            + f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
+            + clear_attr
             + f' data-card-revision="{revision}">{body}</article>')
 
 

@@ -151,7 +151,7 @@ for saved in "$MAC_TEST_STATE_DIR/run.json" "$MAC_TEST_STATE_DIR"/claims/*.json;
     fi
     claim_file=$saved
 done
-{
+event=$(
     record_command "$@"
     if [[ -n $claim_file ]]; then
         IFS= read -r -d '' claim < "$claim_file" || :
@@ -169,8 +169,12 @@ done
             fi
         done
     fi
-    printf '}\n'
-} >> "$root/events.jsonl"
+    printf '}'
+)
+{
+    flock -x 1 || exit $?
+    printf '%s\n' "$event"
+} >> "$root/events.jsonl" || exit $?
 
 await_release() {
     # Open both ends so timeout covers the read, including a missing writer.
