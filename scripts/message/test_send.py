@@ -3388,6 +3388,44 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
         self.assertTrue(send.once_accepted(batch.receipt))
 
+    def test_director_timer_keeps_the_refusal_when_the_claim_removal_save_fails(self) -> None:
+        at = self.director_batch()
+        key, batch, receipt = self.pending_director_group(at, owner_alive=True)
+        entry_id = receipt.removeprefix("Batch receipt: ")
+        refusal = send.relay_refusal_path(entry_id)
+        write_text_atomic(refusal, entry_id, new_file_mode=0o600)
+        saved = send.read_key_states()[batch.receipt]
+        write_keys = send.write_key_states
+
+        def fail_removal(states: send.KeyStates) -> None:
+            if "session:recipient" not in send.pending_deliveries(states[batch.receipt]):
+                raise OSError(errno.EIO, "Claim removal save failed")
+            write_keys(states)
+
+        callback = FakeProducerTimers(self.root).active_callbacks()[-1].callback
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(send, "write_key_states", side_effect=fail_removal),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(send.main(callback), send.EXIT["failed"], output.getvalue())
+        self.assertIn("Claim removal save failed", output.getvalue())
+        with self.subTest("The failed save preserves the claim and refusal"):
+            self.assertTrue(refusal.exists())
+            self.assertEqual(send.read_key_states()[batch.receipt], saved)
+        self.assertEqual(self.relayed, [])
+        self.assertTrue(review_hold.has_producer_batch(key))
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=41)),
+              mock.patch.object(send, "director_relay_transcript_received", return_value=False) as scan,
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(send.main(callback), send.EXIT["sent"], output.getvalue() + errors.getvalue())
+            self.assertEqual(send.release_director_batch("recipient").outcome, "skipped")
+        scan.assert_not_called()
+        self.assertEqual([message.key for message in self.relayed], [batch.receipt])
+        self.assertFalse(refusal.exists())
+        self.assertFalse(key.state_path.with_suffix(".undeliverable").exists())
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertTrue(send.once_accepted(batch.receipt))
+
     def test_director_timer_preserves_the_claim_when_the_refusal_read_fails(self) -> None:
         at = self.director_batch()
         key, batch, receipt = self.pending_director_group(at, owner_alive=True, ready=True)

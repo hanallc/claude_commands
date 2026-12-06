@@ -1364,14 +1364,18 @@ def read_key_states(*, require_readable: bool = False) -> KeyStates:
 
 
 @contextmanager
-def key_states(*, require_readable: bool = False) -> Generator[KeyStates]:
-    """The key states, under the lock, written back on exit when changed."""
+def key_states(*, require_readable: bool = False, refusals_to_remove: list[Path] | None = None
+               ) -> Generator[KeyStates]:
+    """Save changed key states under the lock before removing refusals."""
     with locked():
         states = read_key_states(require_readable=require_readable)
         before = json.dumps(states, sort_keys=True)
         yield states
         if json.dumps(states, sort_keys=True) != before:
             write_key_states(states)
+            for path in refusals_to_remove or ():
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
 
 
 def queue_path(key: str) -> Path:
@@ -2509,19 +2513,6 @@ def relay_write_refused(entry_id: str) -> bool:
         raise RelayRefusalUnreadable(f"could not read relay refusal {path}: {error}") from error
 
 
-def recover_relay_refusal(states: KeyStates, key: str, recipient: str,
-                          reservation: PostmasterReservation) -> bool:
-    """Clear the matching claim when the final socket write never started."""
-    entry_id = reservation["entry_id"]
-    if not relay_write_refused(entry_id):
-        return False
-    _ = states[key].pop("batch_submission", None)
-    _ = resolve_postmaster_claim(states, key, recipient, reservation, "failed")
-    with suppress(OSError):
-        relay_refusal_path(entry_id).unlink(missing_ok=True)
-    return True
-
-
 def director_claim_can_retry_without_receipt(state: KeyState, claim: PostmasterReservation) -> bool:
     """Identify a claim that has proof of non-delivery."""
     stage = claim["stage"]
@@ -2545,6 +2536,7 @@ def director_relay_limit_reached(pending: PendingDelivery) -> bool:
 
 
 def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
+                     refusals_to_remove: list[Path],
                      review_delivery: bool = False,
                      director_batch: bool = False,
                      director_receipt_found: bool | None = None,
@@ -2560,13 +2552,15 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
     accepted = reservation["stage"] == "resolved" and reservation["outcome"] in ("delivered", "queued")
     if director_receipt_found is not True and reservation["stage"] in ("direct-relay-ready", "relay-unconfirmed"):
         try:
-            refused = recover_relay_refusal(states, key, recipient, reservation)
+            refused = relay_write_refused(reservation["entry_id"])
         except RelayRefusalUnreadable:
             if director_batch:
                 raise
             refused = False
         if refused:
+            _ = state.pop("batch_submission", None)
             release_postmaster_claim(state, recipient, pending)
+            refusals_to_remove.append(relay_refusal_path(reservation["entry_id"]))
             return ClaimGranted()
     if director_receipt_found is not None and not accepted:
         if director_receipt_found:
@@ -2649,13 +2643,14 @@ def reserve_postmaster_claim(message: Message, at: datetime, limit: float,
 
 def _legacy_staff_reservation(key: str, recipient: StaffClaudeRecipient) -> ClaimGranted | RepeatAccepted | RepeatPending:
     """Resolve old claims under the current or original conversation of the staff member."""
-    with key_states() as states:
+    refusals_to_remove: list[Path] = []
+    with key_states(refusals_to_remove=refusals_to_remove) as states:
         pending = pending_deliveries(states.get(key, {"last": {}}))
         for address in dict.fromkeys((recipient.current.address, f"session:{recipient.staff_id}")):
             marker = pending.get(address)
             if marker is None or "recipient" in marker or "postmaster" not in marker:
                 continue
-            result = postmaster_claim(states, key, address)
+            result = postmaster_claim(states, key, address, refusals_to_remove=refusals_to_remove)
             if isinstance(result, RepeatUnconfirmed):
                 return RepeatPending(result.reason)
             if not isinstance(result, ClaimGranted):
@@ -2668,9 +2663,11 @@ def _reserve_claude_delivery(message: Message, at: datetime, limit: float, entry
     """Persist the claim before postmaster publication or direct relay."""
     if message.key is None:
         return ClaimGranted()
-    with key_states() as states:
+    refusals_to_remove: list[Path] = []
+    with key_states(refusals_to_remove=refusals_to_remove) as states:
         state = states.get(message.key, {"last": {}})
-        result = postmaster_claim(states, message.key, message.to, review_delivery=message.review_delivery)
+        result = postmaster_claim(states, message.key, message.to, refusals_to_remove=refusals_to_remove,
+                                  review_delivery=message.review_delivery)
         if isinstance(result, ClaimGranted) and entry_id:
             owner = process_start.process_start(os.getpid())
             if not isinstance(owner, process_start.Started):
@@ -2986,7 +2983,8 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
     if message.key is None:
         return ClaimGranted()
     addresses = (recipient.value, *legacy_aliases)
-    with key_states(require_readable=codex_pane_attempt is not None) as states:
+    refusals_to_remove: list[Path] = []
+    with key_states(require_readable=codex_pane_attempt is not None, refusals_to_remove=refusals_to_remove) as states:
         state: KeyState = states.get(message.key, {"last": {}})
         if codex_pane_attempt is not None and message.once_per_key and (state.get("once_accepted") or state.get("once_confirmed")):
             return RepeatAccepted(ONCE_ACCEPTED)
@@ -2994,7 +2992,8 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
         slot = recipient.value if push is None else migrate_push_slot(state, push)
         addresses = (slot, *legacy_aliases) if push is None else (slot,)
         for alias in (postmaster_recipient, recipient.value, *legacy_aliases):
-            recorded = postmaster_claim(states, message.key, alias, review_delivery=message.review_delivery)
+            recorded = postmaster_claim(states, message.key, alias, refusals_to_remove=refusals_to_remove,
+                                        review_delivery=message.review_delivery)
             if not isinstance(recorded, ClaimGranted):
                 return recorded
         if "acknowledged" in state:
@@ -6815,7 +6814,8 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
                            require_readable: bool, director: bool, director_timeout: float | None, receipt_query: bool
                            ) -> ClaimGranted | RepeatAccepted | RepeatPending:
     status: ClaimGranted | RepeatPending = ClaimGranted()
-    with key_states(require_readable=require_readable) as states:
+    refusals_to_remove: list[Path] = []
+    with key_states(require_readable=require_readable, refusals_to_remove=refusals_to_remove) as states:
         state = states.get(key, {"last": {}})
         if director:
             if state.get("director_relay_expired"):
@@ -6855,7 +6855,7 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
             receipt_found = None
             if scan is True or address in due_scans:
                 receipt_found = scan is True
-            prior = postmaster_claim(states, key, address, director_batch=director,
+            prior = postmaster_claim(states, key, address, refusals_to_remove=refusals_to_remove, director_batch=director,
                                      director_receipt_found=receipt_found, director_timeout=director_timeout)
             if isinstance(prior, (RepeatAccepted, BatchSubmissionUnconfirmed, DirectorRelayLimitReached)):
                 return prior
