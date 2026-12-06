@@ -292,11 +292,14 @@ def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
     question_state = item.state if is_question(item) else the_list.NoQuestionItem.ORDINARY
     if not parked and the_list.answered_question_to_nate(item):
         question_state = the_list.NoQuestionItem.ORDINARY
+    open_followup = the_list.has_open_followup(item)
     state_reply = ListChip.CLOSED if item.state is the_list.ItemState.CLOSED else the_list.reply_chip(
-        open_question=open_question, parked=parked, open_ask=open_ask, question_to_nate=agent_question,
-        question_state=question_state,
+        open_question=open_question, open_followup=open_followup, parked=parked, open_ask=open_ask,
+        question_to_nate=agent_question, question_state=question_state,
     )
-    return ListReply(ListChip.ANSWERED if unread_reply else state_reply, reply_pill(item, state_reply))
+    # An open follow-up keeps the item under Answering only, as reply_chip does for an unread answer.
+    answered = unread_reply and (parked or not open_followup)
+    return ListReply(ListChip.ANSWERED if answered else state_reply, reply_pill(item, state_reply))
 
 
 def reply_pill(item: the_list.ListItem, chip: the_list.ReplyChip) -> ListChip | None:
@@ -2616,7 +2619,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     asked = asked_words(item)
     latest_status = progress.latest_status
     status_time = progress.status_time if isinstance(progress.status_time, datetime) else None
-    if question and (not latest_status.strip() or repeats_question(latest_status, asked)):
+    followup_open = question and the_list.has_open_followup(item)
+    if question and not followup_open and (not latest_status.strip() or repeats_question(latest_status, asked)):
         latest_status = answer_state_text(item, names)
     delivered = the_list.delivered_status_lines(item)
     duplicate_status = bool(delivered) or (isinstance(item.report, the_list.ListReport)
@@ -2624,10 +2628,12 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     newest_card = max((card.time for card in shown_cards if card.time is not None), default=None)
     # Item 1087: a question that is newer than the status takes the first place alone.
     question_is_newest = newest_card is not None and (status_time is None or newest_card > status_time)
+    # An open follow-up is newer than any answer, so an older status is not the latest status.
+    stale_status = followup_open and (status_time is None or question_is_newest)
     created = item_created_text(item.opened, today.tzinfo)
     created_line = f'<span class="list-created">{html.escape(created)}</span>' if created else ''
     status = ''
-    if latest_status and not duplicate_status and not (question_is_newest and not question):
+    if latest_status and not duplicate_status and not stale_status and not (question_is_newest and not question):
         stamp = " · " + time_html(status_time, today) if status_time is not None else ""
         status = ('<section class="list-field-latest_status list-lead"><div class="list-status-heading">'
                   + f'<h3>{FIELD_LABELS["latest_status"]}{stamp}</h3>' + created_line + '</div>'

@@ -5292,6 +5292,32 @@ window.fetch=()=>new Promise(resolve=>{
                 self.assertIn('value="question"', row)
                 self.assertEqual(form.count('name="words"'), 1)
 
+    def test_open_followup_on_a_question_to_nate_shows_only_under_answering(self) -> None:
+        # nate, List 2424/2425: an open follow-up keeps one chip, and the old answer is not the latest status.
+        item = self.studio_team_question()
+        prompt, = the_list.question_item_exchanges(item)
+        answer = list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.UNREAD)
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            _ = the_list.file_exchanges(source, (replace(prompt, answer=answer),), item.title,
+                                        linked=investigation.ListDestination(MORTY.id, item.number),
+                                        owner=DWIGHT.id, members=staff.snapshot())
+        answered = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+        self.assertEqual(answered["reply_chip"], "answered")
+        self.assertIn("Answered by", answered.get("detail_html", ""))
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        with (patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True),
+              patch.object(change_page, "send_question", return_value=question_outcome()),
+              redirect_stdout(io.StringIO())):
+            request = the_list.PageRequest("followup", "question", "Will it fit a phone?")
+            change_page.deliver(the_list.ask_question(MORTY.id, item.id, request, status), status)
+        pending = the_list.load(MORTY.id, item.id)
+        self.assertTrue(the_list.has_open_followup(pending))
+        self.assertEqual(the_list.unread_answer_ids(pending), frozenset())
+        saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+        self.assertEqual(saved["reply_chip"], "answering")
+        self.assertNotIn('value="read">Mark read</button>', saved.get("detail_html", ""))
+        self.assertNotIn("Answered by", saved.get("detail_html", ""))
+
     def test_mark_read_of_a_question_to_nate_returns_to_working_without_a_tooltip(self) -> None:
         item = self.studio_team_question()
         prompt, = the_list.question_item_exchanges(item)
@@ -5529,7 +5555,8 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_saved_followup_keeps_the_unread_reply_in_answered(self) -> None:
+    def test_browser_saved_followup_reads_the_reply_and_leaves_answered(self) -> None:
+        # nate, List 2424/2425: a follow-up on an answer reads it, so the row shows only under Answering.
         self.file_answered_studio_question()
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               self.studio_review_server() as origin):
@@ -5552,20 +5579,20 @@ window.fetch=()=>new Promise(resolve=>{
  form.querySelector('[value="question"]').click();
  await until(()=>item.dataset.openFollowup==='true');
  await paint();
- check(count('answered')==='1','The unread reply keeps the row in Answered.');
+ check(count('answered')==='0','The follow-up reads the reply, so the row leaves Answered.');
  check(count('answering')==='1','The open follow-up puts the row in Answering.');
  check(item.querySelector('[data-open-question-note]')?.textContent==='morty answering',
   'Show the saved recipient after the follow-up.');
  show('answering').click();
  await paint();
- check(!item.hidden && item.querySelector('[data-new-answer]'),'Answering shows the row and the mark.');
+ check(!item.hidden && !item.querySelector('[data-new-answer]'),'Answering shows the row with no New answer mark.');
  show('answered').click();
  await paint();
- check(!item.hidden && item.querySelector('[data-new-answer]'),'Answered shows the row and the mark.');
+ check(item.hidden,'Answered does not show the row.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_mark_read_keeps_answering_with_an_open_approval(self) -> None:
+    def test_browser_followup_with_an_open_approval_shows_only_under_answering(self) -> None:
         self.file_answered_studio_question()
         item, = the_list.records(MORTY.id)
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
@@ -5582,26 +5609,11 @@ window.fetch=()=>new Promise(resolve=>{
  const item=row(1);
  const answering=document.querySelector('#filter-show-answering');
  const answered=document.querySelector('#filter-show-answered');
- check(!item.hidden && answering.dataset.filterCount==='1' && answered.dataset.filterCount==='1',
-  'The open follow-up and unread reply count under both filters.');
+ check(!item.hidden && answering.dataset.filterCount==='1' && answered.dataset.filterCount==='0',
+  'The open follow-up counts only under Answering.');
+ check(!item.querySelector('.list-row [data-new-answer]'),'The follow-up read the reply, so no New answer mark shows.');
  const detail=await openRow(item);
- const fetchPage=window.fetch.bind(window);
- window.fetch=(url,options)=>{
-  if((options?.method ?? 'GET')==='GET' && String(url).split('?')[0]===location.pathname)
-   return Promise.reject(new Error('Use the action response for this test.'));
-  return fetchPage(url,options);
- };
- detail.querySelector('[value="read"]').click();
- await until(()=>item.dataset.unreadAnswer==='false');
- await paint();
- check(!item.hidden && answering.dataset.filterCount==='1','Mark read keeps the row in Answering.');
- check(answered.dataset.filterCount==='0' && !item.querySelector('.list-row [data-new-answer]'),
-  'Mark read clears Answered and the mark.');
- const response=await fetchPage(location.pathname+'?show=answering');
- const markup=new DOMParser().parseFromString(await response.text(),'text/html');
- check(markup.querySelector('#filter-show-answering').dataset.filterCount==='1' &&
-  !markup.querySelector('[data-list-item][data-number="1"]').hidden,
-  'The server keeps the row in Answering after Mark read.');
+ check(!detail.querySelector('[value="read"]'),'The read reply has no Mark read button.');
 """)
             saved = the_list.load(MORTY.id, item.id)
             self.assertTrue(the_list.has_open_followup(saved))
