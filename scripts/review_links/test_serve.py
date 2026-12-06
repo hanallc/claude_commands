@@ -12119,6 +12119,8 @@ addEventListener('DOMContentLoaded', async () => {
             change_page.deliver(the_list.ask_question(keeper.id, item.id, followup, status), status)
         pending = the_list.load(keeper.id, item.id)
         self.assertEqual(the_list.unread_answer_ids(pending), frozenset())
+        self.assertNotIn(the_list.ItemMark.NEW_ANSWER, pending.marks)
+        self.assertIs(pending.unread_since, the_list.NoTimestamp.UNSET)
         self.assertTrue(the_list.has_open_followup(pending))
         self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
         self.assertEqual(self.list_filter_markup("?show=answered")[0], [])

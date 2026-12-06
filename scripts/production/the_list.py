@@ -7581,8 +7581,7 @@ def start_eta_command(keeper: staff.StaffId, identity: str) -> str:
     """Give the ETA command that an owner can run from a staff session."""
     return f'{_LAUNCHER} start {identity} --keeper {shlex.quote(keeper)} --eta "<Mon D HH:MM ZONE>"'
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
-                           "owner", "producer", "related_to", "blocked_by", "evidence", "add_evidence",
-                           "needs_me_sentence",
+                           "owner", "related_to", "blocked_by", "evidence", "add_evidence", "needs_me_sentence",
                            "item_type", "description")
 _PRODUCER_SCHEDULE_FIELDS = ("start", "do", "repeat", "scope")
 _PRODUCER_MARK_OPTIONS = ("mark", "clear_mark")
@@ -9221,7 +9220,7 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
         if change.source == _IMAGE_ANSWER_SOURCE:
             continue
         content = change.what
-        # List 2424/2425: a follow-up on an answer reads the answers before it.
+        # List 2424/2425: a follow-up reads the answers before it, as Mark read does.
         if (isinstance(content, MarkedRead) or content == "Marked read"
                 or isinstance(content, QuestionRequestReceipt) and content.followup):
             read_times.append(change.time)
@@ -10128,6 +10127,8 @@ class _ListQuestionStore:
         moment = now()
         if self.followup and item.state in (ItemState.NEW, ItemState.ANSWERED):
             item = _move_question(item, QuestionMove.FOLLOW_UP, ItemState.WORKING, moment, PAGE_SOURCE)
+        if self.followup:
+            item = _with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
         receipt = ItemChange(moment, QuestionRequestReceipt(request, question.question_id, self.followup), PAGE_SOURCE)
         _ = _save_page_request(_store(self.keeper), self.keeper, replace(item, log=(*item.log, receipt)), request)
 
@@ -11740,7 +11741,7 @@ def main(argv: list[str] | None = None) -> int:
                               schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED,
                               state_rules=StateRules.MODEL, mark_edit=mark_edit, members=record)
             _send_unpause_notice(keeper, changed)
-            if isinstance(changed, UnchangedEdit):
+            if assigned_to is not AllItems.INCLUDED or isinstance(changed, UnchangedEdit):
                 return 0
             return notify_producer_assignment(changed.item, changed.before.producer, keeper, caller=caller.id)
         if name == "deliver":

@@ -297,7 +297,6 @@ def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
         open_question=open_question, open_followup=open_followup, parked=parked, open_ask=open_ask,
         question_to_nate=agent_question, question_state=question_state,
     )
-    # An open follow-up keeps the item under Answering only, as reply_chip does for an unread answer.
     answered = unread_reply and (parked or not open_followup)
     return ListReply(ListChip.ANSWERED if answered else state_reply, reply_pill(item, state_reply))
 
@@ -2628,7 +2627,6 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     newest_card = max((card.time for card in shown_cards if card.time is not None), default=None)
     # Item 1087: a question that is newer than the status takes the first place alone.
     question_is_newest = newest_card is not None and (status_time is None or newest_card > status_time)
-    # An open follow-up is newer than any answer, so an older status is not the latest status.
     stale_status = followup_open and (status_time is None or question_is_newest)
     created = item_created_text(item.opened, today.tzinfo)
     created_line = f'<span class="list-created">{html.escape(created)}</span>' if created else ''
