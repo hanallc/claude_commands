@@ -9,7 +9,6 @@ except FileNotFoundError:
 
 import argparse
 import fcntl
-import hashlib
 import json
 import math
 import os
@@ -4010,14 +4009,14 @@ def _discard_finished_phases(ledger: style_ledger.Ledger, plan: Path, original: 
     return text
 
 
-class _ApprovalSourceChanged(Exception):
+class _DecisionReadsDiffer(Exception):
     """The refill needs a new selection from the Python writer."""
 
 
 def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch) -> NextPhase:
     try:
         return _next_phase_attempt(unit, plan, repo, run)
-    except _ApprovalSourceChanged:
+    except _DecisionReadsDiffer:
         return _next_phase_attempt(unit, plan, repo, run, python_only=True)
 
 
@@ -4197,37 +4196,21 @@ class RustRefill:
     limit: int
 
 
-def approval_digest(ledger: style_ledger.Ledger, configured: Path) -> bytes:
-    """Hash proposal membership and file content, including the inputs that determine ownership."""
+def decision_paths(ledger: style_ledger.Ledger, configured: Path) -> set[Path]:
+    """Find decision files in the proposal stores and ledger."""
     members = staff.authority_snapshot()
     kind = record_store.RecordKind.PROPOSAL
     machine = local_machine()
     owners = record_store.store_owners(kind, members, strict=True)
     owners.update((row.id, row) for row in members.retired_producers)
-    stores: dict[staff.StaffId, tuple[Path, ...]] = {}
+    folders = {configured.resolve()}
     for owner, row in owners.items():
         doc = row.doc if row is not None else None
         document = doc.path if isinstance(doc, (staff.LiveDoc, staff.WrappedDoc)) and doc.machine == machine else None
-        stores[owner] = tuple(sorted(record_store.known_folders(kind, owner, document=document)))
-    folders = {folder for roots in stores.values() for folder in roots}
-    folders.add(configured.resolve())
+        folders.update(record_store.known_folders(kind, owner, document=document))
     paths = set(record_store.stored_paths(folders, strict=True))
     paths.update(ledger.proposal_paths())
-    ownership = sorted((row.id, row.kind, row.name, row.parent.id if isinstance(row.parent, staff.ReportsTo) else "",
-                        row.current_session) for row in members.all_rows)
-    digest = hashlib.sha256(repr((ownership, sorted(stores.items()), configured)).encode())
-    for path in sorted(paths):
-        name = os.fsencode(path)
-        digest.update(len(name).to_bytes(8, "big"))
-        digest.update(name)
-        try:
-            with path.open("rb") as stream:
-                content = hashlib.file_digest(stream, "sha256").digest()
-        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
-            digest.update(b"\x00")
-        else:
-            digest.update(b"\x01" + content)
-    return digest.digest()
+    return paths
 
 
 def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capacity: bool) -> NextPhase:
@@ -4243,7 +4226,6 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
                                     refill.limit, board_read.result, record)
 
     with style_ledger.refill_lock(refill.repo):
-        approvals = approval_digest(ledger, style_config.proposals_folder(refill.doc))
         if at_capacity:
             unread = style_next_adapter.BoardNotRead()
             state = _selection_state(ledger, row, refill.config, refill.doc, refill.repo, refill.first_files,
@@ -4258,20 +4240,21 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
                                                        state_with_board())
         observed = style_next_adapter.observation(reply["observed"])
         if times is None:
-            return _publish_rust_reply(refill, reply, observed, approvals)
-        return times.call("publication", _publish_rust_reply, refill, reply, observed, approvals)
+            return _publish_rust_reply(refill, reply, observed)
+        return times.call("publication", _publish_rust_reply, refill, reply, observed)
 
 
-def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation,
-                        approvals: bytes) -> NextPhase:
+def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation) -> NextPhase:
     ledger, row = refill.ledger, refill.row
     context = style_next_adapter.EffectContext(ledger, row.worktree)
     branch_point = refill.config.route.branch_point
     phase_files: dict[Path, bytes] = {}
     with ledger.selection_write():
         live = style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch)
-        if approval_digest(ledger, style_config.proposals_folder(refill.doc)) != approvals:
-            raise _ApprovalSourceChanged
+        reads = reply.get("decisions_read")
+        if reads is None or not style_next_adapter.decisions_match(
+                reads, decision_paths(ledger, style_config.proposals_folder(refill.doc))):
+            raise _DecisionReadsDiffer
         style_next_adapter.check_current(observed, live)
         style_next_adapter.apply_effects(context, style_next_adapter.reply_list(reply, "effects"))
         for note in style_next_adapter.reply_list(reply, "notes"):

@@ -6,6 +6,7 @@ applies the effects only when the state that the reply observed is still the liv
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -26,7 +27,7 @@ from scripts.production.issues import Issue, frontmatter
 from scripts.production.proposal_issue import Refusal, require_generated_body
 from scripts.style import declarations, rules, style_ledger, style_proposals, style_stage_times
 from scripts.style.unit_plans import PilotCrates, PilotScope
-from scripts.style.style_reader import json_integer, json_list, json_object, json_text, reader_binary
+from scripts.style.style_reader import ReaderError, json_integer, json_list, json_object, json_text, reader_binary
 
 STATE_SCHEMA = 1
 next_stage_times: ContextVar[style_stage_times.AdapterStageTimes | None] = ContextVar("next_stage_times", default=None)
@@ -214,6 +215,29 @@ def check_current(observed: Observation, live: Observation) -> None:
                                 ("ledger revision", observed.ledger_revision, live.ledger_revision)):
         if before != after:
             raise StaleSelection(f"stale selection: the {name} changed after cargo style read it")
+
+
+def decisions_match(value: object, paths: set[Path]) -> bool:
+    """Check the decision paths and bytes against the current Python inputs."""
+    reported: dict[str, str] = {}
+    try:
+        for item in json_list(value):
+            fields = json_object(item)
+            path = json_text(fields["path"])
+            if path in reported:
+                return False
+            reported[path] = json_text(fields["sha256"])
+        # Use one leading slash. Keep the original path for the file read.
+        expected = [("/" + os.path.abspath(path).lstrip("/"), path) for path in paths]
+        if reported.keys() != {name for name, _ in expected}:
+            return False
+        for name, path in expected:
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != reported[name]:
+                    return False
+    except (KeyError, OSError, ReaderError):
+        return False
+    return True
 
 
 def run_cargo_style(command: str, repo: Path, ledger: Path, unit: str, state: SelectionState,
