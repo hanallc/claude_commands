@@ -1074,8 +1074,10 @@ def host_publications() -> Generator[None]:
 
 
 def test_run_publications(parent: Path) -> AbstractContextManager[None]:
-    """Use the host namespace for test run folders on a live root, so host movers see their holds."""
-    return nullcontext() if _private_publication_tree(parent) is not None else host_publications()
+    """Use the host namespace for a first test run folder on a live root, so host movers see its holds."""
+    if active_test_run_folder() is not None or _private_publication_tree(parent) is not None:
+        return nullcontext()
+    return host_publications()
 
 
 @contextmanager
@@ -1147,26 +1149,27 @@ def _publication_state(roots: Collection[Path]) -> Path:
     fixture = Path(config).resolve() if config else None
     config_tree = _private_publication_tree(fixture) if fixture is not None and fixture.is_dir() else None
     run_tree = _private_publication_tree(run) if run is not None else None
-    tree = config_tree or run_tree
-    if tree is None:
+    if config_tree is None and run_tree is None:
         return _account_publication_state(host)
     distinct_roots = set(roots)
-    inside = {root for root in distinct_roots if _publication_root_in_fixture(root, tree, run)}
-    if inside != distinct_roots:
-        if inside:
-            raise LiveBuildRootInTest("publication cannot mix private fixture roots and account roots")
-        return _account_publication_state(host)
-    if config_tree is not None and fixture is not None:
-        _ = _publication_root_in_fixture(fixture, tree.parent, None)
+    if config_tree is not None and fixture is not None and all(
+            _publication_root_in_fixture(root, config_tree, run) for root in distinct_roots):
+        _ = _publication_root_in_fixture(fixture, config_tree.parent, None)
         # Use the same case state when a child loses its run marker.
         identity = fixture.stat()
         scope = _publication_digest((str(fixture), str(identity.st_dev), str(identity.st_ino)))
         return fixture / FIXTURE_PUBLICATION_DIR / host / scope
-    assert run is not None
-    if any(root.is_relative_to(tree) for root in distinct_roots):
-        _ = _publication_root_in_fixture(run, tree.parent, None)
-    scope = fixture if fixture is not None else Path.home().resolve()
-    return run / FIXTURE_PUBLICATION_DIR / host / _publication_digest((str(scope),))
+    # Roots outside the case but inside the run use the run state.
+    if run is not None and run_tree is not None and all(
+            _publication_root_in_fixture(root, run_tree, run) for root in distinct_roots):
+        if any(root.is_relative_to(run_tree) for root in distinct_roots):
+            _ = _publication_root_in_fixture(run, run_tree.parent, None)
+        scope = fixture if fixture is not None else Path.home().resolve()
+        return run / FIXTURE_PUBLICATION_DIR / host / _publication_digest((str(scope),))
+    trees = [tree for tree in (config_tree, run_tree) if tree is not None]
+    if any(_publication_root_in_fixture(root, tree, run) for root in distinct_roots for tree in trees):
+        raise LiveBuildRootInTest("publication cannot mix private fixture roots and account roots")
+    return _account_publication_state(host)
 
 
 def _account_publication_state(host: str) -> Path:
@@ -1287,7 +1290,8 @@ class LockedPublicationHold:
     descriptors: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
-        if not self.keys:
+        # A hold of shared names only keeps their lock descriptors.
+        if not self.keys and not self.descriptors:
             raise ValueError("a publication lock requires protected names")
 
     def covers(self, key: PublicationKey) -> bool:

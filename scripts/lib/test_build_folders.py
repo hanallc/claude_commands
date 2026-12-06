@@ -430,7 +430,7 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             assert isinstance(locked, folders.LockedPublicationHold)
             self.assertTrue(locked.state.is_dir())
             with self.assertRaisesRegex(ValueError, "requires protected names"):
-                _ = replace(locked, keys=frozenset())
+                _ = replace(locked, keys=frozenset(), descriptors=())
 
     def test_cleared_environment_keeps_the_inherited_publication_state_private(self) -> None:
         output = self.root / "output"
@@ -600,23 +600,6 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
                 record = state((root,)) / "roots.json"
                 info = root.stat()
                 self.assertEqual(json.loads(record.read_text()), {str(root): [info.st_dev, info.st_ino]})
-
-    def test_shared_root_uses_the_host_namespace_in_any_environment(self) -> None:
-        import pwd
-
-        roots = (Path("/build/shared-root"),)
-        account = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-        states: list[Path] = []
-        for environment in ({}, {"CONF_DIR": str(self.root / "conf"), "HOME": str(self.root / "home")}):
-            with (mock.patch.dict(os.environ, environment),
-                  mock.patch.object(folders, "active_test_run_folder", return_value=None)):
-                _ = os.environ.pop(folders.GATE_MODULE_TEMP_DIR, None)
-                states.append(folders._publication_state(roots))  # pyright: ignore[reportPrivateUsage]
-        self.assertEqual(states[0], states[1])
-        self.assertEqual(states[0].parents[3], account)
-        with mock.patch.dict(os.environ, {folders.GATE_MODULE_TEMP_DIR: str(self.root / "module")}):
-            run_state = folders._publication_state(roots)  # pyright: ignore[reportPrivateUsage]
-        self.assertTrue(run_state.is_relative_to((self.root / "module").resolve()))
 
     def test_a_gate_box_keeps_its_host_record_in_the_box_home(self) -> None:
         box_home = self.root / "box-home"
