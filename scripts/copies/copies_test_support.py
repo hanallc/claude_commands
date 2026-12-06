@@ -4,18 +4,33 @@ from __future__ import annotations
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+import shutil
 from unittest import mock
 import unittest
 
 from scripts.build_targets.target_config import lane_key
 from scripts.copies import copies
-from scripts.lib import conf
+from scripts.lib import build_folders, conf
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lint import memory_test_support
 
 
 # copies.py run and a first step export these to their command. The fixture has its own runs.
 CALLER_RUN_VARIABLES = (*copies.CALLER_ROUTE_VARIABLES, "COPIES_COMMAND_LEASE_FDS", "BUILDLOG_RUN")
+
+
+def copy_fixture_snapshot(source: Path, destination: Path, *, symlinks: bool = True,
+                          omit_root: tuple[str, ...] = ()) -> None:
+    """Copy a fixture without its publication locks or records."""
+    source_path = str(source)
+
+    def ignore(folder: str, names: list[str]) -> set[str]:
+        excluded = {build_folders.FIXTURE_PUBLICATION_DIR}
+        if folder == source_path:
+            excluded.update(omit_root)
+        return excluded.intersection(names)
+
+    _ = shutil.copytree(source, destination, symlinks=symlinks, ignore=ignore)
 
 
 class AdmissionWaitReached(RuntimeError):

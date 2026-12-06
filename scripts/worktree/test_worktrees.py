@@ -34,6 +34,7 @@ from uuid import uuid4
 
 
 from scripts.lib import conf_fixture, ssh_text
+from scripts.copies.copies_test_support import copy_fixture_snapshot
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
 from scripts.lib.fork_test_support import forked_main
@@ -654,7 +655,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
             return
         self.build_fixture()
         built = self.fixture_base / "template"
-        _ = shutil.copytree(self.root, built, symlinks=True)
+        copy_fixture_snapshot(self.root, built)
         type(self).template = built
         type(self).template_base = self.base
 
@@ -662,6 +663,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         staff_file = self.root / "staff.json"
         return {
             **config_environment(self.root / "settings"),
+            build_folders.TEST_RUN_FOLDER_ENV: str(self.root),
             "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"), "PATH": os.environ.get("PATH", os.defpath),
             "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
             "WORKTREES_STATE_DIR": str(self.state),
@@ -3645,7 +3647,8 @@ for path in paths:
                       redirect_stdout(reply := StringIO()), redirect_stderr(errors := StringIO())):
                     status = staff.main([*arguments, "--json"])
                 self.assertEqual(status, 0, errors.getvalue())
-                return cast(object, json.loads(reply.getvalue()))
+                output = reply.getvalue()
+                return cast(object, json.loads(ssh_text.unpack(output) if "--gzip" in arguments else output))
             commands.append(arguments[0])
             result = self.command(CHECKOUT, [sys.executable, "-m", "scripts.production.staff", *arguments, "--json"])
             self.assertEqual(result.returncode, 0, result.stderr)

@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import tempfile
+from types import TracebackType
 from typing import NewType
 
 from scripts.lib import build_folders
@@ -32,7 +33,8 @@ def prepare_test_runs_parent(checkout: Path) -> PreparedTestRunsParent:
     """Prepare the selected checkout's parent for private test folders."""
     parent = build_folders.test_runs_parent(checkout)
     build_folders.make_test_runs_parent(parent)
-    build_folders.sweep_temporary_build_folders(parent, wait=False)
+    with build_folders.test_run_publications(parent):
+        build_folders.sweep_temporary_build_folders(parent, wait=False)
     return PreparedTestRunsParent(parent)
 
 
@@ -74,7 +76,17 @@ def _test_run_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
     """Set the private roots and restore the caller's environment at exit."""
     old_tempdir = tempfile.tempdir
     request = build_folders.TestRunFolder(parent=build_folders.ExplicitBuildParent(parent))
-    with ExitStack() as marker, build_folders.temporary_build_folder(request) as path:
+    allocation = build_folders.temporary_build_folder(request)
+
+    def leave(kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None) -> bool:
+        with build_folders.test_run_publications(parent):
+            return bool(allocation.__exit__(kind, error, trace))
+
+    with ExitStack() as marker, ExitStack() as folder:
+        # Create and remove the run folder in the host namespace. The run keeps its own namespace.
+        with build_folders.test_run_publications(parent):
+            path = allocation.__enter__()
+        _ = folder.push(leave)
         # Keep the mark until the folder's removal scan finishes.
         marker.enter_context(build_folders.mark_test_run_folder(path))
         roots = private_roots(path)

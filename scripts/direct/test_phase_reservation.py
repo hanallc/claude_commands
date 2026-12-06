@@ -28,6 +28,7 @@ from unittest import mock
 
 from scripts.direct import phase_reservation, plan_history  # noqa: E402
 from scripts.agents import worker_lifecycle
+from scripts.copies.copies_test_support import copy_fixture_snapshot
 from scripts.lib import atomic_file, build_folders, conf_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
@@ -133,7 +134,7 @@ class WorktreeAttributionTests(unittest.TestCase):
     def setUp(self) -> None:
         root = self.case
         # Git records absolute paths, so the copy goes back to the path where the template was made.
-        _ = shutil.copytree(self.template, root, symlinks=True)
+        copy_fixture_snapshot(self.template, root)
         self.addCleanup(shutil.rmtree, root)
         _ = self.enterContext(build_folders.independent_publications())
         isolate_fixture_git(self, root)
@@ -1448,7 +1449,7 @@ class PhaseRepairTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = self.case
         # Git records absolute paths, so the copy goes back to the path where the template was made.
-        _ = shutil.copytree(self.template, self.root, symlinks=True)
+        copy_fixture_snapshot(self.template, self.root)
         self.addCleanup(shutil.rmtree, self.root)
         isolate_fixture_git(self, self.root)
         model = model_worktree_variables(self.root, self.root / "config")

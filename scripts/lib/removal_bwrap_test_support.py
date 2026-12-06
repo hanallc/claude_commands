@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 
-from scripts.lib import conf, conf_fixture
+from scripts.lib import build_folders, conf, conf_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 
 LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "/dev/shm", "/var/tmp"))
@@ -111,6 +111,7 @@ class RemovalSandbox:
 
     def configure(self) -> None:
         """Write the private roots and staff record."""
+        self.fixture.mkdir(mode=0o700, parents=True, exist_ok=True)
         for path in (self.build, self.temporary, self.home / ".claude" / "sessions"):
             self.host_path(path).mkdir(parents=True, exist_ok=True)
         config = self.host_path(self.home / "config")
@@ -204,8 +205,10 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
         git = shutil.which("git")
         if git is None:
             raise AssertionError("removal proof requires git on PATH")
+        run = self.temporary / ".removal-run" if sys.platform == "linux" else self.fixture
         env = {
             "HOME": str(self.home), "CONF_DIR": str(self.home / "config"), "TMPDIR": str(self.temporary),
+            build_folders.GATE_MODULE_TEMP_DIR: str(run),
             "STAFF_FILE": str(self.home / "staff.json"), "BUILD_HOLD_DIR": str(self.home / "holds"),
             "PATH": f"{Path(git).resolve().parent}:/run/current-system/sw/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "LANG": "C.UTF-8", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
@@ -236,6 +239,7 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
             folder = self.host_path(location)
             folder.mkdir(parents=True, exist_ok=True)
             command.extend(("--bind", str(folder), str(location)))
+        command.extend(("--bind", str(self.fixture), str(run)))
         if self.mount is BuildMount.BIND_UNIT:
             command.extend(("--bind", str(self.bind_source), str(self.build / "proof/unit")))
         command.extend(("--ro-bind", str(self.checkout), str(LINUX_CHECKOUT), "--chdir", str(self.home)))

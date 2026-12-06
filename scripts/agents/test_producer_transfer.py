@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import io
 import os
+import tempfile
 import unittest
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import Context
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal, cast
 from unittest.mock import Mock, patch
 
@@ -133,35 +135,61 @@ class ProducerTransferTests(unittest.TestCase):
             self.assertEqual(fixture.steps, [])
 
     def test_transfer_recovers_the_former_names_after_the_staff_reply_is_lost(self) -> None:
-        with transfer_fixture("claude", "claude:opus:high") as fixture:
-            world = fixture.world
-            old = world.folder.parent / "former"
-            old.mkdir()
-            config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
-            _ = write_config_fixture(config, f"roots.workspace={world.folder.parent}\n")
-            write_private_build_roots(config, world.case.root / "build")
-            producer = fixture.producer()
-            initial = staff.set_worktree(producer.id, staff.PresentWorktree(remote.local_machine(), old),
-                                         expected=producer.worktree)
-            former_names = build_folders.checkout_publication_names(old)
-            store = cast(Callable[..., None], getattr(staff, "_store"))
+        for managed in (True, False):
+            with (self.subTest(managed=managed), transfer_fixture("claude", "claude:opus:high") as fixture,
+                  ExitStack() as scope):
+                world = fixture.world
+                workspace, build = world.folder.parent, world.case.root / "build"
+                if not managed:
+                    outside = Path(scope.enter_context(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+                    workspace, build = outside / "worktrees", outside / "build"
+                    account_home = world.case.root / "account-home"
+                    account_home.mkdir()
+                    environment = {key: "" for key in (build_folders.GATE_MODULE_TEMP_DIR,
+                                   build_folders.GATE_MODULE_FOLDER_ENV, build_folders.TEST_LIVE_BUILD_ROOT_ENV)}
+                    environment["HOME"] = str(account_home)
+                    for context in (
+                        patch.dict(os.environ, environment),
+                        patch.object(build_folders, "active_test_run_folder", return_value=None),
+                        patch.object(build_folders, "_publication_inherited_run", None),
+                        patch.object(build_folders, "pwd",
+                                     SimpleNamespace(getpwuid=Mock(return_value=SimpleNamespace(pw_dir=str(account_home))))),
+                        patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+                    ):
+                        _ = cast(object, scope.enter_context(context))
+                old = workspace / "former"
+                old.mkdir(parents=True)
+                config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+                _ = write_config_fixture(config, f"roots.workspace={workspace}\n")
+                write_private_build_roots(config, build)
+                producer = fixture.producer()
+                initial = staff.set_worktree(producer.id, staff.PresentWorktree(remote.local_machine(), old),
+                                             expected=producer.worktree)
+                former_names = build_folders.checkout_publication_names(old)
+                self.assertEqual(bool(build_folders.checkout_publication_names(world.folder)), managed)
+                store = cast(Callable[..., None], getattr(staff, "_store"))
 
-            def lose_reply(*args: object, **kwargs: object) -> None:
-                store(*args, **kwargs)
-                raise staff.StaffUnreadable("lost staff reply")
+                def lose_reply(*args: object, **kwargs: object) -> None:
+                    store(*args, **kwargs)
+                    raise staff.StaffUnreadable("lost staff reply")
 
-            with (patch.object(staff, "_store", side_effect=lose_reply),
-                  self.assertRaisesRegex(staff.StaffUnreadable, "lost staff reply")):
-                _ = fixture.transfer()
-            moved = staff.authority_snapshot().by_id(initial.id)
-            assert moved is not None
-            self.assertEqual(moved.current_session, world.identity)
-            self.assertIn("remains unresolved", build_folders.publication_removal_use(former_names))
-            with patch.object(staff, "_store", side_effect=AssertionError("transfer wrote the row again")):
-                _ = fixture.transfer()
-            self.assertEqual(staff.authority_snapshot().by_id(initial.id), moved)
-            self.assertEqual(build_folders.publication_removal_use(former_names), "")
-            self.assertEqual(fixture.steps.count(f"stop {OLD_SESSION}"), 1)
+                with (patch.object(staff, "_store", side_effect=lose_reply),
+                      self.assertRaisesRegex(staff.StaffUnreadable, "lost staff reply")):
+                    _ = fixture.transfer()
+                moved = staff.authority_snapshot().by_id(initial.id)
+                assert moved is not None
+                self.assertEqual(moved.current_session, world.identity)
+                self.assertIn("remains unresolved", build_folders.publication_removal_use(former_names))
+                if not managed:
+                    state = cast(Callable[[tuple[Path, ...]], Path], getattr(build_folders, "_publication_state"))
+                    invalid = state(()) / "pending" / "unrelated.json"
+                    invalid.parent.mkdir(parents=True)
+                    _ = invalid.write_text("invalid journal", encoding="utf-8")
+                with patch.object(staff, "_store", side_effect=AssertionError("transfer wrote the row again")):
+                    _ = fixture.transfer()
+                self.assertEqual(staff.authority_snapshot().by_id(initial.id), moved)
+                self.assertEqual(build_folders.publication_removal_use(former_names), "")
+                self.assertEqual(fixture.steps.count(f"stop {OLD_SESSION}"), 1)
 
     def test_transfer_refuses_a_target_link_added_after_an_empty_hold(self) -> None:
         with transfer_fixture("claude", "claude:opus:high") as fixture:
