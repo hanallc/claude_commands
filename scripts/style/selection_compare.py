@@ -48,10 +48,6 @@ COMPARE_LOG = "selection_compare.log"
 DIFFERENCES_LOG = "selection_compare_differences.log"
 SELECTION_EXIT_CODES = frozenset({0, 3, 4, 5, 6})
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)
-DEFAULT_COMPARISONS_PER_PATH = 10
-DEFAULT_STAFF_RETRIES = 2
-COMPARISON_MEMORY_LIMIT = 4 * 2**30
-
 type TrialScope = Callable[[list[str], dict[str, str], Path], subprocess.CompletedProcess[str]]
 
 
@@ -751,11 +747,11 @@ def measure(repo: Path, unit: str, count: int | None, report: Path, trial_scope:
     return 2 if failed else 0
 
 
-def positive_trials(value: str) -> int:
-    count = int(value)
-    if count < 1:
-        raise argparse.ArgumentTypeError("trials must be positive")
-    return count
+def positive_integer(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("enter a positive integer")
+    return number
 
 
 def nonnegative_retries(value: str) -> int:
@@ -772,8 +768,9 @@ class Arguments(argparse.Namespace):
     trials: int | None = None
     report: Path = Path()
     start: CaptureStart = CaptureStart.CURRENT
-    count: int = DEFAULT_COMPARISONS_PER_PATH
-    staff_retries: int = DEFAULT_STAFF_RETRIES
+    count: int = 10
+    staff_retries: int = 2
+    memory_gib: int = 4
 
 
 def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope,
@@ -789,18 +786,20 @@ def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope,
     for command in (run, benchmark):
         _ = command.add_argument("--new-work", dest="start", action="store_const", const=CaptureStart.NEW_WORK,
                                  default=CaptureStart.CURRENT, help="drop open tickets in the private capture")
-    _ = benchmark.add_argument("--trials", type=positive_trials)
+    _ = benchmark.add_argument("--trials", type=positive_integer)
     for command in (benchmark, batch):
         _ = command.add_argument("--report", type=Path, required=True)
-    _ = batch.add_argument("--trials", dest="count", type=positive_trials, default=DEFAULT_COMPARISONS_PER_PATH,
+    _ = batch.add_argument("--trials", dest="count", type=positive_integer, default=Arguments.count,
                            help="comparisons per path (default: %(default)s)")
-    _ = batch.add_argument("--staff-retries", type=nonnegative_retries, default=DEFAULT_STAFF_RETRIES,
+    _ = batch.add_argument("--staff-retries", type=nonnegative_retries, default=Arguments.staff_retries,
                            help="retries per comparison after a staff change (default: %(default)s)")
+    _ = batch.add_argument("--memory-gib", type=positive_integer, default=Arguments.memory_gib,
+                           help="memory limit in GiB for each trial (default: %(default)s)")
     args = parser.parse_args(argv, namespace=Arguments())
     try:
         with stop_on_signal():
             if args.command == "batch":
-                scope = comparison_scope or partial(run_trial_scope, memory_limit=COMPARISON_MEMORY_LIMIT)
+                scope = comparison_scope or partial(run_trial_scope, memory_limit=args.memory_gib * 2**30)
                 return compare_batch(args.repo, args.unit, args.count, args.staff_retries, args.report, scope)
             if args.command == "measure":
                 return measure(args.repo, args.unit, args.trials, args.report, trial_scope, start=args.start)
