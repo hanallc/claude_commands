@@ -3539,14 +3539,19 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     return saved
 
 
-def _mark_seen_update_read(keeper: staff.StaffId, item: the_list.ListItem,
-                           update: the_list.UnreadUpdate | the_list.NoUnreadUpdate) -> None:
-    if (item.question_kind is the_list.NoQuestionItem.ORDINARY
-            and isinstance(update, the_list.UnreadUpdate) and update == the_list.unread_update(item)):
-        try:
-            _ = the_list.mark_read(keeper, item.id, source=the_list.PAGE_SOURCE, update=update)
-        except (OSError, the_list.ListError):
-            pass
+def _shown_read_cutoff(keeper: staff.StaffId, identity: str,
+                       update: the_list.UnreadUpdate | the_list.NoUnreadUpdate) -> the_list.Timestamp:
+    try:
+        return the_list.shown_read_cutoff(the_list.load(keeper, identity), update)
+    except (OSError, ValueError, the_list.ListError):
+        return the_list.NoTimestamp.UNSET
+
+
+def _mark_read_after_action(keeper: staff.StaffId, identity: str, cutoff: the_list.Timestamp) -> None:
+    try:
+        the_list.mark_read_after_action(keeper, identity, cutoff)
+    except (OSError, ValueError, the_list.ListError):
+        pass
 
 
 def _replay_ask(keeper: staff.StaffId, item: the_list.ListItem, receipt: the_list.QuestionRequestReceipt,
@@ -3906,10 +3911,14 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if fields.keys() & _SCHEDULE_FORM_FIELDS:
             raise question_record.AnswerRefused("use the form on this page")
         submitted = SchedulePageAction(the_list.ScheduleScope.UNSPECIFIED, 0, "", KeepRepeat.UNCHANGED)
+    # Each page action except Mark read marks what nate saw as read. Mark read reads with its own checks.
+    read_cutoff = (_shown_read_cutoff(keeper, identity, prefix.seen_update) if action != "read"
+                   else the_list.NoTimestamp.UNSET)
+    delivery: ListActionSubmission
     if action == "delete-picture":
         delete_picture_from_sources(root, words, (f"{keeper}/{identity}", *fields.get(PICTURE_DELETE_SOURCE, ())))
-        return change_page.NoMessageDelivery(), None
-    if edits_tags:
+        delivery = change_page.NoMessageDelivery()
+    elif edits_tags:
         tag = the_list.Tag(fields["words"][0])
         if action == ListTagAction.ADD:
             changed_item = the_list.add_tag(keeper, identity, tag, source=the_list.PAGE_SOURCE)
@@ -3974,7 +3983,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
-    if not include_detail:
+    _mark_read_after_action(keeper, identity, read_cutoff)
+    if not include_detail or action == "delete-picture":
         return delivery, None
     try:
         item = changed_item if changed_item is not None else the_list.load(keeper, identity)
@@ -4038,7 +4048,6 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         question = _submit_ask(keeper, identity, the_list.PageRequest(request, "question", words), status,
                                prefix.ask_signature, prefix.seen_update)
         if isinstance(question, change_page.MessageDelivery):
-            _mark_seen_update_read(keeper, item, prefix.seen_update)
             return ListQuestionDelivery(question, status)
         return question
     if action == "remove":
@@ -4093,7 +4102,6 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         saved = the_list.save_feedback(keeper, identity, the_list.PageFeedback(
             request, words, read_update=prefix.seen_update, recipient=prefix.recipient,
             origin=the_list.PageNoticeOrigin.STUDIO))
-        _mark_seen_update_read(keeper, item, saved.read_update)
         return ListFeedbackDelivery(keeper, identity, request) if saved.state == "pending" else change_page.NoMessageDelivery()
     else:
         recipient = keeper if prefix.recipient is the_list.LegacyFeedbackRecipient.KEEPER else prefix.recipient

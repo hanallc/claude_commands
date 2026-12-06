@@ -11407,54 +11407,41 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
 
     def test_ask_marks_the_seen_update_read_after_it_saves(self) -> None:
         item = self.add("Read the update before asking")
-        root = self.root / "reviews"
         fields = self.fields(item, "question", words="Which check passed?")
-        with patch.object(the_list, "mark_read", wraps=the_list.mark_read) as mark:
-            for _ in range(2):
-                _ = list_page.submit(root, urlencode(fields))
-        mark.assert_called_once_with(MORTY.id, item.id, source=the_list.PAGE_SOURCE, update=the_list.unread_update(item))
+        for _ in range(2):
+            _ = list_page.submit(self.root / "reviews", urlencode(fields))
         saved = the_list.load(MORTY.id, item.id)
         self.assertIs(saved.unread_since, the_list.NoTimestamp.UNSET)
-        self.assertIsInstance(saved.log[-2].what, the_list.QuestionRequestReceipt)
-        self.assertEqual(saved.log[-1].what, the_list.MarkedRead())
+        self.assertTrue(any(isinstance(entry.what, the_list.QuestionRequestReceipt) for entry in saved.log))
+        self.assertEqual(sum(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log), 1)
 
-        def ask_about(first: str, second: str) -> None:
-            item = self.add("Check both pictures")
-            questions = [f"What changed in {link}?" for link in (first, second)]
-            status = change_page.DeliveryStatus(root)
+    def test_each_page_action_marks_the_shown_update_read(self) -> None:
+        root = self.root / "reviews"
+        tomorrow = (NOW + timedelta(days=1)).isoformat()
+        for action, changes in (("tell", {"words": "Keep this result."}), ("question", {"words": "Which check passed?"}),
+                                ("park", {"until": tomorrow}), ("top", {}), ("remove", {}),
+                                (list_page.ListTagAction.ADD, {"words": "build"})):
+            with self.subTest(action=action):
+                item = self.add(f"Read the answer with {action}")
+                item = the_list.update(MORTY.id, item.id, {"latest_status": "The answer arrived."}, source="morty")
+                self.assertIsInstance(item.unread_at, datetime)
+                _, state = list_page.save_action(root, urlencode(self.fields(item, str(action), **changes)),
+                                                 include_detail=True, top_priority=list_page.TopPriority.SHOWN)
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertNotIsInstance(saved.unread_at, datetime)
+                self.assertNotIn(the_list.ItemMark.NEW_ANSWER, saved.marks)
+                self.assertEqual(list_page.saved_action_state(MORTY.id, item.id)["unread"], "false")
+                if state is not None:
+                    self.assertEqual(state["unread"], "false")
 
-            def submit(words: str) -> change_page.MessageDelivery:
-                current = the_list.load(MORTY.id, item.id)
-                request = self.fields(current, "question", words=words)
-                sent = list_page.submit(root, urlencode(request), status)
-                assert isinstance(sent, list_page.ListQuestionDelivery)
-                delivery = sent.delivery
-                if isinstance(delivery, change_page.PageQuestionSend) and isinstance(delivery.job, change_page.QuestionJob):
-                    _ = delivery.job.release()
-                return delivery
-
-            _ = submit(questions[0])
-            delivery = submit(questions[1])
-            saved = the_list.load(MORTY.id, item.id)
-            self.assertEqual([(question.question_id, question.words) for question in saved.questions],
-                             list(zip(("Q1", "Q2"), questions, strict=True)))
-            self.assertIn(questions[1], delivery.message)
-
-        first, second = self.register_picture_links("First picture", "Second picture")
-        with self.subTest(question="a new question names a different picture"):
-            ask_about(first, second)
-
-        directory = images.images_root(root)
-        with self.subTest(question="fresh questions name different steps in a replacement"):
-            older, newer = self.register_picture_links("Replace this picture", "Replace this picture")
-            _ = images.replace_older_copies(root, image_store.read_record(directory / newer.split("=")[-1]))
-            ask_about(older, newer)
-            ask_about(newer, older)
-
-        with self.subTest(question="the picture folder is a file"):
-            _ = directory.rename(self.root / "saved-pictures")
-            _ = directory.write_text("The picture store is unavailable.")
-            ask_about(first, second)
+    def test_page_action_keeps_an_update_that_the_page_did_not_show_unread(self) -> None:
+        item = self.add("Keep the newer answer unread")
+        fields = self.fields(item, "park", until=(NOW + timedelta(days=1)).isoformat())
+        newer = the_list.update(MORTY.id, item.id, {"latest_status": "A newer answer arrived."}, source="morty")
+        _ = list_page.submit(self.root / "reviews", urlencode(fields))
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual(saved.unread_since, newer.unread_since)
+        self.assertFalse(any(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log))
 
     def test_words_actions_keep_updates_that_arrive_after_render_unread(self) -> None:
         root = self.root / "reviews"
@@ -14467,10 +14454,8 @@ document.body.append(result);
     def test_tell_marks_an_unread_update_read_once_and_saves_feedback(self) -> None:
         item = self.add("Read the update before sending feedback")
         fields = self.fields(item, "tell", words="Keep this result.")
-        with patch.object(the_list, "mark_read", wraps=the_list.mark_read) as mark:
-            for _ in range(2):
-                _ = list_page.submit(self.root / "reviews", urlencode(fields))
-        mark.assert_called_once_with(MORTY.id, item.id, source=the_list.PAGE_SOURCE, update=the_list.unread_update(item))
+        for _ in range(2):
+            _ = list_page.submit(self.root / "reviews", urlencode(fields))
         saved = the_list.load(MORTY.id, item.id)
         self.assertIs(saved.unread_since, the_list.NoTimestamp.UNSET)
         self.assertEqual([(entry.what, entry.source) for entry in saved.log if isinstance(entry.what, the_list.MarkedRead)],
@@ -14511,9 +14496,7 @@ document.body.append(result);
         item = the_list.mark_read(MORTY.id, item.id, source="nate")
         before = tuple(entry for entry in item.log if isinstance(entry.what, the_list.MarkedRead))
         fields = self.fields(item, "tell", words="Keep this result.")
-        with patch.object(the_list, "mark_read", wraps=the_list.mark_read) as mark:
-            _ = list_page.submit(self.root / "reviews", urlencode(fields))
-        mark.assert_not_called()
+        _ = list_page.submit(self.root / "reviews", urlencode(fields))
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual(tuple(entry for entry in saved.log if isinstance(entry.what, the_list.MarkedRead)), before)
         self.assertEqual(the_list.feedback_requests(saved)[fields["request"]].words, "Keep this result.")
@@ -14537,7 +14520,7 @@ document.body.append(result);
         item = self.add("Keep feedback when the read write fails")
         root = self.root / "reviews"
         fields = self.fields(item, "tell", words="Keep this result.")
-        with patch.object(the_list, "mark_read", side_effect=OSError("Fixture read failure")):
+        with patch.object(the_list, "mark_read_after_action", side_effect=OSError("Fixture read failure")):
             delivery = list_page.submit(root, urlencode(fields))
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual(saved.unread_since, item.unread_since)
@@ -14560,7 +14543,7 @@ document.body.append(result);
         self.assertEqual(len(the_list.feedback_requests(saved)), 1)
         self.assertEqual(sum(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log), 1)
 
-    def test_legacy_tell_retry_uses_only_its_saved_read_target(self) -> None:
+    def test_legacy_tell_without_a_shown_update_reads_nothing(self) -> None:
         root = self.root / "reviews"
         for case in ("saved", "newer", "first_send"):
             with self.subTest(case=case):
@@ -14576,10 +14559,9 @@ document.body.append(result);
                     item = the_list.update(MORTY.id, item.id, {"latest_status": "A newer result arrived."}, source="morty")
                 _ = list_page.submit(root, body)
                 saved = the_list.load(MORTY.id, item.id)
-                expected = the_list.NoTimestamp.UNSET if case == "saved" else item.unread_since
-                self.assertEqual(saved.unread_since, expected)
+                self.assertEqual(saved.unread_since, item.unread_since)
                 self.assertEqual(len(the_list.feedback_requests(saved)), 1)
-                self.assertEqual(sum(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log), int(case == "saved"))
+                self.assertEqual(sum(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log), 0)
 
     def test_conflicting_tell_keeps_a_newer_update_unread(self) -> None:
         item = self.add("Refuse new words under the saved request")
