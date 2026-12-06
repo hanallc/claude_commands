@@ -2270,12 +2270,13 @@ def _validate_item_text(item: ListItem) -> None:
 
 def require_title_limit(title: str) -> None:
     """Check a title supplied for a new or changed item."""
-    settings = conf.read("the_list")
-    limit = settings.origin("max_chars.title", conf.positive_whole)
-    if not isinstance(limit, conf.UsableLiveValue):
-        raise ListError(f"A title needs a valid max_chars.title in {settings.source}.")
-    if len(title) > limit.value:
-        raise ListError(f"A title has {len(title)} characters. The limit is {limit.value}. "
+    settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
+    try:
+        limit = settings.value("max_chars.title", conf.positive_whole, recover_invalid=False)
+    except conf.Unusable as error:
+        raise ListError(f"A title needs a valid max_chars.title in {settings.source}.") from error
+    if len(title) > limit:
+        raise ListError(f"A title has {len(title)} characters. The limit is {limit}. "
                         + "A title states the work to do. A Bug title states the fix. "
                         + "An Enhancement title states the new ability. Put results and details in the status.")
 
