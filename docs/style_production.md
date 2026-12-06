@@ -604,8 +604,12 @@ The checkpoint keeps the saved phase reference.
 Merge, reconcile and refill release claims from both phase records.
 A phase record failure permits the edit and writes to `cargo-berth/style-claim-errors.log` in the common Git directory.
 The director's edit hook runs Berth directly.
-Merge, reconcile and refill ask Berth for a holder's claims when no assigned or checkpointed ticket uses its worktree.
-They release those claims even when Berth did not map a claim to a session.
+Assignment records the holder worktree.
+If no assigned or checkpointed ticket uses that worktree, the merge saves its current Berth claim IDs.
+This includes claims without a session mapping.
+The merge saves the IDs in the same transaction that marks the ticket merged.
+A lookup failure reports a pending release and leaves the ticket checkpointed.
+Refill retries saved IDs. This preserves claims acquired after the merge.
 After the merge, run `style_ledger.py ticket merge --repo <checkout> --id <ticket>` to release claims and wake units waiting for sync.
 Send the owning director `ticket <id> merged; refill.`
 For each `has no applied check` line that merge prints, check the change in the

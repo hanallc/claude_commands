@@ -615,13 +615,18 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   Repeat the coordinator command to recover a retained publication record without another commit.
   The phase records its exact claim ID and worktree on the assigned ticket.
   The checkpoint keeps the saved phase reference.
-  Merge, reconcile and refill release the recorded phase claims and the claim in the saved phase reference.
-  They ask Berth for the claims of a merged ticket's holder worktree when no assigned or checkpointed ticket uses it.
+  Merge, reconcile and refill release both phase records.
+  Assignment records the holder worktree.
+  The merge decides which holder claims to release.
+  If no assigned or checkpointed ticket uses that worktree, the merge saves its current Berth claim IDs.
   This includes director claims without a session mapping.
-  A director's edit hook runs Berth directly.
+  The merge saves the IDs and marks the ticket merged in one transaction.
+  If the lookup fails, the ticket stays checkpointed and the merge reports a pending release.
+  The director's edit hook runs Berth directly.
   A phase record failure permits the edit and writes to `cargo-berth/style-claim-errors.log` in the common Git directory.
-  A release refusal stays pending.
-  Refill retries under its lock before it reads the board for selection.
+  A release refusal keeps the saved claim ID pending.
+  Refill retries saved releases under its lock before it reads the board for selection.
+  A claim acquired after the merge is outside the saved IDs.
   Refill leaves queued tickets in place if Berth cannot confirm release.
   Never stage plans, `docs/style-production/` or pinned rules.
 - **N=1 no-change ticket:** one assigned ticket with no tracked diff makes no commit.

@@ -2479,6 +2479,53 @@ else:
             self.merge_ticket("1583")
         self.assertEqual(self.released(calls), ["left-unmapped"])
 
+    def test_merge_releases_the_recorded_holder_after_it_switches_branches(self) -> None:
+        self.sync()
+        owner = self.style_director()
+        path = self.sources[0]
+        rule = self.assign_ticket("1583", path)
+        result = self.director_edit(owner, path, "left-unmapped", mapped=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.fake_berth_release(directors=("left-unmapped",))
+        self.checkpoint_ticket("1583", path, rule)
+        _ = self.git("checkout", "-qb", "other-branch", cwd=self.unit)
+        with (mock.patch.object(berth_board, "read_board", side_effect=read_berth_board),
+              mock.patch.object(style_ledger.Ledger, "_legacy_berth_worktree", side_effect=AssertionError("read staff"))):
+            self.merge_ticket("1583")
+        self.assertEqual(self.released(calls), ["left-unmapped"])
+
+    def test_merge_reports_lookup_failures_as_pending(self) -> None:
+        self.sync()
+        calls = self.fake_berth_release(directors=("director",))
+        path = self.sources[0]
+        rule = self.assign_ticket("1583", path)
+        self.checkpoint_ticket("1583", path, rule)
+        with self.ledger() as ledger:
+            failures = (
+                (mock.patch.object(berth_board, "read_board",
+                                   return_value=berth_board.BoardUnavailable("board is unreadable")), "board is unreadable"),
+                (mock.patch.object(ledger, "git_common_directory",
+                                   side_effect=style_ledger.GitReadFailed(("git", "rev-parse"), 1, "Git is unreadable")),
+                 "git rev-parse failed (exit 1)"),
+                (mock.patch.object(ledger, "_holder_has_live_ticket",
+                                   side_effect=sqlite3.OperationalError("holder records are unreadable")),
+                 "holder records are unreadable"),
+            )
+            for failure, reason in failures:
+                with self.subTest(reason=reason), failure:
+                    result = ledger.ticket_merge("1583")
+                    self.assertIsInstance(result, style_ledger.HeldReservationRelease)
+                    assert isinstance(result, style_ledger.HeldReservationRelease)
+                    self.assertTrue(result.still_held)
+                    self.assertIn(reason, result.line)
+                    self.assertEqual(ledger.ticket_get("1583")["state"], "checkpointed")
+            with mock.patch.object(berth_board, "read_board", side_effect=AssertionError("read the holder board")):
+                ledger.retry_merged_berth_releases()
+            self.assertEqual(self.released(calls), [])
+        with mock.patch.object(berth_board, "read_board", side_effect=read_berth_board):
+            self.merge_ticket("1583")
+        self.assertEqual(self.released(calls), ["director"])
+
     def test_release_does_not_use_a_live_tickets_claim_on_an_overlapping_path(self) -> None:
         self.sync()
         calls = self.fake_berth_release()
@@ -2544,8 +2591,14 @@ else:
                 self.merge_ticket("1583")
             self.assertEqual(failure.exception.code, 2)
         self.assertEqual(self.released(calls), ["director"])
-
+        _ = self.fake_berth_release(retry="director", directors=("director", "post-merge"))
         with self.ledger() as ledger:
+            self.assertEqual(ledger.ticket_get("1583")["state"], "merged")
+            with closing(sqlite3.connect(ledger.database)) as connection:
+                self.assertEqual(connection.execute(
+                    "SELECT ticket,reservation,worktree FROM ticket_berth_releases").fetchall(),
+                    [("1583", "director", str(self.unit))])
+
             ledger.ticket_add("1589", ticket_owner_id("names"), "read", "names", "crates/alpha", [path], [rule])
 
             def board(repo: Path) -> berth_board.Board | berth_board.BoardUnavailable:
@@ -2556,6 +2609,9 @@ else:
             self.assertEqual(code, 0, output + errors)
             self.assertEqual(self.released(calls), ["director", "director"])
             self.assertEqual(ledger.ticket_get("1589")["state"], "assigned")
+            with mock.patch.object(berth_board, "read_board", side_effect=AssertionError("read the holder board")):
+                self.merge_ticket("1583")
+            self.assertEqual(self.released(calls), ["director", "director"])
 
 
 if __name__ == "__main__":

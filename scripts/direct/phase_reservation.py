@@ -1049,9 +1049,16 @@ def _held_commit(worktree: Path, role: str, name: str, reservation: str) -> str:
 
 
 def _pending_ticket_release(phase_dir: Path, ticket: str) -> dict[str, object]:
-    state = read_state(phase_dir)
-    pending = _object(state.get(PENDING_FIELD))
-    if _string(state.get("kind")) == PENDING and _string(pending.get(HELD_FOR_TICKET)) == ticket:
+    path = phase_dir / STATE_FILE
+    try:
+        state = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+    fields = _object(state)
+    if not fields:
+        raise StateRefused(f"{path}: the phase reservation record is unreadable")
+    pending = _object(fields.get(PENDING_FIELD))
+    if _string(fields.get("kind")) == PENDING and _string(pending.get(HELD_FOR_TICKET)) == ticket:
         return pending
     return {}
 
