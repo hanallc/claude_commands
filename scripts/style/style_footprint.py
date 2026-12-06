@@ -3068,8 +3068,8 @@ def prove_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) -> 
     """Prove that the change only moves items between module files of the same crate: from each file A to one or
     more files B, and no file is both an A and a B.
 
-    Each moved item keeps its words and comments, and every other edit re-points a path from the old module to the
-    new one or adds or removes a `use` line the move needs. The proof refuses whenever it is not sure.
+    Each moved item keeps its words and comments. Other edits can re-point paths or change the `use` lines.
+    A use that keeps an old path needs a re-export there.
     """
     try:
         return proven_item_moves(changes, sources)
@@ -3425,6 +3425,7 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                                       + f"associated path in {item.title} can change")
 
     # A still binds each name its other code uses.
+    public_without_reexport: dict[str, str] = {}
     for path_a in sorted(sources_of):
         a_names = bare_names(afters[path_a].words, source_use_cuts[path_a])
         for item, _, source, _ in moved:
@@ -3435,8 +3436,22 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
             if item.visibility == "" and item.name in source_uses:
                 raise MoveRefused(f"the private item {item.name} is still used outside {pair_of[item.name][1]}")
             if item.visibility == "pub" and item.name not in reexported and sources.externally_reachable(path_a):
-                raise MoveRefused(f"the public item {item.name} leaves {path_a} without a re-export, and other "
-                                  + f"crates can reach {path_a}")
+                public_without_reexport[item.name] = path_a
+
+    # Another crate can import a public name through an alias or a glob. Require its absence from that crate's code.
+    if public_without_reexport:
+        names_pattern = re.compile(rf"\b(?:{'|'.join(map(re.escape, sorted(public_without_reexport)))})\b")
+        for path in sorted(sources.paths):
+            if not path.endswith(".rs") or sources.crate(path) == crate:
+                continue
+            source_text = sources.text(path)
+            if not names_pattern.search(source_text):
+                continue
+            used = public_without_reexport.keys() & set(plain_words(source_text))
+            if used:
+                name = min(used)
+                raise MoveRefused(f"{name} leaves {public_without_reexport[name]} without a re-export, and {path} "
+                                  + "may use its old path")
 
     # Private members change who can see them. The kept code of A holds the items of A's other pairs.
     files = crate_files(sources, crate, changes)
@@ -3494,12 +3509,15 @@ def proven_item_moves(changes: tuple[FileChange, ...], sources: RevisionTree) ->
                 continue
             for text in texts:
                 blocked: tuple[tuple[int, int], ...] | None = None
-                for first, index, target in path_sites(text, item.name, cuts.get((path, text.after), frozenset())):
+                current = text.after or path not in befores
+                old_module = module_a if current and item.name not in reexported else None
+                for first, index, target in path_sites(text, item.name, cuts.get((path, text.after), frozenset()),
+                                                       old_module=old_module):
                     if target not in {("crate", *module_a), ("crate", *module_b)}:
                         continue
                     if item.visibility == "":
                         raise MoveRefused(f"the private item {item.name} is still used outside {path_b}")
-                    if text.after or path not in befores:
+                    if current:
                         if target == ("crate", *module_a) and item.name not in reexported:
                             raise MoveRefused(f"{item.name} leaves {path_a} without a re-export, and {path} still "
                                               + f"uses its old path")
@@ -3873,29 +3891,41 @@ def glob_module_problem(target: tuple[str, ...], files: Mapping[str, CrateModule
 
 
 def path_sites(text: MoveText, name: str,
-               cut: frozenset[int]) -> tuple[tuple[int, int, tuple[str, ...] | UnresolvedPath], ...]:
+               cut: frozenset[int], *,
+               old_module: tuple[str, ...] | None) -> tuple[tuple[int, int, tuple[str, ...] | UnresolvedPath], ...]:
     """Each module path written before `::name` outside cut: its first word, the word of the name and what it names.
 
     A path in a use group, or a path in an inline module that does not start at an anchor, raises MoveRefused.
     """
-    words = text.words
-    found = [index for index, word in enumerate(words) if word == name and index not in cut and index >= 2
-             and words[index - 1] == "::" and words[index + 1:index + 2] != ("!",)]
+    words = plain_words(text.text) if old_module is not None else text.words
+    found = [index for index, word in enumerate(words) if word == name and index not in cut
+             and (old_module is not None or (index >= 2 and words[index - 1] == "::"))
+             and words[index + 1:index + 2] != ("!",)]
     if not found:
         return ()
     context = import_context(words)
     trees = use_trees(words, code_item_starts(words))
     result: list[tuple[int, int, tuple[str, ...] | UnresolvedPath]] = []
     for index in found:
+        inline = tuple(module.split("@")[0] for module in context.scopes[index].module)
+        if index < 2 or words[index - 1] != "::":
+            grouped = trees.prefixes.get(index)
+            if grouped and old_module is not None:
+                target = scoped_path(grouped, text.scope, inline)
+                if target == ("crate", *old_module) or isinstance(target, UnresolvedPath):
+                    raise MoveRefused(f"{text.path}: a use group names {name}")
+            continue
         first = index
         while first >= 2 and words[first - 1] == "::" and IDENTIFIER.fullmatch(words[first - 2]):
             first -= 2
-        if first and words[first - 1] == "::":
-            continue  # A path after a type, `<T>::name`, or after `::`, an extern crate.
         prefix = words[first:index - 1:2]
+        if first and words[first - 1] == "::":
+            if (old_module is not None and isinstance(text.scope.module, OutsideCrate)
+                    and prefix == (text.scope.library, *old_module)):
+                raise MoveRefused(f"{text.path}: an absolute library path names {name}")
+            continue  # The path starts at a type or an external crate.
         if index in trees.prefixes and trees.prefixes[index] != prefix:
             raise MoveRefused(f"{text.path}: a use group names {name}")
-        inline = tuple(module.split("@")[0] for module in context.scopes[index].module)
         target = scoped_path(prefix, text.scope, inline)
         if isinstance(target, UnresolvedPath):
             raise MoveRefused(f"{text.path}: cannot resolve the path {'::'.join(prefix)}::{name}")

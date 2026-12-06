@@ -12,8 +12,8 @@
 name = "pure-move"
 proof = "item_move"
 rules = ["module-structure", "types-live-with-their-behavior", "split-by-type-ownership"]
-summary = """A pure move takes one item to its owning module or to a named shared owner in the same crate, \
-points its uses to the new path and keeps each old path with a re-export."""
+summary = """A pure move takes one item to its owner in the same crate. \
+It needs a re-export only when a workspace use keeps the old path."""
 
 [[class]]
 name = "stale-allow-lint"
