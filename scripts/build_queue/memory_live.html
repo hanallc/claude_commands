@@ -3971,11 +3971,19 @@ function previewQueueMove(neighbor) {
   const from = items.indexOf(drag.row), to = items.indexOf(neighbor);
   items.splice(from, 1);
   items.splice(to, 0, drag.row);
-  drag.items = items;
   const filteredKeyboardMove = drag.pointer === null && machineFilter !== "all";
-  drag.destination = to === 0 && !filteredKeyboardMove ? {kind:"QueueHeadDrop"}
-    : {kind:"QueueDrop", neighbor:neighbor.move.row_id, side:to < from ? "before" : "after"};
-  const preview = queueWithOrder(drag.reading, lineWithMove(drag.reading.move_line, drag.row.move.row_id, drag.destination));
+  const originalItems = filteredKeyboardMove ? queueItems(drag.reading) : null;
+  let preview = drag.reading;
+  if (originalItems &&
+      items.filter(queueRowMatches).indexOf(drag.row) === originalItems.filter(queueRowMatches).indexOf(drag.row)) {
+    drag.items = originalItems;
+    drag.destination = null;
+  } else {
+    drag.items = items;
+    drag.destination = to === 0 && !filteredKeyboardMove ? {kind:"QueueHeadDrop"}
+      : {kind:"QueueDrop", neighbor:neighbor.move.row_id, side:to < from ? "before" : "after"};
+    preview = queueWithOrder(drag.reading, lineWithMove(drag.reading.move_line, drag.row.move.row_id, drag.destination));
+  }
   const place = queuePlace(preview, drag.row.move.row_id);
   queueMessage(drag.pointer === null ? `Place ${place}` : "");
   showWalk(preview);
@@ -4685,10 +4693,13 @@ function renderWalk(d) {
 const machineFilterTargets = {
   linux: new Set(["natedev"]),
   mac: new Set(["mac", "mac-linux"]),
-  cloud: new Set(["aws", "claude-aws", "hana-aws", "hana-gpu"]),
 };
 let machineFilter = "all";
-const machineMatches = machine => machineFilter === "all" || machineFilterTargets[machineFilter].has(machine);
+function machineMatches(machine) {
+  if (machineFilter === "all") return true;
+  if (machineFilter === "cloud") return machineIconStyle(machine)?.symbol === "cloud";
+  return machineFilterTargets[machineFilter].has(machine);
+}
 
 function queueRowMatches(row) {
   const targets = row.targets?.length ? row.targets : [row.machine];

@@ -3507,13 +3507,14 @@ try {
           const run = base.walk.find(row => row.queued && !row.ci);
           const wait = base.waiters.find(row => row.kind !== 'cloud');
           const machines = ['natedev', 'mac', 'mac-linux', 'hana-aws'];
-          const running = [...machines, 'aws', 'claude-aws', 'hana-gpu'].map(machine =>
+          const running = [...machines, 'aws', 'claude-aws', 'hana-gpu', 'aws-hana'].map(machine =>
             ({...run, machine, key:machine, name:machine}));
           const waiting = [
             ...machines.map(machine => ({...wait, place:undefined, key:machine, name:machine,
               machine:'natedev', targets:[machine]})),
             {...wait, place:undefined, key:'either', name:'either', targets:['natedev', 'mac-linux']},
             {...wait, place:undefined, key:'fallback', name:'fallback', targets:[], machine:'mac-linux'},
+            {...wait, place:undefined, key:'aws-hana', name:'aws-hana', targets:['aws-hana']},
           ];
           const reading = {...base, walk:running, waiters:waiting,
             held_places:[{kind:'held', key:'mac-kept', unit:'sample', position:2,
@@ -3523,10 +3524,12 @@ try {
             ['linux', ['natedev'], [['wait:natedev', '1'], ['wait:either', '6']]],
             ['mac', ['mac', 'mac-linux'],
               [['held:mac-kept', '2'], ['wait:mac', '3'], ['wait:mac-linux', '4'], ['wait:either', '6'], ['wait:fallback', '7']]],
-            ['cloud', ['hana-aws', 'aws', 'claude-aws', 'hana-gpu'], [['wait:hana-aws', '5']]],
+            ['cloud', ['hana-aws', 'aws', 'claude-aws', 'hana-gpu', 'aws-hana'],
+              [['wait:hana-aws', '5'], ['wait:aws-hana', '8']]],
           ];
           const allWaiting = [['wait:natedev', '1'], ['held:mac-kept', '2'], ['wait:mac', '3'],
-            ['wait:mac-linux', '4'], ['wait:hana-aws', '5'], ['wait:either', '6'], ['wait:fallback', '7']];
+            ['wait:mac-linux', '4'], ['wait:hana-aws', '5'], ['wait:either', '6'], ['wait:fallback', '7'],
+            ['wait:aws-hana', '8']];
           const filterCenters = `(() => {
             const bounds = selector => document.querySelector(selector).getBoundingClientRect();
             const group = bounds('#machine-filter'), machine = bounds('#walk thead .machine'), title = bounds('#walk-title');
@@ -3547,6 +3550,11 @@ try {
           const checkCenters = (positions, label) => {
             assert.ok(Math.abs(positions.group - positions.center) <= 1 && Math.abs(positions.titleOffset) <= 1,
               `${label}: ${JSON.stringify(positions)}`);
+          };
+          const checkMachineColumn = ({group, machine}, label) => {
+            const center = (group[0] + group[1]) / 2;
+            assert.ok(center >= machine[0] && center <= machine[1],
+              `${label}: group center ${center}, Machine column ${machine.join(' to ')}`);
           };
           const checkButtonEdges = ({buttons, left, right}, label) => {
             assert.equal(buttons.length, 3);
@@ -3587,8 +3595,10 @@ try {
               const expected = {running:runs, waiting:waits,
                 pressed:cases.map(([name]) => String(name === active)), aligned:true, fits:true};
               const {geometry, positions, ...shown} = await state(click);
-              assert.deepEqual(shown, expected, `Machine filter at ${width} px: ${active || 'all'} ${JSON.stringify(geometry)}`);
-              checkButtonEdges(positions, `Machine filter at ${width} px`);
+              const label = `Machine filter at ${width} px: ${active || 'all'}`;
+              assert.deepEqual(shown, expected, `${label} ${JSON.stringify(geometry)}`);
+              checkButtonEdges(positions, label);
+              if (width === 1440) checkMachineColumn(geometry, label);
             };
             const allRunning = running.map(row => row.key);
             await check('', '', allRunning, allWaiting);
@@ -3651,11 +3661,12 @@ try {
           checkCenters(motion.end, 'End of cap animation');
 
           unnamedPlace = -1;
+          const moveWaiters = ['mac', 'natedev', 'mac-linux', 'natedev'].map((machine, index) => ({
+            ...wait, name:machine, key:`move-${index}`, place:index + 1, targets:[machine],
+            move:{row_id:`move-${index}`},
+          }));
           queueFixture = {...reading, held_places:[], move_revision:'fixture-machine-filter',
-            waiters:['mac', 'natedev', 'mac-linux', 'natedev'].map((machine, index) => ({
-              ...wait, name:machine, key:`move-${index}`, place:index + 1, targets:[machine],
-              move:{row_id:`move-${index}`},
-            }))};
+            waiters:moveWaiters.slice(0, 3)};
           servedReading = queueFixture;
           try {
             await navigate('memory_live.html', false);
@@ -3688,7 +3699,18 @@ try {
             assert.equal(await evaluate("document.querySelector('.queue-grip[aria-pressed=true]') === null"), true);
             assert.equal(await evaluate(`${macButton}.getAttribute('aria-pressed')`), 'true');
 
+            const postsBeforeReversal = queuePostCount;
+            const displayedOrder = 'displayedQueue.move_line.members.map(row => row.row_id)';
+            await evaluate("pressMoveKey('move-0', ' '); pressMoveKey('move-0', 'ArrowDown')");
+            assert.deepEqual(await evaluate(displayedOrder), ['move-1', 'move-2', 'move-0']);
+            await evaluate("pressMoveKey('move-0', 'ArrowUp')");
+            const orderAfterReversal = await evaluate(displayedOrder);
+            await evaluate("pressMoveKey('move-0', 'Enter'); queueSends");
+            assert.equal(queuePostCount, postsBeforeReversal, 'A reversed keyboard move must send no request.');
+            assert.deepEqual(orderAfterReversal, ['move-0', 'move-1', 'move-2']);
+
             const readAt = queueFixture.read_at + 1;
+            queueFixture = {...queueFixture, waiters:moveWaiters};
             servedReading = {...queueFixture, read_at:readAt, walk:[...running, {...running[1], key:'refreshed-mac'}]};
             await evaluate('pageRefresh.refresh(true)');
             assert.equal(await evaluate("Boolean(document.querySelector('tr[data-tip=\"row:refreshed-mac\"]'))"), true);
