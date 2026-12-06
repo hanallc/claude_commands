@@ -1536,10 +1536,18 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  const row=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
  const close=()=>dialog.querySelector('[data-close]').click();
  const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- const until=predicate=>new Promise(resolve=>{
-  const observer=new MutationObserver(ready);
-  function ready(){if(predicate()){observer.disconnect();resolve();}}
-  observer.observe(document.body,{subtree:true,childList:true,attributes:true});ready();
+ const until=(predicate,complete)=>new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(()=>ready());
+  const fail=error=>{observer.disconnect();reject(error);};
+  function ready(message){
+   try{
+    if(predicate()){observer.disconnect();resolve();}
+    else if(message) fail(new Error(message));
+   }catch(error){fail(error);}
+  }
+  observer.observe(document.body,{subtree:true,childList:true,attributes:true,characterData:true});
+  complete?.then(ready,fail);
+  ready();
  });
  async function openRow(item){
   if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
@@ -1597,6 +1605,56 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             tuple[the_list.ListItem, change_page.ReviewPage, change_page.DeliveryStatus, list[change_page.MessageDelivery]]]:
         item, page, status = self.linked_change_records(item)
         deliveries: list[change_page.MessageDelivery] = []
+        refresh = "else if(refreshNeeded || parkExpiryOwed) void pageRefresh.refresh(true);"
+        loads = "const linkedChangeLoads=new WeakMap();"
+        loaded = "if(slot.dataset.session===String(session)) delete slot.dataset.session;"
+        change_key = "const key=card.dataset.studioChange;"
+        saving = "    card.dataset.changeSaving='true';"
+        unconfirmed = "unconfirmed:showNotice,undone:showNotice,"
+        finish = "    quick.forEach(control=>control.disabled=false);\n    refreshAfterListSave(refresh);"
+        refresh_ready = "restorePictureDeletes();"
+        for original in (refresh, loads, loaded, change_key, saving, unconfirmed, finish, refresh_ready):
+            self.assertIn(original, list_page.SCRIPT)
+        script = (list_page.SCRIPT
+                  .replace(refresh, refresh.replace("void", "return"), 1)
+                  .replace(loads, r"""let fixtureUnconfirmedVerdict;
+document.addEventListener('click',()=>delete window.fixturePendingChange,true);
+""" + loads, 1)
+                  .replace(loaded, r"""if(slot.dataset.session===String(session)){
+    delete slot.dataset.session;
+    slot.dispatchEvent(new Event('fixture-change-loaded'));
+   }""", 1)
+                  .replace(change_key, change_key + "\n  const fixtureChange=control?.dataset.changeVerdict ? new EventTarget() : null;", 1)
+                  .replace(saving, saving + "\n    if(fixtureChange) window.fixturePendingChange=fixtureChange;", 1)
+                  .replace(unconfirmed, r"""unconfirmed:reason=>{
+    const action=control?.dataset.changeVerdict;
+    if(action) fixtureUnconfirmedVerdict={key,action,view};
+    showNotice(reason);
+   },undone:showNotice,""", 1)
+                  .replace(finish, r"""    quick.forEach(control=>control.disabled=false);
+    const refreshed=refreshAfterListSave(refresh);
+    const finishChange=()=>{
+     if(window.fixturePendingChange===fixtureChange) delete window.fixturePendingChange;
+     fixtureChange.dispatchEvent(new Event('fixture-change-finished'));
+    };
+    if(fixtureChange) Promise.resolve(refreshed).then(()=>{
+     const updated=recordDetails(view.openItem)?.querySelector('[data-studio-change="'+CSS.escape(key)+'"]');
+     const loading=updated?.querySelector('[data-change-card][data-session]');
+     if(loading) loading.addEventListener('fixture-change-loaded',finishChange,{once:true});
+     else finishChange();
+    },finishChange);""", 1)
+                  .replace(refresh_ready, refresh_ready + r"""
+window.fixtureRefreshList=async()=>{
+ const verdict=fixtureUnconfirmedVerdict;
+ fixtureUnconfirmedVerdict=undefined;
+ await pageRefresh.refresh(true);
+ if(studioStatus.dataset.state==='Failed') throw new Error('The List snapshot failed.');
+ if(!verdict) return;
+ const {key,action,view}=verdict;
+ const card=recordDetails(view.openItem)?.querySelector('[data-studio-change="'+CSS.escape(key)+'"]');
+ const selected=card?.querySelector('[data-change-verdict="'+CSS.escape(action)+'"][aria-pressed=true]');
+ if(!selected) throw new Error('The List snapshot did not show the recovered verdict for '+key+'.');
+};""", 1))
 
         def deliver(message: change_page.MessageDelivery | change_page.NoMessageDelivery,
                     status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
@@ -1607,7 +1665,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
                     delivery_finished.set()
             return change_page.DeliveryConfirmed()
 
-        with (patch.object(change_page, 'feature_review_id', return_value=''),
+        with (patch.object(list_page, 'SCRIPT', script),
+              patch.object(change_page, 'feature_review_id', return_value=''),
               patch.object(change_review, '_commit'),
               patch.object(change_review, 'end_row_scratch', return_value=[]),
               patch.object(change_page, 'deliver_with_outcome', side_effect=deliver),
@@ -1627,8 +1686,13 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  const thumb=(number,action)=>change(number).querySelector('[data-change-verdict="'+action+'"]');
  const heading=()=>document.querySelector('.list-changes>h3').textContent;
  const state=()=>row(1).dataset.state;
- const ready=(condition,label)=>Promise.race([until(condition),new Promise((_,reject)=>
-  setTimeout(()=>reject(new Error('Timed out: '+label)),8000))]);
+ const ready=(condition,label,pending=window.fixturePendingChange)=>{
+  if(condition()) return Promise.resolve();
+  const complete=pending ? new Promise(resolve=>{
+   pending.addEventListener('fixture-change-finished',()=>resolve('The change finished without '+label+'.'),{once:true});
+  }) : new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000));
+  return until(condition,complete);
+ };
  const press=(number,action,text)=>{
   const control=button(number,action);
   if(!control) throw new Error('No '+action+' button for C'+number);
@@ -1649,32 +1713,15 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   return readyLinkedItem();
  };
  const openChange=async number=>{
-  await ready(()=>change(number),'the loaded detail of C'+number);
+  await ready(()=>change(number),'the loaded detail of C'+number,null);
   const details=change(number).querySelector('details');
   if(!details.open) details.querySelector('summary').click();
-  await ready(()=>change(number).querySelector('.studio-change-card'),'the open change C'+number);
+  await ready(()=>change(number).querySelector('.studio-change-card'),'the open change C'+number,null);
  };
  const itemRead=()=>row(1).querySelector('[data-feedback-form] [value="read"]');
  const answerChip=()=>document.querySelector('[data-filter-row="show"] [data-filter-value="answered"]');
  const turn=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- const refreshList=async()=>{
-  const fetchList=window.fetch;
-  let received=false;
-  window.fetch=async(url,options)=>{
-   const result=await fetchList(url,options);
-   if(new URL(url,location.href).pathname===location.pathname){
-    const text=result.text.bind(result);
-    result.text=async()=>{
-     const body=await text();
-     received=true;
-     return body;
-    };
-   }
-   return result;
-  };
-  try{turn();await ready(()=>received,'the List snapshot');await paint();}
-  finally{window.fetch=fetchList;}
- };
+ const refreshList=()=>window.fixtureRefreshList();
 """ + steps)
 
     def answer_linked_change(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus,
@@ -2202,8 +2249,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         replies = list_page.unread_item_replies(item, list_page.ItemChangesSection())
         form = list_page.signed_form_fields(list_page.ListRecord(MORTY.id, item), secret,
                                             change_read=replies.read_data() if action == "read" else "")
-        fields = {key: html.unescape(value) for key, value in
-                  re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+        fields = {match[1]: html.unescape(match[2]) for match in
+                  re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
         return {**fields, "action": action, "words": "", "until": "", **changes}
 
     def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:
@@ -3023,12 +3070,26 @@ window.fetch=async(path,options={})=>{
         results: list[list[str]] = []
         probe = r"""<!doctype html><meta charset="utf-8"><iframe style="width:100%;height:95vh"></iframe><script>
 const frame=document.querySelector('iframe'),errors=[],mode='PROBE_MODE';
-async function until(condition,message){
- for(let tries=0;tries<160;tries++){
-  if(condition()) return;
-  await new Promise(resolve=>setTimeout(resolve,25));
- }
- throw new Error(message);
+const progress=new EventTarget();
+const reportProgress=()=>progress.dispatchEvent(new Event('change'));
+function until(condition,message,handled){
+ document.title=message;
+ return new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(check);
+  function check(){
+   try{
+    if(handled && !handled()) return;
+    if(condition()) resolve();
+    else if(handled) reject(new Error(message));
+    else return;
+   }catch(error){reject(error);}
+   observer.disconnect();
+   progress.removeEventListener('change',check);
+  }
+  if(!handled) observer.observe(frame.contentDocument,{childList:true,subtree:true,attributes:true,characterData:true});
+  progress.addEventListener('change',check);
+  check();
+ });
 }
 (async()=>{
  try{
@@ -3038,13 +3099,17 @@ async function until(condition,message){
   });
   const win=frame.contentWindow;
   const row=()=>frame.contentDocument.querySelector('[data-number="1"]');
-  const card=()=>win.recordDetails(row());
-  const form=()=>card().querySelector('[data-feedback-form]');
-  const retry=()=>card().querySelector('[data-words-retry] button');
+  const card=()=>win.recordDetails?.(row());
+  const form=()=>card()?.querySelector('[data-feedback-form]');
+  const retry=()=>card()?.querySelector('[data-words-retry] button');
+  const retryReady=()=>retry()?.matches(':enabled');
   const notice=()=>form()?.querySelector('[data-send-status]')?.textContent ?? '';
   await until(()=>win.recordIsOpen?.(row()) && form(),'Open the item.');
   const fetch=window.fetch.bind(window);
   const topRequests=[],retries=[],delivered=new Set();
+  const checkedRequests=new Set();
+  let finishedRetries=0;
+  let syncSaveFinished=false,syncRecoveryStarted=false;
   let lostStatus=false,firstTop,topStatus,checkedRefusal=false,latePost,releaseStatus,releaseRetry;
   const beforePost=['in-transit','reload','retry-first'].includes(mode);
   const postWins=mode==='in-transit' || mode==='reload';
@@ -3054,6 +3119,7 @@ async function until(condition,message){
    if(data?.get?.('action')==='top'){
     topRequests.push(data.get('request'));
     firstTop ??= new URLSearchParams(data);
+    reportProgress();
     if(beforePost && topRequests.length===1){
      latePost=()=>fetch(path,{method:'POST',body:data});
      return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));
@@ -3069,13 +3135,15 @@ async function until(condition,message){
     }
     const response=await fetch(path,options);
     topStatus=response.status;
+    reportProgress();
     if(mode==='lost' || (mode==='refused' && response.status===409) ||
        (mode==='prepare-failure' && response.status===503)) throw new Error('The action response was lost.');
     return response;
    }
    if(url.searchParams.has('words-status')){
+    if(mode==='sync' && url.searchParams.get('request')===topRequests[0]) syncRecoveryStarted=true;
     if(mode==='invalid-response'){
-     await new Promise(resolve=>{releaseStatus=resolve;});
+     await new Promise(resolve=>{releaseStatus=resolve;reportProgress();});
      return Response.json({priority_outcome:'unknown',priority_request:topRequests.at(-1),
       words_receipt:true,words_delivery:'delivered'});
     }
@@ -3086,6 +3154,7 @@ async function until(condition,message){
       if((await response.json()).priority_outcome!=='unknown') throw new Error('Early status settled the request.');
      }
      lostStatus=true;
+     reportProgress();
      throw new Error('The first status response was lost.');
     }
     if(['refused','new','prepare-failure','retry-first'].includes(mode)){
@@ -3093,19 +3162,44 @@ async function until(condition,message){
      const result=await response.clone().json();
      if(result.priority_outcome==='not_saved') checkedRefusal=true;
      if(result.words_delivery==='delivered') delivered.add(url.searchParams.get('request'));
+     reportProgress();
      return response;
     }
    }
    if(data?.get?.('action')==='retry-words'){
-    if(postWins) await new Promise(resolve=>{releaseRetry=resolve;});
+    if(postWins) await new Promise(resolve=>{releaseRetry=resolve;reportProgress();});
     const response=await fetch(path,options);
     const result=await response.clone().json();
     retries.push({request:data.get('request'),result:result.words_receipt ? result.words_delivery : result.priority_outcome});
+    reportProgress();
     return response;
    }
    return fetch(path,options);
   };
-  win.fetch=intercept;
+  function watchWords(){
+   win.fetch=intercept;
+   win.addEventListener('fixture-words-handled',event=>{
+    if(event.detail.retry) finishedRetries++;
+    else checkedRequests.add(event.detail.request);
+    reportProgress();
+   });
+  }
+  const statusHandled=()=>checkedRequests.has(topRequests.at(-1));
+  function syncStatusHandled(){
+   if(!syncSaveFinished) return false;
+   if(!syncRecoveryStarted) throw new Error('The save handler did not start words recovery.');
+   return statusHandled();
+  }
+  function pressRetry(){
+   const next=finishedRetries+1;
+   retry().click();
+   return ()=>finishedRetries>=next;
+  }
+  watchWords();
+  if(mode==='sync') win.addEventListener('fixture-save-finished',()=>{
+   syncSaveFinished=true;
+   reportProgress();
+  });
   function pressTop(){
    const field=form().querySelector('textarea[name=words]');
    field.value='Check this item first.';
@@ -3122,19 +3216,19 @@ async function until(condition,message){
     await until(()=>releaseStatus && notice().startsWith('Save not confirmed:'),
      'The browser reported a save after '+response+'.');
     releaseStatus();
-    await until(()=>retry() && notice()==='The server has not confirmed the priority save.',
-     'An unknown outcome must keep Retry words.');
-    retry().click();
+    await until(()=>retryReady() && notice()==='The server has not confirmed the priority save.',
+     'An unknown outcome must keep Retry words.',statusHandled);
+    const retryHandled=pressRetry();
     const final=response==='an unknown outcome' ? 'delivered' : 'not_saved';
-    await until(()=>retries.at(-1)?.request===topRequests.at(-1) && retries.at(-1)?.result===final && !retry(),
-     'Retry did not reach the final result.');
+    await until(()=>retries.at(-1)?.request===topRequests.at(-1) && retries.at(-1)?.result===final && form() && !retry(),
+     'Retry did not reach the final result.',retryHandled);
    }
   }else if(mode==='prepare-failure' || mode==='retry-first'){
-   await until(()=>lostStatus && retry(),'The item offers Retry words.');
+   await until(()=>lostStatus && retryReady(),'The item offers Retry words.',statusHandled);
    if(mode==='prepare-failure' && topStatus!==503) throw new Error('The preparation error did not return 503.');
-   retry().click();
+   const retryHandled=pressRetry();
    await until(()=>retries.at(-1)?.result==='not_saved' && !retry() && notice().startsWith('Not saved'),
-    'Retry did not settle the unsaved priority request.');
+    'Retry did not settle the unsaved priority request.',retryHandled);
    if(mode==='retry-first'){
     const delayed=await latePost();
     if(delayed.status!==409 || (await delayed.json()).priority_outcome!=='not_saved')
@@ -3147,7 +3241,7 @@ async function until(condition,message){
    if(topRequests[0]===topRequests[1]) throw new Error('The new press reused the failed request.');
   }else if(mode==='refused'){
    await until(()=>topStatus===409 && checkedRefusal && !retry() && !form()?.querySelector('[value="top"]')?.disabled,
-    'The server did not acknowledge the durable refusal.');
+    'The server did not acknowledge the durable refusal.',statusHandled);
    const delayed=await fetch('STUDIO_PATH',{method:'POST',body:firstTop});
    if(delayed.status!==409 || (await delayed.json()).priority_outcome!=='not_saved')
     throw new Error('The request that failed stayed final.');
@@ -3157,7 +3251,7 @@ async function until(condition,message){
     'The new priority save finished.');
    if(topRequests[0]===topRequests[1] || retry()) throw new Error('The new press reused the failed request.');
   }else if(mode==='new'){
-   await until(()=>retry(),'The item offers Retry words.');
+   await until(retryReady,'The item offers Retry words.',statusHandled);
    const changed=await fetch('/set-second-priority',{method:'POST'});
    if(!changed.ok) throw new Error('The other item did not become top priority.');
    frame.contentDocument.dispatchEvent(new win.Event('review-item-created'));
@@ -3169,20 +3263,22 @@ async function until(condition,message){
     throw new Error('Make top priority must submit a new action.');
    await until(()=>delivered.has(topRequests[1]) && !form()?.querySelector('[value="top"]'),'The second action finished.');
   }else{
-   await until(()=>retry() && (mode==='sync' || lostStatus),'The item offers Retry words after a save error.');
+   await until(()=>retryReady() && (mode==='sync' ? topStatus!==undefined : lostStatus),
+    'The item offers Retry words after a save error.',mode==='sync' ? syncStatusHandled : statusHandled);
    if(mode==='sync' && topStatus!==503) throw new Error('The sync error did not return 503.');
    if(mode==='reload'){
     await new Promise(resolve=>{frame.onload=resolve;win.location.reload();});
-    await until(()=>win.recordIsOpen?.(row()) && retry(),'The browser did not restore the priority request.');
-    win.fetch=intercept;
+    await until(()=>win.recordIsOpen?.(row()) && retryReady(),'The browser did not restore the priority request.');
+    watchWords();
    }
+   let retryHandled;
    if(mode==='early' || beforePost){
     if(mode==='early'){
-     retry().click();
-     await until(()=>retries.length===1 && !retry()?.disabled,'The early Retry finished.');
+     const earlyRetryHandled=pressRetry();
+     await until(()=>retries.length===1 && retryReady(),'The early Retry finished.',earlyRetryHandled);
      if(!retry() || retries[0].result!=='unknown') throw new Error('The early Retry lost the request.');
     }else if(postWins){
-     retry().click();
+     retryHandled=pressRetry();
      await until(()=>releaseRetry,'Retry did not start before the original POST.');
     }
     const released=await (mode==='early' ? fetch('/release-priority',{method:'POST'}) : latePost());
@@ -3203,8 +3299,8 @@ async function until(condition,message){
     const changed=await fetch('/set-second-priority',{method:'POST'});
     if(!changed.ok) throw new Error('The other item did not become top priority.');
    }
-   if(postWins) releaseRetry();else retry().click();
-   await until(()=>retries.at(-1)?.result==='delivered' && !retry(),'The saved words were sent.');
+   if(postWins) releaseRetry();else retryHandled=pressRetry();
+   await until(()=>retries.at(-1)?.result==='delivered' && form() && !retry(),'The saved words were sent.',retryHandled);
    if(topRequests.length!==1 || retries.some(attempt=>attempt.request!==topRequests[0]))
     throw new Error('Retry words changed the request.');
    if(mode==='reload' && form().querySelector('textarea[name=words]').value!=='A newer draft.')
@@ -3214,6 +3310,24 @@ async function until(condition,message){
  await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
 })();
 </script>""".replace("STUDIO_PATH", studio_page.PAGE_PATH).replace("KEEPER", MORTY.id).replace("PROBE_MODE", mode).encode()
+
+        # Report when the page finishes applying the result to the card.
+        script = list_page.SCRIPT.replace("\nasync function checkActionWords(", r"""
+async function checkActionWords(item,submission,data,options){
+ try{return await applyActionWords(item,submission,data,options);}
+ finally{
+  dispatchEvent(new CustomEvent('fixture-words-handled',{
+   detail:{request:data.get('request'),retry:options?.retry}
+  }));
+ }
+}
+async function applyActionWords(""", 1)
+        self.assertNotEqual(script, list_page.SCRIPT)
+        if mode == "sync":
+            submit = "void submit(event.submitter);"
+            self.assertIn(submit, script)
+            script = script.replace(
+                submit, "void submit(event.submitter).finally(()=>dispatchEvent(new Event('fixture-save-finished')));", 1)
 
         settle = staff.settle_priority_request
         writes: list[int] = []
@@ -3289,6 +3403,7 @@ async function until(condition,message){
         with (patch.object(serve, "ReviewLinksHandler", Probe),
               patch.object(review_page.ReviewSnapshotCache, "start"),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(list_page, "SCRIPT", script),
               patch.object(list_page, "counts_strip", return_value=""),
               patch.object(the_list, "_save", side_effect=save_list),
               patch.object(atomic_file, "sync_folder", side_effect=sync_words),
@@ -3302,8 +3417,10 @@ async function until(condition,message){
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
-                browser = self.firefox_view(f"http://127.0.0.1:{server.server_port}/proof", None, 1440, 900, complete)
-                self.assertEqual(browser.returncode, 0, browser.stderr)
+                browser = self.firefox()
+                with browser.page(f"http://127.0.0.1:{server.server_port}/proof", 1440, 900):
+                    if not complete.wait(45):
+                        self.fail(f"Firefox did not report the result. {browser.script('return document.title;', [])}")
                 self.assertEqual(results, [[]])
             finally:
                 release_write.set()

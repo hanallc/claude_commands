@@ -25,8 +25,9 @@ An entry is one top-level file, folder or link under a root: /tmp/claude,
 /tmp/claude/delegate, /tmp/claude/unit, or a /tmp/claude-<uid>/-<project>/
 folder of each /tmp/claude-<uid> this user owns, or a scratch root of scripts/lib/scratch.py
 (build_folders.conf roots.scratch, and /tmp/claude/scratch, which natedev used before /build),
-where each task's folder is an entry. After its until: deadline or TASK_IDLE_SECONDS of inactivity,
-the sweep lists it for vetted manual removal if the other checks pass.
+where each task's folder is an entry. The sweep checks each entry after its deadline or
+after `tmp_sweep.task_idle_seconds` seconds without a change.
+If the entry passes the other checks, the sweep lists it for manual removal.
 Each running session's temp root (SESSION_TEMP_ROOT/<session id>, its TMPDIR) stays.
 Each run's tmp/ folder (its TMPDIR) also stays.
 Run keep reasons keep the run folder. Its tmp/ entries use the 4 h and process-use rules.
@@ -66,7 +67,7 @@ Staff records each director's open run.
 A run also stays when its ownership record identifies a running director.
 The `unit_runs.director` reader resolves that owner through staff.
 A session folder stays when its name identifies a running session.
-The sweep checks entries of at least SESSION_ENTRY_MIN_BYTES in its scratchpad/ and tasks/ folders.
+The sweep uses `tmp_sweep.session_entry_min_mib` as the minimum entry size in its scratchpad/ and tasks/ folders.
 A live session keeps smaller entries there. Reads do not change mtime.
 The sweep keeps entries when it cannot read the session record or the entry.
 A change review verdict ends the scratch task and keeps its folder for vetted manual removal.
@@ -124,10 +125,6 @@ delete_tree = delete_sweep_tree
 GIB = 1 << 30
 HOUR_SECONDS = 3600
 IDLE_SECONDS = 4 * HOUR_SECONDS
-# List eligible scratch folders after this many idle seconds, even for open tasks.
-TASK_IDLE_SECONDS = 7 * 24 * HOUR_SECONDS
-# Inside a running session's folders only an entry this large can go (showrunner, 2026-10-25).
-SESSION_ENTRY_MIN_BYTES = GIB
 RUN_INTERVAL_SECONDS = HOUR_SECONDS
 LOG_KEEP_SECONDS = 7 * 24 * HOUR_SECONDS
 TMP_ROOT = "/tmp/claude"
@@ -343,7 +340,7 @@ class Roots:
             if isinstance(record, copy_record.Registered) and scratch.ended(record.task, now):
                 return Limit(float("inf"), RECENT)
             if isinstance(record, copy_record.Registered):
-                return Limit(now - TASK_IDLE_SECONDS, TASK_OPEN)
+                return Limit(now - lint_settings.whole("tmp_sweep.task_idle_seconds"), TASK_OPEN)
         if root in self.copies:
             if isinstance(scratch.checked_removal(Path(entry.path)), copy_record.Registered):
                 return Limit(float("inf"), TASK_OPEN)
@@ -1458,8 +1455,7 @@ def owner_reason(entry: os.DirEntry[str], root: str, roots: Roots, live: frozens
 
 
 def session_folders(roots: Roots, live: frozenset[str] | None) -> tuple[str, ...]:
-    """Each folder inside a running session's folder (scratchpad/, tasks/): the session folder stays,
-    and each entry of SESSION_ENTRY_MIN_BYTES or more in these is judged like any other."""
+    """Return the folders inside each running session folder."""
     if live is None:
         return ()
     return tuple(inner.path for project in roots.projects for session in listing(project)
@@ -1528,6 +1524,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
     assert isinstance(paths, ProcessUsesKnown)
     live = running_session_ids()
     inner = session_folders(roots, live)
+    session_min_bytes = lint_settings.whole("tmp_sweep.session_entry_min_mib") << 20 if inner else 0
     try:
         pane_use = read_pane_runs() if isinstance(pane_use, ReadPaneRuns) else pane_use
         if isinstance(pane_use, PaneRunsUnreadable):
@@ -1604,7 +1601,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
                 yield KeptEntry(entry.path, change)
                 continue
             newest, size = change
-            if root in inner and size < SESSION_ENTRY_MIN_BYTES:
+            if root in inner and size < session_min_bytes:
                 yield KeptEntry(entry.path, SMALL_IN_LIVE_SESSION)
                 continue
             path = Path(entry.path)
@@ -1928,10 +1925,10 @@ def state_dir() -> Path:
 
 def record(result: Sweep, dry_run: bool, now: float, *,
            lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> RunRecord:
-    """The run's log line: every count, and the first lint.conf tmp_sweep_log_sample paths of each listed reason."""
+    """Record each keep count and up to tmp_sweep.log_sample paths for each listed reason."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    sample = lint_settings.whole("tmp_sweep_log_sample")
+    sample = lint_settings.whole("tmp_sweep.log_sample")
     return RunRecord(
         at=datetime.fromtimestamp(now, user_zone()).isoformat(timespec="seconds"),
         dry_run=dry_run,
@@ -1946,11 +1943,10 @@ def record(result: Sweep, dry_run: bool, now: float, *,
 
 def append_log(path: Path, entry: RunRecord, now: float, *,
                lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
-    """Add entry to the log. Drop each line older than LOG_KEEP_SECONDS, then the oldest lines
-    while the log is larger than lint.conf tmp_sweep_log_max_mib."""
+    """Add an entry to the log. Drop expired lines, then the oldest lines beyond tmp_sweep.log_max_mib."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    limit = lint_settings.whole("tmp_sweep_log_max_mib") << 20
+    limit = lint_settings.whole("tmp_sweep.log_max_mib") << 20
     added = (json.dumps(entry, sort_keys=True) + "\n").encode()
     path.parent.mkdir(parents=True, exist_ok=True)
     # The first pass measures the lines that stay by age; the second writes the newest that fit.

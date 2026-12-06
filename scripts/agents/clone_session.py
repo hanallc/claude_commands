@@ -9,7 +9,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Literal
 
-from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, stop_resume
+from scripts.agents import member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.lib import claude_flags, models_registry, session_footer
 from scripts.message import sessions
@@ -140,7 +140,8 @@ def _arguments(source: CloneSource, settings: models_registry.LaunchSettings, na
                   f"Messages to {source.name} are for the source session. "
                   "Wait for a request addressed to you.")
     if source.kind == "codex":
-        return ["fork", source.identity, *models_registry.codex_model_arguments(settings), "--", prompt]
+        return member_launch.codex_command(("--", prompt), operation="fork", identity=source.identity,
+            settings=settings).arguments
     launched = claude_flags.parse_claude_arguments(source.launch.arguments)
     arguments = pane_record.claude_conversation_arguments(source.identity, name,
         pane_record.ClaudeResumeSettings(settings.model, settings.effort),

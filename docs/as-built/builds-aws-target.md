@@ -1150,7 +1150,7 @@ Teardown verifies the live deployment tag before it empties the home bucket.
 Each S3 request for this deletion specifies the expected account owner.
 If a late write blocks deletion, teardown verifies the stack and bucket again before it retries.
 Teardown removes `gate-deployment.json` with the other local deployment records.
-Run `deploy.py down --workload gates --approve-destroy` to remove the regional GPU input buckets.
+Run `deploy.py down --workload gates --approve-destroy` to remove the regional Hana input buckets.
 After it removes the scaler and the stacks, teardown finds the regional buckets by deployment name.
 It verifies the account owner, deployment tag, and workload tag.
 It aborts incomplete uploads, empties each bucket, and deletes it.
@@ -1871,12 +1871,12 @@ A separate policy statement permits the configured GPU types with the existing t
 The CPU gate statement remains unchanged.
 
 After deployment, `deploy.py up --workload gates --approve-resources` checks GPU access with the trial scaler profile.
-Run `deploy.py up --workload gates --approve-resources` once to install the regional GPU bucket grant.
-This grant permits creation and setup of the deployment's EU and US GPU input buckets.
+Run `deploy.py up --workload gates --approve-resources` once to install the grant for regional Hana input buckets.
+This grant permits creation and setup of the deployment's EU and US input buckets.
 The grant lists bucket names from `spot_candidate_regions` and binds creation to each bucket's region.
 It permits object operations only under the root `requests/gpu-size-trial/` prefix in each listed bucket.
 The command creates the home bucket as part of the home stack.
-The first GPU run in a supported region creates that region's input bucket.
+The first Hana run in a supported region outside Ohio creates that region's input bucket.
 Setup compares the profile's caller ARN with the stack's scaler user ARN. A mismatch fails setup.
 It reads instances, offerings, Spot prices, and quota in the home region.
 It uses the trial's Cost Explorer reader and probes local credential export.
@@ -1917,7 +1917,19 @@ A checksum in the new object name lets the worker keep the old upload until it s
 A failed substitute ends bootstrap and prints the last Nix output lines.
 Both run kinds report the failed start and request box termination on the next poll.
 The box imports the private export, activates the prepared system, and reboots once.
-The worker uploads the payload, source, and Cargo home to the box's regional bucket.
+After reboot, the run script installs a failure reporter before it loads the runtime environment.
+The guest writes a marker after its progress upload receives its first HTTP 2xx response.
+A marker write failure stops the guest immediately.
+If setup or the guest fails before the marker exists, the script reports `start failed` with the last stderr line.
+The script uses the same progress record and signed URL as the bootstrap.
+The worker keeps a private copy of the source that it reads at import.
+Before it assembles `guest.py`, the worker compiles that source and checks it against the imported code.
+If the code differs, the worker refuses the trial with `GpuGuestSourceMismatch`.
+The worker compiles the current guest before upload or reuse.
+The worker reuses a saved payload only if its guest bytes match the current guest bytes.
+Compilation and saved guest refusals report `GpuGuestCompileError` before launch.
+Hana CPU and GPU runs in supported regions outside Ohio read their inputs from the box's regional bucket.
+The worker uploads the payload, source, and Cargo home to that bucket.
 The bucket name is `cloud-claude-gate-<DeploymentId>-<region>`.
 The worker applies the home bucket's encryption, public access block, TLS policy, lifecycle, and tags.
 The lifecycle expires objects after `artifact_days` and aborts incomplete multipart uploads after one day.
@@ -1929,9 +1941,29 @@ On a regional closure cache miss, the worker seeds the home bucket if necessary 
 The worker checks the size and SHA-256 before it signs the regional download.
 Later runs reuse the verified closure in that region.
 The worker signs input links for the bucket's region and sends results to the home bucket.
+The worker checks shared inputs in S3 before it takes any input lock.
+If an input needs a copy or upload, the worker locks its region and object key.
+It checks S3 again under that lock and skips the transfer if it can reuse the input.
+Each transfer takes its input lock before the shared bucket write lock.
+The bucket write lock lets teardown take exclusive access.
+The closure copy takes the account lock after those locks.
+The worker uploads source and then Cargo home while it copies the closure.
+The closure path seeds the home bucket before the copy if the closure is missing there.
+The worker uploads the payload and manifest after both paths succeed.
+A failure or interrupt stops both transfer paths at the next lock check or transfer boundary.
+The copy aborts its multipart upload and settles its reservation if the stop occurs before completion.
+The main thread waits for both paths to end before it removes the staging files.
+The main thread records SIGINT during the batch so a second interrupt cannot interrupt the join.
+The worker reports the first error and logs any other transfer error.
+The worker logs the time and holder before it waits for an input lock.
+It logs the wait duration when it takes the lock.
+It also logs the time when it skips an upload.
+For each shared transfer, it logs the UTC start time, destination region, and size in GB.
+At the end, it logs the UTC time and elapsed seconds.
 The spend guard reserves the estimated transfer cost before the worker starts the closure copy.
-The reservation counts against the current spending periods while the worker holds the upload lock.
-Before a spending decision, the ledger settles reservations if the upload lock has no holder.
+The reservation counts against the current spending periods while the worker holds that input lock.
+Before a spending decision, the ledger checks the lock for each pending copy without waiting.
+It settles the copy only after its worker releases the lock or exits.
 It releases a reservation if the worker sent no parts.
 The ledger records the completed copy against the trial, even if EC2 refuses the launch.
 Another trial can verify the copied object and complete the original ledger record.
@@ -1943,8 +1975,9 @@ It preserves the remaining transfer charges from the latest bill.
 Later runs with regional inputs have no download transfer estimate.
 Runs that use the home bucket from another region retain the bundle download estimate.
 The worker checks the cost tag on a saved regional bucket before a new launch.
-If the check fails, the worker verifies the inputs in the Ohio bucket before signing the download links.
-If the local inputs are already gone, the worker stops and asks for a new trial.
+If the check fails and the local inputs remain, the worker verifies the inputs in the Ohio bucket before it signs the links.
+If the local inputs are gone, the worker stops and preserves the saved input bucket and upload evidence.
+When the saved bucket passes the check again, a retry can use its uploaded inputs.
 Cleanup keeps the prepared inputs while a retry can select another region.
 For a fixed destination, cleanup can remove local inputs after the worker confirms their bucket, keys, and checksums.
 The prepared system enables NVIDIA Vulkan and starts the trial runner.
@@ -1953,12 +1986,13 @@ The wrapper records `ru_maxrss` for the largest single process of each test.
 The report excludes GPU memory.
 
 `gpu_size_trial.py archive --repo PATH --commit SHA --instance-types TYPES` builds a Hana workspace test archive on a Standard Spot box.
-The command accepts only Standard Spot types with a `hana_cpu_spot_max_usd_per_hour` cap.
+The command accepts enabled Standard Spot types with a cap in `hana_cpu_spot_max_usd_per_hour`.
+The offer must also fit the Hana CPU lane cap.
 The guest runs `cargo nextest archive --workspace --archive-file` in the prepared tree with the locked, offline Cargo environment.
 The guest measures build minutes from Cargo start to exit on its monotonic clock.
 The guest reads the archive size after Cargo exits and publishes both measurements before upload.
-It uploads the archive through a presigned PUT under the run's request prefix in the bucket that stores the inputs.
-For archives over 5 GB, the worker prepares URLs for a multipart upload in that bucket.
+It uploads the archive through a presigned PUT under the run's request prefix in the home bucket.
+For archives over 5 GB, the worker prepares URLs for a multipart upload in the home bucket.
 The guest rejects redirects and checks the stored size through a presigned HEAD before it reports success.
 The bucket applies `GateArtifactDays` to the archive and aborts incomplete multipart uploads after one day.
 The result reports bytes, GB, build minutes, the S3 key, and the bucket region.
@@ -2017,7 +2051,7 @@ The assigned Hana caller returns the saved result and reports pending terminatio
 The queue retains the claim until cleanup is confirmed.
 The booking stays open until reconciliation confirms termination.
 A size trial saves the current box result and waits for cleanup before it can resume with another box.
-A comparison booking outside the home region includes the transfer of `hana-tests.tar.zst` from the home bucket.
+A comparison booking in a different region from its input bucket includes the transfer of `hana-tests.tar.zst` from that bucket.
 A resumed Hana worker tries the next eligible offer when cleanup confirms that the previous booking sent no launch request.
 A Hana worker checks for earlier open GPU bookings before offer selection and again before launch.
 The worker checks every `gpu_size_trial_result_poll_s` seconds while it waits.
@@ -2447,7 +2481,41 @@ It skips the shared S3 checks when their saved validity covers the stop time.
 It limits each upload to the remaining time after that reserve.
 If a price or quota change makes an offer ineligible before launch, the worker tries the next offer or round.
 The worker closes each refused booking before it waits. It excludes regions that return a Spot quota refusal.
-Each `capacity-round-<number>.json` file records the offers and codes from one round.
+The worker writes `capacity-round-<number>.json` in the trial folder at the end of each capacity round.
+The fields are `round`, `offers`, `outcome`, and `ended_at` in epoch seconds.
+Each offer includes the region, zone, instance type, and result code.
+If the retry wait reaches the stop time, the worker updates the outcome and keeps the round end time.
+The worker keeps the record for manual removal with the trial folder.
+The worker logs the time, round number, offers tried, and outcome to stderr.
+The worker checks the regional bucket before it takes the bucket setup lock.
+Before the first upload, the worker validates each shared input that needs transfer.
+The worker completes the shared transfers before it calculates the timeout for the payload upload.
+That timeout counts only the remaining request uploads.
+Each shared upload timeout counts that upload and the remaining request uploads.
+For an input that needs transfer, the worker takes one lock for its region and S3 key.
+It checks S3 again after it also takes the shared controller lock.
+A wait for the shared controller lock reports `an older worker` as the holder.
+The worker releases the input lock after the transfer.
+The worker writes a JSON holder record next to the lock under the cost ledger's `gpu-size-trial/input-locks/` directory.
+The name is the SHA-256 of the region, a NUL byte, and the S3 key, with the suffix `.holder`.
+The fields are `trial`, `action` (`copy` or `upload`), `region`, `key`, `since` in epoch seconds, `pid`, and `start` for the process start identity.
+The worker records a null `start` if it cannot read the identity.
+The bucket setup lock uses `gpu-size-trial/buckets/<region>/controller.holder` with action `setup` and the bucket name as `key`.
+The worker removes its holder record before it releases the lock.
+A crash can leave the record. A waiter names the holder only if the PID and start identity match a live process.
+The next lock holder replaces a stale record.
+The worker writes `input-wait.json` in the trial folder when an input lock blocks.
+The file shows the latest wait if both transfer paths wait at the same time.
+The fields are `action` (`copy` or `upload`), `region`, `key`, `since` in epoch seconds, `pid`, and `start`.
+The `start` field has the process start identity or null if the worker cannot read it.
+Readers can ignore records whose PID and start identity do not match a live process.
+The worker removes the record when the wait ends if the file still names that input.
+It also removes its record if the directory sync fails after publication.
+Each path releases the wait record lock before it waits for its input lock.
+Each blocked transfer checks for a stop at least once a second.
+The stop cleanup tries to remove the file under the controller lock.
+If removal fails, it logs the error and continues the cleanup.
+The worker removes any remaining file under the controller lock when it starts or retries the trial.
 The guest records launch, import, build start, test start, and end times in `finished.json`.
 The guest uses its first boot time when cached EC2 metadata does not give a launch time.
 The guest reads the test start time from the JUnit report for this run.

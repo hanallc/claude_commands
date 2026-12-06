@@ -527,6 +527,14 @@ ensure_production_backup() {
   cmd_new "$name" --every 60 --run "$command" >/dev/null
 }
 
+ensure_refused_actions() {
+  [[ -z ${NOTIFIER_STATE_DIR:-} || ${NOTIFIER_REFUSED_ACTIONS:-} == 1 ]] || return 0
+  [[ $(hostname -s) == natedev ]] || return 0
+  local name=refused-actions
+  [[ ! -r $STATE_DIR/$name/conf || ! -r $STATE_DIR/$name/state ]] || return 0
+  cmd_new "$name" --every 1 --run "${(q)PY} -m scripts.production.refused_actions scan" >/dev/null
+}
+
 cmd_tick() {
   local tick_fd dir name fired
   local -a deferred_runs
@@ -535,6 +543,7 @@ cmd_tick() {
   [[ -e $STATE_DIR/.tick.lock ]] || : > "$STATE_DIR/.tick.lock"
   zsystem flock -t 0 -f tick_fd "$STATE_DIR/.tick.lock" || return 0
   print -r -- "$NOW" > "$STATE_DIR/.last_tick"
+  ensure_refused_actions || { fired=$(fired_stamp); log_error "cannot register the refusal scan"; }
   ensure_production_backup || log_error "cannot register the production backup job"
   for dir in "$STATE_DIR"/*(/N); do
     [[ -r $dir/conf && -r $dir/state ]] || continue
@@ -542,6 +551,7 @@ cmd_tick() {
     [[ ${state[ENABLED]:-0} == 1 && ${state[NEXT_DUE]:-0} == <0-> ]] || continue
     (( NOW >= state[NEXT_DUE] )) || continue
     name=${dir:t}
+    [[ $name != refused-actions || $(hostname -s) == natedev ]] || continue
     read_conf
     if [[ -n ${conf[RUN]:-} ]]; then
       if ! launch_run "$name"; then

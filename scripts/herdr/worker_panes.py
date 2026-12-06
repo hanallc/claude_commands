@@ -42,6 +42,7 @@ from scripts.production import hold_registry, session_staff, staff, worker_admis
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
 from scripts.agents import detached_run_process, member_launch, pane_record, shutdown_record, worker_lifecycle
+from scripts.agents.codex_trust import trust_config
 from scripts.direct import phase_reservation, progress_history, recorder_state
 from scripts.usage import rollouts
 
@@ -1542,19 +1543,14 @@ def _turn_end_arguments(kind: Literal["codex", "claude"]) -> list[str]:
 def _policy_arguments(policy: LaunchPolicy) -> list[str]:
     settings = policy.settings
     if settings.kind == "codex":
-        arguments = ["--model", settings.model, "--sandbox", policy.sandbox, "--ask-for-approval", "never",
-                      "-c", f'model_reasoning_effort="{settings.effort}"',
-                      "-c", "notice.hide_rate_limit_model_nudge=true"]
-        if settings.service_tier:
-            arguments += ["-c", f'service_tier="{settings.service_tier}"']
-    else:
-        arguments = ["--model", settings.model, "--permission-mode", policy.permission]
-        if not settings.effort or settings.effort == "unset":
-            raise ValueError("a Claude worker launch requires effort")
-        arguments += ["--effort", settings.effort]
-        arguments += policy.compact_window
-        if policy.tools is ToolAccess.SHOWRUNNER_REVIEW:
-            arguments += CLAUDE_REVIEW_ARGUMENTS
+        return member_launch.codex_command(settings=settings, sandbox=policy.sandbox).arguments[1:]
+    arguments = ["--model", settings.model, "--permission-mode", policy.permission]
+    if not settings.effort or settings.effort == "unset":
+        raise ValueError("a Claude worker launch requires effort")
+    arguments += ["--effort", settings.effort]
+    arguments += policy.compact_window
+    if policy.tools is ToolAccess.SHOWRUNNER_REVIEW:
+        arguments += CLAUDE_REVIEW_ARGUMENTS
     return arguments + _turn_end_arguments(settings.kind)
 
 
@@ -1595,11 +1591,9 @@ def kept_settings(settings: models_registry.LaunchSettings, arguments: Sequence[
 
 def launch_arguments(policy: LaunchPolicy, identity: str, directory: Path | str) -> list[str]:
     if policy.settings.kind == "codex":
-        launch = (["resume", identity] if identity else []) + ["--no-daemon"]
-        if identity:
-            launch += ["--cd", str(directory)]
-    else:
-        launch = ["--resume", identity] if identity else []
+        return member_launch.codex_command(operation="resume" if identity else "start", identity=identity,
+            settings=policy.settings, sandbox=policy.sandbox, trust_folder=directory).arguments
+    launch = ["--resume", identity] if identity else []
     return launch + _policy_arguments(policy)
 
 
@@ -1680,7 +1674,7 @@ def launch_environment(policy: LaunchPolicy, account: ConfiguredWorkerAccount | 
     try:
         if policy.settings.kind == "codex":
             if isinstance(account, accounts.CodexWorkersAccount):
-                return {"CODEX_HOME": str(account.home)}
+                return member_launch.codex_command(codex_home=account.home).environment
         elif isinstance(account, accounts.NamedAccount):
             return account_reader.named_account_environment(account.dir)
         if isinstance(account, (accounts.CodexWorkersAccount, accounts.NamedAccount)):
@@ -1693,7 +1687,7 @@ def launch_environment(policy: LaunchPolicy, account: ConfiguredWorkerAccount | 
                         else accounts.role_account("workers"))
             if isinstance(selected, agent_accounts.CodexSetupHome):
                 return StartRefused(StartRefusal.ACCOUNT_UNAVAILABLE, f"{selected.label}: account is not ready")
-            return {"CODEX_HOME": str(selected.home)}
+            return member_launch.codex_command(codex_home=selected.home).environment
         if isinstance(account, DestinationWorkerAccount):
             readiness = accounts.account_directory_readiness(account.label)
             if not isinstance(readiness, accounts.AccountDirectoryReady):
@@ -1716,7 +1710,7 @@ def _argument_values(arguments: Sequence[str], flags: frozenset[str]) -> list[st
     return values
 
 
-def _codex_read_only(arguments: Sequence[str]) -> bool:
+def _codex_read_only(arguments: Sequence[str], *, directory: Path | None = None) -> bool:
     if any(arg.partition("=")[0] in ("--yolo", "--dangerously-bypass-approvals-and-sandbox", "--full-auto")
            for arg in arguments):
         return False
@@ -1724,9 +1718,10 @@ def _codex_read_only(arguments: Sequence[str]) -> bool:
         return False
     if _argument_values(arguments, frozenset({"--ask-for-approval", "-a"})) != ["never"]:
         return False
-    return all(setting.partition("=")[0].strip() in
-               ("model_reasoning_effort", "notice.hide_rate_limit_model_nudge", "service_tier")
-               for setting in _argument_values(arguments, frozenset({"-c", "--config"})))
+    other_settings = [setting for setting in _argument_values(arguments, frozenset({"-c", "--config"}))
+                      if setting.partition("=")[0].strip() not in
+                      ("model_reasoning_effort", "notice.hide_rate_limit_model_nudge", "service_tier")]
+    return not other_settings or (directory is not None and other_settings == [trust_config(directory)])
 
 
 def require_review_process(client: herdr.Herdr, pane: str, paths: EnrolledPaths) -> None:
@@ -1739,7 +1734,7 @@ def require_review_process(client: herdr.Herdr, pane: str, paths: EnrolledPaths)
         raise ValueError("the retained showrunner worker does not run in main")
     actual = owner.arguments
     if isinstance(owner, herdr.ProvedCodexForeground):
-        if _codex_read_only(actual):
+        if _codex_read_only(actual, directory=paths.main):
             return
     elif (not any(arg.partition("=")[0] in ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
                                            "--allowedTools", "--allowed-tools", "--plugin-dir", "--add-dir") for arg in actual)
@@ -2324,8 +2319,9 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             if isinstance(launched.outcome, herdr.PromptNotSubmitted):
                 raise herdr_types.HerdrFailure(launched.outcome.reason)
             native = _codex_start_session(client, launched.pane)
+            command = member_launch.codex_command(arguments, environment=prepared.env)
             entry = pane_launch.launch(launched.pane, native, str(prepared.directory),
-                prepared.env, ["codex", *arguments], kind="codex")
+                command.environment, command.argv, kind="codex")
             entry["name"] = name.value
             pane_launch.write(pane_launch.record_directory() / f"{client.session}.json", entry)
             first_turn_launches[launched.pane] = entry
@@ -2441,9 +2437,12 @@ def _retire_launch(row: staff.StaffRow, client: herdr.Herdr, record: staff.Staff
             pane_launch.retire_launch(path, pane, entry)
 
 
-def _parked_launch(worker: OpenWorker, client: herdr.Herdr) -> progress_history.ParkedWorkerLaunch:
-    from scripts.direct import progress_history
+@dataclass(frozen=True)
+class _ParkedTerminalLaunch(progress_history.ParkedWorkerLaunch):
+    terminal_id: str
 
+
+def _parked_launch(worker: OpenWorker, client: herdr.Herdr) -> _ParkedTerminalLaunch:
     herdr.forget_pane_evidence(client.session, worker.pane)
     info = herdr.json_object(client.result("pane", "process-info", "--pane", worker.pane).get("process_info"),
                              "worker launch policy")
@@ -2459,8 +2458,8 @@ def _parked_launch(worker: OpenWorker, client: herdr.Herdr) -> progress_history.
     if (not settings.model or owner.kind == "codex" and
             (not sandbox or pairs.get("--ask-for-approval") != "never") or owner.kind == "claude" and not permission):
         raise ValueError("the worker launch settings are incomplete")
-    return progress_history.ParkedWorkerLaunch(str(worker.row.current_session), owner.kind, settings.model,
-        settings.effort, settings.service_tier, sandbox, permission)
+    return _ParkedTerminalLaunch(str(worker.row.current_session), owner.kind, settings.model,
+        settings.effort, settings.service_tier, sandbox, permission, worker.terminal)
 
 
 @herdr.pane_evidence_run()
@@ -2496,8 +2495,6 @@ def close(parent: StaffId, name: WorkerName, *,
                 if isinstance(permission, Kept):
                     return permission
                 if isinstance(park, ParkWaitingPass):
-                    from scripts.direct import progress_history
-
                     assert isinstance(observed, OpenWorker)
                     try:
                         launch = _parked_launch(observed, client)
@@ -2507,6 +2504,20 @@ def close(parent: StaffId, name: WorkerName, *,
                         return Kept("the worker pass changed before parking")
                 if not client.close_terminal_pane(observed.pane, observed.terminal):
                     return _uncertain(row, "pane close is incomplete")
+            if isinstance(park, ParkWaitingPass) and worker_run(row, record=record) == park.run:
+                passed = worker_pass(row, park.run, record=record)
+                saved = progress_history.parked_worker_launch(passed)
+                if (passed.get("instance_id") == park.instance and passed.get("parked_completion_id") == park.stage
+                        and isinstance(saved, progress_history.ParkedWorkerLaunch) and saved.thread == row.current_session):
+                    fields = pass_recorder.object_dict(passed.get("parked_launch")) or {}
+                    terminal = _text(fields, "terminal_id")
+                    if (isinstance(observed, ClosedWorker) and terminal
+                            and any(_text(item, "terminal_id") in ("", terminal) for item in read.panes)):
+                        return _uncertain(row, "the parked terminal's closure is unconfirmed")
+                    if not isinstance(observed, ClosedWorker) or terminal:
+                        confirm = cast(Callable[[Path, staff.StaffRow, dict[str, object]], None],
+                                       import_module("scripts.agents.detached_runs").confirm_worker_park)
+                        confirm(park.run, row, passed)
             _retire_launch(row, client, record)
             _layout(parent, evidence)
             return Closed()

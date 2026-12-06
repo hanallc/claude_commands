@@ -204,6 +204,7 @@ The drain prints and flushes each completed result before it removes the entry.
 - A tag filter always includes `all`. That gives 11 rules for `push,all`, 8 for `question,all` and 7 for `reply,all`.
 - The loader is `zsh ~/.claude/scripts/ux_style/load-ux-style.sh --guide <dir> [--tags t1,t2] [--checklist]`, the same loader the UX guide uses. It prints each rule body, then a `=== UX_CHECKLIST ===` block with one `stem — title — test` line per rule. The header name only matters for display.
 - `commands/message_style.md` runs the loader on the whole guide and confirms the rule count. `/alert_user`, `/message`, `/message_review` and the `<Notify>` section of `commands/showrunner/produce.md` load it before their first message to the user in a session.
+- `/message_style` requires Simplified Technical English. The session hook loads the rule from `~/.claude/config/simplified-technical-english.md`.
 - Push form:
   - The header starts with `Session: <name>` when a session is present. It includes `Action: <what the user does>` when there is an action. Every order rule in the guide applies to the body.
   - On the phone, one empty line separates the header from the body. The phone post, its log line and the length checks use the empty line. Kept and held messages keep one line break. A reader of a saved header drops the empty line.
@@ -283,7 +284,7 @@ The gate permits only an exact match. A missing template id or failed gate check
 | `replay [--limit N]` | Reviews sent pushes again from `pushover.jsonl`, newest first. Logs `replay`. Posts nothing. |
 | `texts [--id X]… [--approve [--user-spec SOURCE]]` | Reviews each selected example. Uses any current user approval when `--approve` has no `--user-spec`. Exits 1 if any review fails. |
 | `texts --ask --id X` | Prints each example and saves an approval request for the current herdr pane and Claude session. |
-| `sample <transcripts…> [--limit 20] [--since ISO]` | Dry-reviews recent replies. See the nightly section. |
+| `sample <transcripts…> [--limit 20] [--since ISO]` | Reviews recent replies without sending them. Skips replies whose trimmed text is exactly `-` before selecting the sample or saving reply context. |
 | `release --identity I -- SOURCE` | Prints one `ReleaseOutcome` word. |
 | `due` | Posts expired holds (legacy, see below). |
 | `switch on\|off\|status` | Creates or removes `review_off`. This is the only way to turn the review off. `/message_review` wraps it. |

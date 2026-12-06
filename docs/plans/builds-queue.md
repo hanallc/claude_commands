@@ -2664,7 +2664,7 @@ The "unowned processes" rename moved to Phase 44e on 2026-11-11, because 44e rew
 - `scripts/lint/memory_test_support.py` — `gate_isolation_environment(root)`, which keeps a gate subprocess away from the caller's holds and session records
 - `scripts/lint/test_memory_admit.py` — `test_shell_accepts_shape_source` keeps only the `shape` case
 - `docs/as-built/build-memory-admission.md` — the fail-closed paragraph states the retry and that the shell does not check `source`
-- `docs/plans/builds-production.md` — queue-unit's Units row owns `scripts/lint/memory_gate.sh`
+- `docs/plans/builds-production-live.md` — queue-unit's Units row owns `scripts/lint/memory_gate.sh`
 
 **Binds later work:** Phase 10 ("Every build, view and command uses the queue service…") replaces this wait loop with `admission_client.py`. These wait rules move with the loop, and `test_memory_gate_wait.py` moves to the client with its assertions.
 

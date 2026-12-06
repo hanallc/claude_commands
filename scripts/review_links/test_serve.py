@@ -64,7 +64,7 @@ from scripts.for_you.action import ActionStore, review_place
 from scripts.message import send_result, session_send
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
-from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text, shared_chrome, shared_firefox
+from scripts.review_links.browser_test_support import Chrome, Firefox, MarionetteFirefox, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
 from scripts.production import (
     list_exchange,
@@ -320,43 +320,6 @@ def read_new_item_notices(log: Path) -> list[NewItemNotice]:
 
 
 CONSOLE_EXIT_POLL_SECS = 0.2
-
-
-class _ConsoleFirefox:
-    """Hold the Firefox that the console tests share, with its folder.
-
-    A Firefox start costs about 2.6 s of CPU. Each page clears the cookies, storage, caches and history.
-    """
-
-    held: tuple[Firefox, Path] | None = None
-
-
-def console_firefox() -> tuple[Firefox, Path]:
-    """Return the shared console Firefox and its folder; start it on first use and again after it stopped."""
-    held = _ConsoleFirefox.held
-    if held is not None and held[0].process.poll() is not None:
-        close_console_firefox()
-    if _ConsoleFirefox.held is None:
-        root = Path(tempfile.mkdtemp(prefix="console-browser-"))
-        try:
-            browser = Firefox(root, timeout=TEST_HANG_GUARD_SECS)
-        except BaseException:
-            shutil.rmtree(root, ignore_errors=True)
-            raise
-        _ConsoleFirefox.held = browser, root
-        unittest.addModuleCleanup(close_console_firefox)
-    return _ConsoleFirefox.held
-
-
-def close_console_firefox() -> None:
-    """Close the shared console Firefox and remove its folder."""
-    held, _ConsoleFirefox.held = _ConsoleFirefox.held, None
-    if held is not None:
-        browser, root = held
-        try:
-            browser.close()
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
 
 
 class HandlerCalls:
@@ -8256,7 +8219,6 @@ addEventListener('DOMContentLoaded', async () => {
             send.assert_called_once()
 
     def test_console_probe_closes_firefox_when_watcher_start_fails(self) -> None:
-        _ = self.enterContext(patch.object(_ConsoleFirefox, "held", None))
         handler = self.server.RequestHandlerClass
         failure = RuntimeError("The watcher did not start.")
         process = self.enterContext(launch_process([sys.executable, "-c", "pass"]))
@@ -8281,7 +8243,6 @@ addEventListener('DOMContentLoaded', async () => {
         join.assert_not_called()
 
     def test_console_probe_reports_the_firefox_exit_status(self) -> None:
-        _ = self.enterContext(patch.object(_ConsoleFirefox, "held", None))
         process = self.enterContext(launch_process([sys.executable, "-c", "raise SystemExit(7)"]))
 
         @contextmanager
@@ -8299,7 +8260,6 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_late_firefox_watcher_uses_the_exit_event_registered_before_cleanup(self) -> None:
         # The workload runs until the browser closes, so the watch registers before the exit.
-        _ = self.enterContext(patch.object(_ConsoleFirefox, "held", None))
         process = self.enterContext(launch_process([sys.executable, "-c", "import sys; sys.stdin.read(); raise SystemExit(7)"],
                                                    stdin=subprocess.PIPE))
         failure = RuntimeError("The page did not open.")
@@ -8424,17 +8384,17 @@ addEventListener('DOMContentLoaded', async () => {
         route = "/console-browser?page=studio"
 
         origin = f"http://127.0.0.1:{self.port}"
-        with ExitStack() as process_watches:
+        with tempfile.TemporaryDirectory(prefix="console-browser-") as temporary, ExitStack() as process_watches:
             handler = self.server.RequestHandlerClass
             started_watcher: threading.Thread | None = None
-            browser, folder = console_firefox()
+            folder = Path(temporary)
+            browser = Firefox(folder, timeout=TEST_HANG_GUARD_SECS)
             passed = False
             test_ended = threading.Event()
             try:
                 wait_for_exit = process_watches.enter_context(browser.process.exit_watch())
 
                 def watch_exit() -> None:
-                    # The shared Firefox stays open after a test that passes, so the watch stops at the test end.
                     while not test_ended.is_set():
                         try:
                             wait_for_exit(CONSOLE_EXIT_POLL_SECS)
@@ -8471,11 +8431,11 @@ addEventListener('DOMContentLoaded', async () => {
                 self.server.RequestHandlerClass = handler
                 if passed:
                     test_ended.set()
-                else:
-                    # A failed test can leave Firefox in an unknown state, so the next test starts a new Firefox.
-                    close_console_firefox()
-                if started_watcher is not None:
-                    started_watcher.join(TEST_HANG_GUARD_SECS)
+                try:
+                    browser.close()
+                finally:
+                    if started_watcher is not None:
+                        started_watcher.join(TEST_HANG_GUARD_SECS)
         return keeper.id
 
     def test_console_page_gzip_matches_identity(self) -> None:
@@ -18291,7 +18251,8 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
               patch.object(accounts, "read_status", return_value=reading),
               patch.object(accounts_page, "render_with_facts", side_effect=render), redirect_stderr(StringIO())):
-            browser = shared_firefox()
+            browser = MarionetteFirefox(self.root.parent)
+            self.addCleanup(browser.close)
             with browser.single_origin_page(url, 1366, 768):
                 browser.wait_for_load(url)
                 first = cast(dict[str, str], browser.command("WebDriver:GetWindowHandle"))["value"]

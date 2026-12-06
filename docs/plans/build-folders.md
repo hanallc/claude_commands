@@ -225,7 +225,7 @@ All builds-owned adjacent tests carry the same B owner as their implementation.
 | 5 | **B:** `scripts/direct/verify.sh`, `scripts/mac_test/copy_watch.py`, `scripts/mac_test/loopback_proof.py` | verify |
 | 5 | **B:** `scripts/style/crate_run.py`, `bulk_run.py`, `style_plan.py`, `style_sync.py`, `add_style.py` | style |
 | 5 | `scripts/worktree/make_worktree.sh`, `worktrees.py`, `commands/make_a_worktree.md`, `scripts/production/add_unit.py`, `scripts/agents/shutdown.py` | devtools |
-| 5 | `scripts/bevy_migration_plan/bevy_migration_ensure_repo.sh`, `scripts/direct/simplify_daily.py`, `scripts/buildlog/rust_release.py` | devtools |
+| 5 | `scripts/bevy_migration_plan/bevy_migration_ensure_repo.sh`, `scripts/buildlog/rust_release.py` | devtools |
 | 5–6 | `scripts/release/resolve_path_pins.sh`, `scripts/new_rust_project/rust_generate.sh`, `scripts/berth/install/install.sh`, `scripts/production/smoke_launch.sh` | devtools; use slots when content includes repositories |
 | 6 | `scripts/lib/scratch.py`, `scripts/production/change_review.py`, `commands/change_review.md`; `~/rust/repro` row folders | devtools |
 | 6 | **B:** file-only allocations in the Phase 4–5 files; `scripts/style/style_ledger.py`, `style_footprint.py`, `style_proposals.py` | queue, verify, aws, or style according to the file above |

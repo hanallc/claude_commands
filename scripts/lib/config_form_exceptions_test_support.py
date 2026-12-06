@@ -102,7 +102,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     *(
         ReaderException(path, (file.rsplit("/", 1)[-1],), f"Read {file} as data.", ExceptionLifetime.PERMANENT)
         for path, file in (
-            ("scripts/direct/simplify_result.py", "config/review/simplify.md"),
             ("scripts/hooks/post-tool-use-random-ack.sh", "config/acknowledgements.txt"),
             ("scripts/hooks/session-start-ste.py", "config/simplified-technical-english.md"),
             ("scripts/hooks/stop-context-deferral.py", "config/context_deferral_patterns.txt"),
