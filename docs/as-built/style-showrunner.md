@@ -622,15 +622,19 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   This includes director claims without a session mapping.
   The merge saves the IDs and marks the ticket merged in one transaction.
   If the lookup fails, the ticket stays checkpointed and the merge reports a pending release.
-  The merge reads only its ticket's phase record and validates all required fields.
-  A malformed phase record causes a lookup failure.
-  Another saved phase reference on the same worktree defers a holder release until the phase release clears.
+  The merge validates its ticket's phase record before it changes the ticket state.
+  Before the merge saves holder releases, it excludes claim IDs from live tickets' exact rows and phase records.
+  If another live ticket's phase record is unreadable, the merge completes and reports pending holder releases.
+  In that case, the merge saves no holder release IDs.
+  A final ticket's saved phase reference on the same worktree defers a holder release until the phase release clears.
   Reconcile records the pending result and continues with the tickets that can merge independently.
   The director's edit hook runs Berth directly.
   A phase record failure permits the edit and writes to `cargo-berth/style-claim-errors.log` in the common Git directory.
   A release refusal keeps the saved claim ID pending.
   Before each saved holder release, check for an assigned or checkpointed ticket on the worktree.
-  If one exists, delete the saved release and keep the claim.
+  Also check whether a live ticket names the claim in an exact row or a phase record.
+  If either check finds a live ticket, delete the saved release and keep the claim.
+  An unreadable live phase record keeps a saved holder release pending.
   Refill retries saved releases under its lock before it reads the board for selection.
   A claim acquired after the merge is outside the saved IDs.
   Refill leaves queued tickets in place if Berth cannot confirm release.

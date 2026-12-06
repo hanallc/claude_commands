@@ -2626,6 +2626,66 @@ else:
             self.assertEqual(ledger.ticket_get("1589")["state"], "merged")
         self.assertEqual(self.released(calls), [])
 
+    def checkpoint_phase_in_names_worktree(self, *, attach_record: bool = True) -> Path:
+        self.sync()
+        first, second = self.sources[:2]
+        _ = self.modules_unit()
+        modules = self.root / "modules"
+        rule = self.assign_ticket("1583", first, unit="modules")
+        self.checkpoint_ticket("1583", first, rule, worktree=modules)
+        directory = phase_reservation.phase_directory(self.root / "ticket-run-1583", "7")
+        _ = phase_reservation.enroll(directory, "7", "board_ready")
+        self.assertTrue(phase_reservation.record_active(
+            directory, phase_reservation.Acquisition("phase-1583", "run", self.tip)))
+        phase_reservation.committed(directory, self.tip, "1583", self.unit)
+        if attach_record:
+            with self.ledger() as ledger:
+                ledger.ticket_checkpoint("1583", self.tip, str(directory.parent.parent), directory.name)
+                with closing(sqlite3.connect(ledger.database)) as connection:
+                    table = cast(tuple[int] | None, connection.execute(
+                        "SELECT 1 FROM sqlite_schema WHERE name='ticket_berth_claims'").fetchone())
+                self.assertIsNone(table)
+        _ = self.git("merge", "-q", "--ff-only", "style/main", cwd=self.unit)
+        rule = self.assign_ticket("1589", second)
+        self.checkpoint_ticket("1589", second, rule)
+        return directory
+
+    def test_holder_release_keeps_a_live_phase_claim_in_another_worktree(self) -> None:
+        directory = self.checkpoint_phase_in_names_worktree()
+        calls = self.fake_berth_release(directors=("phase-1583", "director"))
+        with self.ledger() as ledger, mock.patch.object(berth_board, "read_board", side_effect=read_berth_board):
+            self.merge_ticket("1589")
+            self.assertEqual(ledger.ticket_get("1589")["state"], "merged")
+            self.assertEqual(ledger.ticket_get("1583")["state"], "checkpointed")
+            self.assertEqual(phase_reservation.saved_ticket_claim(directory, "1583"), "phase-1583")
+        self.assertEqual(self.released(calls), ["director"])
+
+    def test_unreadable_live_phase_record_defers_holder_releases_without_blocking_merge(self) -> None:
+        directory = self.checkpoint_phase_in_names_worktree()
+        _ = (directory / phase_reservation.STATE_FILE).write_text("{")
+        calls = self.fake_berth_release(directors=("phase-1583", "director"))
+        with self.ledger() as ledger, mock.patch.object(berth_board, "read_board", side_effect=read_berth_board):
+            changes = ledger.reconcile("main", "style/main")
+            self.assertIn("ticket 1589: checkpointed -> merged", changes)
+            self.assertTrue(any(line.startswith("ticket 1589: holder releases stay pending: ticket 1583:") for line in changes))
+            self.assertEqual(ledger.ticket_get("1589")["state"], "merged")
+            self.assertEqual(ledger.ticket_get("1583")["state"], "checkpointed")
+            self.assertEqual(ledger.release_merged_reservations(), ())
+        self.assertEqual(self.released(calls), [])
+
+    def test_saved_holder_release_rechecks_a_new_phase_reference(self) -> None:
+        directory = self.checkpoint_phase_in_names_worktree(attach_record=False)
+        calls = self.fake_berth_release(directors=("phase-1583",))
+        with self.ledger() as ledger, mock.patch.object(berth_board, "read_board", side_effect=read_berth_board):
+            self.assertEqual(ledger.ticket_merge("1589"), ())
+            with closing(sqlite3.connect(ledger.database)) as connection:
+                saved = cast(list[tuple[str]], connection.execute("SELECT reservation FROM ticket_berth_releases").fetchall())
+            self.assertEqual(saved, [("phase-1583",)])
+            checkpoint = ledger.ticket_get("1583")["checkpoint"]
+            ledger.ticket_checkpoint("1583", checkpoint, str(directory.parent.parent), directory.name)
+            self.assertEqual(ledger.release_merged_reservations(), ())
+        self.assertEqual(self.released(calls), [])
+
     def test_reconcile_continues_after_a_pending_release(self) -> None:
         self.sync()
         first, second = self.sources[:2]
@@ -2641,7 +2701,7 @@ else:
             pending = f"ticket {first_id}: berth holder release stays pending"
             merge = ledger.ticket_merge
 
-            def merge_ticket(id: str) -> tuple[style_ledger.FindingNotBuilt, ...] | style_ledger.HeldReservationRelease:
+            def merge_ticket(id: str) -> style_ledger.TicketMergeResult:
                 return style_ledger.HeldReservationRelease(pending, True) if id == first_id else merge(id)
 
             with mock.patch.object(ledger, "ticket_merge", side_effect=merge_ticket):
