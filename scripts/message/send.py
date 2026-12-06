@@ -2110,10 +2110,12 @@ def read_director_group_archive(path: Path, group_id: str) -> DirectorGroupArchi
         raise ValueError(f"invalid director group message at {path}") from error
 
 
-def director_group_has_pending_claim(state: KeyState, *, include_early: bool = False) -> bool:
+def director_group_has_pending_claim(state: KeyState, *, include_early: bool = False,
+                                     director_batch: bool = False) -> bool:
     return any(isinstance(attempt, dict) and attempt.get("once_per_key") and "postmaster" in attempt
-               and (include_early or (director_relay_limit_reached(attempt)
-                    and not director_claim_can_retry_without_receipt(state, attempt["postmaster"])))
+               and (include_early or (
+                   director_relay_limit_reached(attempt)
+                   and not (director_batch and director_claim_can_retry_without_receipt(state, attempt["postmaster"]))))
                for attempt in state.get("pending", {}).values())
 
 
@@ -7459,7 +7461,7 @@ def director_batch_receipt(batch: review_hold.ReservedMessageBatch, session: str
                            ) -> ClaimGranted | RepeatAccepted | RepeatPending | DirectorBatchUndeliverable:
     with locked():
         state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
-        at_limit = state.get("director_relay_expired") or director_group_has_pending_claim(state)
+        at_limit = state.get("director_relay_expired") or director_group_has_pending_claim(state, director_batch=True)
         if not at_limit:
             if director_batch_queues(session, owner, batch.receipt):
                 sync_folder(STATE / "queue")

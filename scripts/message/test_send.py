@@ -3277,6 +3277,32 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.assertTrue(send.once_accepted(batch.receipt))
                 self.relayed.clear()
 
+    def test_ordinary_keyed_retry_leaves_the_unwritten_claim_for_the_director_timer(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        saved = send.read_key_states()[batch.receipt]
+        due = at + timedelta(seconds=66)
+        with (mock.patch.object(send, "now", return_value=due),
+              mock.patch.object(send, "resolve_recipient",
+                                return_value=send.RecipientLookupFailed("Fixture recipient lookup failed.")) as lookup,
+              mock.patch.object(failed_lookup, "report")):
+            result = self.send_director("Retry the report.", "--key", batch.receipt, "--once-per-key")
+        self.assertEqual(send.read_key_states()[batch.receipt], saved)
+        self.assertEqual(result, send.Result("pending", send.POSTMASTER_UNCONFIRMED))
+        lookup.assert_not_called()
+        self.assertEqual(self.relayed, [])
+
+        callback = FakeProducerTimers(self.root).active_callbacks()[-1].callback
+        with (mock.patch.object(send, "now", return_value=due),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(send.main(callback), send.EXIT["sent"], output.getvalue())
+            self.assertEqual(send.release_director_batch("recipient").outcome, "skipped")
+        delivered, = self.relayed
+        self.assertEqual(delivered.key, batch.receipt)
+        self.assertIn("Original report.", delivered.text)
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertTrue(send.once_accepted(batch.receipt))
+
     def test_director_timer_retries_a_proved_incomplete_frame_after_the_limit(self) -> None:
         at = self.director_batch()
         key, batch, receipt = self.pending_director_group(at)

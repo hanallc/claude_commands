@@ -126,6 +126,7 @@ A shorter caller deadline prevents an incomplete scan from ending the group.
 While the group stays pending, the claim, saved limit, and queue stay in place.
 The next release scans again.
 Receipt queries leave pending director claims for the release to check.
+Ordinary keyed sends leave due director claims for the release to check.
 Before the saved limit, a queue row or pause marker can confirm acceptance.
 The release completes the group on the same thread with the existing immediate lock checks.
 The release restores the caller's deadline before routing a message or reserving the next group.
