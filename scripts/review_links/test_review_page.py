@@ -260,6 +260,13 @@ def snapshot_probe_page(page: str, snapshots: dict[str, dict[str, object]], step
             .replace('</body>', SNAPSHOT_PROBE.replace('STEPS', steps)+'</body>')).encode()
 
 
+def patch_snapshot_records(cards: list[review_items.ReviewItem]) -> AbstractContextManager[Mock]:
+    numbered = tuple(item for item in cards
+                     if item.type in (*review_items.QUESTION_TYPES, *review_items.INVESTIGATION_TYPES))
+    records = review_page.SnapshotReviewRecords(cards, numbered, review_page.ListReviewPublicationInputs.read())
+    return patch.object(review_page, 'snapshot_review_records', return_value=records)
+
+
 def browser_markup(root: Path, *, show: str = 'open') -> str:
     """Adapt the existing fake refresh responses to the snapshot protocol."""
     return browser_pages(review_page.build_snapshot(root), (show,))[show]
@@ -1041,7 +1048,7 @@ window.fetch=(url,options)=>{
         change = next(item for item in items if item.type == review_items.ReviewType.CHANGE)
         rows = [*items, *(replace(change, key=f'change-{number}', id=f'C{number}', title=f'Check layout change {number}')
                           for number in range(4, 85))]
-        with patch.object(review_items, 'read', return_value=rows):
+        with patch_snapshot_records(rows):
             return browser_markup(self.root)
 
     def change_with_unread_answer(self) -> str:
@@ -3142,9 +3149,11 @@ function installCardTransport(view){
         _ = the_list.unlink(keeper, identity, (key,), source='test')
         unlinked = cache.after_write(row)
         self.assertNotIn(b'Reviews done', detail(unlinked))
+        _ = path.write_bytes(original.replace(b'Original cause', b'Final cause'))
+        self.assertNotIn(key, cache.after_write(path).list_detail_records)
         _ = the_list.link(keeper, identity, (key,), source='test')
         relinked = cache.after_write(row)
-        self.assertEqual(relinked.list_detail_records[key].title, 'Updated cause')
+        self.assertEqual(relinked.list_detail_records[key].title, 'Final cause')
 
     def test_unreadable_list_only_investigation_has_the_disk_read_notice(self) -> None:
         _, _, key, path = self.completed_list_investigation()
@@ -3872,7 +3881,7 @@ function installCardTransport(view){
         key = self.question('A question with a private body?')
         _ = review_page.submit(self.root, self.body('page-owner/C1', 'works'), self.status)
         snapshot = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', side_effect=AssertionError('A request read a store.')), patch.object(
+        with patch.object(review_page, 'snapshot_review_records', side_effect=AssertionError('A request read a store.')), patch.object(
                 staff, 'snapshot', side_effect=AssertionError('A request read staff.')):
             shell = snapshot.render(show='all').decode()
             card = snapshot.body(key).decode()
@@ -3913,7 +3922,7 @@ function installCardTransport(view){
             cache.invalidate()
             self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
             try:
-                with patch.object(review_items, 'read', side_effect=AssertionError('A request read a store.')):
+                with patch.object(review_page, 'snapshot_review_records', side_effect=AssertionError('A request read a store.')):
                     self.assertIs(cache.get(), previous, 'A request keeps the current snapshot during an update.')
                 _ = self.question('A newly filed question?')
             finally:
@@ -4054,7 +4063,7 @@ function installCardTransport(view){
         change = next(item for item in review_items.read(self.root) if isinstance(item.source, review_items.ChangeSource))
         assert isinstance(change.source, review_items.ChangeSource)
         image = replace(change, source=replace(change.source, row={**change.source.row, 'Image': 'fixture-image'}))
-        with patch.object(review_items, 'read', return_value=[image]), patch.object(
+        with patch_snapshot_records([image]), patch.object(
                 change_review, 'image_path', return_value='/fixture-image.svg'):
             snapshot = review_page.build_snapshot(self.root)
         # With a stamp on each input, the worker needs no timed full check.
@@ -4178,7 +4187,7 @@ function installCardTransport(view){
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}',
                            state=review_items.ReviewState.OPEN) for number in range(1, 46)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             markup = browser_markup(self.root)
         self.assertEqual(markup.count(f'data-script-version="{review_page.SCRIPT_VERSION}"'), 1)
         # Review reads the snapshot version as JSON, so the newer script version comes in that answer.
@@ -4230,10 +4239,10 @@ function installCardTransport(view){
     def test_review_ask_keeps_later_edits_and_ignores_a_response_after_reopen(self) -> None:
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))
-        with patch.object(review_items, 'read', return_value=[validating]):
+        with patch_snapshot_records([validating]):
             markup = browser_markup(self.root, show='all')
         rows = [replace(change, key=f'page-owner/C{number}', id=f'C{number}') for number in range(1, 61)]
-        with patch.object(review_items, 'read', return_value=rows):
+        with patch_snapshot_records(rows):
             open_markup = browser_markup(self.root)
         probe = r'''<script>
 (async()=>{
@@ -4318,7 +4327,7 @@ function installCardTransport(view){
     def test_review_retries_an_unavailable_body_with_the_same_version(self) -> None:
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))
-        with patch.object(review_items, 'read', return_value=[validating]):
+        with patch_snapshot_records([validating]):
             markup = browser_markup(self.root, show='all')
         probe = r'''<script>
 (async()=>{
@@ -4484,7 +4493,7 @@ function installCardTransport(view){
                                                    (proposal_item, 'question', '#filter-show-open', False),
                                                    (proposal_item, 'feedback', '#filter-show-open', True)):
             with self.subTest(type=item.type, action=action):
-                with patch.object(review_items, 'read', return_value=[item]):
+                with patch_snapshot_records([item]):
                     markup = browser_markup(self.root)
                 script = (probe.replace('ACTION', json.dumps(action)).replace('FILTER', json.dumps(filter_id))
                           .replace('COMPLETED', json.dumps(completed)))
@@ -4532,7 +4541,7 @@ function installCardTransport(view){
         records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}', title=title,
                            state=review_items.ReviewState.OPEN)
                    for number, title in ((1, 'Source task'), (2, 'Target task'))]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             markup = browser_markup(self.root)
         probe = r'''<script>
 (async()=>{
@@ -4619,10 +4628,10 @@ function installCardTransport(view){
         records = [question]+[replace(change,key=f'page-owner/C{number}',id=f'page-owner/C{number}',
             title=f'Review change {number}', state=review_items.ReviewState.OPEN)
             for number in range(1,401)]
-        with patch.object(review_items,'read',return_value=records):
+        with patch_snapshot_records(records):
             initial = review_page.build_snapshot(self.root)
         changed = [replace(item,times=replace(item.times,updated=item.times.updated+timedelta(seconds=1))) for item in records]
-        with patch.object(review_items,'read',return_value=changed):
+        with patch_snapshot_records(changed):
             fresh = review_page.build_snapshot(self.root)
         fresh = replace(fresh,browser=change_page.ReviewBrowser('fresh-browser-token',''))
         expected_token = change_browser.row_token(fresh.browser,key)
@@ -4893,22 +4902,22 @@ function installCardTransport(view){
         requested_bodies: list[str] = []
         complete = threading.Event()
         current = [(initial, initial.sequence)]
-        with patch.object(review_items,'read',return_value=[
+        with patch_snapshot_records([
                 replace(item,title='A newer summary') if item.key=='page-owner/C4' else item
                 for item in changed]):
             newer = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', return_value=[
+        with patch_snapshot_records([
                 item for item in newer.records.values() if item.key != 'page-owner/C4']):
             accepted = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', return_value=[
+        with patch_snapshot_records([
                 replace(item, title='Which layout fits the release?') if item.key == key else item
                 for item in accepted.records.values()]):
             revised = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', return_value=[
+        with patch_snapshot_records([
                 replace(item, title='Which layout fits the next release?') if item.key == key else item
                 for item in revised.records.values()]):
             revised_again = review_page.build_snapshot(self.root)
-        with patch.object(review_items, 'read', return_value=[
+        with patch_snapshot_records([
                 item for item in revised_again.records.values() if item.key != 'page-owner/C6']):
             deleted = review_page.build_snapshot(self.root)
         transitions = {
@@ -5009,7 +5018,7 @@ const measuredFetch=fetch;window.fetch=async(url,options)=>{
 
     def browser_snapshot(self, records: list[review_items.ReviewItem]) -> tuple[str, dict[str, object]]:
         """Render the page for these records, with the data its fetches read."""
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             built = review_page.build_snapshot(self.root)
         return built.render(show='all').decode(), {
             'version': built.version, 'facts': built.facts(), 'index': built.index_response().decode(),
@@ -5887,7 +5896,7 @@ STEPS
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'page-owner/C{number}', id=f'page-owner/C{number}')
                    for number in range(1, 401)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             page = self.fixture.temporary / 'tab-review.html'
             _ = page.write_bytes(review_page.build_snapshot(self.root).render())
         with self.firefox_commands(page.as_uri()) as command:
@@ -6406,7 +6415,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                           requested_by=reference, reason='Confirm the folder.', waits='The release check',
                           concerns='Review', dedupe_key='check-path')
         with (staff.supplied_snapshot(staff.StaffSnapshot((owner,))),
-              patch.object(review_items, 'read', return_value=[])):
+              patch_snapshot_records([])):
             snapshot = review_page.build_snapshot(self.root)
         self.assertEqual([(entry['owner'], entry['ownerName']) for entry in snapshot.entries
                           if entry['type'] == 'for-you'],
@@ -7832,7 +7841,7 @@ window.fetch=async(url,options)=>{
         other_question = self.fixture.file_user_question('Which label should the button use?', asker=other_source)
         records = [replace(item, owner=other_owner.id) if item.key == other_question else item
                    for item in review_items.read(self.root)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             markup = browser_markup(self.root)
         place = '#' + urlencode({'show': 'all', 'type': 'question', 'owner': answered.split('/')[1],
                                   'source-owner': self.fixture.unit.id})
@@ -7922,7 +7931,7 @@ window.fetch=async(url,options)=>{
         records = [replace(item, owner=other.id)
                    if item.key == other_question or item.type == review_items.ReviewType.CHANGE else item
                    for item in review_items.read(self.root)]
-        with (patch.object(review_items, 'read', return_value=records),
+        with (patch_snapshot_records(records),
               patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened, completed), (), members=staff.snapshot()))):
             markup = browser_markup(self.root, show='all')
         probe = r'''<script>
@@ -8046,7 +8055,7 @@ window.fetch=async(url,options)=>{
                 expected[show][kind] = {'': sum(counts.values()), **counts}
 
         active = [item for item in records if item.state != state_type.DONE]
-        with patch.object(review_items, 'read', return_value=active):
+        with patch_snapshot_records(active):
             page = review_page.render(self.root).decode()
 
         setup = r"""<script>
@@ -11360,7 +11369,7 @@ window.fetch=async(url,options={})=>{
                      for name, title in (('with-title', 'P1'), ('without-title', 'Other proposal'),
                                          ('empty', 'Empty proposal'), ('failure', 'Failed proposal'))]
         cases = [equal, code, formatted, same, distinct, paragraphs, spaced, image, *proposals]
-        with patch.object(review_items, 'read', return_value=cases), patch.object(
+        with patch_snapshot_records(cases), patch.object(
                 change_review, 'image_path', return_value='/fixture-image.svg'):
             snapshot = review_page.build_snapshot(self.root)
         source = snapshot.render().decode()
@@ -11578,7 +11587,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
     def test_browser_departing_card_keeps_its_place_in_the_scrolled_window(self) -> None:
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'change-{number}', id=f'C{number}') for number in range(1, 181)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             source = browser_markup(self.root)
         self.check_card_motion(source, r"""
  document.querySelector('[data-sort="0"]').click();
@@ -11661,7 +11670,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
             replace(change, source_unit=change.owner, title='Review the console layout'),
             replace(change, key='builds/C1', id='builds/C1', owner=other.id, source_unit=other.id, title='Check the build'),
         ]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             return browser_markup(self.root)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
@@ -12327,7 +12336,7 @@ window.fetch=async(url,options)=>{
         now = datetime.now(user_zone())
         records = [replace(change, key=f'change-{days}', id=f'C{days}',
                            times=replace(change.times, filed=now - timedelta(days=days))) for days in (2, 9, 5)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             markup = browser_markup(self.root)
         probe = r"""<script>
 (async()=>{
@@ -12372,7 +12381,7 @@ window.fetch=async(url,options)=>{
     def test_browser_completed_card_leaves_after_remount_during_save(self) -> None:
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         records = [replace(change, key=f'change-{number}', id=f'C{number}') for number in range(1, 181)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             source = browser_markup(self.root)
         self.check_card_motion(source, r"""
  document.querySelector('[data-sort="0"]').click();
@@ -12610,7 +12619,7 @@ window.fetch=(url,options)=>{
                 if shown_ids:
                     records = [replace(item, id=shown_ids[item.key]) if item.key in shown_ids else item
                                for item in review_items.read(self.root)]
-                    with patch.object(review_items, 'read', return_value=records):
+                    with patch_snapshot_records(records):
                         page = browser_markup(self.root)
                 else:
                     page = browser_markup(self.root)
@@ -12626,7 +12635,7 @@ window.fetch=(url,options)=>{
     def test_copied_review_filter_keeps_its_resolved_key(self) -> None:
         shown_ids = {'page-owner/C1': 'builds/C1', 'page-owner/C2': 'page-owner/C1'}
         records = [replace(item, id=shown_ids.get(item.key, item.id)) for item in review_items.read(self.root)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             page = browser_markup(self.root)
         setup = r"""<script>
 window.setInterval=()=>0;
@@ -12663,7 +12672,7 @@ if(!copiedPlace && shown.join()==='page-owner/C1'){
     def test_review_links_retry_only_marked_displayed_ids(self) -> None:
         records = [replace(item, id='builds/C2') if item.key == 'page-owner/C2' else item
                    for item in review_items.read(self.root)]
-        with patch.object(review_items, 'read', return_value=records):
+        with patch_snapshot_records(records):
             page = browser_markup(self.root)
         setup = r"""<script>
 window.setInterval=()=>0;

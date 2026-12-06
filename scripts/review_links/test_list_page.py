@@ -5946,7 +5946,7 @@ document.body.append(result);
                 read.assert_called_once()
                 row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('</tbody>', 1)[0]
                 self.assertIn(expected, row)
-                card = review_page.card_url(review.key)
+                card = review_page.card_url(review.key, list_copy=review_page.list_review_copy(review))
                 if review.type in review_page.TYPES:
                     self.assertIn(f'<a href="{html.escape(card, quote=True)}" data-list-review-card="" '
                                   + f'aria-haspopup="dialog">{review.id}</a>', row)
