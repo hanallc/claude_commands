@@ -1460,7 +1460,7 @@ def _discard_vanished_sources(error: OSError, source: Path, target: Path) -> boo
         names.append(cast(object, error.filename))
 
     # Check every source before removing any partial copy.
-    missing: set[Path] = set()
+    missing: dict[Path, bool] = {}
     for name in names:
         if not isinstance(name, (str, bytes, os.PathLike)):
             return False
@@ -1468,13 +1468,15 @@ def _discard_vanished_sources(error: OSError, source: Path, target: Path) -> boo
         if not path.is_relative_to(source) or ".." in path.parts:
             return False
         vanished = None
+        parent_became_file = False
         while True:
             try:
                 _ = path.lstat()
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError) as missing_source:
                 if path == source:
                     return False
                 vanished = path
+                parent_became_file = isinstance(missing_source, NotADirectoryError)
                 path = path.parent
             except OSError:
                 return False
@@ -1482,10 +1484,18 @@ def _discard_vanished_sources(error: OSError, source: Path, target: Path) -> boo
                 break
         if vanished is None:
             return False
-        missing.add(vanished.relative_to(source))
+        missing[vanished.relative_to(source)] = parent_became_file
 
-    for relative in missing:
+    for relative, parent_became_file in missing.items():
         destination = target / relative
+        if parent_became_file:
+            parent = destination.parent
+            if not parent.is_dir(follow_symlinks=False):
+                continue
+            # copytree can give the copied directory the replacement file's permissions.
+            permissions = stat.S_IMODE(parent.stat().st_mode)
+            if permissions & stat.S_IRWXU != stat.S_IRWXU:
+                parent.chmod(permissions | stat.S_IRWXU)
         if not destination.is_symlink() and destination.is_dir():
             shutil.rmtree(destination)
         else:
