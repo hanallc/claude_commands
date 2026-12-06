@@ -106,10 +106,13 @@ The scan reads plain and compressed files and checks user records and queued pro
 The scan skips damaged transcript lines.
 A matching receipt confirms delivery and settles the group.
 At the saved limit, a scan timeout counts as no receipt.
+The scan leaves at least half of the remaining operation time for release.
 The release archives the group if it has no receipt.
 The release attempts to write the group ID and archive path to the message log and standard error.
-The release removes matching mailbox rows and sends an undeliverable notice with one key per sender staff ID.
-The release settles the expired group even if the notice cannot reach a sender.
+The release attempts to remove matching mailbox rows at the saved limit.
+The release attempts each notice with one key per sender staff ID.
+At the saved limit, the release marks the archive as reported before it settles the group.
+A later release can settle a marked group without repeating the report.
 The next timer can send the next group.
 
 **Known limits.** If direct delivery succeeds and its receipt write fails, a later release can send a second copy (List 2315).

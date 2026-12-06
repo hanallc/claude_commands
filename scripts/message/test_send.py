@@ -3130,6 +3130,112 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn(str(archive), notice.text)
         self.assertNotIn("Original report.", notice.text)
 
+    def test_director_group_settles_after_using_the_scan_deadline(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at)
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        real_monotonic = time.monotonic
+        elapsed = 0.0
+
+        def scan(_receipt: send.RelayTranscriptReceipt) -> bool:
+            nonlocal elapsed
+            elapsed += operation_deadline.remaining() + 0.01
+            operation_deadline.check()
+            return False
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(time, "monotonic", side_effect=lambda: real_monotonic() + elapsed),
+              mock.patch.object(send, "director_relay_transcript_received", side_effect=scan) as scanned,
+              operation_deadline.within(real_monotonic() + 40), redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+        scanned.assert_called_once()
+        self.assertIn("The transcript did not confirm delivery within the saved limit.", result.detail)
+        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+        self.assertTrue(archive.is_file())
+        self.assertEqual(errors.getvalue().splitlines(), [result.detail])
+        notice, = self.relayed
+        self.assertIn(str(archive), notice.text)
+
+    def test_director_group_does_not_report_again_after_a_failed_settlement_write(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        timers = FakeProducerTimers(self.root)
+
+        def write(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            if path == key.state_path and send.as_dict(send.loads(text)).get("releasing") is None:
+                raise OSError("Fixture settlement write failed")
+            write_text_atomic(path, text, new_file_mode=new_file_mode)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              redirect_stdout(io.StringIO()) as output):
+            with (mock.patch.object(review_hold, "write_text_atomic", side_effect=write),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(send.main(timers.active_callbacks()[-1].callback), send.EXIT["failed"])
+            self.assertIn("Fixture settlement write failed", output.getvalue())
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            with redirect_stderr(io.StringIO()) as retry_errors:
+                self.assertEqual(send.main(timers.active_callbacks()[-1].callback), send.EXIT["failed"])
+        first_report = errors.getvalue().strip()
+        self.assertIn(f"Group {batch.id} is undeliverable.", first_report)
+        self.assertEqual(retry_errors.getvalue(), "")
+        self.assertEqual([entry["detail"] for entry in self.log() if entry.get("key") == batch.receipt], [first_report])
+        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+        notice, = self.relayed
+        self.assertEqual(notice.key, f"{batch.receipt}:undeliverable:staff:fixture")
+
+    def test_director_group_settles_and_sends_the_notice_when_queue_sync_fails(self) -> None:
+        at = self.director_batch()
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
+        address = send.staff_queue_key(self.staff_rows["recipient"].id)
+        queue_sync = mock.Mock(side_effect=OSError("Fixture queue sync failed"))
+
+        def sync(path: Path) -> None:
+            if path == send.STATE / "queue":
+                queue_sync()
+            atomic_file.sync_folder(path)
+            if path == archive.parent and not queue_sync.called:
+                message = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
+                                       sent_header="", once_per_key=True, review_batch=True)
+                send.enqueue(message, "Fixture queue entry", at, director_group=True)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(send, "sync_folder", side_effect=sync), redirect_stderr(io.StringIO()) as errors):
+            result = send.release_director_batch("recipient", force=True)
+            after = send.release_director_batch("recipient", force=True)
+        queue_sync.assert_called_once()
+        self.assertIn(f"Group {batch.id} is undeliverable.", result.detail)
+        self.assertEqual(after.outcome, "skipped")
+        self.assertEqual(errors.getvalue().splitlines(), [result.detail])
+        self.assertEqual([entry["detail"] for entry in self.log() if entry.get("key") == batch.receipt], [result.detail])
+        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+        notice, = self.relayed
+        self.assertEqual(notice.key, f"{batch.receipt}:undeliverable:staff:fixture")
+
+    def test_director_group_notifies_the_second_sender_after_the_first_notice_fails(self) -> None:
+        at = self.director_batch()
+        self.session("second-sender", "Second sender")
+        with mock.patch.object(staff, "runtime_id", return_value="second-sender"):
+            self.assertEqual(self.send_director("A report from the second sender.").outcome, "kept")
+        key, batch, _ = self.pending_director_group(at, ready=True)
+        first = f"{batch.receipt}:undeliverable:staff:fixture"
+        second = f"{batch.receipt}:undeliverable:staff:second-sender"
+        send_notice = send.send
+        first_failure = mock.Mock(side_effect=PermissionError("Fixture notice lock failed"))
+
+        def notify(options: send.Options) -> send.Result:
+            if options.key == first:
+                first_failure()
+            return send_notice(options)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              mock.patch.object(send, "send", side_effect=notify)):
+            result = send.release_director_batch("recipient", force=True)
+        first_failure.assert_called_once()
+        self.assertIn(f"Group {batch.id} is undeliverable.", result.detail)
+        self.assertEqual([notice.key for notice in self.relayed], [second])
+        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+
     def test_director_group_timer_clears_the_expired_queue_and_does_not_repeat_the_report(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at, owner_alive=True, ready=True)
