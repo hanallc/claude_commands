@@ -2491,7 +2491,7 @@ def relay_refusal_path(entry_id: str) -> Path:
 
 
 def recover_relay_refusal(states: KeyStates, key: str, recipient: str,
-                          reservation: PostmasterReservation) -> bool:
+                          reservation: PostmasterReservation, *, strict: bool = False) -> bool:
     """Clear the matching claim when the final socket write never started."""
     entry_id = reservation["entry_id"]
     if re.fullmatch(r"[a-f0-9]{32}", entry_id) is None:
@@ -2499,7 +2499,9 @@ def recover_relay_refusal(states: KeyStates, key: str, recipient: str,
     path = relay_refusal_path(entry_id)
     try:
         refused = path.read_text(encoding="utf-8") == entry_id
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError) as error:
+        if strict and not isinstance(error, FileNotFoundError):
+            raise
         return False
     if not refused:
         return False
@@ -2537,6 +2539,22 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         if director_receipt_found:
             reservation = resolve_postmaster_claim(states, key, recipient, reservation, "delivered")
         else:
+            if director_batch:
+                try:
+                    stage = reservation["stage"]
+                    batch = state.get("batch_submission")
+                    retryable_stage = stage in ("reserved", "direct-relay-ready", "relay-unconfirmed", "resolved")
+                    if retryable_stage and _owner_released(reservation) and (
+                            (stage in ("direct-relay-ready", "relay-unconfirmed")
+                             and recover_relay_refusal(states, key, recipient, reservation, strict=True))
+                            or stage in ("reserved", "direct-relay-ready")
+                            or (stage == "relay-unconfirmed" and batch is not None and batch["stage"] == "prepared"
+                                and "transcript_receipt" not in reservation)
+                            or (reservation["stage"] == "resolved" and reservation["outcome"] in ("failed", "withdrawn"))):
+                        release_postmaster_claim(state, recipient, pending)
+                        return ClaimGranted()
+                except Exception:
+                    pass
             timeout = director_timeout if director_timeout is not None else delivery_timeout()
             if director_batch:
                 state["director_relay_expired"] = True
@@ -7438,8 +7456,7 @@ def director_batch_receipt(batch: review_hold.ReservedMessageBatch, session: str
                            owner: staff.StaffId | review_hold.NoDirectorBatchOwner, *,
                            completion: ExitStack | None = None
                            ) -> ClaimGranted | RepeatAccepted | RepeatPending | DirectorBatchUndeliverable:
-    with locked():
-        state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
+    def saved_receipt(state: KeyState) -> RepeatAccepted | RepeatPending | DirectorBatchUndeliverable | None:
         at_limit = state.get("director_relay_expired") or director_group_has_pending_claim(state)
         if not at_limit:
             if director_batch_queues(session, owner, batch.receipt):
@@ -7452,7 +7469,17 @@ def director_batch_receipt(batch: review_hold.ReservedMessageBatch, session: str
                 return RepeatAccepted(ONCE_ACCEPTED)
             if state.get("once_remote") or state.get("once_delivery_interrupted"):
                 return RepeatPending("the earlier group delivery is unconfirmed")
-    return once_relay_status(batch.receipt, require_readable=True, director=(session, state), completion=completion)
+        return None
+
+    with locked():
+        state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
+        if saved := saved_receipt(state):
+            return saved
+    prior = once_relay_status(batch.receipt, require_readable=True, director=(session, state), completion=completion)
+    if isinstance(prior, ClaimGranted) and director_group_has_pending_claim(state):
+        with locked():
+            return saved_receipt(read_key_states(require_readable=True).get(batch.receipt, {"last": {}})) or prior
+    return prior
 
 
 def queue_director_batch(mailbox: StaffClaudeRecipient, batch: review_hold.ReservedMessageBatch,
