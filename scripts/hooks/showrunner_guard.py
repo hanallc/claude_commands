@@ -538,13 +538,17 @@ def _approved_move(enrolled: Enrolled, call: MoveFiles) -> Allow | Deny:
 
 
 def _new_production_document(path: Path, paths: EnrolledPaths) -> bool:
-    """A showrunner can write the live document of a production that no showrunner owns."""
+    """A showrunner can write the live document of a production that no showrunner owns.
+
+    The document of a production in a legacy folder has the same stem. Its move stays with the approved route.
+    """
     if path.parent != paths.live_doc.parent or not path.name.endswith(NEW_PRODUCTION_SUFFIX):
         return False
+    owned = {path.name, path.name.removesuffix("-live.md") + ".md"}
     try:
         from scripts.production import staff
 
-        return not any(isinstance(row.doc, staff.LiveDoc) and Path(row.doc.path).expanduser().resolve() == path
+        return not any(isinstance(row.doc, staff.LiveDoc) and Path(row.doc.path).name in owned
                        for row in staff.find(kind="showrunner"))
     except Exception:
         return False
