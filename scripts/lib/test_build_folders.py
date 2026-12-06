@@ -37,7 +37,7 @@ from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.buildlog.store import host_name
 from scripts.lib import (build_folder_lock, build_folders as folders, conf, conf_reads, copy_record, git_files,
                          process_group, removal_guard, scratch, testing_folders, unit_runs)
-from scripts.lib.build_copies_test_support import write_private_build_roots
+from scripts.lib.build_copies_test_support import fixture_live_build_root, write_private_build_roots
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, FixtureConfigValues, config_environment, write_config_fixture
@@ -1951,6 +1951,79 @@ class BuildFolderTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(Path(folders.__file__)), *arguments],
                               text=True, capture_output=True, timeout=10)
 
+    def test_a_build_root_inside_the_guest_root_supports_claims_and_removal(self) -> None:
+        build = self.root / "build"
+        copy = build / "repo/unit/1"
+        copy.mkdir(parents=True)
+        info = self.root.stat()
+        with (folders.verified_guest_removal_root(self.root, (info.st_dev, info.st_ino)),
+              folders.use_build_root(build),
+              folders.authorized_removal_parent(copy) as parent):
+            with folders.build_folder_claim_lock(copy, build, exclusive=False) as claim:
+                self.assertIsNotNone(claim)
+                with (self.assertRaisesRegex(folders.BuildFolderClaimHeld, "the build folder claim lock is held"),
+                      folders.build_folder_claim_lock(copy, build, exclusive=True, checked_parent=parent)):
+                    self.fail("The exclusive claim was accepted while the shared claim was held.")
+                self.assertTrue(copy.is_dir())
+            with folders.build_folder_claim_lock(copy, build, exclusive=True, checked_parent=parent) as claim:
+                self.assertIsNotNone(claim)
+                self.assertTrue(folders.remove_build_folder(copy, parent=parent, wait=False))
+        self.assertFalse(copy.exists())
+
+    def test_a_guest_path_outside_the_build_root_checks_the_guest_identity(self) -> None:
+        guest = self.root / "guest"
+        build, candidate = guest / "build", guest / "candidate"
+        build.mkdir(parents=True)
+        candidate.mkdir()
+        info = guest.stat()
+        with (folders.verified_guest_removal_root(guest, (info.st_dev, info.st_ino)),
+              folders.use_build_root(build)):
+            with folders.authorized_removal_parent(candidate) as parent:
+                self.assertEqual(parent.root, guest)
+            _ = guest.rename(self.root / "former-guest")
+            candidate.mkdir(parents=True)
+            with self.assertRaisesRegex(folders.RemovalTreeChanged, "the guest gate parent changed"):
+                with folders.authorized_removal_parent(candidate):
+                    self.fail("The changed guest root was accepted.")
+        self.assertTrue(candidate.is_dir())
+
+    def test_a_build_root_inside_the_guest_root_checks_the_guest_identity(self) -> None:
+        guest = self.root / "guest"
+        build = guest / "build"
+        candidate = build / "candidate"
+        candidate.mkdir(parents=True)
+        info = guest.stat()
+        with (folders.verified_guest_removal_root(guest, (info.st_dev, info.st_ino)),
+              folders.use_build_root(build)):
+            _ = guest.rename(self.root / "former-guest")
+            candidate.mkdir(parents=True)
+            with self.assertRaisesRegex(folders.RemovalTreeChanged, "the guest gate parent changed"):
+                with folders.authorized_removal_parent(candidate):
+                    self.fail("The changed guest root was accepted.")
+        self.assertTrue(candidate.is_dir())
+
+    def test_a_build_root_inside_the_guest_root_refuses_an_intermediate_mount(self) -> None:
+        guest = self.root / "guest"
+        mounted = guest / "mount"
+        build = mounted / "build"
+        candidate = build / "candidate"
+        candidate.mkdir(parents=True)
+        info = guest.stat()
+        identity = mounted.stat()
+        mount_id = removal_guard.mount_id
+
+        def changed_mount(descriptor: int) -> str:
+            return "nested mount" if os.path.samestat(identity, os.fstat(descriptor)) else mount_id(descriptor)
+
+        with (folders.verified_guest_removal_root(guest, (info.st_dev, info.st_ino)),
+              folders.use_build_root(build),
+              mock.patch.object(removal_guard, "mount_id", side_effect=changed_mount),
+              mock.patch.object(folders, "_mac_mount_points", return_value={Path("/"), mounted})):
+            with self.assertRaisesRegex(folders.RemovalTreeChanged, "the removal crosses a mount"):
+                with folders.authorized_removal_parent(candidate):
+                    self.fail("The intermediate mount was accepted.")
+        self.assertTrue(candidate.is_dir())
+
     def test_refuses_a_directory_that_contains_the_configured_build_root(self) -> None:
         ancestor = self.root / "ancestor"
         build = ancestor / "build"
@@ -2816,7 +2889,7 @@ def lease_step(*args, **kwargs):
     interrupt()
 def fstat_step(fd):
     inode = fstat(fd)
-    if stat.S_ISREG(inode.st_mode):
+    if stat.S_ISREG(inode.st_mode) and lock.exists() and os.path.samestat(inode, lock.stat()):
         descriptors.append(fd)
         interrupt()
     return inode
@@ -3224,7 +3297,6 @@ locks.probe_retry_seconds=0.005
         guest = self.root / "guest"
         guest.mkdir()
         guest_status = guest.stat()
-        enclosing_status = self.root.stat()
 
         resolve = Path.resolve
         resolved_after_lease: list[Path] = []
@@ -3242,19 +3314,94 @@ locks.probe_retry_seconds=0.005
             alias_moved = True
             return True
 
-        with folders.use_build_root(alias):
-            with folders.verified_guest_removal_root(
-                self.root, (enclosing_status.st_dev, enclosing_status.st_ino),
-            ):
-                self.assertFalse(folders.remove_build_folder(entry, prepare=move_alias))
-                self.assertFalse(alias_moved)
-            with (folders.verified_guest_removal_root(guest, (guest_status.st_dev, guest_status.st_ino)),
-                  mock.patch.object(Path, "resolve", track_resolve)):
-                self.assertTrue(folders.remove_build_folder(entry, prepare=move_alias))
+        with (folders.use_build_root(alias),
+              folders.verified_guest_removal_root(guest, (guest_status.st_dev, guest_status.st_ino)),
+              mock.patch.object(Path, "resolve", track_resolve)):
+            self.assertTrue(folders.remove_build_folder(entry, prepare=move_alias))
         self.assertEqual(resolved_after_lease, [])
         self.assertFalse(checked.exists())
         self.assertFalse(checked.with_name(lock.name).exists())
         self.assertFalse(checked.with_name(lease.name).exists())
+
+    def test_guest_walk_checks_the_real_path_of_a_configured_build_root_alias(self) -> None:
+        guest = self.root / "guest"
+        real = guest / "volume" / "build"
+        entry = real / "repo/unit/1"
+        entry.mkdir(parents=True)
+        alias = guest / "build"
+        alias.symlink_to(real, target_is_directory=True)
+        copy = alias / entry.relative_to(real)
+        outside = self.root / "outside"
+        canary = outside / entry.relative_to(real)
+        canary.mkdir(parents=True)
+        guest_info = guest.stat()
+        volume = real.parent.stat()
+        mount_id = removal_guard.mount_id
+
+        def changed_mount(descriptor: int) -> str:
+            return "nested mount" if os.path.samestat(volume, os.fstat(descriptor)) else mount_id(descriptor)
+
+        with (folders.use_build_root(alias),
+              folders.verified_guest_removal_root(guest, (guest_info.st_dev, guest_info.st_ino))):
+            with (mock.patch.object(removal_guard, "mount_id", side_effect=changed_mount),
+                  mock.patch.object(folders, "_mac_mount_points", return_value={Path("/"), real.parent})):
+                with (self.assertRaisesRegex(folders.RemovalTreeChanged, "the removal crosses a mount"),
+                      folders.authorized_removal_parent(copy)):
+                    self.fail("The alias reached a nested mount.")
+            with folders.authorized_removal_parent(copy) as parent:
+                self.assertEqual(parent.root, real)
+                self.assertTrue(folders.remove_build_folder(copy, parent=parent, wait=False))
+            alias.unlink()
+            alias.symlink_to(outside, target_is_directory=True)
+            with (self.assertRaisesRegex(folders.RemovalTreeChanged, "the removal alias leaves the guest root"),
+                  folders.authorized_removal_parent(copy)):
+                self.fail("The alias left the guest root.")
+        self.assertFalse(entry.exists())
+        self.assertTrue(canary.is_dir())
+
+    def test_guest_walk_refuses_an_unconfigured_root_alias(self) -> None:
+        guest = self.root / "guest"
+        real = guest / "volume"
+        entry = real / "copy"
+        entry.mkdir(parents=True)
+        canary = entry / "canary"
+        _ = canary.write_text("keep")
+        alias = guest / "unconfigured"
+        alias.symlink_to(real, target_is_directory=True)
+        info = guest.stat()
+
+        with (folders.verified_guest_removal_root(guest, (info.st_dev, info.st_ino)),
+              self.assertRaises(OSError) as refusal,
+              folders.authorized_removal_parent(alias / entry.name, root=alias)):
+            self.fail("The caller authorized an unconfigured alias.")
+        self.assertEqual(cast(str, refusal.exception.filename), alias.name)
+        self.assertEqual(canary.read_text(), "keep")
+
+    def test_guest_allocates_through_the_scratch_alias_from_repository_history(self) -> None:
+        guest = self.root / "guest"
+        real = guest / "volume"
+        real.mkdir(parents=True)
+        alias = guest / "scratch"
+        alias.symlink_to(real, target_is_directory=True)
+        info = guest.stat()
+
+        config = conf.path("build_folders")
+        live = "\n".join(line for line in config.read_text().splitlines()
+                         if not line.partition("=")[0].startswith("roots.scratch")) + "\n"
+        _ = subprocess.run(["git", "init", "-q", str(config.parent)], check=True, capture_output=True, timeout=10)
+        _ = config.write_text(live + f"roots.scratch={alias}\n")
+        _ = commit_repository(config.parent, "Set the scratch root", config.name)
+        _ = config.write_text(live)
+
+        with (mock.patch.dict(os.environ),
+              folders.verified_guest_removal_root(guest, (info.st_dev, info.st_ino))):
+            del os.environ[copy_record.ROOT_ENV]
+            root = copy_record.root()
+            self.assertEqual(root, alias)
+            with folders.tool_folder("probe", root) as path:
+                self.assertEqual(path, alias / "probe")
+                self.assertTrue((real / "probe").is_dir())
+            self.assertFalse((real / "probe").exists())
 
     def test_allocation_removes_from_a_renamed_parent(self) -> None:
         parent = self.root / "parent"
@@ -4044,6 +4191,7 @@ assert not loaded, loaded
         self.assertEqual(folders.repository_key(first), folders.repository_key(alias))
 
     def test_private_config_without_folder_rules_uses_repository_without_git(self) -> None:
+        _ = fixture_live_build_root(self, self.root)
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
         original = config.read_text()
         fallback = self.root / "fallback/build_folders.conf"
@@ -4077,35 +4225,31 @@ assert not loaded, loaded
         self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
     def test_fixture_build_root_that_keeps_the_live_value_uses_the_run_folder(self) -> None:
-        template = self.root / "template"
-        _ = write_config_fixture(template / "build_folders.conf")
-        settings = conf.read(template / "build_folders.conf")
-        live = Path(settings.text("roots.build")).expanduser()
+        live = fixture_live_build_root(self, self.root)
         run = live / folders.TEST_RUNS_NAME / "r1"
         outside = Path(os.sep) / "outside-test-run"
-        with mock.patch.dict(os.environ, {"CONF_DIR": str(template)}):
-            for form in (folders.PerUnitBuildFolders(), folders.FixedRepositoryBuildFolders("mac")):
-                with self.subTest(form=form, mark="process"), folders.mark_test_run_folder(run):
-                    self.assertEqual(folders.build_root(form=form), run / "build")
-                with (self.subTest(form=form, mark="environment"),
-                      mock.patch.object(folders, "_test_run_folder", None),
-                      mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
-                    self.assertEqual(folders.build_root(form=form), run / "build")
-                with self.subTest(form=form, mark="outside"), folders.mark_test_run_folder(outside):
-                    self.assertEqual(folders.build_root(form=form), outside / "build")
+        for form in (folders.PerUnitBuildFolders(), folders.FixedRepositoryBuildFolders("mac")):
+            with self.subTest(form=form, mark="process"), folders.mark_test_run_folder(run):
+                self.assertEqual(folders.build_root(form=form), run / "build")
+            with (self.subTest(form=form, mark="environment"),
+                  mock.patch.object(folders, "_test_run_folder", None),
+                  mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
+                self.assertEqual(folders.build_root(form=form), run / "build")
+            with self.subTest(form=form, mark="outside"), folders.mark_test_run_folder(outside):
+                self.assertEqual(folders.build_root(form=form), outside / "build")
 
-            checkout = self.root / "checkout"
-            (checkout / ".git").mkdir(parents=True)
-            target = checkout / "target"
-            direct_run = target / folders.TEST_RUNS_NAME / "r1"
-            gate_root = self.root / "gate"
-            gate_run = gate_root / "run"
-            fixed = folders.FixedRepositoryBuildFolders("mac")
-            for marked_run in (direct_run, gate_run):
-                with (self.subTest(run=marked_run),
-                      mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target), "GATE_STATE_DIR": str(gate_root)}),
-                      folders.mark_test_run_folder(marked_run)):
-                    self.assertEqual(folders.build_root(form=fixed), marked_run / "build")
+        checkout = self.root / "checkout"
+        (checkout / ".git").mkdir(parents=True)
+        target = checkout / "target"
+        direct_run = target / folders.TEST_RUNS_NAME / "r1"
+        gate_root = self.root / "gate"
+        gate_run = gate_root / "run"
+        fixed = folders.FixedRepositoryBuildFolders("mac")
+        for marked_run in (direct_run, gate_run):
+            with (self.subTest(run=marked_run),
+                  mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target), "GATE_STATE_DIR": str(gate_root)}),
+                  folders.mark_test_run_folder(marked_run)):
+                self.assertEqual(folders.build_root(form=fixed), marked_run / "build")
 
     def test_fixture_with_the_live_root_may_use_a_folder_outside_it(self) -> None:
         # A test socket folder sits under roots.system, outside the build root (List 431 base red on natedev).

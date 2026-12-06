@@ -1277,6 +1277,31 @@ def record_path() -> Path:
     return _file()
 
 
+def _refusal_handoff_folder(record: Path, member: StaffId) -> Path:
+    return record.with_name(record.name + "-refusal-sessions") / member
+
+
+def refusal_handoff_paths(member: StaffId) -> list[Path]:
+    """Find outgoing sessions that the refusal scan has yet to retain."""
+    folder = _refusal_handoff_folder(record_path(), member)
+    return sorted(path for path in folder.glob("*") if _valid_id(path.name))
+
+
+def _retain_refusal_sessions(record: Path, original: StaffSnapshot, proposed: list[StaffRow]) -> None:
+    from scripts.lib.atomic_file import write_text_atomic
+
+    for row in proposed:
+        previous = original.by_id(row.id)
+        if (previous is None or previous.current_session == row.current_session
+                or previous.kind not in ("unit", "showrunner", "producer")
+                or member_machine(previous) not in ("", OWNER_MACHINE)):
+            continue
+        marker = _refusal_handoff_folder(record, row.id) / previous.current_session
+        if not marker.exists():
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(marker, "", new_file_mode=0o600)
+
+
 def _file() -> Path:
     return Path(_file_override() or _default_file()).expanduser()
 
@@ -2557,7 +2582,8 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
            before_replace: Callable[[], None] | None = None) -> None:
     from scripts.lib import atomic_file
 
-    retained = cast(dict[str, object], _decode(_file().read_text(encoding="utf-8"))) if _file().exists() else {}
+    path = _file()
+    retained = cast(dict[str, object], _decode(path.read_text(encoding="utf-8"))) if path.exists() else {}
     unknown = [row for row in cast(list[dict[str, object]], retained.get("rows", [])) if row["kind"] not in _KINDS]
     _validate(rows, unknown)
     # Keep the design link when a staff transaction removes the worker row.
@@ -2576,10 +2602,11 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     if previous.publication_receipts:
         document["publication_receipts"] = _publication_receipts_json(previous.publication_receipts)
     content = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    _retain_refusal_sessions(path, previous, rows)
     if before_replace is None:
-        atomic_file.write_text_atomic(_file(), content)
+        atomic_file.write_text_atomic(path, content)
     else:
-        atomic_file.write_text_atomic(_file(), content, before_replace=before_replace)
+        atomic_file.write_text_atomic(path, content, before_replace=before_replace)
     _copy_to_mac()
 
 

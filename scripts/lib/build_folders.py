@@ -4720,22 +4720,43 @@ def verified_guest_removal_root(path: Path, identity: tuple[int, int]) -> Genera
         os.close(descriptor)
 
 
+class _CopyRecordRoot(Protocol):
+    def root(self) -> Path: ...
+
+
+def _is_configured_scratch_root(path: Path) -> bool:
+    # Load the reader here because copy_record imports build_folders.
+    copy_record = cast(_CopyRecordRoot, cast(object, import_module("scripts.lib.copy_record")))
+    try:
+        return path == copy_record.root().absolute()
+    except (OSError, Unusable, RuntimeError):
+        return False
+
+
 def _removal_roots(path: Path, requested: Path | UseConfiguredValue) -> tuple[Path, Path, Path]:
     """Choose a root from the path spelling before walking any target component."""
     configured = _configured_build_root(UseConfiguredValue.CURRENT).absolute()
     effective = _build_root_for_run(configured)
     build = effective.resolve()
+    configured_root = configured.resolve()
+    build_roots = ((effective, build), (build, build), (configured, configured_root),
+                   (configured_root, configured_root))
+    selected = max((pair for pair in build_roots if path.is_relative_to(pair[0])),
+                   key=lambda pair: len(pair[0].parts), default=None)
     guest = _guest_removal_root.get()
     if isinstance(guest, GuestRemovalRoot) and path.is_relative_to(guest.path):
-        return guest.path, guest.path, build
+        if selected is None or guest.path not in selected[0].parents:
+            if isinstance(requested, Path):
+                alias = requested.absolute()
+                if guest.path in alias.parents and alias in path.parents and _is_configured_scratch_root(alias):
+                    real = alias.resolve()
+                    if real != alias:
+                        return alias, real, build
+            return guest.path, guest.path, build
     _ = _root_for_paths(path)
-    for alias in dict.fromkeys((effective, build)):
-        if path.is_relative_to(alias):
-            return alias, build, build
-    configured_root = configured.resolve()
-    for alias in dict.fromkeys((configured, configured_root)):
-        if path.is_relative_to(alias):
-            return alias, configured_root, build
+    if selected is not None:
+        alias, real = selected
+        return alias, real, build
     if isinstance(requested, Path):
         root = requested.absolute()
         return root, root.resolve(), build
@@ -4791,8 +4812,8 @@ class RemovalArea(Enum):
 
 
 @contextmanager
-def _walk_removal_parent(root: Path, parent: Path, *, create: bool,
-                        check: Callable[[int, int], None]) -> Generator[tuple[int, int]]:
+def _walk_removal_parent(start: Path, root: Path, parent: Path, *, create: bool,
+                        check: Callable[[Path, int], None]) -> Generator[tuple[int, int]]:
     """Keep the root and the parent open. Check each child before it can open another."""
     flags = os.O_DIRECTORY | os.O_NOFOLLOW
     search = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
@@ -4810,29 +4831,32 @@ def _walk_removal_parent(root: Path, parent: Path, *, create: bool,
             pass
         return os.open(location.name, mode, dir_fd=directory)
 
-    location = Path(root.anchor)
+    location = Path(start.anchor)
     directory = os.open(location, flags | (os.O_RDONLY if location == parent else search))
+    root_descriptor = -1
     try:
-        for name in root.parts[1:]:
+        for name in start.parts[1:]:
             location /= name
             previous = directory
             directory = open_component(location, previous)
             os.close(previous)
-        root_descriptor = directory
-        try:
-            check(root_descriptor, root_descriptor)
-            for name in parent.relative_to(root).parts:
-                location /= name
-                previous = directory
-                directory = open_component(location, previous)
-                if previous != root_descriptor:
-                    os.close(previous)
-                check(root_descriptor, directory)
-            yield root_descriptor, directory
-        finally:
-            if directory != root_descriptor:
-                os.close(root_descriptor)
+        check(start, directory)
+        if start == root:
+            root_descriptor = directory
+        for name in parent.relative_to(start).parts:
+            location /= name
+            previous = directory
+            directory = open_component(location, previous)
+            if previous != root_descriptor:
+                os.close(previous)
+            check(location, directory)
+            if location == root:
+                root_descriptor = directory
+        assert root_descriptor >= 0
+        yield root_descriptor, directory
     finally:
+        if root_descriptor >= 0 and directory != root_descriptor:
+            os.close(root_descriptor)
         os.close(directory)
 
 
@@ -4849,6 +4873,11 @@ def authorized_removal_parent(path: Path, *, root: Path | UseConfiguredValue = U
     if (canonical in (real, build, Path("/build")) or not canonical.name
             or in_lock_tree != (area is RemovalArea.UNIT_LOCKS)):
         raise RemovalTreeChanged(f"{path}: the removal path is protected")
+    guest = _guest_removal_root.get()
+    if (isinstance(guest, GuestRemovalRoot) and path.is_relative_to(guest.path)
+            and not real.is_relative_to(guest.path)):
+        raise RemovalTreeChanged(f"{path}: the removal alias leaves the guest root")
+    start = guest.path if isinstance(guest, GuestRemovalRoot) and real.is_relative_to(guest.path) else real
     mount = ""
     device = -1
     try:
@@ -4863,25 +4892,24 @@ def authorized_removal_parent(path: Path, *, root: Path | UseConfiguredValue = U
     except (OSError, ValueError) as error:
         raise RemovalTreeChanged("cannot verify the removal mount table") from error
 
-    def check(root_descriptor: int, child: int) -> None:
+    def check(location: Path, child: int) -> None:
         nonlocal mount, device
         info = os.fstat(child)
-        if child == root_descriptor:
-            guest = _guest_removal_root.get()
-            mount = _removal_mount(root_descriptor)
-            if (isinstance(guest, GuestRemovalRoot) and real == guest.path
+        if location == start:
+            mount = _removal_mount(child)
+            if (isinstance(guest, GuestRemovalRoot) and start == guest.path
                     and ((info.st_dev, info.st_ino) != guest.identity or mount != guest.mount)):
-                raise RemovalTreeChanged(f"{real}: the guest gate parent changed")
+                raise RemovalTreeChanged(f"{start}: the guest gate parent changed")
             device = info.st_dev
             return
-        _check_removal_mount(path.parent, child, mount, snapshot)
+        _check_removal_mount(location, child, mount, snapshot)
         if info.st_dev != device:
-            raise RemovalTreeChanged(f"{path}: the removal crosses a mount")
+            raise RemovalTreeChanged(f"{location}: the removal crosses a mount")
 
     with ExitStack() as opened:
         protected = tuple(_open_protected_root(root, opened) for root in (build, Path("/build").resolve()))
         base, parent = opened.enter_context(
-            _walk_removal_parent(real, canonical.parent, create=create, check=check))
+            _walk_removal_parent(start, real, canonical.parent, create=create, check=check))
         authority = AuthorizedRemovalParent(real, base, canonical.parent, parent, mount, build, protected, snapshot)
         with suppress(FileNotFoundError):
             if authority.protects(authority.check_entry(canonical.name)):

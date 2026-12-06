@@ -31,7 +31,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 ROOT = Path(__file__).resolve().parents[2]
 from scripts.lib import conf
-from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
+from scripts.lib.transcripts import open_transcript, transcript_fields, transcript_paths, uncompressed_path
 from scripts.accounts import accounts, moves, next_moves, refusals, role_map
 from scripts.agents import stop_results
 from scripts.production import staff
@@ -553,12 +553,9 @@ def _entries_newest_first(path: Path, chunk_bytes: int) -> Generator[dict[str, o
                 lines = (source.read(size) + pending).split(b"\n")
                 pending = lines[0] if position else b""
                 for line in reversed(lines[1:] if position else lines):
-                    try:
-                        value = cast(object, json.loads(line))
-                    except (ValueError, TypeError, UnicodeError):
-                        continue
-                    if isinstance(value, dict):
-                        yield cast(dict[str, object], value)
+                    value = transcript_fields(line)
+                    if value is not None:
+                        yield value
     except OSError:
         return
 

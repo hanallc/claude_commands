@@ -1550,12 +1550,49 @@ class ReclamationTests(SweepCase):
                 return os.stat_result((info.st_mode, info.st_ino, guard.root_identity[0] + 1, *info[3:]))
             return info
 
-        with (mock.patch.object(os, "fstat", side_effect=fstat_with_different_device),
-              mock.patch.object(removal_guard, "mount_id", return_value="fixture")):
+        guest = self.output_root.parent
+        info = guest.stat()
+        with (build_folders.verified_guest_removal_root(guest, (info.st_dev, info.st_ino)),
+              mock.patch.object(os, "fstat", side_effect=fstat_with_different_device)):
             self.assertEqual(self.approve(plan, guard).splitlines(), [
                 f"kept {str(folder)!r}: mount between the build root and the path, at the path, or below it: {folder}",
             ])
         self.assertTrue((folder / "output").is_file())
+        self.assertFalse(sweep.target_deletes_path().exists())
+
+    def test_approval_refuses_a_device_change_below_the_path_in_the_guest_root(self) -> None:
+        folder = self.candidate("different-device", time.time() - DAY)
+        child = folder / "child"
+        child.mkdir()
+        guard = self.guard(self.output_root)
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        with guard.check(folder) as checked:
+            stamp = removal_guard.fingerprint(folder, checked)
+            _ = plan.add_checked(checked, 0, "idle build folder", stamp)
+
+        child_info = child.stat()
+        read_stat = os.stat
+        with ExitStack() as checks:
+            def stat_with_different_device(path: int | str | bytes | os.PathLike[str] | os.PathLike[bytes], *,
+                                           dir_fd: int | None = None, follow_symlinks: bool = True) -> os.stat_result:
+                info = read_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+                if os.path.samestat(info, child_info):
+                    return os.stat_result((info.st_mode, info.st_ino, guard.root_identity[0] + 1, *info[3:]))
+                return info
+
+            def change_device_after_checks(_path: Path, _guard: removal_guard.RemovalGuard) -> str:
+                _ = checks.enter_context(mock.patch.object(os, "stat", side_effect=stat_with_different_device))
+                return ""
+
+            guest = self.output_root.parent
+            info = guest.stat()
+            with (build_folders.verified_guest_removal_root(guest, (info.st_dev, info.st_ino)),
+                  mock.patch.object(sweep, "form_folder_use", side_effect=change_device_after_checks)):
+                self.assertEqual(self.apply_review(plan, guard).splitlines(), [
+                    f"kept {str(folder)!r}: mount between the build root and the path, at the path, or below it: {child}",
+                ])
+        self.assertTrue((folder / "output").is_file())
+        self.assertTrue(child.is_dir())
         self.assertFalse(sweep.target_deletes_path().exists())
 
     def test_approval_refuses_a_link_at_the_configured_build_root(self) -> None:

@@ -9,6 +9,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 import faulthandler
+import fcntl
 from functools import partial
 import json
 import os
@@ -962,10 +963,14 @@ raise SystemExit(offload.main())
 
     def events(self) -> list[CommandEvent]:
         path = self.stub_directory / "events.jsonl"
-        if not path.exists():
+        try:
+            stream = path.open(encoding="utf-8")
+        except FileNotFoundError:
             return []
-        events = [cast(CommandEvent, json.loads(line))
-                  for line in path.read_text(encoding="utf-8").splitlines()]
+        with stream:
+            fcntl.flock(stream, fcntl.LOCK_SH)
+            contents = stream.read()
+        events = [cast(CommandEvent, json.loads(line)) for line in contents.splitlines()]
         for event in events:
             if event["command"] == "ssh" and "copies.py mirror-use " in event["args"][-1]:
                 event["args"] = mirror_use_payload(self, event["args"])
