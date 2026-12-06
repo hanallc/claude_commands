@@ -45,7 +45,7 @@ class TranscriptPosition(TypedDict):
 class UnitRefusals(TypedDict):
     sessions: list[str]
     last_seen: NotRequired[dict[str, float]]
-    resumed_through: NotRequired[float]
+    resumed_through: float
     next_source: NotRequired[str]
     positions: dict[str, TranscriptPosition]
     refusals: dict[str, PendingRefusal]
@@ -64,18 +64,25 @@ class RefusalScan:
     deadline: float
     delay: float
 
-def _read_state(path: Path) -> UnitRefusals:
+def _read_state(path: Path, now: float) -> tuple[UnitRefusals, bool]:
+    """Load the refusal state and report whether the watch start needs a save."""
     try:
         saved = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
-        return UnitRefusals(sessions=[], positions={}, refusals={}, resumed={}, first_at=0, announced="")
+        saved = {}
     if not isinstance(saved, dict):
         raise ValueError("The refusal state needs an object.")
     fields = cast(dict[str, object], saved)
+    starts_watch = "resumed_through" not in fields
     if "first_at" not in fields:
-        return UnitRefusals(sessions=cast(list[str], fields.get("sessions", [])), positions={}, refusals={},
-                            resumed={}, first_at=0, announced="")
-    return cast(UnitRefusals, cast(object, saved))
+        cutoff = cast(float, fields.get("resumed_through", now))
+        return (UnitRefusals(sessions=cast(list[str], fields.get("sessions", [])), positions={}, refusals={},
+                             resumed={}, resumed_through=cutoff, first_at=0, announced=""), starts_watch)
+    state = cast(UnitRefusals, cast(object, fields))
+    if starts_watch:
+        _set_refusal_cutoff(state, now)
+        state["first_at"] = min((refusal["at"] for refusal in state["refusals"].values()), default=0)
+    return state, starts_watch
 
 
 def _save_state(path: Path, state: UnitRefusals) -> None:
@@ -83,18 +90,18 @@ def _save_state(path: Path, state: UnitRefusals) -> None:
 
 
 @contextmanager
-def _locked_state(folder: Path, member: staff.StaffId) -> Generator[UnitRefusals]:
+def _locked_state(folder: Path, member: staff.StaffId, now: float) -> Generator[UnitRefusals]:
     folder.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(folder / f"{member}.lock", wait=False) as lock:
         if lock is file_lock.LockResult.BUSY:
             raise BlockingIOError(f"The refusal records for {member} are in use.")
         path = folder / f"{member}.json"
-        state = _read_state(path)
+        state, starts_watch = _read_state(path, now)
         before = json.dumps(state)
         try:
             yield state
         finally:
-            if json.dumps(state) != before:
+            if starts_watch or json.dumps(state) != before:
                 _save_state(path, state)
             for marker in staff.refusal_handoff_paths(member):
                 if marker.name in state["sessions"]:
@@ -141,7 +148,7 @@ def _observe(state: UnitRefusals, position: TranscriptPosition, entry: transcrip
         if stamp.tzinfo is None:
             continue
         at = stamp.timestamp()
-        if at <= state.get("resumed_through", 0):
+        if at <= state["resumed_through"]:
             continue
         if (pending := state["refusals"].get(identity)) is not None:
             pending["at"] = min(pending["at"], at)
@@ -334,6 +341,11 @@ def _discard(state: UnitRefusals, identities: frozenset[str]) -> None:
         state["announced"] = ""
 
 
+def _set_refusal_cutoff(state: UnitRefusals, cutoff: float) -> None:
+    state["resumed_through"] = cutoff
+    _discard(state, frozenset(key for key, refusal in state["refusals"].items() if refusal["at"] <= cutoff))
+
+
 @dataclass(frozen=True)
 class OwnerNotice:
     member: staff.StaffRow
@@ -352,7 +364,7 @@ def _send_notices(job: RefusalScan, notices: dict[staff.StaffId, OwnerNotice]) -
             with file_lock.exclusive(job.folder / f"{member.id}.notice.lock", wait=False) as lock:
                 if lock is file_lock.LockResult.BUSY:
                     continue
-                with _locked_state(job.folder, member.id) as state:
+                with _locked_state(job.folder, member.id, job.now) as state:
                     if not state["refusals"] or state["announced"] == notice.key:
                         continue
                 budget = deadline - time.monotonic()
@@ -366,7 +378,7 @@ def _send_notices(job: RefusalScan, notices: dict[staff.StaffId, OwnerNotice]) -
                 if result.returncode:
                     reason = (result.stderr or b"").decode(errors="replace").strip()
                     raise OSError(f"The owner notice failed (exit {result.returncode}). {reason}")
-                with _locked_state(job.folder, member.id) as state:
+                with _locked_state(job.folder, member.id, job.now) as state:
                     if state["refusals"]:
                         state["announced"] = notice.key
         except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -433,7 +445,7 @@ def _scan_members(job: RefusalScan, members: staff.StaffSnapshot, notices: dict[
         if not (job.folder / f"{member.id}.json").is_file():
             continue
         try:
-            with _locked_state(job.folder, member.id) as state:
+            with _locked_state(job.folder, member.id, job.now) as state:
                 _ = _settle(state, member, job, notices)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError,
                 staff.StaffRefused, update_registration.RegistrationFailure) as error:
@@ -447,7 +459,7 @@ def _scan_members(job: RefusalScan, members: staff.StaffSnapshot, notices: dict[
             write_text_atomic(cursor, member.id + "\n")
             return
         try:
-            with _locked_state(job.folder, member.id) as state:
+            with _locked_state(job.folder, member.id, job.now) as state:
                 before = set(state["refusals"])
                 _ = _discover(state, member, job)
                 if set(state["refusals"]) != before and time.monotonic() < job.deadline:
@@ -513,11 +525,9 @@ def main(argv: list[str] | None = None) -> int:
         if member is None or member.kind not in ("unit", "showrunner", "producer"):
             raise ValueError("Run this command in the staff session that owns the refusal.")
         notices: dict[staff.StaffId, OwnerNotice] = {}
-        with _locked_state(job.folder, member.id) as state:
+        with _locked_state(job.folder, member.id, job.now) as state:
             if command == "resumed" and options.all:
-                cutoff = max(job.now, state.get("resumed_through", 0))
-                state["resumed_through"] = cutoff
-                _discard(state, frozenset(key for key, refusal in state["refusals"].items() if refusal["at"] <= cutoff))
+                _set_refusal_cutoff(state, max(job.now, state["resumed_through"]))
                 return 0
             discovery = _discover(state, member, job)
             if command == "pending":
