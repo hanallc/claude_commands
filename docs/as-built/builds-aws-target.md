@@ -1081,6 +1081,12 @@ Reconciliation and the expiry sweep retain their existing end times.
 Results include `kernel_boot_at` from `/proc/stat` and `user_data_started_at` from the first user data command.
 Each timestamp is a UTC epoch time from the box.
 Results include `instance_running_at` when a cached instance identity document supplies `pendingTime`.
+For a public clone, the result records the start and end of each source step that runs.
+The steps use the prefixes `source_clone`, `source_bundle_get`, `source_bundle_fetch`, `source_checkout`, and `source_tree_check`.
+The result also records `result_summary`, `log_collection`, and `log_put` start and end times for those steps.
+Each pair uses the suffixes `_started_at` and `_finished_at`.
+The guest sets `result_put_started_at` before it encodes and publishes the result.
+The controller observes the receipt of that upload.
 The gate box gets `packages` from `config/cloud_gate.conf` at the deployment host's locked nixpkgs revision.
 The list includes bubblewrap, and the packages that the natedev tests need: noto-fonts and hack-font for the page width checks, imagemagick for `magick`, and firefox.
 The user approved these four packages on 2026-11-28: "add the fonts, the image tool and firefox to  the tools of the aws machine if it needs them".
@@ -1089,7 +1095,7 @@ The box has no fonts of its own, so the boot script writes `fonts.conf` with the
 The boot script links each pinned tool into the system profile `/run/current-system/sw/bin`, and that folder comes first on the `gate-trial` PATH.
 So tools and `sys.executable` have the natedev paths, as the test fixtures expect.
 The boot script also makes `/build` (root:users 1775) and `/session` (gate-trial:users 755), the natedev folder layout.
-Before `guest.py` starts, the boot script runs `bwrap --ro-bind / / true` as `gate-trial`.
+Before the guest checks tool versions, the boot script runs `bwrap --ro-bind / / true` as `gate-trial`.
 Success writes `stage=bwrap ready` to the boot log.
 Failure reports that bwrap or unprivileged user namespaces do not work for `gate-trial`.
 The boot log and the boot error record include this reason.
@@ -1099,7 +1105,15 @@ The handler requests poweroff and keeps the boot session exit status even if it 
 Cloud gates and paired trials use this boot script.
 GPU size trials use their own boot script and prepared system.
 The live `gate_box.GUEST` program contains the bootstrap code.
-The bootstrap downloads or clones the candidate and verifies its requested tree.
+For an ordinary public-clone gate, the pinned shell downloads the guest and request first.
+The guest starts the public clone and optional bundle download and fetch as `gate-trial` in the private box directory.
+The copy uses the pinned Git while the boot script links and binds the profile and checks `bwrap` and tool versions.
+The boot script checks the hash of the complete guest program before it runs the supervisor as root.
+A saved guest with a different hash uses the serial path.
+The boot script also uses the serial path if the overlap would exceed the EC2 user data limit.
+The boot supervisor stops the copy process group and reaps the copy if boot fails.
+The guest joins the copy before it sets the base ref, checks out and verifies the tree, and sets the origin URL.
+It records `source ready` after these steps.
 It prepares the environment and calls the candidate's `scripts.aws_target.gate_box.run_guest` entry point.
 The entry point accepts the box directory, links, and mutable result dictionary.
 The candidate supplies its own suite, timing, and record code.
@@ -1158,7 +1172,7 @@ It names each refused bucket and returns an error after it checks all regional b
 
 The guest reads the NixOS metadata cache or the cloud-init metadata cache without network requests.
 It omits `instance_running_at` when the cache is absent or invalid.
-The current source checkout occurs after `nix_ready_at`, so results omit `source_ready_at`.
+Results omit `source_ready_at`. The boot log records the `source ready` stage.
 All regions use one spend ledger and the existing caps.
 Gate costs use bill rates for the recorded region and UTC day.
 A day with its own completed bill keeps that day's rate when newer bills arrive.
