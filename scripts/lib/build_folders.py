@@ -1073,9 +1073,9 @@ def host_publications() -> Generator[None]:
         _host_publication_state.reset(token)
 
 
-def test_run_publications(parent: Path) -> AbstractContextManager[None]:
+def test_run_publications(parent: Path, active: Path | None) -> AbstractContextManager[None]:
     """Use the host namespace for a first test run folder on a live root, so host movers see its holds."""
-    if active_test_run_folder() is not None or _private_publication_tree(parent) is not None:
+    if active is not None or _private_publication_tree(parent) is not None:
         return nullcontext()
     return host_publications()
 
@@ -1128,8 +1128,15 @@ def _publication_root_in_fixture(root: Path, tree: Path, run: Path | None) -> bo
     return name.ancestor == projected and (name.device, name.inode) == (identity.st_dev, identity.st_ino)
 
 
-def _publication_state(roots: Collection[Path]) -> Path:
-    """Select the lock namespace for the roots."""
+def _publication_key_paths(keys: Iterable[PublicationKey]) -> tuple[Path, ...]:
+    return tuple(key.root.joinpath(*key.components) for key in keys)
+
+
+def _publication_state(paths: Collection[Path]) -> Path:
+    """Select the lock namespace for the named paths.
+
+    In a test, a name below a live root is private when its path is in the case or the run.
+    """
     host = _publication_digest((socket.gethostname(),))
     if _host_publication_state.get():
         # Gate folders that host cleanup can move share the host namespace.
@@ -1150,29 +1157,29 @@ def _publication_state(roots: Collection[Path]) -> Path:
     config_tree = _private_publication_tree(fixture) if fixture is not None and fixture.is_dir() else None
     run_tree = _private_publication_tree(run) if run is not None else None
     if config_tree is None and run_tree is None:
-        return _account_publication_state(host)
-    distinct_roots = set(roots)
+        return _account_publication_state(host, paths)
+    distinct_paths = set(paths)
     if config_tree is not None and fixture is not None and all(
-            _publication_root_in_fixture(root, config_tree, run) for root in distinct_roots):
+            _publication_root_in_fixture(path, config_tree, run) for path in distinct_paths):
         _ = _publication_root_in_fixture(fixture, config_tree.parent, None)
         # Use the same case state when a child loses its run marker.
         identity = fixture.stat()
         scope = _publication_digest((str(fixture), str(identity.st_dev), str(identity.st_ino)))
         return fixture / FIXTURE_PUBLICATION_DIR / host / scope
-    # Roots outside the case but inside the run use the run state.
+    # Paths outside the case but inside the run use the run state.
     if run is not None and run_tree is not None and all(
-            _publication_root_in_fixture(root, run_tree, run) for root in distinct_roots):
-        if any(root.is_relative_to(run_tree) for root in distinct_roots):
+            _publication_root_in_fixture(path, run_tree, run) for path in distinct_paths):
+        if any(path.is_relative_to(run_tree) for path in distinct_paths):
             _ = _publication_root_in_fixture(run, run_tree.parent, None)
         scope = fixture if fixture is not None else Path.home().resolve()
         return run / FIXTURE_PUBLICATION_DIR / host / _publication_digest((str(scope),))
     trees = [tree for tree in (config_tree, run_tree) if tree is not None]
-    if any(_publication_root_in_fixture(root, tree, run) for root in distinct_roots for tree in trees):
+    if any(_publication_root_in_fixture(path, tree, run) for path in distinct_paths for tree in trees):
         raise LiveBuildRootInTest("publication cannot mix private fixture roots and account roots")
-    return _account_publication_state(host)
+    return _account_publication_state(host, paths)
 
 
-def _account_publication_state(host: str) -> Path:
+def _account_publication_state(host: str, paths: Collection[Path] = ()) -> Path:
 
     from scripts.lib.python_startup.sitecustomize import within_test_limit
 
@@ -1181,7 +1188,8 @@ def _account_publication_state(host: str) -> Path:
             or os.environ.get(GATE_MODULE_TEMP_DIR) or os.environ.get(TEST_LIVE_BUILD_ROOT_ENV)
             or os.environ.get(GATE_MODULE_FOLDER_ENV)
             or within_test_limit()):
-        raise LiveBuildRootInTest("publication requires a private test run or fixture configuration")
+        named = ", ".join(sorted({str(path) for path in paths}))
+        raise LiveBuildRootInTest(f"publication requires a private test run or fixture configuration: {named}")
     account_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     if Path(home).resolve() != account_home:
         raise LiveBuildRootInTest("publication requires private state when HOME differs from the process account home")
@@ -1470,7 +1478,7 @@ def _checked_inherited_publication_hold(paths: tuple[Path, ...], descriptors: It
         elif stat.S_ISDIR(info.st_mode):
             directories.append(info)
     names = {name: _publication_name(name) for name in path_change_names(paths)}
-    state = _publication_state(tuple(name.root for name in names)) if names else None
+    state = _publication_state(tuple(name.path for name in names)) if names else None
     if state is not None:
         if state.resolve(strict=True) != state:
             raise CommandPublicationRefused(f"{state}: the publication state must identify a private directory")
@@ -1512,7 +1520,7 @@ def pin_publication_checkout(checkout: Path, *outputs: Path) -> Generator[int]:
             _ = opened.callback(os.close, descriptor)
             names = {name: _publication_name(name) for name in path_change_names((checkout, *outputs))}
             if names:
-                _check_publication_roots(_publication_state(tuple(name.root for name in names)), names.values(),
+                _check_publication_roots(_publication_state(tuple(name.path for name in names)), names.values(),
                                          bind=True)
                 _recheck_publication_names(names)
             if not os.path.samestat(checkout.stat(follow_symlinks=False), os.fstat(descriptor)):
@@ -1528,7 +1536,7 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
                            shared: Collection[PublicationName] = ()) -> Generator[PublicationHold]:
     """Hold changed names exclusively. Hold shared names and ancestors shared."""
     requested = (*names, *shared)
-    state = _publication_state(tuple(name.root for name in requested)) if requested else None
+    state = _publication_state(tuple(name.path for name in requested)) if requested else None
     if state is not None:
         # Create the namespace before checking ancestors it can create.
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1706,7 +1714,7 @@ def publication_proof(operation: UUID, purpose: str, destination: PublicationNam
     """Verify the destination and find its outstanding journal on this host."""
     current = _publication_name(destination, allow_leaf_mount=not destination_is_managed)
     keys = {_publication_name(name).key for name in names}
-    state = _publication_state(tuple(key.root for key in keys))
+    state = _publication_state(_publication_key_paths(keys))
     path = _publication_journal(state, operation)
     with _open_pending_directory(path.parent) as directory:
         pending = _read_publication_reservation(path, directory)
@@ -1825,13 +1833,13 @@ def _publication_index(state: Path) -> PendingPublicationIndex:
 def pending_publication(purpose: str, names: Collection[PublicationName], *,
                         operation: UUID | None = None) -> PublicationReservation | None:
     """Find a journal by operation when the caller knows it."""
-    roots = {_publication_name(name).key.root for name in names}
+    paths = set(_publication_key_paths(_publication_name(name).key for name in names))
     hold = _publication_hold.get()
-    if not roots and isinstance(hold, LockedPublicationHold):
-        roots.update(key.root for key in hold.keys)
-    state = _publication_state(roots)
+    if not paths and isinstance(hold, LockedPublicationHold):
+        paths.update(_publication_key_paths(hold.keys))
+    state = _publication_state(paths)
     states = [state]
-    if operation is not None and not roots:
+    if operation is not None and not paths:
         with suppress(LiveBuildRootInTest):
             account = _account_publication_state(_publication_digest((socket.gethostname(),)))
             if account != state:
@@ -1863,7 +1871,7 @@ def pending_publication(purpose: str, names: Collection[PublicationName], *,
             if pending is not None:
                 raise ValueError("several staff publication journals match this operation")
             state, pending = candidate, journal
-        if pending is not None and _publication_state(tuple(key.root for key in pending.names)) != state:
+        if pending is not None and _publication_state(_publication_key_paths(pending.names)) != state:
             raise ValueError("the staff publication journal uses the wrong publication state")
         for folder, directory in directories:
             _require_current_pending_directory(folder, directory)
@@ -1877,7 +1885,7 @@ def publication_removal_use(names: Collection[PublicationName]) -> str:
         return ""
     hold = _publication_hold.get()
     state = (hold.state if isinstance(hold, LockedPublicationHold) and all(map(hold.covers, keys))
-             else _publication_state(tuple(key.root for key in keys)))
+             else _publication_state(_publication_key_paths(keys)))
     index = _publication_index(state)
     for key in keys:
         if (operation := index.overlaps(key)) is not None:

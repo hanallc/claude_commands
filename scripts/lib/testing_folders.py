@@ -33,7 +33,7 @@ def prepare_test_runs_parent(checkout: Path) -> PreparedTestRunsParent:
     """Prepare the selected checkout's parent for private test folders."""
     parent = build_folders.test_runs_parent(checkout)
     build_folders.make_test_runs_parent(parent)
-    with build_folders.test_run_publications(parent):
+    with build_folders.test_run_publications(parent, build_folders.active_test_run_folder()):
         build_folders.sweep_temporary_build_folders(parent, wait=False)
     return PreparedTestRunsParent(parent)
 
@@ -77,14 +77,16 @@ def _test_run_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
     old_tempdir = tempfile.tempdir
     request = build_folders.TestRunFolder(parent=build_folders.ExplicitBuildParent(parent))
     allocation = build_folders.temporary_build_folder(request)
+    # The run mark stays during removal, so read the outer run before the mark.
+    outer = build_folders.active_test_run_folder()
 
     def leave(kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None) -> bool:
-        with build_folders.test_run_publications(parent):
+        with build_folders.test_run_publications(parent, outer):
             return bool(allocation.__exit__(kind, error, trace))
 
     with ExitStack() as marker, ExitStack() as folder:
         # Create and remove the run folder in the host namespace. The run keeps its own namespace.
-        with build_folders.test_run_publications(parent):
+        with build_folders.test_run_publications(parent, outer):
             path = allocation.__enter__()
         _ = folder.push(leave)
         # Keep the mark until the folder's removal scan finishes.
