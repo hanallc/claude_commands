@@ -581,12 +581,24 @@ def remove_regional_gates(api: AwsCli, directory: Path, *, include_home: bool = 
     if manifest and len(ledger.rows(manifest, 'regions')) > 1:
         manifest['regions'] = ledger.rows(manifest, 'regions')[:1]
         write_text_atomic(manifest_path, json.dumps(manifest, sort_keys=True) + '\n')
+    removed = remove_regional_images(api, directory)
+    (directory / 'cpu-gate-image.json').unlink(missing_ok=True)
+    return changed or removed
+
+
+def remove_regional_images(api: AwsCli, directory: Path, *,
+                           keep_cpu_images: frozenset[tuple[str, str]] | None = None) -> bool:
+    """Remove recorded images and snapshots. When given a keep set, remove only superseded CPU images."""
     image_path = directory / 'regional-images.json'
     images = remote.read_record(image_path) if image_path.exists() else {}
+    changed = False
     for identity, value in list(images.items()):
         row = ledger.mapping(value)
-        target = api.in_region(ledger.text(row, 'region'))
+        region = ledger.text(row, 'region')
         image = ledger.text(row, 'image')
+        if keep_cpu_images is not None and (row.get('cpu_gate') is not True or (region, image) in keep_cpu_images):
+            continue
+        target = api.in_region(region)
         if 'snapshots' not in row:
             reply = target.call('describe-images', '--image-ids', image)
             row['snapshots'] = [ledger.text(ledger.mapping(mapping['Ebs']), 'SnapshotId')

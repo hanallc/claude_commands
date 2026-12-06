@@ -10,7 +10,8 @@ The former permanent `aws-build` target is absent.
 Cloud gates use `~/.local/state/build-targets/aws` without an `aws` target registration.
 `regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 The saved deployment record identifies the regions available for launch.
-Boxes boot the official NixOS image and fetch their tools at boot.
+CPU gates use the CPU image where deployment records a regional copy.
+Other gate boxes boot the official NixOS image and fetch their tools at boot.
 GPU trial boxes then import the prepared GPU system and reboot.
 
 `config/aws_target.conf` supplies the account spending caps and billing settings.
@@ -1084,7 +1085,9 @@ Results include `instance_running_at` when a cached instance identity document s
 The gate box gets `packages` from `config/cloud_gate.conf` at the deployment host's locked nixpkgs revision.
 The list includes bubblewrap, and the packages that the natedev tests need: noto-fonts and hack-font for the page width checks, imagemagick for `magick`, and firefox.
 The user approved these four packages on 2026-11-28: "add the fonts, the image tool and firefox to  the tools of the aws machine if it needs them".
-The box has no fonts of its own, so the boot script writes `fonts.conf` with the `share/fonts` folder of each pinned package and includes `/etc/fonts/fonts.conf`.
+On the official image, the boot script writes `fonts.conf` with the `share/fonts` folder of each pinned package.
+The CPU image includes the tool profile and `fonts.conf`.
+Both font files include `/etc/fonts/fonts.conf`.
 `FONTCONFIG_FILE` names that file for `gate-trial`.
 The boot script links each pinned tool into the system profile `/run/current-system/sw/bin`, and that folder comes first on the `gate-trial` PATH.
 So tools and `sys.executable` have the natedev paths, as the test fixtures expect.
@@ -1797,9 +1800,42 @@ It makes no quota request, paid API call, or local state write.
 The plan identity policy grants both read actions in `ReadSetupInputs`.
 `down` searches configured regions and regions in the saved manifest and stack records.
 It terminates boxes before it deletes their regional stacks.
-Then it deletes copied images and their snapshots.
+Then it deletes copied images, the Ohio CPU gate image, and their snapshots.
 `remove-images` changes the home image and keeps regional stacks and copied images.
 Copied image records permit cleanup after an interrupted deployment.
+
+### Deploy the CPU gate image
+
+Build the disposable image from this checkout on the deployment host.
+The build uses the same Nixpkgs revision and package outputs as the gate tool shell.
+The image adds the CPU gate profile and fonts to the headless NixOS Amazon image.
+
+```sh
+revision=$(scripts/lib/py -c 'from scripts.aws_target.aws_trial import host_nixpkgs_revision; print(host_nixpkgs_revision())')
+nix --extra-experimental-features 'nix-command flakes' build --impure --file scripts/aws_target/gate-image.nix --argstr revision "$revision" image --out-link result-cpu-gate
+scripts/lib/py scripts/aws_target/deploy.py gate-image --image result-cpu-gate --approve-resources
+scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources
+```
+
+`gate-image` registers one AMI in Ohio and saves its identity in `cpu-gate-image.json`.
+Approved `up` reads the source snapshot's full stored bytes and the current Standard snapshot rate for each configured region.
+It prints the monthly cost of one full copy in each region before it requests a copy.
+It stops if a copy costs more than USD 0.50 per month or the required size or price is unavailable.
+This estimate covers Standard snapshot storage.
+The source snapshot size comes from `FullSnapshotSizeInBytes`.
+The AWS Price List provides each regional rate.
+
+Approved `up` uses the existing regional image copy path for each configured region outside Ohio.
+It adds the CPU AMIs to the existing scaler policy and publishes them after the regional stacks are ready.
+It then deregisters superseded CPU AMIs and deletes their snapshots from the saved image records.
+Run the same approved `up` command again if a copy or deletion stops before completion.
+Running instances retain their own root volumes during this cleanup.
+The launch templates keep the official image for paired trials, GPU trials, and CPU gates without a recorded copy.
+If the package list changes, CPU gates fetch the configured tools until the new image is deployed.
+The CPU image supplies local tool paths at boot.
+Both CPU boot paths run the same bubblewrap probe and tool version checks.
+
+### Retire gate regions
 
 `deploy.py retire-gate-regions` lists the saved regional stacks outside the configured gate regions.
 With `--approve-destroy`, it takes the account stack lock and prompts once for the administrator passphrase.

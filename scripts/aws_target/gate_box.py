@@ -778,7 +778,12 @@ def user_data(links: dict[str, str], revision: str, lifetime_minutes: int, log_p
               module_time_limit_s: float, *, tool_paths: tuple[str, ...] = ()) -> str:
     """Run directly in amazon-init on each boot."""
     from scripts.lib import conf
-    if tool_paths:
+    image_tools = links.get('image_tools') == 'true'
+    shell = "nix --extra-experimental-features 'nix-command flakes' shell \"$@\" --command bash"
+    if image_tools:
+        prepare_tools = 'export PATH="/etc/gate-tools/profile/bin:$PATH"\n'
+        shell = 'bash'
+    elif tool_paths:
         from scripts.aws_target.gate_source import NIX_BINARY_CACHE
         prepare_tools = f'''set -- {shlex.join(tool_paths)}
 if ! nix --extra-experimental-features nix-command path-info --recursive "$@" >/dev/null 2>&1; then
@@ -805,14 +810,8 @@ fi
         downloads += download('request', 'request.json')
     production = bool(links.get('production'))
     # The boot script's 077 protects its files; tests expect the normal umask.
-    session = '''set +x +v
-umask 022
-''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-''' + downloads + f'''ln -sf "$(command -v bash)" /bin/bash
-ln -sf "$(command -v zsh)" /bin/zsh
-mkdir -p "$box_dir/tool-profile"
-cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"
-# Link each pinned tool into the profile, so tools and sys.executable have the natedev paths.
+    profile = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"
+''' if image_tools else '''# Link the pinned tools into the profile to use the natedev paths.
 tool_folders=
 old_ifs=$IFS
 IFS=:
@@ -825,23 +824,32 @@ for tool_folder in $tool_folders; do
         if [ -x "$tool" ] && [ ! -d "$tool" ]; then ln -sf "$tool" "$box_dir/tool-profile/"; fi
     done
 done
-ln -sf "$(command -v python3)" "$box_dir/tool-profile/python3"
-ln -sf "$(command -v chromium)" "$box_dir/tool-profile/google-chrome"
-mount --bind "$box_dir/tool-profile" /run/current-system/sw/bin
-chown -R gate-trial:users "$box_dir"
-# The test fixtures expect the natedev folder layout: /build and /session exist.
-install -d -m 1775 -o root -g users /build
-install -d -m 755 -o gate-trial -g users /session
-# The box has no fonts: fontconfig reads the font folders of the pinned packages, as natedev does.
-{{
+'''
+    fonts = '''cp /etc/gate-tools/profile/fonts.conf "$box_dir/fonts.conf"
+''' if image_tools else '''{
     printf '<?xml version="1.0"?>\\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\\n<fontconfig>\\n'
     printf '  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>\\n'
     for tool_output in $(nix --extra-experimental-features "nix-command flakes" path-info "$@"); do
         if [ -d "$tool_output/share/fonts" ]; then printf '  <dir>%s/share/fonts</dir>\\n' "$tool_output"; fi
     done
     printf '</fontconfig>\\n'
-}} > "$box_dir/fonts.conf"
-runuser -u gate-trial -- env HOME=/home/gate-trial XDG_RUNTIME_DIR=/run/user/$(id -u gate-trial) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u gate-trial)/bus bash -c '
+} > "$box_dir/fonts.conf"
+'''
+    session = '''set +x +v
+umask 022
+''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+''' + downloads + f'''ln -sf "$(command -v bash)" /bin/bash
+ln -sf "$(command -v zsh)" /bin/zsh
+mkdir -p "$box_dir/tool-profile"
+cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"
+{profile}ln -sf "$(command -v python3)" "$box_dir/tool-profile/python3"
+ln -sf "$(command -v chromium)" "$box_dir/tool-profile/google-chrome"
+mount --bind "$box_dir/tool-profile" /run/current-system/sw/bin
+chown -R gate-trial:users "$box_dir"
+# The test fixtures expect the natedev folder layout: /build and /session exist.
+install -d -m 1775 -o root -g users /build
+install -d -m 755 -o gate-trial -g users /session
+{fonts}runuser -u gate-trial -- env HOME=/home/gate-trial XDG_RUNTIME_DIR=/run/user/$(id -u gate-trial) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u gate-trial)/bus bash -c '
 tool_path=$PATH
 unset __NIXOS_SET_ENVIRONMENT_DONE __ETC_PROFILE_SOURCED
 . /etc/profile
@@ -901,7 +909,7 @@ id -u gate-trial >/dev/null 2>&1 || useradd -m -g users gate-trial
 loginctl enable-linger gate-trial
 export PYTHONUNBUFFERED=1
 printf '%s stage=tool preparation\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-{prepare_tools}nix --extra-experimental-features 'nix-command flakes' shell "$@" --command bash -ec {shlex.quote(session)} gate-tools "$@"
+{prepare_tools}{shell} -ec {shlex.quote(session)} gate-tools "$@"
 '''
 
 
