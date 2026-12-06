@@ -307,6 +307,7 @@ class SnapshotListHandoffs:
     keys: answer_sources.ReviewHandoffKeys
     rows: dict[str, answer_sources.ReviewHandoffRows]
     numbered_reviews: tuple[ReviewItem, ...]
+    investigation_history: review_items.LinkedInvestigationHistory
 
 
 class NoSnapshotListHandoffs(Enum):
@@ -886,9 +887,30 @@ def track_list_folders(sources: ReviewSourceStamps) -> None:
                 sources.append(folder)
 
 
+@dataclass(frozen=True)
+class ListReviewPublicationInputs:
+    """Keep the requested List links and the sources that supplied them."""
+
+    request: ListReviewKeys
+    sources: ReviewSourceStamps
+
+    @classmethod
+    def read(cls) -> ListReviewPublicationInputs:
+        sources = ReviewSourceStamps()
+        rows = the_list.display_list_records(include_closed=False, sources=sources,
+                                            on_read_error=lambda path, error: sources.skipped(path, '', error))
+        return cls(ListReviewKeys.for_items(row.item for row in rows), sources)
+
+    @property
+    def investigation_history(self) -> review_items.LinkedInvestigationHistory:
+        return review_items.LinkedInvestigationHistory(frozenset(
+            key for identity in self.request.open if (key := review_key(identity)).startswith('investigation/')))
+
+
 class SnapshotReviewRecords(NamedTuple):
     cards: list[ReviewItem]
     numbered_reviews: tuple[ReviewItem, ...]
+    list_publication: ListReviewPublicationInputs
 
 
 def moved_question(item: ReviewItem) -> bool:
@@ -903,9 +925,11 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
     documents = tuple(dict.fromkeys(doc for member in members.rows if isinstance(member.doc, staff.LiveDoc)
                                     if (doc := record_store.local_document(member)) is not None))
     questions = review_items.question_items(members, documents, zone=zone, sources=sources)
-    reports = review_items.investigation_items(members, zone=zone, sources=sources)
     active = review_items.selected_states('active')
     changes = review_items.change_items(root, members, zone=zone, states=active, sources=sources)
+    list_publication = ListReviewPublicationInputs.read()
+    reports = review_items.investigation_items(members, zone=zone, sources=sources,
+                                               history=list_publication.investigation_history)
     proposals = review_items.proposal_items(members, documents, zone=zone, states=active, sources=sources,
                                             include_registered=True)
     efficiencies = review_items.efficiency_items(members, documents, zone=zone, states=active, sources=sources)
@@ -919,7 +943,7 @@ def snapshot_review_records(root: Path, members: staff.StaffSnapshot, zone: Zone
     numbered = review_items.ordered([item for item in items
                                      if item.type in (*review_items.QUESTION_TYPES, *review_items.INVESTIGATION_TYPES)],
                                     sources, zone)
-    return SnapshotReviewRecords(cards, tuple(numbered))
+    return SnapshotReviewRecords(cards, tuple(numbered), list_publication)
 
 
 def linked_review_keys(item: the_list.ListItem) -> tuple[str, ...]:
@@ -956,13 +980,12 @@ def read_linked_project_records(root: Path, kind: str, key: str, value: str, mem
 
 
 def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members: staff.StaffSnapshot,
-                         zone: ZoneInfo, sources: ReviewSourceStamps, numbered_reviews: tuple[ReviewItem, ...]
+                         zone: ZoneInfo, sources: ReviewSourceStamps, numbered_reviews: tuple[ReviewItem, ...],
+                         publication: ListReviewPublicationInputs
                          ) -> tuple[dict[ListReviewKey, ReviewItem], frozenset[Path]]:
     """Publish the Review records that open List items use."""
-    inputs = ReviewSourceStamps()
-    rows = the_list.display_list_records(include_closed=False, sources=inputs,
-                                        on_read_error=lambda path, error: inputs.skipped(path, '', error))
-    request = ListReviewKeys.for_items(row.item for row in rows)
+    inputs = publication.sources
+    request = publication.request
     numbered_keys = {key for identity in request.open
                      if (key := review_key(identity)).startswith(('question/', 'investigation/'))}
     request = replace(request, open=frozenset(request.open - (records.keys() - numbered_keys)))
@@ -1024,13 +1047,13 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     submission_keys: dict[str, str] = {}
     unavailable_cards: set[str] = set()
     status = change_page.DeliveryStatus(root)
-    items, numbered_reviews = snapshot_review_records(root, members, zone, sources)
+    items, numbered_reviews, list_publication = snapshot_review_records(root, members, zone, sources)
     track_list_folders(sources)
     notices_before_handoffs = len(sources.notices)
     keys = answer_sources.ReviewHandoffKeys.from_items(items, sources)
     handoff_rows = keys.read(sources)
     items = answer_sources.project_review_handoffs(items, keys, handoff_rows, zone, members, sources)
-    handoffs = (SnapshotListHandoffs(keys, handoff_rows, numbered_reviews)
+    handoffs = (SnapshotListHandoffs(keys, handoff_rows, numbered_reviews, list_publication.investigation_history)
                 if len(sources.notices) == notices_before_handoffs and len(keys.reports) == len(items)
                 else NoSnapshotListHandoffs.UNAVAILABLE)
     action_folder = ActionStore().folder
@@ -1069,7 +1092,8 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     later = record_table.park_settings(settings)
     title_limit = conf.read_or_repository('production').whole('question_title_max_chars')
     log_max_height = record_table.log_max_height_rem(settings)
-    list_records, list_sources = publish_list_records(root, records, members, zone, sources, numbered_reviews)
+    list_records, list_sources = publish_list_records(
+        root, records, members, zone, sources, numbered_reviews, list_publication)
     notices = tuple(sources.notices.values())
     action_notices = tuple(review_items.utf8_display(f'{failure.source}: {failure.reason}') for failure in actions.unavailable)
     snapshot = ReviewSnapshot('',records,entries,members,
@@ -1113,6 +1137,9 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
         allowed = {index.name, index.with_suffix('.lock').name, index.with_suffix('.stamps').name}
         if before is None or after is None or any(name not in allowed for name, _ in before ^ after):
             raise ValueError('A source outside the List changed in the state folder.')
+    publication = ListReviewPublicationInputs.read()
+    if publication.investigation_history.keys - previous.investigation_history.keys:
+        raise ValueError('A new List link needs Investigation history.')
     rows = previous.keys.read(sources)
     replaced_list_folder = any(path != root and path.name == 'list' and stamp[:3] != snapshot.source_stamps[path][:3]
                                for path, stamp in moved.items())
@@ -1132,7 +1159,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
             updated[key] = fresh
     records = {**snapshot.records, **updated} if updated else snapshot.records
     list_records, list_sources = publish_list_records(
-        review_root, records, snapshot.members, snapshot.zone, sources, previous.numbered_reviews)
+        review_root, records, snapshot.members, snapshot.zone, sources, previous.numbered_reviews, publication)
     if sources.notices:
         raise ValueError('A List handoff source could not be read.')
     # Keep the stamps from before the read. Another write during the read will trigger the next update.
