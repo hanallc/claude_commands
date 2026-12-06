@@ -2996,6 +2996,32 @@ else:
                                  [(BERTH_CLAIMS["director"],)])
         self.assertTrue(record.is_file())
 
+    def test_holder_run_with_a_retired_owner_does_not_stop_the_release(self) -> None:
+        self.sync()
+        path = self.sources[0]
+        rule = self.assign_ticket("1583", path)
+        self.checkpoint_ticket("1583", path, rule)
+        calls = self.fake_berth_release(directors=("director",))
+        runs = self.root / "runs"
+        run = runs / "retired"
+        directory = phase_reservation.phase_directory(run, "4")
+        record = directory / phase_reservation.STATE_FILE
+        _ = phase_reservation.enroll(directory, "4", "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.unit))
+        self.assertTrue(phase_reservation.record_active(
+            directory, phase_reservation.Acquisition(BERTH_CLAIMS["unlinked-phase"], "retired-run", self.tip)))
+        retired = "fc0ab8f8-54e4-4c8e-9eed-89b6be9766d0"
+        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({unit_runs.OWNER_FIELD: retired}))
+        skipped = (f"style_ledger: skipped holder run {str(run.resolve())!r} with no staff owner {retired} "
+                   f"from record {str(record)!r}")
+        errors = io.StringIO()
+        with (self.ledger() as ledger, mock.patch.object(unit_runs, "run_roots", return_value=(runs,)),
+              mock.patch.object(berth_board, "read_board", side_effect=read_berth_board), redirect_stderr(errors)):
+            self.merge_ticket("1583")
+            self.assertEqual(ledger.ticket_get("1583")["state"], "merged")
+        self.assertEqual(errors.getvalue().splitlines().count(skipped), 1, errors.getvalue())
+        self.assertEqual(self.released(calls), ["director"])
+
     def test_removed_checkout_on_the_board_does_not_stop_the_release(self) -> None:
         self.sync()
         path = self.sources[0]

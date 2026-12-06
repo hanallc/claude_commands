@@ -631,6 +631,7 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   A missing checkout in another run is skipped if the ledger does not name that run.
   The warning names the checkout and the phase record.
   A Berth board claim with a missing checkout is skipped with the same warning.
+  A run in another unit whose owner has no staff row is skipped with a warning that names the run and the phase record.
   Each claim ID must have Berth's canonical UUIDv7 form.
   Only a phase release can send a claim named by a phase record to Berth.
   A read error, invalid record or disagreement about a holder keeps the release pending.

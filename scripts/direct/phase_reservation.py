@@ -1181,14 +1181,19 @@ def holder_path(path: Path) -> Path:
     return resolved
 
 
+def _report_skip(reported: set[tuple[Path, str]], path: Path, line: str) -> None:
+    """Print one skip line once for each path and reason."""
+    if (path, line) not in reported:
+        print(f"style_ledger: {line}", file=sys.stderr)
+        reported.add((path, line))
+
+
 def existing_holder(checkout: Path, source: str, reported: set[tuple[Path, str]]) -> Path | None:
     """Resolve a holder checkout. Report a removed checkout once and return None."""
     try:
         return holder_path(checkout)
     except FileNotFoundError:
-        if (checkout, source) not in reported:
-            print(f"style_ledger: skipped missing holder checkout {str(checkout)!r} from {source}", file=sys.stderr)
-            reported.add((checkout, source))
+        _report_skip(reported, checkout, f"skipped missing holder checkout {str(checkout)!r} from {source}")
         return None
 
 
@@ -1203,6 +1208,10 @@ def _phase_record_worktree(directory: Path, run: Path, record: Path, saved: Path
     if unit_runs.OWNER_FIELD in fields:
         reference = _required_field(run / unit_runs.STATE_FILE, fields, unit_runs.OWNER_FIELD, record="run record")
         recorded = by_id.get(reference)
+        if recorded is None and not keep_missing:
+            _report_skip(reported, run,
+                         f"skipped holder run {str(run)!r} with no staff owner {reference} from record {str(record)!r}")
+            return None
         if recorded is None or recorded.kind not in ("unit", "showrunner"):
             raise StateRefused(f"{run}: staff has no run owner {reference}")
         if owner is not None and owner.id != recorded.id:
