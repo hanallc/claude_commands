@@ -1539,6 +1539,7 @@ class HeldReservationRelease:
 
     line: str
     still_held: bool
+    holder_claim: bool = False
 
 
 @dataclass(frozen=True)
@@ -3240,6 +3241,7 @@ class Ledger:
         if access == LedgerAccess.READ_WRITE:
             database.parent.mkdir(parents=True, exist_ok=True)
         self._staff_resolver: session_staff.RowResolver | None = resolver
+        self._reported_stale_phase_holders: set[tuple[Path, Path]] = set()
         self._connection: sqlite3.Connection = (
             sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=BUSY_TIMEOUT_SECONDS)
             if access != LedgerAccess.READ_WRITE else sqlite3.connect(database, timeout=BUSY_TIMEOUT_SECONDS))
@@ -5690,8 +5692,7 @@ class Ledger:
     def ticket_merge(self, id: str) -> TicketMergeResult:
         """Save holder releases and merge the ticket in one transaction.
 
-        Return a pending release if the holder lookup fails. The ticket stays checkpointed.
-        If a peer phase record is unreadable, save the candidates for the retry and merge the ticket.
+        Report holder lookup failures after the merge. Retry only the saved claim IDs.
         A completed merge returns the findings that wait for a person to mark them built.
         """
         ticket = self._ticket(id)
@@ -5931,7 +5932,7 @@ class Ledger:
                 return True
         return False
 
-    def _holder_release_exclusions(self, worktree: Path, candidates: set[str]) -> set[str]:
+    def _holder_release_exclusions(self, unit: str, worktree: Path, candidates: set[str]) -> set[str]:
         """Read the claims that only a phase may release."""
         from scripts.direct import phase_reservation
 
@@ -5955,7 +5956,7 @@ class Ledger:
                 except (OSError, ValueError) as error:
                     raise _HolderReleaseCheckRefused(f"ticket {ticket}: {error}") from error
                 checked.add(directory)
-            holders = phase_reservation.phase_claim_holders(checked)
+            holders = phase_reservation.phase_claim_holders(checked, unit, self._reported_stale_phase_holders)
             if self._has_berth_table("ticket_berth_claims"):
                 exact = cast(list[tuple[object, str, str | None]], self._connection.execute(
                     "SELECT c.reservation,c.worktree,t.state FROM ticket_berth_claims c LEFT JOIN tickets t ON t.id=c.ticket "
@@ -5984,6 +5985,9 @@ class Ledger:
             if session:
                 directory = phase_reservation.phase_directory(Path(session), phase)
                 _ = phase_reservation.saved_ticket_claim(directory, id)
+        except (OSError, ValueError) as error:
+            return HeldReservationRelease(f"ticket {id}: berth holder release stays pending: {error}", True)
+        try:
             journal = self.git_common_directory(self.repo) / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE
             try:
                 _ = journal.stat()
@@ -6020,7 +6024,7 @@ class Ledger:
             try:
                 if peer_error is not None:
                     raise peer_error
-                excluded = self._holder_release_exclusions(worktree, set(claims))
+                excluded = self._holder_release_exclusions(unit, worktree, set(claims))
             except _HolderReleaseCheckRefused:
                 self._save_holder_releases(id, worktree, claims)
                 raise
@@ -6028,8 +6032,8 @@ class Ledger:
             if claims:
                 self._save_holder_releases(id, worktree, claims)
             return None
-        except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error, subprocess.SubprocessError, staff.StaffRefused) as error:
-            return HeldReservationRelease(f"ticket {id}: berth holder release stays pending: {error}", True)
+        except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError, staff.StaffRefused) as error:
+            raise _HolderReleaseCheckRefused(str(error)) from error
 
     def _save_holder_releases(self, id: str, worktree: Path, claims: list[str]) -> None:
         self._save_ticket_berth_worktree(id, worktree)
@@ -6108,14 +6112,16 @@ class Ledger:
                             "SELECT reservation FROM ticket_berth_releases WHERE worktree=?", (worktree,)).fetchall())
                         candidates = {phase_reservation.berth_claim_id(value, "saved holder claim") for (value,) in claim_rows}
                         needed = (self._holder_has_live_ticket(ticket, unit, holder)
-                                  or reservation in self._holder_release_exclusions(holder, candidates))
+                                  or reservation in self._holder_release_exclusions(unit, holder, candidates))
                     except _HolderReleaseCheckRefused as error:
-                        pending = HeldReservationRelease(f"ticket {ticket}: holder releases stay pending: {error}", True)
+                        pending = HeldReservationRelease(f"ticket {ticket}: holder releases stay pending: {error}",
+                                                         True, holder_claim=True)
                         if pending not in releases:
                             releases.append(pending)
                         continue
                     except (OSError, ValueError, TypeError, RuntimeError, staff.StaffRefused) as error:
-                        releases.append(HeldReservationRelease(f"ticket {ticket}: berth holder release stays pending: {error}", True))
+                        releases.append(HeldReservationRelease(f"ticket {ticket}: berth holder release stays pending: {error}",
+                                                               True, holder_claim=True))
                         continue
                     if needed:
                         _ = self._connection.execute("DELETE FROM ticket_berth_releases WHERE reservation=?", (reservation,))
@@ -6123,14 +6129,12 @@ class Ledger:
                     release = self._release_berth_claim(f"ticket {ticket}, holder {worktree}", reservation, Path(worktree))
                     if not release.still_held:
                         _ = self._connection.execute("DELETE FROM ticket_berth_releases WHERE reservation=?", (reservation,))
-                    releases.append(release)
+                    releases.append(replace(release, holder_claim=True))
         return tuple(releases)
 
-    def retry_merged_berth_releases(self) -> None:
-        """Stop selection if Berth cannot confirm a release."""
-        pending = tuple(release.line for release in self.release_merged_reservations() if release.still_held)
-        if pending:
-            raise LedgerError("\n".join(pending))
+    def retry_merged_berth_releases(self) -> tuple[str, ...]:
+        """Retry saved releases and return the reports for claims still held."""
+        return tuple(release.line for release in self.release_merged_reservations() if release.still_held)
 
     def _clear_released_berth_claim(self, id: str, reservation: str, worktree: Path, session: str, phase: str) -> bool:
         if not session:
@@ -9598,6 +9602,7 @@ class Ledger:
                         continue
                     changes.append(f"ticket {id}: checkpointed -> merged")
                     if isinstance(not_built, MergedWithPendingHolderRelease):
+                        changes.append(not_built.line)
                         not_built = not_built.not_built
                     changes.extend(not_built_line(self.repo, item) for item in not_built)
                 elif state == "assigned":
@@ -10643,7 +10648,8 @@ def refill_lock(repo: Path) -> Generator[None]:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if location.database.is_file():
             with Ledger(location.repo, location.database, common_directory=location.common_directory) as ledger:
-                ledger.retry_merged_berth_releases()
+                for line in ledger.retry_merged_berth_releases():
+                    print(f"style_ledger: {line}", file=sys.stderr)
         yield
 
 
@@ -10989,18 +10995,25 @@ def main() -> None:
                     if isinstance(merged, HeldReservationRelease):
                         print(f"style_ledger: {merged.line}; rerun ticket merge", file=sys.stderr)
                         raise SystemExit(2)
-                    release_errors: list[str] = []
+                    pending_holder = ""
                     if isinstance(merged, MergedWithPendingHolderRelease):
+                        pending_holder = merged.line
                         merged = merged.not_built
                     for item in merged:
                         print(not_built_line(ledger.repo, item))
                     releases = ledger.release_merged_reservations(args.id)
                     if ledger.sync_waits():
                         _wake_sync_waiters(ledger.repo, args.id)
+                    release_errors: list[str] = []
+                    if pending_holder and all(release.line != pending_holder for release in releases):
+                        print(f"style_ledger: {pending_holder}", file=sys.stderr)
                     for release in releases:
                         if not release.still_held:
                             print(release.line)
-                    release_errors.extend(f"{release.line}; rerun ticket merge" for release in releases if release.still_held)
+                        elif release.holder_claim:
+                            print(f"style_ledger: {release.line}", file=sys.stderr)
+                        else:
+                            release_errors.append(f"{release.line}; rerun ticket merge")
                     if release_errors:
                         raise LedgerError("\n".join(release_errors))
                 elif args.action == "drop":

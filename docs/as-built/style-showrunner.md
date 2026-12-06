@@ -621,12 +621,15 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   If no assigned or checkpointed ticket uses that worktree, the merge saves its current Berth claim IDs.
   This includes director claims without a session mapping.
   The merge saves the IDs and marks the ticket merged in one transaction.
-  If the lookup fails, the ticket stays checkpointed and the merge reports a pending release.
+  A holder lookup failure permits the merge and produces a warning.
+  A read failure for the merging ticket’s own checkpoint record still stops the merge.
   The merge validates its ticket's phase record before it changes the ticket state.
   Merge capture and retry use the same phase claim check.
   The check reads the saved claims, ticket phase references and pending checkpoint publications.
   It scans the configured run roots and the runs that staff or the ledger name.
   It compares the directory lists before and after it reads the phase records.
+  A missing checkout in another run is skipped if the ledger does not name that run.
+  The warning names the checkout and the phase record.
   Each claim ID must have Berth's canonical UUIDv7 form.
   Only a phase release can send a claim named by a phase record to Berth.
   A read error, invalid record or disagreement about a holder keeps the release pending.
@@ -640,7 +643,8 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   A phase record failure permits the edit and writes to `cargo-berth/style-claim-errors.log` in the common Git directory.
   A release refusal keeps the saved claim ID pending.
   Refill retries saved releases under its lock before it reads the board for selection.
-  Refill leaves queued tickets in place if Berth cannot confirm release.
+  A holder release that stays pending produces a warning after merge.
+  Refill reports pending releases and continues selection with current Berth protection.
   Never stage plans, `docs/style-production/` or pinned rules.
 - **N=1 no-change ticket:** one assigned ticket with no tracked diff makes no commit.
   Verify `git merge-base --is-ancestor HEAD refs/heads/<receiving branch>`.
