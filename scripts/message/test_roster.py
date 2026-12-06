@@ -1998,7 +1998,7 @@ class RosterTests(unittest.TestCase):
                 self.assertEqual([entry.name for entry in reviewers],
                                  ["Staff reviewer", "Staff reviewer"] if owned else ["", ""])
 
-    def test_the_roster_recognizes_the_simplify_status_writer(self) -> None:
+    def test_the_roster_reads_an_atomically_written_review_status(self) -> None:
         from scripts.lib.atomic_file import write_text_atomic
 
         write_text_atomic(self.director_run / "review_status_adversary", "reviewing\n")

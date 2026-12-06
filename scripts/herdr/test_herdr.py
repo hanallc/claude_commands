@@ -9,7 +9,7 @@ from importlib import import_module
 import io
 import ctypes
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -1625,14 +1625,14 @@ class PromptSubmissionTests(unittest.TestCase):
 
     def test_inaccessible_projects_directory_blocks_an_opening_send(self) -> None:
         self.submit_on_type = True
-        iterdir = Path.iterdir
+        scandir = os.scandir
 
-        def list_projects(path: Path) -> Iterable[Path]:
-            if path == self.transcript.config_dir / "projects":
+        def list_projects(path: str | os.PathLike[str]) -> object:
+            if Path(path) == self.transcript.config_dir / "projects":
                 raise PermissionError("fixture projects directory denied")
-            return iterdir(path)
+            return scandir(path)
 
-        with patch.object(Path, "iterdir", list_projects):
+        with patch.object(os, "scandir", side_effect=list_projects):
             outcome = self.submit(timeout_ms=1000)
         assert isinstance(outcome, herdr.PromptNotSubmitted)
         self.assertIn("transcript unreadable", outcome.reason)

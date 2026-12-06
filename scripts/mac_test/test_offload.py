@@ -4007,8 +4007,11 @@ select.select([], [], [], 2)
                 second = replace(submitted, episode=peer.episode, since=peer.since, identity=peer.identity,
                                  owner=placement.SubmittingOwner(server.host, peer.owner.pid, peer.owner.start_time))
                 key = server.host_evidence_key(second, assignment.destination)
+                attempt_key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+                report = server.assignments[attempt_key].terminal_report
+                assert isinstance(report, placement.TerminalAttemptReport)
                 server.publish_host_evidence(placement.FreshHostEvidence(
-                    key, admission.clock.now(), "", placement.AllowedHost()))
+                    key, report.received_at, "", placement.AllowedHost()))
                 replies.extend(server.handle_request(second))
                 admission.clock.advance(1)
                 server.publish_host_evidence(placement.FreshHostEvidence(

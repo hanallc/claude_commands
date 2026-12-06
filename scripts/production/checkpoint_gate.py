@@ -107,6 +107,7 @@ class RedStep(NamedTuple):
 
     step: CheckpointTestStep
     names: frozenset[str]
+    mac_only: bool = False
 
 
 class RedCheckpointTests(Stop):
@@ -357,6 +358,21 @@ def red_names(command: Sequence[str], output: str) -> frozenset[str]:
     return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] != "0") - green
 
 
+def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[str],
+                 names: frozenset[str]) -> bool:
+    """Require a Mac guest result with named test failures."""
+    if not names or result.returncode != 1 or not is_gate_command(step.command):
+        return False
+    lines = result.stderr.splitlines()
+    # gate.py writes this heading before the failed Mac Linux guest jobs.
+    if "Mac Linux guest gate failed" not in lines or any(line.startswith("REFUSED: ") for line in lines):
+        return False
+    guest_jobs = "\n".join(lines[lines.index("Mac Linux guest gate failed") + 1:])
+    failures = [(match[1], match[2]) for match in GATE_RED.finditer(guest_jobs) if match[2] != "0"]
+    return (names == frozenset(name for name, _ in failures)
+            and all(name.endswith(".py") and status == "1" for name, status in failures))
+
+
 def gate_rerun_red(command: Sequence[str], output: str) -> frozenset[str]:
     """Read modules that failed before passing a rerun."""
     return frozenset(GATE_GREEN_ALONE.findall(output)) if runs_gate(command) else frozenset()
@@ -463,9 +479,10 @@ def split_base_red(red: RedCheckpointTests, base_steps: Sequence[CheckpointTestS
             elif not red_step.names:
                 base.append(red_step)
             else:
-                on_base = red_names(step.command, result.stdout + result.stderr) & red_step.names
+                base_names = red_names(step.command, result.stdout + result.stderr)
+                on_base = base_names & red_step.names
                 if on_base:
-                    base.append(RedStep(step, on_base))
+                    base.append(RedStep(step, on_base, red_step.mac_only and mac_gate_red(step, result, base_names)))
                 if red_step.names - on_base:
                     unit.append(RedStep(step, red_step.names - on_base))
     return SplitRed(tuple(unit), tuple(base))
@@ -572,7 +589,7 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
     log.parent.mkdir(parents=True, exist_ok=True)
     if not steps:
         log.touch(exist_ok=True)
-    failed: list[tuple[CheckpointTestStep, frozenset[str], frozenset[str]]] = []
+    failed: list[tuple[RedStep, frozenset[str]]] = []
     count = 0
     for count, (step, result) in enumerate(initial_test_results(steps, log, merge_head=merge_head), 1):
         output_text = result.stdout + result.stderr
@@ -582,9 +599,10 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
             if not retry_failed_steps:
                 report("test", "ok", f"{count} commands ran; 1 red; log {log}")
                 raise unit_red((RedStep(step, names | rerun_red),), log)
-            failed.append((step, failed_tests(output_text), names))
+            failed.append((RedStep(step, names, mac_gate_red(step, result, names)), failed_tests(output_text)))
     red_steps: list[RedStep] = []
-    for step, tests, first_names in failed:
+    for first, tests in failed:
+        step = first.step
         name, command, folder = step
         # Run only the known flaky tests when they cause the failure.
         alone = bool(tests) and tests <= flaky_tests
@@ -600,8 +618,9 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
             _ = production_log.append_lines(production.log, (f"- {datetime.now(production.zone):%H:%M %Z}: {note}",))
         else:
             # The rerun decides which names stay red; the first run names them when the rerun names none.
-            names = red_names(command, result.stdout + result.stderr) or first_names
-            red_steps.append(RedStep(step, names))
+            names = red_names(command, result.stdout + result.stderr)
+            mac_only = first.mac_only and names <= first.names and mac_gate_red(step, result, names)
+            red_steps.append(RedStep(step, names or first.names, mac_only))
     report("test", "ok", f"{count} commands ran; {len(failed)} red; log {log}")
     if red_steps:
         raise unit_red(tuple(red_steps), log)

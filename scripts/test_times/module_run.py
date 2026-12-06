@@ -1210,7 +1210,7 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
                 TimedRunner.read_contents = set()
                 sys.addaudithook(RepositoryReadAudit(Path(__file__).absolute().parents[2], TimedRunner.scanned_folders,
                                                     TimedRunner.read_contents))
-            used_log = os.environ.get(USED_READS_LOG, "")
+            used_log = os.environ.pop(USED_READS_LOG, "")
             roots = record_roots(Path(__file__).absolute().parents[2],
                                             Path(os.environ.get("TMPDIR", "/tmp")))
             if used_log:

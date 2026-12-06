@@ -77,6 +77,7 @@ OWNER_LOG = "owner.log"
 FILE_WORDS = frozenset({"write", "edit", "multiedit", "notebookedit"})
 # Any other Claude Code tool name stall_watch.py records: "WebFetch", "mcp__brp__brp_launch".
 TOOL_NAME = re.compile(r"[A-Z][A-Za-z]+|mcp__\S+")
+CLASSIFIER_REFUSAL = "Permission for this action was denied by the Claude Code auto mode classifier."
 
 Kind = Literal["prompt", "auto_mode"]
 Status = Literal["open", "started", "fixed"]
