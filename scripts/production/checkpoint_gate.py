@@ -9,7 +9,7 @@ import shutil
 import signal
 import subprocess
 import tomllib
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime
@@ -173,25 +173,17 @@ def checkpoint_gate_targets(command: Sequence[str], folder: Path) -> tuple[str, 
     # Many commands import this module and run no gate; first_step adds about 0.06 CPU s (cache on), so it loads here.
     from scripts.build_queue.first_step import FirstStepRefused, gate_targets
     try:
-        return gate_targets(command, folder).names
+        start = copies.gate_program_start(command)
+        with copies.gate_target_environment(copies.gate_assignments(command[:start]), folder):
+            return gate_targets(command[start:], folder).names
     except FirstStepRefused as error:
         reason = str(error)
         raise Stop("test", "blocked", reason, reason) from error
 
 
-def gate_program_start(command: Sequence[str]) -> int:
-    """Skip the env prefix and its assignments before identifying a gate."""
-    if not command or Path(command[0]).name != "env":
-        return 0
-    start = 1
-    while start < len(command) and "=" in command[start]:
-        start += 1
-    return start
-
-
 def is_gate_command(command: Sequence[str]) -> bool:
     """Name gate.py as the program after an env prefix."""
-    return command_program(command[gate_program_start(command):]) in GATE_SCRIPTS
+    return command_program(gate_command_words(command)) in GATE_SCRIPTS
 
 
 def gate_copy_command(command: Sequence[str]) -> list[str]:
@@ -208,17 +200,17 @@ def gate_copy_command(command: Sequence[str]) -> list[str]:
 
 
 def gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) -> list[str]:
-    """Place a gate in its prepared checkout and keep its environment and lease.
+    """Place a gate in its prepared checkout and keep the existing copy leases.
 
     gate-step reads the configured targets itself: names passed here would ask the queue
     for named machines, which only a showrunner can do (List 845).
     """
     scripts = Path(__file__).resolve().parents[1]
-    start = gate_program_start(command)
-    return [*command[:start], str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "gate-step",
-            "--repo", str(folder.resolve()),
+    start = copies.gate_program_start(command)
+    return [str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "gate-step",
+            "--repo", str(folder.absolute()),
             *(word for fd in locks for word in ("--lease-fd", str(fd))),
-            "--", *command[start:]]
+            *command[:start], "--", *command[start:]]
 
 
 class GateStepLaunch(NamedTuple):
@@ -227,6 +219,14 @@ class GateStepLaunch(NamedTuple):
     folder: Path
     locks: tuple[int, ...]
     environment: dict[str, str]
+
+
+def supervisor_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """Keep a relative parent configuration path valid in the checkout."""
+    result = dict(environment)
+    if config := result.get("CONF_DIR"):
+        result["CONF_DIR"] = str(Path(config).expanduser().absolute())
+    return result
 
 
 def run_gate_step_commands(launches: Sequence[GateStepLaunch]) -> tuple[subprocess.CompletedProcess[str], ...]:
@@ -246,7 +246,7 @@ def run_gate_step_commands(launches: Sequence[GateStepLaunch]) -> tuple[subproce
         try:
             for launch in launches:
                 children.append(running.enter_context(subprocess.Popen(
-                    launch.command, cwd=launch.folder, env=launch.environment, stdout=subprocess.PIPE,
+                    launch.command, cwd=launch.folder, env=supervisor_environment(launch.environment), stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, text=True, pass_fds=launch.locks)))
             readers.extend(Thread(target=drain, args=(index,), daemon=True) for index in range(len(children)))
             for reader in readers:
@@ -273,7 +273,7 @@ def run_gate_step_commands(launches: Sequence[GateStepLaunch]) -> tuple[subproce
 def run_gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
     """Interrupt the supervisor so it can stop and reap its gate."""
     with subprocess.Popen(command, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, pass_fds=locks) as child:
+                          text=True, pass_fds=locks, env=supervisor_environment(os.environ)) as child:
         try:
             stdout, stderr = child.communicate()
         except BaseException:
@@ -310,18 +310,19 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
     locks = copies.COMMAND_LOCKS.get()
     submitted = command
     scripts = Path(__file__).resolve().parents[1]
-    start = gate_program_start(command)
+    start = copies.gate_program_start(command)
     use_copy = bool(merge_head) and is_gate_command(command)
-    targets = () if use_copy else checkpoint_gate_targets(command, folder)
     if use_copy:
-        submitted = [*command[:start], str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "run",
-                     "--repo", str(folder.resolve()), "--commit", merge_head, "--",
+        submitted = [str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "run",
+                     "--repo", str(folder.resolve()), "--commit", merge_head, *command[:start], "--",
                      *gate_copy_command(command[start:])]
-    elif targets:
-        submitted = gate_step_command(command, folder, locks)
     try:
-        if targets:
+        if not use_copy and is_gate_command(command) and checkpoint_gate_targets(command, folder):
+            submitted = gate_step_command(command, folder, locks)
             return run_gate_step_command(submitted, folder, locks)
+        if use_copy and (config := os.environ.get("CONF_DIR")) and not Path(config).expanduser().is_absolute():
+            return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
+                                  env=supervisor_environment(os.environ))
         return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks)
     except OSError as error:
         if raise_start_errors and not use_copy:
@@ -363,12 +364,7 @@ def gate_rerun_red(command: Sequence[str], output: str) -> frozenset[str]:
 
 def gate_command_words(command: Sequence[str]) -> Sequence[str]:
     """Read the gate command after a leading env with assignments."""
-    if not command or Path(command[0]).name != "env":
-        return command
-    index = 1
-    while index < len(command) and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", command[index]):
-        index += 1
-    return command[index:]
+    return command[copies.gate_program_start(command):]
 
 
 def batch_module_command(red: RedStep, checkout: Path, probe: Path) -> list[str] | None:

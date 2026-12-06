@@ -798,7 +798,8 @@ class LeasedCargoGroup(Enum):
 
 
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
-                         lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup) -> ConfirmedDeletion:
+                         lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup, *,
+                         reserved_stage: Path | None = None) -> ConfirmedDeletion:
     freed = removed = 0
     device_bytes: dict[int, int] = {}
 
@@ -820,7 +821,8 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
         if isinstance(lease, LeasedCargoGroup):
             removal_guard.remove(checked, account=account)
         elif (not isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
-              or not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete)):
+              or not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete,
+                                       reserved_stage=reserved_stage)):
             failures = 1
     except (OSError, removal_guard.Refused) as error:
         if isinstance(lease, LeasedCargoGroup):
@@ -1009,9 +1011,12 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         checked = locks.enter_context(guard.check(row.path))
         if not os.path.samestat(os.fstat(checked.parent), os.fstat(parent.directory)):
             raise removal_guard.ChangedEntry("the build folder parent changed")
+        stage = build_folders.removal_stage_path(row.path)
+        root = guard.root.resolve()
         try:
             _ = locks.enter_context(build_folders.hold_publication_names(
-                (build_folders.PublicationName(guard.root.resolve(), row.path),)))
+                (build_folders.PublicationName(root, row.path), build_folders.PublicationName(root, stage))))
+            parent.recheck(row.path)
         except (OSError, ValueError) as error:
             return removal_guard.Kept(removal_guard.single_line(error))
         if finished:
@@ -1034,7 +1039,7 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             if not isinstance(form, build_folders.WorktreeOutput) or not build_folders.worktree_removed(
                     form, copy_record.worktree_root()):
                 return removal_guard.Kept("the output is no longer a finished worktree output")
-        account = remove_checked_entry(checked, lease)
+        account = remove_checked_entry(checked, lease, reserved_stage=stage)
         cause: Literal["budget take", "floor take", "finished worktree"] = (
             "floor take" if row.reason == "below the free-space floor"
             else "finished worktree" if row.reason == FINISHED_REASON else "budget take")

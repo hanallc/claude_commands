@@ -16,7 +16,7 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
 import hashlib
@@ -27,8 +27,9 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from uuid import uuid4
 
-from scripts.lib import finished_output, main_push_lock, public_items
+from scripts.lib import build_folders, finished_output, main_push_lock, public_items
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import behavior_check
 
@@ -135,9 +136,10 @@ def run_git(checkout: Path, *arguments: str,
             time_limit: CommandTimeLimit | NoTimeLimit = UNLIMITED_GIT,
             environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(["git", "-C", str(checkout), *arguments],
-                              capture_output=True, text=True, check=False, env=environment,
-                              timeout=time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None)
+        with build_folders.child_publication_descriptors(()) as descriptors:
+            return subprocess.run(["git", "-C", str(checkout), *arguments], pass_fds=descriptors,
+                                  capture_output=True, text=True, check=False, env=environment,
+                                  timeout=time_limit.seconds if isinstance(time_limit, CommandTimeLimit) else None)
     except subprocess.TimeoutExpired as error:
         details = "; ".join(output.decode(errors="replace").strip()
                             for output in (error.stderr, error.stdout) if output)
@@ -333,8 +335,9 @@ def run_hook(root: Path, hook: Path, record: Path, sha: str, branch: str,
     try:
         digest = hashlib.sha256(hook.read_bytes()).hexdigest()
         rerun += f" --hook-digest {digest}"
-        result = subprocess.run(["bash", str(hook)], cwd=root,
-                                env={**os.environ, "LANDED_SHA": sha, "LANDED_BRANCH": branch}, check=False)
+        with build_folders.child_publication_descriptors(()) as descriptors:
+            result = subprocess.run(["bash", str(hook)], cwd=root, pass_fds=descriptors,
+                                    env={**os.environ, "LANDED_SHA": sha, "LANDED_BRANCH": branch}, check=False)
         if result.returncode:
             return HookFailed(result.returncode, rerun)
         write_text_atomic(record, sha + "\n")
@@ -374,8 +377,12 @@ def commit_order(source: Path, current: str, requested: str, *,
 def exact_hook_checkout(source: Path, sha: str, *, hook_digest: str = "",
                         environment: dict[str, str] | None = None) -> Generator[Path]:
     """Supply the tracked hook and files from the recorded commit."""
-    with tempfile.TemporaryDirectory(prefix="promotion-hook-") as folder:
-        exact = Path(folder) / "checkout"
+    folder = Path(tempfile.gettempdir()).resolve() / ("promotion-hook-" + uuid4().hex)
+    exact = folder / "checkout"
+    with (build_folders.child_publication_descriptors((source, folder), repository=source),
+          ExitStack() as cleanup):
+        folder.mkdir(mode=0o700)
+        _ = cleanup.callback(folder.rmdir)
         _ = checked_git(source, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", str(exact), sha,
                         environment=environment)
         try:

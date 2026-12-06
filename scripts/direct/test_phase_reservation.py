@@ -28,7 +28,7 @@ from unittest import mock
 
 from scripts.direct import phase_reservation, plan_history  # noqa: E402
 from scripts.agents import worker_lifecycle
-from scripts.lib import atomic_file, conf_fixture
+from scripts.lib import atomic_file, build_folders, conf_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
@@ -114,7 +114,7 @@ class WorktreeAttributionTests(unittest.TestCase):
         cls.template = folder / "template"
         cls.case.mkdir()
         main = cls.case / "rust" / "fixture"
-        with fixture_git_patch(cls.case), mock.patch.dict(
+        with build_folders.independent_publications(), fixture_git_patch(cls.case), mock.patch.dict(
                 os.environ, model_worktree_environment(cls.case, cls.case / "config")):
             main.mkdir(parents=True)
             for command in (
@@ -135,6 +135,7 @@ class WorktreeAttributionTests(unittest.TestCase):
         # Git records absolute paths, so the copy goes back to the path where the template was made.
         _ = shutil.copytree(self.template, root, symlinks=True)
         self.addCleanup(shutil.rmtree, root)
+        _ = self.enterContext(build_folders.independent_publications())
         isolate_fixture_git(self, root)
         self.session = root / "run"
         self.main = root / "rust" / "fixture"

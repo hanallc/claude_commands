@@ -27,6 +27,7 @@ from typing import Callable, ClassVar, NamedTuple, TypedDict, cast, override
 import unittest
 from collections.abc import Generator
 from contextlib import ExitStack, chdir, contextmanager, redirect_stderr, redirect_stdout
+from contextvars import Context
 from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
@@ -45,9 +46,10 @@ from scripts.build_hold import cargo_folder
 from scripts.build_queue import mac_run
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import build_folder_lock, build_folders, build_copies, cargo_output, conf, git_exclude, git_files, removal_guard, scratch
+from scripts.lib.conf import UseConfiguredValue
 from scripts.message import sessions
 from scripts.lint import folder_audit, sweep, tmp_sweep
-from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.lint.memory_test_support import config_environment, require_prefix_before_legacy, write_config_fixture
 from scripts.mac_test import mac_test
 from scripts.production import staff
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
@@ -235,7 +237,11 @@ def forked_migration(arguments: list[str], folder: Path, environment: dict[str, 
     def prepare() -> None:
         tmp_sweep.PROC_DIR = proc
 
-    return forked_main(worktrees.main, ["-c", *tail], environment, folder, timeout=timeout, prepare=prepare)
+    def main() -> int:
+        with build_folders.independent_publications():
+            return worktrees.main()
+
+    return forked_main(main, ["-c", *tail], environment, folder, timeout=timeout, prepare=prepare)
 
 
 # setUp patches the process folder; a new interpreter starts with this value.
@@ -255,7 +261,11 @@ def forked_worktrees(arguments: list[str], folder: Path, environment: dict[str, 
         if "--dry-run" in argv:
             _ = os.environ.pop("CONF_READ_LOG", None)
 
-    return forked_main(worktrees.main, argv, environment, folder, timeout=timeout, prepare=prepare)
+    def main() -> int:
+        with build_folders.independent_publications():
+            return worktrees.main()
+
+    return forked_main(main, argv, environment, folder, timeout=timeout, prepare=prepare)
 
 
 class SessionTempMoveTests(unittest.TestCase):
@@ -302,6 +312,35 @@ class SessionTempMoveTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             _ = path.write_text(relative)
         return project
+
+    def test_temp_project_names_stay_held_through_move_record_and_rollback(self) -> None:
+        source = self.write_temp_files(self.first_session)
+        target = self.destination(self.first_session)
+        names = build_folders.path_change_names((source, target))
+        self.assertEqual(len(names), 2)
+        move = worktree_links.transcript_moves(self.old, self.new)
+        rename = os.rename
+        checked: list[Path] = []
+
+        def check_holds() -> None:
+            for name in names:
+                with (self.assertRaises(build_folders.PublicationNameHeld),
+                      build_folders.hold_publication_names((name,), borrow=False)):
+                    self.fail(f"{name.path} was free")
+
+        def checked_rename(old: Path, new: Path) -> None:
+            check_holds()
+            rename(old, new)
+            checked.append(old)
+
+        with (patch.object(os, "rename", checked_rename),
+              self.assertRaisesRegex(ValueError, "fixture record failure"), move.renaming()):
+            check_holds()
+            self.assertTrue(target.is_dir())
+            raise ValueError("fixture record failure")
+        self.assertEqual(checked, [source, target])
+        self.assertTrue(source.is_dir())
+        self.assertFalse(target.exists())
 
     def test_live_session_refuses_temp_folder_move(self) -> None:
         old = self.write_temp_files(self.first_session)
@@ -1295,10 +1334,100 @@ for path in paths:
             self.assertTrue(lock.is_file())
             self.assertEqual(worktrees.move_worktree(old, "origin", "demo", "new"), new)
             self.assertEqual(worktrees.read_move(worktrees.move_file(old)).stage, worktrees.MoveStage.FINISHED)
-        for path in (old, old_output, lease, lock):
+        for path in (old, old_output, lease):
             self.assertFalse(os.path.lexists(path), str(path))
+        self.assertTrue(lock.is_file())
         self.assertEqual((new / "target").readlink(), new_output)
         self.assertTrue(new_output.is_dir())
+
+    def test_move_retry_keeps_replacement_output_sidecars(self) -> None:
+        self.layout_fixture()
+        old = self.make_layout("demo", "old")
+        output = (old / "target").readlink()
+        _ = (output / "artifact").write_text("warm")
+        sidecars = self.add_ended_output_pair(old, output)
+        new = old.with_name("new")
+        release = build_folders.HeldFolderRemovalLease.release_moved_sidecars
+
+        def interrupt(lease: build_folders.HeldFolderRemovalLease,
+                      expected: dict[str, build_folders.SidecarIdentity]) -> None:
+            if lease.folder == output:
+                raise InterruptedError("stop before release")
+            release(lease, expected)
+
+        with patch.dict(os.environ, self.environment, clear=True), build_folders.independent_publications():
+            with (patch.object(build_folders.HeldFolderRemovalLease, "release_moved_sidecars", interrupt),
+                  self.assertRaisesRegex(InterruptedError, "stop before release")):
+                _ = worktrees.move_worktree(old, "origin", "demo", "new")
+            self.assertFalse(output.exists())
+            for path in sidecars:
+                replacement = path.with_name(path.name + ".replacement")
+                _ = replacement.write_bytes(path.read_bytes())
+                _ = replacement.replace(path)
+            saved = [path.stat() for path in sidecars]
+            self.assertEqual(worktrees.move_worktree(old, "origin", "demo", "new"), new)
+            self.assertTrue(all(os.path.samestat(before, path.stat()) for before, path in zip(saved, sidecars)))
+        self.assertEqual((new / "target/artifact").read_text(), "warm")
+
+    def test_move_retry_keeps_an_empty_replacement_output_and_its_sidecars(self) -> None:
+        self.layout_fixture()
+        for name, nonempty in (("empty", False), ("warm", True)):
+            with self.subTest(output=name):
+                unit = f"demo-{name}"
+                old = self.make_layout(unit, name)
+                output = (old / "target").readlink()
+                if nonempty:
+                    _ = (output / "artifact").write_text("warm")
+                names = self.add_ended_output_pair(old, output)
+                release = build_folders.HeldFolderRemovalLease.release_moved_sidecars
+
+                def interrupt(lease: build_folders.HeldFolderRemovalLease,
+                              expected: dict[str, build_folders.SidecarIdentity]) -> None:
+                    if lease.folder == output:
+                        raise InterruptedError("stop before release")
+                    release(lease, expected)
+
+                new = old.with_name(f"new-{name}")
+                with patch.dict(os.environ, self.environment, clear=True), build_folders.independent_publications():
+                    with (patch.object(build_folders.HeldFolderRemovalLease, "release_moved_sidecars", interrupt),
+                          self.assertRaisesRegex(InterruptedError, "stop before release")):
+                        _ = worktrees.move_worktree(old, "origin", unit, new.name)
+                    self.assertFalse(output.exists())
+                    output.mkdir()
+                    for path in names:
+                        replacement = path.with_name(path.name + ".replacement")
+                        _ = replacement.write_bytes(path.read_bytes())
+                        _ = replacement.replace(path)
+                    saved = {path: path.stat() for path in (output, *names)}
+                    self.assertEqual(worktrees.move_worktree(old, "origin", unit, new.name), new)
+                    for path, identity in saved.items():
+                        self.assertTrue(os.path.samestat(identity, path.stat()), str(path))
+                    self.assertEqual(list(output.iterdir()), [])
+                if nonempty:
+                    self.assertEqual((new / "target/artifact").read_text(), "warm")
+
+    def test_move_retry_after_relocation_keeps_replacement_output(self) -> None:
+        self.layout_fixture()
+        old = self.make_layout("demo", "old")
+        output = (old / "target").readlink()
+        new = old.with_name("new")
+        with patch.dict(os.environ, self.environment, clear=True), build_folders.independent_publications():
+            sidecars = self.add_ended_output_pair(old, output)
+            contents = [path.read_bytes() for path in sidecars]
+            with (patch.object(worktrees, "ensure_target_link", side_effect=InterruptedError("stop after relocation")),
+                  self.assertRaisesRegex(InterruptedError, "stop after relocation")):
+                _ = worktrees.move_worktree(old, "origin", "demo", "new")
+            record = worktrees.move_file(old)
+            self.assertEqual(worktrees.read_move(record).stage, worktrees.MoveStage.RELOCATED)
+            self.assertFalse(output.exists())
+            output.mkdir()
+            for path, content in zip(sidecars, contents):
+                _ = path.write_bytes(content)
+            saved = {path: path.stat() for path in (output, *sidecars)}
+            self.assertEqual(worktrees.move_worktree(old, "origin", "demo", "new"), new)
+            self.assertEqual(worktrees.read_move(record).stage, worktrees.MoveStage.FINISHED)
+            for path, identity in saved.items():
+                self.assertTrue(os.path.samestat(identity, path.stat()), str(path))
 
     def test_move_translates_the_old_folder_and_its_child_without_a_link(self) -> None:
         self.layout_fixture()
@@ -1366,7 +1495,30 @@ for path in paths:
                 self.assertEqual((new_tasks / "task.output").read_text(), former.name)
         self.assertEqual(list(shown.parent.iterdir()), [shown])
 
-    def test_unit_folder_rename_moves_output_and_clears_both_old_pairs(self) -> None:
+    def test_unit_move_refuses_when_descendant_holds_move_lease(self) -> None:
+        self.layout_fixture()
+        old = self.make_layout("demo", "edit")
+        output = (old / "target").readlink()
+        child = output / "child"
+        child.mkdir()
+        new = old.parent.with_name("renamed") / old.name
+        with patch.dict(os.environ, self.environment, clear=True):
+            rename = worktrees.unit_folder_rename(old, new)
+            assert rename is not None
+
+            def move() -> None:
+                with rename.hold_copy_allocations(), rename.hold_outputs():
+                    rename.finish()
+
+            with (build_folders.hold_path_changes((child,)),
+                  self.assertRaises(build_folders.PublicationNameHeld)):
+                Context().run(move)
+        self.assertTrue(old.is_dir())
+        self.assertTrue(child.is_dir())
+        self.assertFalse(new.parent.exists())
+        self.assertFalse(output.parent.with_name("renamed").exists())
+
+    def test_moved_output_retires_legacy_sidecars(self) -> None:
         self.layout_fixture()
         old = self.make_layout("demo", "edit")
         old_output = (old / "target").readlink()
@@ -1387,6 +1539,73 @@ for path in paths:
         self.assertEqual((new / "target").readlink(), new_output)
         for path in (old, old_output, build_folders.lease_path(old), old.with_suffix(".lock"), *output_sidecars):
             self.assertFalse(os.path.lexists(path), str(path))
+
+    def test_unit_rename_reserves_transcript_names_before_moving_checkout_and_output(self) -> None:
+        self.layout_fixture()
+        old = self.make_layout("demo", "edit")
+        output = (old / "target").readlink()
+        new = old.parent.with_name("renamed") / old.name
+        new_output = output.parent.with_name("renamed") / output.name
+        temp = self.root / f"session-root/demo/claude-{os.getuid()}"
+        former_project = temp / worktree_links.project_folder(old)
+        current_project = temp / worktree_links.project_folder(new)
+        former_project.mkdir(parents=True)
+        with patch.dict(os.environ, self.environment, clear=True):
+            rename = worktrees.unit_folder_rename(old, new)
+            assert rename is not None
+            names = build_folders.path_change_names((current_project,))
+            self.assertEqual(len(names), 1)
+            with (build_folders.hold_publication_names(names, borrow=False),
+                  build_folders.independent_publications(), self.assertRaises(build_folders.PublicationNameHeld),
+                  patch.object(build_folders, "unit_allocation_lock") as allocation):
+                with rename.hold_copy_allocations(), rename.hold_outputs():
+                    rename.finish()
+            allocation.assert_not_called()
+        self.assertTrue(old.is_dir())
+        self.assertTrue(output.is_dir())
+        self.assertTrue(former_project.is_dir())
+        self.assertFalse(new.exists())
+        self.assertFalse(new_output.exists())
+
+    def test_unit_rename_keeps_sidecars_until_it_verifies_the_moved_output(self) -> None:
+        self.layout_fixture()
+        old = self.make_layout("demo", "edit")
+        new = old.parent.with_name("renamed") / old.name
+        output = (old / "target").readlink()
+        destination = output.parent.with_name("renamed") / output.name
+        sidecars = self.add_ended_output_pair(old, output)
+        journal = self.root / "rename.json"
+        _ = journal.write_text(json.dumps({"kind": "rename", "source": str(old), "destination": str(new)}))
+        retained = self.root / "retained-output"
+        release = build_folders.HeldFolderRemovalLease.release_moved_sidecars
+
+        def stop_before_release(lease: build_folders.HeldFolderRemovalLease,
+                                expected: dict[str, build_folders.SidecarIdentity]) -> None:
+            if lease.folder == output:
+                raise InterruptedError("stop before retiring the old output")
+            release(lease, expected)
+
+        def rename() -> None:
+            transaction = worktrees.unit_folder_rename(old, new)
+            assert transaction is not None
+            with transaction.hold_copy_allocations(), transaction.hold_outputs(journal=journal):
+                transaction.finish()
+
+        with patch.dict(os.environ, self.environment, clear=True):
+            with (patch.object(build_folders.HeldFolderRemovalLease, "release_moved_sidecars", stop_before_release),
+                  self.assertRaisesRegex(InterruptedError, "stop before retiring")):
+                rename()
+            _ = destination.rename(retained)
+            with self.assertRaisesRegex(ValueError, "output from the rename journal is missing"):
+                rename()
+            destination.mkdir()
+            with self.assertRaisesRegex(ValueError, "output differs from the rename journal"):
+                rename()
+            self.assertTrue(all(path.is_file() for path in sidecars))
+            destination.rmdir()
+            _ = retained.rename(destination)
+            rename()
+        self.assertTrue(all(path.is_file() for path in sidecars))
 
     def test_move_retry_refuses_a_real_folder_at_the_old_path(self) -> None:
         self.layout_fixture()
@@ -1733,6 +1952,122 @@ for path in paths:
         self.assertIn(f"worktree {new}", self.git(self.repository, "worktree", "list", "--porcelain"))
         self.assertEqual((completed.backup / ".git").read_text(), f"gitdir: {pointer}\n")
 
+    def test_first_copy_move_holds_new_stage_names_through_final_journal(self) -> None:
+        self.layout_fixture()
+        old = self.trees / "legacy"
+        self.make(old, "legacy")
+        saved: list[worktrees.MoveJournal] = []
+        write_move = worktrees.write_move
+
+        def check_final_hold(journal: worktrees.MoveJournal) -> None:
+            if journal.stage is worktrees.MoveStage.FINISHED:
+                for path in (journal.staging, journal.backup):
+                    names = build_folders.publication_names((path,))
+                    self.assertTrue(names)
+                    with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                            names, borrow=False):
+                        self.fail(f"{path}: the move released the publication hold.")
+                saved.append(journal)
+            write_move(journal)
+
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(worktrees, "_worktree_copy_required", side_effect=[False, True]),
+              patch.object(worktrees, "write_move", check_final_hold)):
+            _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
+            self.assertEqual(saved, [worktrees.read_move(worktrees.move_file(old))])
+
+    def test_copy_move_holds_scratch_and_session_names_before_source_locks(self) -> None:
+        self.layout_fixture()
+        lock_source = build_folders.hold_move_name
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(worktrees, "_worktree_copy_required", return_value=True)):
+            for root in (self.root / "scratch", self.root / "session-root"):
+                with self.subTest(root=root):
+                    root.mkdir()
+                    short = root.name
+                    old = self.add_linked_tree(self.repository, root / short, short)
+                    new = self.trees / "origin/fixture-unit" / short
+                    move = worktrees.WorktreeMove(old, new, "origin", "fixture-unit", short,
+                                                  worktrees.MoveOutput.LIVE_UNIT)
+                    journal = worktrees._open_move(move, require_branch=True)  # pyright: ignore[reportPrivateUsage]
+                    observed: list[Path] = []
+
+                    def check_before_lock(path: Path, lock_root: Path) -> object:
+                        if path == old:
+                            for changed in (old, journal.backup):
+                                name = build_folders.PublicationName(root, changed)
+                                with (self.assertRaises(build_folders.PublicationNameHeld),
+                                      build_folders.hold_publication_names((name,), borrow=False)):
+                                    self.fail(f"{changed}: no move hold.")
+                            observed.append(path)
+                        return lock_source(path, lock_root)
+
+                    with patch.object(build_folders, "hold_move_name", side_effect=check_before_lock):
+                        self.assertEqual(worktrees.move_worktree(old, "origin", "fixture-unit", short), new)
+                    self.assertEqual(observed, [old])
+                    self.assertTrue(journal.backup.is_dir())
+
+    @unittest.skipUnless(sys.platform == "linux", "The tracked target copy uses rsync on Linux.")
+    def test_rsync_and_git_keep_the_prefix_after_the_parent_exits(self) -> None:
+        self.layout_fixture()
+        source = self.trees / "legacy"
+        source.mkdir(parents=True)
+        _ = self.git(source, "init", "-q")
+        (source / "target").mkdir()
+        (source / "target" / "tracked").touch()
+        _ = self.git(source, "add", "-f", "target/tracked")
+        stage = source.with_name("stage")
+        for child, command, names in (
+            ("rsync", "worktrees._copy_worktree_source(source, stage)", (source, stage)),
+            ("git", "build_copies._git(source, 'checkout', 'fixture')", (source,)),
+            ("git", "copies.git(source, 'checkout', 'fixture')", (source,)),
+        ):
+            with self.subTest(command=command), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                tools = Path(directory)
+                ready, resume = tools / "ready", tools / "resume"
+                for fifo in (ready, resume):
+                    os.mkfifo(fifo)
+                executable = tools / child
+                _ = executable.write_text('#!/bin/sh\nprintf "ready\\n" > "$CHILD_READY"\n'
+                                          + 'read -r answer < "$CHILD_RESUME"\nprintf "done\\n" > "$CHILD_READY"\n')
+                executable.chmod(0o700)
+                environment = {**self.environment, "PATH": str(tools) + os.pathsep + self.environment["PATH"],
+                               "CHILD_READY": str(ready), "CHILD_RESUME": str(resume)}
+                if run := build_folders.active_test_run_folder():
+                    environment[build_folders.TEST_RUN_FOLDER_ENV] = str(run)
+                if module := os.environ.get(build_folders.GATE_MODULE_TEMP_DIR):
+                    environment[build_folders.GATE_MODULE_TEMP_DIR] = module
+                launch = ("from pathlib import Path\nimport sys\n"
+                          + "from scripts.worktree import worktrees\nfrom scripts.lib import build_copies, build_folders, conf_fixture\n"
+                          + "from scripts.copies import copies\nsource, stage, home = map(Path, sys.argv[1:])\n"
+                          + "with conf_fixture.host_account_home(home), build_folders.host_publications():\n    " + command)
+                home = self.root / "host-home"
+                with ExitStack() as scope:
+                    ready_fd = os.open(ready, os.O_RDWR)
+                    _ = scope.callback(os.close, ready_fd)
+                    resume_fd = os.open(resume, os.O_RDWR)
+                    _ = scope.callback(os.close, resume_fd)
+                    with subprocess.Popen([sys.executable, "-c", launch, str(source), str(stage), str(home)],
+                                          env=environment) as parent:
+                        try:
+                            self.assertTrue(select([ready_fd], [], [], 10)[0])
+                            self.assertEqual(os.read(ready_fd, 64), b"ready\n")
+                            parent.kill()
+                            _ = parent.wait(timeout=10)
+                            with (patch.dict(os.environ, environment, clear=True), conf_fixture.host_account_home(home),
+                                  build_folders.host_publications()):
+                                for path in names:
+                                    checked = build_folders.path_change_names((path,))
+                                    self.assertTrue(checked)
+                                    with (self.assertRaises(build_folders.PublicationNameHeld),
+                                          build_folders.hold_publication_names(checked, borrow=False)):
+                                        self.fail(f"{path}: the child lost its hold")
+                        finally:
+                            _ = os.write(resume_fd, b"continue\n")
+                            if parent.returncode == -signal.SIGKILL:
+                                self.assertTrue(select([ready_fd], [], [], 10)[0])
+                                self.assertEqual(os.read(ready_fd, 64), b"done\n")
+
     def test_copy_move_keeps_tracked_target_files_and_leaves_artifacts_in_backup(self) -> None:
         self.layout_fixture()
         old = self.trees / "legacy"
@@ -1839,22 +2174,25 @@ for path in paths:
 
     def test_copy_move_preserves_a_destination_created_before_publication(self) -> None:
         self.layout_fixture()
-        old = self.trees / "legacy"
-        self.make(old, "legacy")
+        old = self.add_linked_tree(self.migration_main(), self.trees / "legacy", "legacy")
         new = self.trees / "origin/fixture-unit/demo"
-        rename = Path.rename
+        rename = build_folders.rename_checked
         occupants: list[worktrees.FolderIdentity] = []
 
-        def create_competing_directory(path: Path, target: Path) -> Path:
-            result = rename(path, target)
+        def create_competing_directory(path: Path, target: Path, expected: tuple[int, int]) -> None:
+            rename(path, target, expected)
             if path == old:
+                planned = worktrees.read_move(worktrees.move_file(old))
+                self.assertEqual(target, planned.backup)
+                self.assertTrue(planned.source.matches(target))
+                self.assertFalse(old.exists())
                 new.mkdir()
                 occupants.append(worktrees.FolderIdentity.read(new))
-            return result
 
         with (patch.dict(os.environ, self.environment, clear=True),
+              build_folders.independent_publications(),
               patch.object(worktrees, "_worktree_copy_required", return_value=True)):
-            with (patch.object(Path, "rename", create_competing_directory),
+            with (patch.object(build_folders, "rename_checked", create_competing_directory),
                   self.assertRaisesRegex(FileExistsError, f"{re.escape(str(new))}: worktree destination already exists")):
                 _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
             occupant, = occupants
@@ -1931,6 +2269,34 @@ for path in paths:
         self.assertIn(f"kept for a manual removal list: {saved} (worktrees, the checkout's earlier Cargo target)",
                       notices.getvalue())
 
+    def test_target_fallback_holds_the_saved_name_before_creation(self) -> None:
+        self.layout_fixture()
+        checkout = self.trees / "origin/demo/edit"
+        self.make(checkout, "edit")
+        target = checkout / "target"
+        target.mkdir()
+        output = self.root / "build/origin/demo/edit"
+        output.mkdir(parents=True)
+        (output / "occupied").touch()
+        mkdir = os.mkdir
+        saved: list[Path] = []
+
+        def check_hold(path: str | os.PathLike[str], mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+            path = Path(path)
+            if path.name.startswith(".saved-target-"):
+                self.assertFalse(path.exists())
+                names = (build_folders.PublicationName(self.trees, path),)
+                with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                        names, borrow=False):
+                    self.fail("The saved target name is free.")
+                saved.append(path)
+            mkdir(path, mode, dir_fd=dir_fd)
+
+        with (patch.dict(os.environ, self.environment, clear=True), patch.object(os, "mkdir", check_hold)):
+            worktrees.ensure_target_link(checkout, output)
+        self.assertEqual(len(saved), 1)
+        self.assertTrue((saved[0] / "target").is_dir())
+
     def test_move_preserves_the_old_target_when_the_output_is_a_symlink(self) -> None:
         self.layout_fixture()
         old = self.trees / "legacy"
@@ -1952,6 +2318,59 @@ for path in paths:
         self.assertEqual((new / "target/artifact").read_text(), "warm")
         self.assertEqual(output.readlink(), endpoint)
         self.assertEqual(list(endpoint.iterdir()), [])
+
+    def test_managed_move_reserves_transcript_names_before_moving_checkout(self) -> None:
+        self.layout_fixture()
+        old = self.trees / "fixture-unit-old"
+        self.make(old, "fixture-branch")
+        new = self.trees / "origin/fixture-unit/demo"
+        temp = self.root / f"session-root/demo/claude-{os.getuid()}"
+        former = temp / worktree_links.project_folder(old)
+        current = temp / worktree_links.project_folder(new)
+        former.mkdir(parents=True)
+        with patch.dict(os.environ, self.environment, clear=True):
+            names = build_folders.path_change_names((current,))
+            self.assertEqual(len(names), 1)
+            with (build_folders.hold_publication_names(names, borrow=False),
+                  build_folders.independent_publications(), self.assertRaises(build_folders.PublicationNameHeld),
+                  patch.object(build_folders, "hold_move_name") as legacy):
+                _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
+            legacy.assert_not_called()
+            self.assertTrue(old.is_dir())
+            self.assertTrue(former.is_dir())
+            self.assertFalse(new.exists())
+            self.assertFalse(current.exists())
+            self.assertEqual(worktrees.move_worktree(old, "origin", "fixture-unit", "demo"), new)
+        self.assertTrue(current.is_dir())
+
+    def test_managed_move_rechecks_the_transcript_plan_before_the_source_lease(self) -> None:
+        self.layout_fixture()
+        old = self.trees / "fixture-unit-old"
+        with build_folders.independent_publications():
+            self.make(old, "fixture-branch")
+        new = self.trees / "origin/fixture-unit/demo"
+        temp = self.root / f"session-root/demo/claude-{os.getuid()}"
+        former = temp / worktree_links.project_folder(old)
+        plans = worktree_links.transcript_moves
+        checks = 0
+
+        def discover(source: Path, destination: Path) -> worktree_links.TranscriptMoves:
+            nonlocal checks
+            checks += 1
+            if checks == 3:
+                former.mkdir(parents=True)
+            return plans(source, destination)
+
+        with (patch.dict(os.environ, self.environment, clear=True), build_folders.independent_publications()):
+            with (patch.object(worktree_links, "transcript_moves", discover),
+                  patch.object(build_folders, "hold_move_name") as lease,
+                  self.assertRaisesRegex(worktrees.Refused, "transcript paths changed")):
+                _ = worktrees.move_worktree(old, "origin", "fixture-unit", "demo")
+            lease.assert_not_called()
+            self.assertTrue(old.is_dir())
+            self.assertFalse(new.exists())
+            self.assertEqual(worktrees.move_worktree(old, "origin", "fixture-unit", "demo"), new)
+        self.assertTrue((temp / worktree_links.project_folder(new)).is_dir())
 
     def test_move_reuses_git_entry_and_finishes_after_transcript_conflict(self) -> None:
         self.layout_fixture()
@@ -2062,8 +2481,17 @@ for path in paths:
                 self.assertEqual(first.sessions, (start,) if start in evidence.sessions else ())
                 self.assertFalse(first.removed)
                 self.assertTrue(old.is_symlink())
-            with patch.object(worktree_links, "live_session_starts",
-                              return_value=worktree_links.SessionStarts((current,), ())):
+            move_lock = worktrees.move_lock
+
+            @contextmanager
+            def check_link_hold(*, create: bool = True) -> Generator[None]:
+                require_prefix_before_legacy(old, new)
+                with move_lock(create=create):
+                    yield
+
+            with (patch.object(worktree_links, "live_session_starts",
+                               return_value=worktree_links.SessionStarts((current,), ())),
+                  patch.object(worktrees, "move_lock", check_link_hold)):
                 final, = worktrees.old_worktree_links(remove_unused=True)
             self.assertTrue(final.removed)
             self.assertFalse(os.path.lexists(old))
@@ -2566,13 +2994,15 @@ for path in paths:
 
     def test_migration_keeps_a_checkout_whose_target_appears_after_the_check(self) -> None:
         self.layout_fixture()
-        new, output, _lock = self.moved_worktree_with_real_target()
+        with build_folders.independent_publications():
+            new, output, _lock = self.moved_worktree_with_real_target()
         shutil.rmtree(new / "target")
         link = worktrees.ensure_target_link
 
-        def appear_then_link(checkout: Path, linked: Path, *, save_existing: bool) -> None:
+        def appear_then_link(checkout: Path, linked: Path, *, save_existing: bool,
+                             saved_target: Path | None = None) -> None:
             (checkout / "target").mkdir()
-            link(checkout, linked, save_existing=save_existing)
+            link(checkout, linked, save_existing=save_existing, saved_target=saved_target)
 
         with (patch.dict(os.environ, self.environment, clear=True),
               patch.object(worktrees, "ensure_target_link", appear_then_link),
@@ -2724,6 +3154,36 @@ for path in paths:
         self.assertIn(f"output {new} -> {output}", result.stdout)
         self.assertNotIn(f"keep {new}", result.stdout)
         self.assertEqual((new / "target").readlink(), output)
+
+    def test_migration_rechecks_the_recorded_output_under_the_move_and_prefix_locks(self) -> None:
+        self.layout_fixture()
+        checkout, output, _lock = self.moved_worktree_with_real_target()
+        before = output.stat()
+        replacement = output.with_name("replacement")
+        read_output = worktrees._moved_output  # pyright: ignore[reportPrivateUsage]
+        checks: list[Path] = []
+
+        def changed_output(path: Path, publication: worktrees.MigrationPublication) -> Path | str:
+            if path != checkout:
+                return read_output(path, publication)
+            lock = worktrees.move_folder() / "move.lock"
+            with lock.open("r") as competing, self.assertRaises(BlockingIOError):
+                fcntl.flock(competing.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            checks.append(path)
+            if len(checks) == 1:
+                return read_output(path, publication)
+            require_prefix_before_legacy(checkout, output)
+            return replacement
+
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(worktrees, "_moved_output", changed_output), redirect_stdout(StringIO()) as report):
+            self.assertEqual(worktrees.migrate_worktrees(None, dry_run=False,
+                scope=worktrees.MigrationScope.REPOSITORY, repo="origin"), 1)
+        self.assertEqual(checks, [checkout, checkout])
+        self.assertIn("the output names changed", report.getvalue())
+        self.assertTrue((checkout / "target").is_dir())
+        self.assertFalse((checkout / "target").is_symlink())
+        self.assertTrue(os.path.samestat(output.stat(), before))
 
     def test_migration_keeps_a_checkout_whose_build_folder_lock_is_held_and_goes_on(self) -> None:
         self.layout_fixture()
@@ -3126,6 +3586,30 @@ for path in paths:
                 self.assertEqual(dry.stdout.splitlines()[:-1], applied.stdout.splitlines()[:-1])
                 self.assertFalse(old.is_symlink())
 
+    def test_migration_holds_the_move_names_before_the_write_lock(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        old = self.add_linked_tree(main, self.trees / "source", "source")
+        new = self.trees / "origin/fixture-unit/source"
+        listed = self.root / "list"
+        _ = listed.write_text(f"{old} fixture-unit source\n")
+        real_lock = worktrees._migration_write_lock  # pyright: ignore[reportPrivateUsage]
+        checked: list[Path] = []
+
+        @contextmanager
+        def check_lock() -> Generator[None]:
+            if old.is_dir():
+                require_prefix_before_legacy(old, new)
+                checked.append(old)
+            with real_lock():
+                yield
+
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(worktrees, "_migration_write_lock", check_lock), redirect_stdout(StringIO())):
+            self.assertEqual(worktrees.migrate_worktrees(listed, dry_run=False), 0)
+        self.assertEqual(checked, [old])
+        self.assertTrue(new.is_dir())
+
     def test_migration_checks_the_owner_lock_before_a_remote_move(self) -> None:
         self.layout_fixture()
         main = self.migration_main()
@@ -3348,17 +3832,16 @@ for path in paths:
         new = self.trees / "origin/fixture-unit/source"
         list_file = self.root / "list"
         _ = list_file.write_text(f"{old} fixture-unit source\n")
-        open_move = worktrees._open_move  # pyright: ignore[reportPrivateUsage]
+        write_move = worktrees.write_move
         with patch.dict(os.environ, self.environment, clear=True), ExitStack() as children:
             pids: list[int] = []
 
-            def open_then_start_process(move: worktrees.WorktreeMove, *,
-                                        clone_members: tuple[Path, ...] = ()) -> worktrees.MoveJournal:
-                journal = open_move(move, clone_members=clone_members)
-                pids.append(children.enter_context(self.process_in(old)))
-                return journal
+            def write_then_start_process(journal: worktrees.MoveJournal) -> None:
+                write_move(journal)
+                if journal.move.old == old and journal.stage is worktrees.MoveStage.PLANNED and not pids:
+                    pids.append(children.enter_context(self.process_in(old)))
 
-            with patch.object(worktrees, "_open_move", open_then_start_process), redirect_stdout(first := StringIO()):
+            with patch.object(worktrees, "write_move", write_then_start_process), redirect_stdout(first := StringIO()):
                 self.assertEqual(worktrees.migrate_worktrees(list_file, scope=ALL_WORKTREES, dry_run=False), 0)
             pid, = pids
             keep = f"keep {old}: in use (pids {pid})"
@@ -3695,11 +4178,10 @@ for path in paths:
         scans: list[Path] = []
         journals: list[worktrees.MoveJournal] = []
         scan = worktrees._migration_processes  # pyright: ignore[reportPrivateUsage]
-        open_move = worktrees._open_move  # pyright: ignore[reportPrivateUsage]
+        plan_move = worktrees._plan_move  # pyright: ignore[reportPrivateUsage]
 
-        def open_copy(move: worktrees.WorktreeMove, *, clone_members: tuple[Path, ...] = ()) -> worktrees.MoveJournal:
-            journal = replace(open_move(move, clone_members=clone_members), copy_tag=uuid4().hex)
-            worktrees.write_move(journal)
+        def plan_copy(move: worktrees.WorktreeMove, *, clone_members: tuple[Path, ...]) -> worktrees.MoveJournal:
+            journal = replace(plan_move(move, clone_members=clone_members), copy_tag=uuid4().hex)
             journals.append(journal)
             return journal
 
@@ -3713,7 +4195,7 @@ for path in paths:
                         _ = (old / "code.txt").write_text("changed\n")
                 return scan(paths, ignored_fds=ignored_fds)
 
-            with (patch.object(worktrees, "_open_move", open_copy),
+            with (patch.object(worktrees, "_plan_move", plan_copy),
                   patch.object(worktrees, "_migration_processes", change_after_copy), redirect_stdout(kept := StringIO())):
                 self.assertEqual(worktrees.migrate_worktrees(list_file, scope=ALL_WORKTREES, dry_run=False), 1)
             self.assertIn(f"keep {old}: in use: changed during copy", kept.getvalue())
@@ -4419,15 +4901,13 @@ for path in paths:
         list_file = self.root / "list"
         _ = list_file.write_text(f"{clone} lfo reach\n{first} lfo float\n{second} lfo open\n")
         new = self.trees / "claude/lfo"
-        open_move = worktrees._open_move   # pyright: ignore[reportPrivateUsage]
+        plan_move = worktrees._plan_move  # pyright: ignore[reportPrivateUsage]
 
-        def copy_move(move: worktrees.WorktreeMove, *, clone_members: tuple[Path, ...] = ()) -> worktrees.MoveJournal:
-            journal = replace(open_move(move, clone_members=clone_members), copy_tag=uuid4().hex)
-            worktrees.write_move(journal)
-            return journal
+        def copy_move(move: worktrees.WorktreeMove, *, clone_members: tuple[Path, ...]) -> worktrees.MoveJournal:
+            return replace(plan_move(move, clone_members=clone_members), copy_tag=uuid4().hex)
 
         with (patch.dict(os.environ, self.environment, clear=True),
-              patch.object(worktrees, "_open_move", copy_move),
+              patch.object(worktrees, "_plan_move", copy_move),
               redirect_stdout(dry_run := StringIO())):
             self.assertEqual(worktrees.migrate_worktrees(list_file, scope=ALL_WORKTREES, dry_run=True), 0)
             self.assertIn(f"keep {archived}: no origin; moves with the build root to old-claude", dry_run.getvalue())
@@ -4668,6 +5148,44 @@ for path in paths:
         self.assertEqual(self.git(source, "branch", "--list", "fixture-unit-probe"), "")
         self.assertEqual(tuple(build.iterdir()), ())
         self.assertEqual(tuple(moved.iterdir()), ())
+
+    def test_make_never_creates_parents_in_a_replaced_build_root(self) -> None:
+        self.layout_fixture()
+        build = self.make_output_fixture()
+        _ = self.migration_main()
+        build.mkdir()
+        moved = build.with_name("old-build")
+        authorize = build_folders.authorized_removal_parent
+        open_parent = build_folder_lock.folder_parent
+        output = build / "origin/fixture-unit/probe"
+
+        def replace_root(path: Path) -> None:
+            if path == output and not moved.exists():
+                _ = build.rename(moved)
+                build.mkdir()
+
+        @contextmanager
+        def replace_before_open(path: Path, *, root: Path | UseConfiguredValue,
+                                create: bool = False) -> Generator[build_folders.AuthorizedRemovalParent]:
+            replace_root(path)
+            with authorize(path, root=root, create=create) as parent:
+                yield parent
+
+        @contextmanager
+        def replace_before_legacy_open(path: Path, root: Path, *, create: bool) -> Generator[int]:
+            replace_root(path)
+            with open_parent(path, root, create=create) as parent:
+                yield parent
+
+        args = ["origin", "fixture-unit", "probe"]
+        with (patch.object(build_folders, "authorized_removal_parent", new=replace_before_open),
+              patch.object(build_folder_lock, "folder_parent", new=replace_before_legacy_open)):
+            refused = call_main(lambda: finished_worktrees.main(args), [MAKE_WORKTREE, *args],
+                                env=self.environment, cwd=self.repository)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""), refused.stderr)
+        self.assertIn("the build root changed", refused.stderr)
+        self.assertEqual(tuple(build.iterdir()), ())
+        self.assertFalse(os.path.lexists(self.trees / "origin/fixture-unit/probe/target"))
 
     def test_make_refuses_a_link_in_the_new_build_root(self) -> None:
         self.layout_fixture()

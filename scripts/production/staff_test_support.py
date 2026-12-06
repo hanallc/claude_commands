@@ -515,6 +515,12 @@ def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[No
         configuration = Path(configured) / "staff.conf"
         if not configuration.exists():
             _ = write_config_fixture(configuration, "producer_workspace=producers\n")
+            build_settings = configuration.with_name("build_folders.conf")
+            if not build_settings.exists():
+                from scripts.lint.memory_test_support import write_private_build_roots
+
+                _ = write_config_fixture(build_settings)
+                write_private_build_roots(build_settings, configuration.parent / "build")
         environment["CONF_DIR"] = configured
         _ = contexts.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
             "STAFF_FILE": str(path),

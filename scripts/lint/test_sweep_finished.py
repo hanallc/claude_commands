@@ -740,11 +740,11 @@ class FinishedWorktreeTests(unittest.TestCase):
         self.assertTrue((units / "landed/.git").exists())
 
     def test_checkout_adoption_after_the_final_read_conflicts_with_removal(self) -> None:
-        from scripts.worktree import worktree_records
+        from scripts.worktree import worktrees
 
         path = self.workspace / "proof/unit/landed"
         row = next(row for row in staff.snapshot().rows if row.kind == "unit")
-        git = worktree_records.git
+        git = worktrees.git
         observed = False
 
         def adopt() -> None:
@@ -760,7 +760,7 @@ class FinishedWorktreeTests(unittest.TestCase):
                     observed = True
                 return git(repo, *args, check=check)
 
-            with mock.patch.object(worktree_records, "git", side_effect=call_git):
+            with mock.patch.object(worktrees, "git", side_effect=call_git):
                 printed = self.sweep("remove")
         self.assertTrue(observed, printed)
         self.assertFalse(path.exists())

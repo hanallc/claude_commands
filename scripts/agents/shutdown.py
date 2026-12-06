@@ -1180,8 +1180,10 @@ def retirement_run(argv: list[str], cwd: Path | None = None, *, settings: conf.C
     if isinstance(settings, UseConfiguredValue):
         settings = conf.read("production")
     environment = {key: value for key, value in os.environ.items() if key != "CLAUDE_CODE_SESSION_ID"}
-    return subprocess.run(argv, pass_fds=staff.operation_fds(), cwd=cwd, env=environment, capture_output=True, text=True, check=False,
-                          timeout=retirement_command_seconds(settings))
+    descriptors = staff.operation_fds()
+    with build_folders.child_publication_descriptors((), descriptors) as inherited:
+        return subprocess.run(argv, pass_fds=inherited, cwd=cwd, env=environment, capture_output=True,
+                              text=True, check=False, timeout=retirement_command_seconds(settings))
 
 
 def retirement_seconds_remaining() -> float:
