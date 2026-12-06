@@ -7581,7 +7581,8 @@ def start_eta_command(keeper: staff.StaffId, identity: str) -> str:
     """Give the ETA command that an owner can run from a staff session."""
     return f'{_LAUNCHER} start {identity} --keeper {shlex.quote(keeper)} --eta "<Mon D HH:MM ZONE>"'
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
-                           "owner", "related_to", "blocked_by", "evidence", "add_evidence", "needs_me_sentence",
+                           "owner", "producer", "related_to", "blocked_by", "evidence", "add_evidence",
+                           "needs_me_sentence",
                            "item_type", "description")
 _PRODUCER_SCHEDULE_FIELDS = ("start", "do", "repeat", "scope")
 _PRODUCER_MARK_OPTIONS = ("mark", "clear_mark")
@@ -11740,7 +11741,7 @@ def main(argv: list[str] | None = None) -> int:
                               schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED,
                               state_rules=StateRules.MODEL, mark_edit=mark_edit, members=record)
             _send_unpause_notice(keeper, changed)
-            if assigned_to is not AllItems.INCLUDED or isinstance(changed, UnchangedEdit):
+            if isinstance(changed, UnchangedEdit):
                 return 0
             return notify_producer_assignment(changed.item, changed.before.producer, keeper, caller=caller.id)
         if name == "deliver":
