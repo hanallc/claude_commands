@@ -187,7 +187,6 @@
       "Bash(gpg --decrypt*)",
       "Bash(gpg * -d*)",
       "Bash(gpg * --decrypt*)",
-      "Edit(//build/**)",
       "Read(~/.cargo/credentials.toml)",
       "Read(~/.config/pushover/env)",
       "Read(~/.claude*/.credentials.json)",
