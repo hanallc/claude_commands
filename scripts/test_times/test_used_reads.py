@@ -78,6 +78,36 @@ class ChildReadWatchTests(unittest.TestCase):
 
 
 class UsedReadLogTests(unittest.TestCase):
+    def test_the_runner_passes_read_recording_to_children_through_the_startup_hook(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        log, payload = root / "used.log", root / "child-read"
+        payload.touch()
+        child = f"""import os
+from pathlib import Path
+assert {used_reads.USED_READS_LOG!r} not in os.environ
+Path({str(payload)!r}).read_bytes()
+"""
+        case = root / "test_reads.py"
+        _ = case.write_text(f"""import subprocess, sys, unittest
+
+class Reads(unittest.TestCase):
+    def test_child(self):
+        subprocess.run([sys.executable, "-c", {child!r}], check=True)
+""", encoding="utf-8")
+        runner = f"""import sys
+from pathlib import Path
+sys.path[:0] = [{str(REPOSITORY)!r}, {str(root)!r}]
+from scripts.test_times import module_run
+module_run.run_module(module_run.NoConfigReadLog(), Path({str(root)!r}), Path({str(root / 'violations')!r}))
+"""
+        environment = direct_test_fixture_environment(root)
+        environment.update({used_reads.USED_READS_LOG: str(log), "PYTHONPATH": ""})
+        result = subprocess.run([sys.executable, "-I", "-c", runner, str(root), case.name],
+                                env=environment, capture_output=True, text=True, check=False,
+                                timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"f\t{payload}", log.read_text(encoding="utf-8").splitlines())
+
     def test_a_python_child_logs_reads_listings_and_commands_but_not_copies(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         log = root / "used.log"

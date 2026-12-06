@@ -1297,7 +1297,7 @@ class PhaseStateTests(unittest.TestCase):
 
     def test_committed_then_clear_needs_the_released_checkpoint(self) -> None:
         phase_reservation._write_state(self.phase_dir(), ACTIVE)  # pyright: ignore[reportPrivateUsage]
-        phase_reservation.committed(self.phase_dir(), "b" * 40)
+        phase_reservation.committed(self.phase_dir(), "b" * 40, repo=self.session)
         pending = cast(dict[str, object], self.state()["checkpoint_release_confirmation_pending"])
         self.assertEqual(pending["checkpoint_commit"], "b" * 40)
         self.assertEqual(pending["reservation_id"], "r1")
@@ -1505,7 +1505,7 @@ class PhaseRepairTests(unittest.TestCase):
     def test_a_checkpoint_released_phase_cannot_restore_a_live_mapping(self) -> None:
         _ = phase_reservation.enroll(self.directory, "34h", "board_ready")
         _ = phase_reservation.record_active(self.directory, phase_reservation.Acquisition("r1", "c1", "a" * 40))
-        phase_reservation.committed(self.directory, "b" * 40)
+        phase_reservation.committed(self.directory, "b" * 40, repo=self.repo)
         self.assertTrue(phase_reservation.clear(self.directory, "b" * 40))
         self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r1"})
         before = self.record_bytes()
@@ -1861,7 +1861,7 @@ class PhaseRepairTests(unittest.TestCase):
 
     def test_repair_to_preserves_pending_release(self) -> None:
         self.named_repair_board()
-        phase_reservation.committed(self.directory, "b" * 40)
+        phase_reservation.committed(self.directory, "b" * 40, repo=self.repo)
         self.assert_named_repair_refused("checkpoint release confirmation is pending")
 
     @process_boundary
@@ -2063,7 +2063,7 @@ class PhaseRepairTests(unittest.TestCase):
     def test_pending_checkpoint_release_proof_is_not_overwritten_by_repair(self) -> None:
         _ = phase_reservation.enroll(self.directory, "34h", "board_ready")
         self.assertTrue(phase_reservation.record_active(self.directory, phase_reservation.Acquisition("r1", "c1", "a" * 40)))
-        phase_reservation.committed(self.directory, "b" * 40)
+        phase_reservation.committed(self.directory, "b" * 40, repo=self.repo)
         original = (self.directory / phase_reservation.STATE_FILE).read_bytes()
         self.map_sessions({DIRECTOR_SESSION + ".phase-34h": "r1"})
         for status in ("active", "outstanding", "released_after_checkpoint"):
@@ -2100,7 +2100,8 @@ class PhaseRepairTests(unittest.TestCase):
             def board_status(_root: Path, reservation: str) -> str:
                 if reservation == "r1" and not checkpoints:
                     # The checkpoint starts after the repair has read the record and before it writes.
-                    checkpoints.append(worker.submit(phase_reservation.committed, self.directory, "b" * 40))
+                    checkpoints.append(worker.submit(phase_reservation.committed, self.directory, "b" * 40,
+                                                     repo=self.repo))
                     # Without the phase lock the checkpoint finishes here, and the repair then overwrites it.
                     checkpoints[0].add_done_callback(lambda _: checkpoint_waits.set())
                     guard.event(checkpoint_waits)
@@ -2197,7 +2198,14 @@ class HeldForTicketTests(unittest.TestCase):
                                        str(self.repo))[0], 0)
 
     def test_a_style_checkpoint_keeps_the_reservation_until_its_ticket_merge_releases_it(self) -> None:
-        self.hold()
+        phase_dir = phase_reservation.phase_directory(self.session, "34h")
+        with self.assertRaisesRegex(phase_reservation.StateRefused, "ticket names-1 needs the worktree"):
+            phase_reservation.committed(phase_dir, self.checkpoint, "names-1")
+        self.assertEqual(self.state(), ACTIVE)
+        subfolder = self.repo / "src"
+        subfolder.mkdir()
+        self.assertEqual(self.run_verb("committed", "--commit", self.checkpoint, "--ticket", "names-1", "--repo",
+                                       str(subfolder))[0], 0)
         self.assertEqual(self.state(), {"kind": phase_reservation.PENDING, phase_reservation.PENDING_FIELD: {
             **cast(dict[str, object], ACTIVE["active_phase_reservation"]), "checkpoint_commit": self.checkpoint,
             "held_for_ticket": "names-1", "worktree": str(self.repo)}})
@@ -2205,7 +2213,6 @@ class HeldForTicketTests(unittest.TestCase):
         self.assertEqual(self.release(), (0, "phase 34h: released reservation r1\n", ""))
         self.assertIn([str(self.repo), "release", "r1", "--json"], self.berth_calls())
         self.assertEqual(self.state(), {})
-        phase_dir = phase_reservation.phase_directory(self.session, "34h")
         self.assertEqual((phase_dir / phase_reservation.RELEASED_FILE).read_text(), self.checkpoint + "\n")
         calls = self.berth_calls()
         # A repeated merge finds no held reservation and calls berth no more.
@@ -2322,6 +2329,36 @@ class HeldForTicketTests(unittest.TestCase):
         pending = cast(dict[str, object], state[phase_reservation.PENDING_FIELD])
         phase_reservation._write_state(phase_dir, {**state, phase_reservation.PENDING_FIELD: {  # pyright: ignore[reportPrivateUsage]
             **pending, "checkpoint_commit": commit}})
+
+    def test_committed_accepts_a_fix_after_refused_release(self) -> None:
+        repo = ("--repo", str(self.repo))
+        pending = (0, f"phase 34h: {phase_reservation.PENDING}\n", "")
+        self.assertEqual(self.run_verb("committed", "--commit", self.checkpoint, *repo), pending)
+        self.board({"refuse": True})
+        release = ["cargo-berth", "release", "r1", "--json"]
+        refused = subprocess.run(release, cwd=self.repo, capture_output=True, check=False)
+        self.assertEqual(refused.returncode, 6)
+
+        fix = self.commit("Fix the release failure")
+        self.assertEqual(self.run_verb("committed", "--commit", fix, *repo), pending)
+        self.assertEqual(self.state()[phase_reservation.PENDING_FIELD], {
+            **cast(dict[str, object], ACTIVE["active_phase_reservation"]), "checkpoint_commit": fix})
+        self.board({})
+        _ = subprocess.run(release, cwd=self.repo, capture_output=True, check=True)
+        self.assertEqual(self.run_verb("clear", "--released", fix, *repo), (0, "phase 34h: cleared\n", ""))
+        phase_dir = phase_reservation.phase_directory(self.session, "34h")
+        self.assertEqual((phase_dir / phase_reservation.RELEASED_FILE).read_text(), fix + "\n")
+        self.assertEqual(self.state(), {})
+
+    def test_committed_refuses_a_fix_without_the_pending_checkpoint(self) -> None:
+        repo = ("--repo", str(self.repo))
+        self.assertEqual(self.run_verb("committed", "--commit", self.checkpoint, *repo)[0], 0)
+        pending = self.state()
+        unrelated = self.commit_tree("Another branch")
+        code, _, errors = self.run_verb("committed", "--commit", unrelated, *repo)
+        self.assertEqual(code, 2)
+        self.assertIn(f"the phase is {phase_reservation.PENDING}, not active", errors)
+        self.assertEqual(self.state(), pending)
 
     def test_committed_records_the_full_id_of_any_commit_name(self) -> None:
         for ticket in ("names-1", ""):

@@ -842,21 +842,38 @@ def commit_id(repo: Path, name: str) -> str:
     return result.stdout.strip()
 
 
-def committed(phase_dir: Path, commit: str, ticket: str = "", worktree: Path | None = None) -> None:
-    """Replace `Active` with the pending release state that names the checkpoint commit, a full object id.
+def committed(phase_dir: Path, commit: str, ticket: str = "", repo: Path | None = None) -> None:
+    """Record the checkpoint commit as a full object id.
 
-    With a style ticket, the state also names the ticket and the worktree: the reservation stays held
-    until `release-held` runs at that ticket's merge."""
+    A pending checkpoint without a ticket can advance while berth still holds the reservation.
+    A style ticket holds its reservation until `release-held` runs at the ticket's merge."""
+    worktree = repository_root(repo) if ticket and repo is not None else None
     if ticket and worktree is None:
         raise StateRefused(f"ticket {ticket} needs the worktree its merge releases from")
     with phase_lock(phase_dir):
         state = read_state(phase_dir)
-        if _string(state.get("kind")) != ACTIVE:
-            raise StateRefused(f"the phase is {_string(state.get('kind')) or 'not open'}, not active")
-        pending = {**_object(state.get("active_phase_reservation")), "checkpoint_commit": commit}
-        if ticket:
-            pending |= {HELD_FOR_TICKET: ticket, WORKTREE: str(worktree)}
-        _write_state(phase_dir, {"kind": PENDING, PENDING_FIELD: pending})
+        kind = _string(state.get("kind"))
+        if kind == ACTIVE:
+            pending = {**_object(state.get("active_phase_reservation")), "checkpoint_commit": commit}
+            if worktree is not None:
+                pending |= {HELD_FOR_TICKET: ticket, WORKTREE: str(worktree)}
+            _write_state(phase_dir, {"kind": PENDING, PENDING_FIELD: pending})
+            return
+        if kind == PENDING and not ticket:
+            pending = _object(state.get(PENDING_FIELD))
+            previous = _string(pending.get("checkpoint_commit"))
+            reservation = _string(pending.get("reservation_id"))
+            repo = repo if repo is not None else WORKING_DIRECTORY
+            if HELD_FOR_TICKET not in pending and previous and reservation:
+                try:
+                    checkpoint = commit_id(repo, previous)
+                except StateRefused:
+                    checkpoint = ""
+                if (checkpoint and checkpoint != commit and _is_ancestor(repo, checkpoint, commit)
+                        and lifecycle(repo, reservation) == ACTIVE):
+                    _write_state(phase_dir, {**state, PENDING_FIELD: {**pending, "checkpoint_commit": commit}})
+                    return
+        raise StateRefused(f"the phase is {kind or 'not open'}, not active")
 
 
 def clear(phase_dir: Path, released: str = "", repo: Path = WORKING_DIRECTORY) -> bool:
@@ -1527,7 +1544,7 @@ def main(argv: list[str]) -> int:
     _ = repair.add_argument("--to", metavar="RESERVATION_ID", help="point the phase record at a named Active reservation")
     enrolled = commands.add_parser("enroll", help="write a phase's first state from the /sync board answer")
     _ = enrolled.add_argument("--board", required=True, choices=tuple(BOARD_STATES))
-    done = commands.add_parser("committed", help="replace Active with the pending release of a checkpoint commit")
+    done = commands.add_parser("committed", help="record the checkpoint commit for a pending release")
     _ = done.add_argument("--commit", required=True, help="any name of the checkpoint commit; its full object id is recorded")
     _ = done.add_argument("--ticket", default="", help="a style ticket whose merge releases the reservation")
     _ = done.add_argument("--repo", default=".")
@@ -1562,7 +1579,7 @@ def _state_command(command: str, args: argparse.Namespace) -> int:
         elif command == "committed":
             ticket = cast(str, args.ticket)
             repo = Path(cast(str, args.repo))
-            committed(phase_dir, commit_id(repo, cast(str, args.commit)), ticket, repository_root(repo) if ticket else None)
+            committed(phase_dir, commit_id(repo, cast(str, args.commit)), ticket, repo)
             print(f"phase {phase}: {PENDING}" + (f", held for ticket {ticket}" if ticket else ""))
         elif command == "release-held":
             ticket = cast(str, args.ticket)
