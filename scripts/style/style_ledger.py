@@ -1085,9 +1085,18 @@ class OutsideCandidates:
 
 
 @dataclass(frozen=True)
+class OutsideCandidateCounts:
+    """The candidate counts for a follow note."""
+
+    total: int
+    passed: int
+    check_counts: Mapping[OutsideFailure, int]
+
+
+@dataclass(frozen=True)
 class OutsideRenameNotProven:
     mapped: declarations.MappedSite
-    candidates: NoOutsideCandidates | OutsideCandidates
+    candidates: NoOutsideCandidates | OutsideCandidates | OutsideCandidateCounts
     reasons: tuple[OutsideFailure, ...]
 
 
@@ -1115,13 +1124,17 @@ class OutsideRenameUnresolved:
 
 def outside_evidence_line(evidence: OutsideRenameNotProven) -> str:
     """Count passed candidates first, then failed checks in OutsideFailure order."""
+    examined = evidence.candidates
+    if isinstance(examined, OutsideCandidates):
+        items = examined.items
+        examined = OutsideCandidateCounts(len(items), sum(not item.checks for item in items),
+                                          Counter(check for item in items for check in set(item.checks)))
     candidates = "none"
-    if isinstance(evidence.candidates, OutsideCandidates):
-        counts = Counter(check for item in evidence.candidates.items for check in set(item.checks))
-        passed = sum(not item.checks for item in evidence.candidates.items)
+    if isinstance(examined, OutsideCandidateCounts):
+        counts, passed = examined.check_counts, examined.passed
         checks = [f"passed: {passed}"] if passed else []
-        checks.extend(f"{check}: {counts[check]}" for check in OutsideFailure if counts[check])
-        candidates = f"{len(evidence.candidates.items)} ({', '.join(checks)})"
+        checks.extend(f"{check}: {count}" for check in OutsideFailure if (count := counts.get(check, 0)))
+        candidates = f"{examined.total} ({', '.join(checks)})"
     return (f"outside rename not proved: {', '.join(evidence.reasons)}; candidates: {candidates}; "
             + mapped_evidence_line(evidence.mapped))
 

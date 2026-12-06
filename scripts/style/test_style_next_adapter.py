@@ -223,6 +223,30 @@ class NoteTests(unittest.TestCase):
         self.assertEqual(note_line({"kind": "made_before_decisions", "ticket": "9"}),
                          "waiting " + style_plan.made_before_decisions("9"))
 
+    def test_outside_candidate_counts_render_the_same_bytes_as_the_items(self) -> None:
+        declaration = {"keyword": "struct", "name": "Peer", "owner": {"kind": "module_item"}}
+        note = {"kind": "follow", "finding_id": "a" * 16, "rule": "global:rust/sample.md",
+                "path": "src/lib.rs", "line": 6,
+                "outcome": {"declaration": {"status": "outside_rename_unresolved", "declaration": declaration}}}
+        proof = {"status": "not_proven", "reasons": ["mapped site not proved"],
+                 "mapped": {"kind": "mapped_no_declaration", "path": "src/lib.rs", "line": 12}}
+        items = [{"path": f"src/peer_{index}.rs", "declaration": declaration, "line": 1,
+                  "unchanged": 2, "old_nonblank_count": 2, "checks": checks}
+                 for index, checks in enumerate(([], ["owner differs", "body check failed", "body check failed"],
+                                                 ["body check failed"]))]
+        counts = {"total": 3, "passed": 1, "check_counts": {"owner differs": 1, "declaration not gained": 0,
+                                                           "body check failed": 2}, "no_checks": 1}
+        expected = (b"left aaaaaaaaaaaaaaaa global:rust/sample.md src/lib.rs:6: "
+                    b"outside rename not proved: mapped site not proved; "
+                    b"candidates: 3 (passed: 1, body check failed: 2, owner differs: 1); "
+                    b"mapped site src/lib.rs:12 declares no declaration")
+        note_line = style_plan._note_line  # pyright: ignore[reportPrivateUsage]
+        for fields in ({"items": items}, counts):
+            with self.subTest(fields=tuple(fields)):
+                evidence = {**proof, "candidates": {"kind": "examined_candidates", **fields}}
+                refusal = {"status": "refused", "proof": evidence, "summary": "unused summary"}
+                self.assertEqual(note_line({**note, "outside_refusal": refusal}).encode(), expected)
+
 
 class EffectTests(LedgerTestCase):
     def test_ticket_add_assign_and_sync_wait_use_the_python_writers(self) -> None:

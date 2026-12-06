@@ -4351,8 +4351,17 @@ def _follow_outside_refusal(value: object) -> style_ledger.OutsideRenameNotProve
         case kind:
             raise style_ledger.LedgerError(f"cargo style next replied with unknown mapped evidence {kind!r}")
     candidates = style_reader.json_object(proof["candidates"])
-    examined: style_ledger.OutsideCandidates | style_ledger.NoOutsideCandidates
-    if candidates["kind"] == "examined_candidates":
+    examined: style_ledger.OutsideCandidateCounts | style_ledger.OutsideCandidates | style_ledger.NoOutsideCandidates
+    if candidates["kind"] != "examined_candidates":
+        examined = style_ledger.NoOutsideCandidates()
+    elif "total" in candidates:
+        passed = number(candidates["passed"])
+        if passed != number(candidates["no_checks"]):
+            raise style_ledger.LedgerError("cargo style next replied with different passed and no_checks counts")
+        counts = {style_ledger.OutsideFailure(check): number(count)
+                  for check, count in style_reader.json_object(candidates["check_counts"]).items()}
+        examined = style_ledger.OutsideCandidateCounts(number(candidates["total"]), passed, counts)
+    else:
         examined = style_ledger.OutsideCandidates(tuple(
             style_ledger.OutsideCandidate(text(item["path"]), style_next_adapter.reply_declaration(item["declaration"]),
                                           number(item["line"]), number(item["unchanged"]),
@@ -4360,8 +4369,6 @@ def _follow_outside_refusal(value: object) -> style_ledger.OutsideRenameNotProve
                                           tuple(style_ledger.OutsideFailure(text(check))
                                                 for check in style_reader.json_list(item["checks"])))
             for item in map(style_reader.json_object, style_reader.json_list(candidates["items"]))))
-    else:
-        examined = style_ledger.NoOutsideCandidates()
     reasons = tuple(style_ledger.OutsideFailure(text(reason)) for reason in style_reader.json_list(proof["reasons"]))
     return style_ledger.OutsideRenameNotProven(site, examined, reasons)
 
