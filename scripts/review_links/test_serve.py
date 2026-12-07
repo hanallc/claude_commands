@@ -19337,7 +19337,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             ):
                 with self.subTest(group=group, model=model, left=left):
                     _ = registry.write_text(
-                        "[claude.families]\nfable=fable\nopus=opus\n[claude.agents]\nfable=medium\nopus=high\n"
+                        "[claude.families]\nfable=fable\nopus=opus\n[claude.agents]\nfable=medium,high\nopus=high\n"
                         + "[producer_defaults]\nmodel=claude:fable:medium\n[roles]\n"
                         + f"producer.active-producer=claude:opus:high\nshowrunner=claude:{model}:high\n")
                     if group == "producers":

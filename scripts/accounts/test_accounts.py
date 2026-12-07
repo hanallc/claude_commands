@@ -11291,7 +11291,9 @@ class PickerTests(unittest.TestCase):
                             if observed == "recorded":
                                 self.assertEqual(self.group_cli(*arguments), (0, "", ""))
                             elif observed == "different":
-                                _ = accounts.set_group_account("units", "claude3", why="A different move selected it.")
+                                role_map.write_role_map(role_map.RoleMapChange(
+                                    "units", "claude3", "A different move selected it.",
+                                    self.now.isoformat(), "different-move"))
                             raise subprocess.TimeoutExpired("ssh", 20)
                         self.assertEqual(arguments, ("role-map-read",))
                         self.assertFalse(record_timeout)
