@@ -3156,6 +3156,7 @@ sys.exit(7)
         stop_publish = True
         stop_narrow = False
         first_copy: list[tuple[str, str]] = []
+        orphan_token = 'fixture-unconfirmed-copy-token'
 
         def costs() -> dict[str, Decimal]:
             return {row.name: row.usd_per_month for row in book.read_snapshot().inventories[-1].resources}
@@ -3186,6 +3187,8 @@ sys.exit(7)
                 elif region == west and 'ami-missing' in args:
                     return subprocess.CompletedProcess(args, 1, '',
                         'An error occurred (InvalidAMIID.NotFound) when calling the DescribeImages operation: fixture gone')
+                elif region == west and f'Name=tag:CpuGateCopyToken,Values={orphan_token}' in args:
+                    rows = [{'ImageId': 'ami-orphan'}]
                 elif any('tag:' in arg for arg in args):
                     rows = []
                 elif '--image-ids' not in args:
@@ -3203,7 +3206,8 @@ sys.exit(7)
                 if region == west:
                     token = next(reversed(attempts))
                     self.assertEqual(args[args.index('--filters') + 1], 'Name=tag:CpuGateCopyToken,Values=' + token)
-                    rows = [{'SnapshotId': 'snap-failed'}] if attempts[token] == 'ami-failed' else []
+                    snapshot = {'ami-failed': 'snap-failed', 'ami-orphan': 'snap-orphan'}.get(attempts[token])
+                    rows = [{'SnapshotId': snapshot}] if snapshot else []
                     return subprocess.CompletedProcess(args, 0, json.dumps({'Snapshots': rows}), '')
                 if '--snapshot-ids' in args:
                     self.assertEqual(args[args.index('--snapshot-ids') + 1], 'snap-cpu-east')
@@ -3353,6 +3357,11 @@ sys.exit(7)
             self.assertIn('ami-cpu-west', policy)
             self.assertEqual(ledger.rows(remote.read_record(manifest), 'regions')[1]['cpu_image'], 'ami-cpu-west')
             self.assertEqual(costs()[west_cost], Decimal('0.50'))
+            saved = remote.read_record(images)
+            saved[f'{west}:ami-orphan-source'] = {'region': west, 'cpu_gate': True,
+                                                  'copy_token': orphan_token, 'release': old_release}
+            write_text_atomic(images, json.dumps(saved))
+            attempts[orphan_token] = 'ami-orphan'
             self.set_clock(self.now + 1)
             self.assertTrue(subject.gate_up(approve_resources=True))
             self.assertEqual(policy, {'ami-official-west'})
@@ -3360,6 +3369,7 @@ sys.exit(7)
                              [settings.ami_id, 'ami-official-west'])
             self.assertEqual(set(remote.read_record(images)), {f'{west}:ami-fixture'})
             self.assertTrue({'ami-cpu-east', 'snap-cpu-east', 'ami-cpu-west', 'snap-cpu-west'} <= set(deleted))
+            self.assertLess(deleted.index('ami-orphan'), deleted.index('snap-orphan'))
             self.assertNotIn(west_cost, costs())
 
     def test_cpu_gate_image_recovers_or_removes_an_interrupted_upload_and_registration(self) -> None:

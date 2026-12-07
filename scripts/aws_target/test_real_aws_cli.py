@@ -58,6 +58,8 @@ SCENARIOS = {
     ),
     'test_deploy.DeploymentTests': (
         'test_regional_gate_stack_reuses_home_resources_and_copies_missing_image',
+        'test_gate_up_prices_replacement_images_before_copy_and_removes_old_images_after_publication',
+        'test_cpu_gate_image_recovers_or_removes_an_interrupted_upload_and_registration',
         'test_regional_stack_whose_first_create_failed_is_removed_before_the_new_deploy',
         'test_gate_setup_proves_each_saved_gpu_type_and_the_result_transfer',
         'test_quota_request_uses_admin_credentials_and_continues_after_regional_failures',
