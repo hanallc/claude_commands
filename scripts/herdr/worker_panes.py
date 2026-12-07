@@ -2394,7 +2394,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         configured = (member_launch.configured_launch(row.id, worker_family=policy.settings.kind)
                       if row is not None and row.role == staff.KnownWorkerRole(role)
                       else member_launch.worker_launch(role, policy.settings.kind,
-                          member=row.id if row is not None else member_launch.LAUNCH_WITHOUT_STAFF))
+                          member=row if row is not None else member_launch.LAUNCH_WITHOUT_STAFF))
         if configured.account.tool != policy.settings.kind:
             return StartRefused(StartRefusal.INVALID_ROLE_CONFIGURATION, "the worker launch family changed")
         if isinstance(account, DestinationWorkerAccount):
