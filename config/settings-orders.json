@@ -2,7 +2,7 @@
   "accounts": {
     "claude_credit_accounts": 90,
     "codex_credit_accounts": 63,
-    "github_unlock_days": 104,
+    "github_unlock_days": 106,
     "login_sitting_interval_days": 25,
     "next_move_percent": 82
   },
@@ -25,7 +25,7 @@
     "max_runs.natedev.hana": 51
   },
   "build_folders": {
-    "roots.gate.mac-linux": 67
+    "roots.gate.mac-linux": 105
   },
   "build_targets": {
     "cap.claude-aws.claude_commands": 49,
