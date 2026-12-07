@@ -182,7 +182,7 @@ class Reads(unittest.TestCase):
             environment = direct_test_fixture_environment(root)
             environment.update({**interpreter_cache_environment(root / "cache"), "HOME": str(root / "home"),
                                 "GATE_PARENT_PID": str(os.getpid()), "PYTHONPATH": str(root),
-                                used_reads.RECORD_USED_READS: "1"})
+                                used_reads.RECORD_USED_READS: "1", used_reads.RECORD_MODULE_INPUTS: "1"})
             environment = gate.test_module_environment(module, environment)
             result = subprocess.run([str(REPOSITORY / "scripts/lib/py"), str(RUNNER), str(root), case.name],
                                     cwd=REPOSITORY, env=environment, capture_output=True, text=True, check=False,

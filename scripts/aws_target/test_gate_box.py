@@ -73,12 +73,15 @@ class GateBoxTests(unittest.TestCase):
         host = module_run.ModuleHostKind.AWS
         controller = module_run.ControllerInputs("a" * 64, "b" * 64)
         launcher = module_run.LauncherIdentity("scripts/lib/py", sha256((repo / "scripts/lib/py").read_bytes()).hexdigest())
+        interpreter = Path(sys.executable).resolve()
+        identity = module_run.LauncherIdentity(str(interpreter), sha256(interpreter.read_bytes()).hexdigest())
         expected = module_run.ModuleToolProfile(host, module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141"),
-                                               profile, python_launcher=launcher, controller=controller)
-        environment = {"GATE_CONTROLLER_INPUTS": " ".join(controller), "GATE_PYTHON": str(repo / "scripts/lib/py")}
-        with (mock.patch.dict(os.environ, {**environment, "GATE_NIX_TOOL_PROFILE": "  ".join(profile)}),
+                                               profile, launcher, identity, controller)
+        environment = {"GATE_CONTROLLER_INPUTS": " ".join(controller), "PATH": os.defpath}
+        with (mock.patch.dict(os.environ, {**environment, "GATE_NIX_TOOL_PROFILE": "  ".join(profile)}, clear=True),
               mock.patch.object(subprocess, "run", side_effect=[
-                  subprocess.CompletedProcess([], 0, version, "") for version in expected.versions
+                  subprocess.CompletedProcess([], 0, f"{interpreter}\n3.13\n", ""),
+                  *(subprocess.CompletedProcess([], 0, version, "") for version in expected.versions[1:]),
               ]) as probe):
             self.assertEqual(gate_box.aws_module_tool_profile(repo), expected)
             self.assertEqual(probe.call_count, 5)

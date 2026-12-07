@@ -460,13 +460,16 @@ def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], Configu
             settings, stamp = _read_repository(fixture_stem, source)
             return ConfigRead(file, source, settings.copy(), repository_allowed, stamp)
         if load is not None or recording:
-            stem = file if isinstance(file, str) else file.stem
-            snapshot = _read_config_input(stem, source) if load is None else load(source)
+            if load is not None:
+                if recording:
+                    conf_reads.unresolved_input()
+                snapshot = load(source)
+            else:
+                stem = file if isinstance(file, str) else file.stem
+                snapshot = _read_config_input(stem, source)
             if load is not None or _report_changes.get():
                 stamp = snapshot.stamp
             contents = snapshot.data.decode("utf-8")
-            if recording and load is not None:
-                conf_reads.record_input(stem, source, snapshot.data)
         elif _report_changes.get():
             with source.open(encoding="utf-8") as stream:
                 try:
@@ -476,7 +479,7 @@ def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], Configu
         else:
             contents = source.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as error:
-        if recording:
+        if recording and load is None:
             conf_reads.unresolved_input()
         return ConfigRead(file, source, _UnreadableFile(str(error), isinstance(error, (FileNotFoundError, NotADirectoryError))),
                           repository_allowed, stamp)
@@ -539,6 +542,11 @@ _COMMENT = re.compile(r"(?:^|\s)#", flags=re.ASCII)
 
 def _parse(source: str) -> dict[str, Setting]:
     return dict(_parsed(source))
+
+
+def may_have_host_override(source: str) -> bool:
+    """Treat every dotted setting as a possible override for a different host."""
+    return any("." in key for key, _ in _parsed(source))
 
 
 @lru_cache(maxsize=256)

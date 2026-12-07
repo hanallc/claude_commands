@@ -1218,7 +1218,7 @@ def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository,
             return (path for path in changed if path == prefix or path.startswith(prefix + "/"))
 
 
-MODULE_INPUT_VERSION: Final = 3
+MODULE_INPUT_VERSION: Final = 4
 MODULE_RUNNER_FILES: Final = (
     "scripts/aws_target/gate_box.py",
     "scripts/lib/py",
@@ -1250,9 +1250,10 @@ class ModuleInputTree:
     config_directory: Path
     repository_config: Path
     _folder_hashes: dict[str, str] = field(default_factory=dict, init=False, repr=False, compare=False)
-    _config_hashes: dict[Path, tuple[conf.ConfigurationStamp, str]] = field(
+    _config_hashes: dict[Path, tuple[conf.ConfigurationStamp, str | UnknownModuleInput]] = field(
         default_factory=dict, init=False, repr=False, compare=False)
-    _config_blob_hashes: dict[str, str] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _config_blob_hashes: dict[str, str | UnknownModuleInput] = field(
+        default_factory=dict, init=False, repr=False, compare=False)
 
     @classmethod
     def read(cls, repo: Path, revision: str, config_directory: Path) -> ModuleInputTree | UnknownModuleInput:
@@ -1321,9 +1322,10 @@ class ModuleInputTree:
         try:
             blob = subprocess.run(["git", "-C", str(self.repository), "cat-file", "blob", entry.object],
                                   capture_output=True, check=True)
-        except (OSError, subprocess.SubprocessError):
+            has_override = conf.may_have_host_override(blob.stdout.decode("utf-8"))
+        except (OSError, UnicodeError, subprocess.SubprocessError):
             return UnknownModuleInput.UNKNOWN
-        digest = sha256(blob.stdout).hexdigest()
+        digest = UnknownModuleInput.UNKNOWN if has_override else sha256(blob.stdout).hexdigest()
         self._config_blob_hashes[entry.object] = digest
         return digest
 
@@ -1393,7 +1395,7 @@ def module_input_key(candidate: ModuleInputTree | UnknownModuleInput, module: st
         configs.append((stem, live if isinstance(live, str) else "", fallback.object if fallback is not None else ""))
 
     inputs = (MODULE_INPUT_VERSION, module, files, folders, configs, sources, policy, profile.host, profile.versions,
-              profile.bootstrap_python, profile.python_launcher, profile.bootstrap_launcher, profile.nix_profile,
+              profile.python_launcher, profile.python_interpreter, profile.nix_profile,
               profile.controller)
     return ModuleInputKey(MODULE_INPUT_VERSION, sha256(json.dumps(inputs).encode()).hexdigest())
 

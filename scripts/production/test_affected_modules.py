@@ -44,6 +44,7 @@ POOL_PROCESSES = 3
 class ModuleInputKeyTests(unittest.TestCase):
     module: ClassVar[str] = "scripts/demo/test_example.py"
     launcher: ClassVar[module_run.LauncherIdentity] = module_run.LauncherIdentity("scripts/lib/py", "a" * 64)
+    interpreter: ClassVar[module_run.LauncherIdentity] = module_run.LauncherIdentity("/bin/python3", "d" * 64)
     controller: ClassVar[module_run.ControllerInputs] = module_run.ControllerInputs("b" * 64, "c" * 64)
 
     def __init__(self, methodName: str = "runTest") -> None:
@@ -120,6 +121,16 @@ class ModuleInputKeyTests(unittest.TestCase):
         self.assertIs(self.key(configs=record), module_run.UnknownModuleInput.UNKNOWN)
         self.assertIs(self.key(configs=["demo"]), module_run.UnknownModuleInput.UNKNOWN)
 
+    def test_key_refuses_a_config_with_a_possible_host_override(self) -> None:
+        self.write("config/demo.conf", "value=default\nvalue.another-host=override\n")
+        self.commit()
+        live = self.config_dir / "demo.conf"
+        with mock.patch.object(conf, "local_host_key_name", return_value="this-host"):
+            repository = self.config_evidence(self.repo / "config/demo.conf")
+            self.assertIs(self.key(configs=repository), module_run.UnknownModuleInput.UNKNOWN)
+            _ = live.write_text("value=local\nvalue.another-host=override\n")
+            self.assertIs(self.key(configs=self.config_evidence(live)), module_run.UnknownModuleInput.UNKNOWN)
+
     def test_config_lookup_policy_changes_the_key_with_the_same_bytes(self) -> None:
         self.commit()
         source = self.config_dir / "demo.conf"
@@ -142,7 +153,7 @@ class ModuleInputKeyTests(unittest.TestCase):
         tools = profile if profile is not None else module_run.ModuleToolProfile(
             module_run.ModuleHostKind.NATEDEV,
             module_run.ModuleToolVersions("3.13.1", "2.51.0", "1.31.0", "22.0.0", "141.0.0"),
-            python_launcher=self.launcher,
+            python_launcher=self.launcher, python_interpreter=self.interpreter,
         )
         return affected.module_input_key(tree, self.module, [] if reads == () else reads,
                                          [] if configs == () else configs, tools)
@@ -198,7 +209,8 @@ class ModuleInputKeyTests(unittest.TestCase):
         versions = module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141")
         tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.AWS, versions,
                                              ("/nix/store/system", "/nix/store/tools/bin"),
-                                             python_launcher=self.launcher, controller=self.controller)
+                                             python_launcher=self.launcher, python_interpreter=self.interpreter,
+                                             controller=self.controller)
         before = self.key(profile=tools)
         self.assertIsInstance(before, affected.ModuleInputKey)
         self.write("scripts/aws_target/gate_box.py", "changed fonts\n")
@@ -263,7 +275,8 @@ class ModuleInputKeyTests(unittest.TestCase):
     def test_tool_versions_host_kind_and_nix_profile_change_the_key(self) -> None:
         self.commit()
         versions = module_run.ModuleToolVersions("3.13.1", "2.51.0", "1.31.0", "22.0.0", "141.0.0")
-        tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.NATEDEV, versions, python_launcher=self.launcher)
+        tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.NATEDEV, versions, python_launcher=self.launcher,
+                                             python_interpreter=self.interpreter)
         original = self.key(profile=tools)
         self.assertIsInstance(original, affected.ModuleInputKey)
         for index, field in enumerate(("python", "git", "basedpyright", "node", "chromium")):
@@ -271,8 +284,9 @@ class ModuleInputKeyTests(unittest.TestCase):
                 changed = module_run.ModuleToolVersions(*(
                     "changed" if position == index else value for position, value in enumerate(versions)))
                 self.assertNotEqual(self.key(profile=replace(tools, versions=changed)), original)
-        bootstrap = replace(tools, bootstrap_python="3.12.1", bootstrap_launcher=self.launcher)
-        self.assertNotEqual(self.key(profile=bootstrap), original)
+        interpreter = replace(tools, python_interpreter=module_run.LauncherIdentity("/bin/python3", "e" * 64))
+        self.assertNotEqual(self.key(profile=interpreter), original)
+        self.assertIs(self.key(profile=replace(tools, python_interpreter=None)), module_run.UnknownModuleInput.UNKNOWN)
         mac = replace(tools, host=module_run.ModuleHostKind.MAC_LINUX)
         self.assertNotEqual(self.key(profile=mac), original)
         aws = replace(tools, host=module_run.ModuleHostKind.AWS, controller=self.controller,

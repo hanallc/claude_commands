@@ -27,6 +27,7 @@ from unittest.mock import patch
 
 
 from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib import conf, conf_fixture, conf_reads
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -40,73 +41,70 @@ RUNNER = Path(__file__).with_name("module_run.py").resolve()
 
 
 class ModuleToolProfileTests(unittest.TestCase):
-    def test_profile_detects_launcher_edits_with_the_same_python_version(self) -> None:
+    def test_profile_refuses_interpreter_overrides(self) -> None:
         repo = RUNNER.parents[2]
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        launcher = root / "wrapper"
-        _ = launcher.write_text("first implementation\n")
+        for variable in ("CLAUDE_PYTHON", "GATE_PYTHON", "PYTHONHOME", "__PYVENV_LAUNCHER__"):
+            with (self.subTest(variable=variable), patch.dict(os.environ, {variable: sys.executable}),
+                  patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "version", ""))
+                  as probe):
+                self.assertIs(module_run.read_module_tool_profile(repo, module_run.ModuleHostKind.NATEDEV),
+                              module_run.UnknownModuleInput.UNKNOWN)
+                probe.assert_not_called()
+
+    def test_profile_detects_interpreter_edits_with_the_same_python_version(self) -> None:
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        launcher = repo / "scripts/lib/py"
+        launcher.parent.mkdir(parents=True)
+        _ = launcher.write_text("shim implementation\n")
         launcher.chmod(0o700)
+        interpreter = repo / "python3"
+        _ = interpreter.write_text("first implementation\n")
+        interpreter.chmod(0o700)
 
         def version(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(args, 0, "same version", "")
+            output = f"{interpreter}\nPython 3.13.1\n" if args[0] == str(launcher) else "same version"
+            return subprocess.CompletedProcess(args, 0, output, "")
 
-        with (patch.dict(os.environ, {"GATE_PYTHON": str(launcher)}),
+        with (patch.dict(os.environ, {"PATH": os.defpath}, clear=True),
               patch.object(subprocess, "run", side_effect=version)):
             host = module_run.ModuleHostKind.NATEDEV
             before = module_run.read_module_tool_profile(repo, host)
-            self.assertIsInstance(before, module_run.ModuleToolProfile)
-            _ = launcher.write_text("second implementation\n")
+            assert isinstance(before, module_run.ModuleToolProfile)
+            self.assertEqual(before.versions.python, "Python 3.13.1")
+            assert before.python_interpreter is not None
+            self.assertEqual(before.python_interpreter.path, str(interpreter.resolve()))
+            _ = interpreter.write_text("second implementation\n")
             after = module_run.read_module_tool_profile(repo, host)
             self.assertIsInstance(after, module_run.ModuleToolProfile)
             self.assertNotEqual(before, after)
-            launcher.unlink()
-            self.assertIs(module_run.read_module_tool_profile(repo, host), module_run.UnknownModuleInput.UNKNOWN)
-
-    def test_profile_probes_the_bootstrap_python_with_an_override(self) -> None:
-        repo = RUNNER.parents[2]
-        bootstrap = str(repo / "scripts/lib/py")
-        versions = {sys.executable: "Python 3.13.1", bootstrap: "Python 3.12.1"}
-
-        def version(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            output = versions.get(args[0], "tool version")
-            return subprocess.CompletedProcess(args, 0 if output else 1, output, "")
-
-        with (patch.dict(os.environ, {"GATE_PYTHON": sys.executable}),
-              patch.object(subprocess, "run", side_effect=version) as probe):
-            host = module_run.ModuleHostKind.NATEDEV
-            first = module_run.read_module_tool_profile(repo, host)
-            self.assertIsInstance(first, module_run.ModuleToolProfile)
-            self.assertEqual(probe.call_count, 6)
-            versions[bootstrap] = "Python 3.12.2"
-            self.assertNotEqual(module_run.read_module_tool_profile(repo, host), first)
-            versions[bootstrap] = ""
+            interpreter.unlink()
             self.assertIs(module_run.read_module_tool_profile(repo, host), module_run.UnknownModuleInput.UNKNOWN)
 
     def test_profile_uses_the_gate_launchers_and_refuses_a_failed_version(self) -> None:
         repo = RUNNER.parents[2]
         tools = {
-            sys.executable: "Python 3.13.1",
             "git": "git version 2.51.0",
             "/fixture/checker": "basedpyright 1.31.0",
             "node": "v22.0.0",
             "google-chrome": "Chromium 141.0.0",
         }
         bootstrap = str(repo / "scripts/lib/py")
-        bootstrap_version = "Python 3.13.2"
+        interpreter_version = "Python 3.13.2"
 
         def version(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            if args[0] == bootstrap:
+                self.assertEqual(args[1:3], ["-I", "-c"])
+                return subprocess.CompletedProcess(args, 0, f"{sys.executable}\n{interpreter_version}\n", "")
             self.assertEqual(args[1:], ["--version"])
-            tool = args[0]
-            output = bootstrap_version if tool == bootstrap else tools[tool]
+            output = tools[args[0]]
             return subprocess.CompletedProcess(args, 0 if output else 1, output, "")
 
-        with (patch.dict(os.environ, {"GATE_PYTHON": sys.executable, "GATE_BASEDPYRIGHT": "/fixture/checker"}),
+        with (patch.dict(os.environ, {"GATE_BASEDPYRIGHT": "/fixture/checker"}, clear=True),
               patch.object(subprocess, "run", side_effect=version) as probe):
             host = module_run.ModuleHostKind.NATEDEV
             profile = module_run.read_module_tool_profile(repo, host)
             assert isinstance(profile, module_run.ModuleToolProfile)
-            self.assertEqual(profile.versions, module_run.ModuleToolVersions(*tools.values()))
-            self.assertEqual(profile.bootstrap_python, bootstrap_version)
+            self.assertEqual(profile.versions, module_run.ModuleToolVersions(interpreter_version, *tools.values()))
             self.assertTrue(profile.complete())
             self.assertEqual(probe.call_count, len(tools) + 1)
             tools["node"] = ""
@@ -1017,6 +1015,44 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 
 class ModuleRunnerTests(unittest.TestCase):
+    def test_child_private_config_log_marks_module_inputs_unknown(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = root / "module-reads"
+        private = root / "child-reads"
+        scope = conf_reads.ConfigInputScope(root, root)
+        command = ("import os; from pathlib import Path; "
+                   "Path(os.environ['CONF_READ_LOG']).write_text(os.environ.get('CONF_INPUT_SCOPE', 'private'))")
+        with conf_reads.record_reads(log, scope), module_run.preserve_child_shift_log(conf_reads.shift_child_environment):
+            for environment in ({"CONF_READ_LOG": str(private)}, {b"CONF_READ_LOG": os.fsencode(private)}):
+                _ = subprocess.run([sys.executable, "-I", "-c", command], env=cast(dict[str, str], environment), check=True,
+                                   timeout=TEST_HANG_GUARD_SECS)
+                self.assertTrue(private.is_file())
+                self.assertEqual(private.read_text(), "private")
+                private.unlink()
+        self.assertEqual(log.read_text().splitlines(), ["@unknown", "@unknown"])
+
+    def test_daily_read_recording_keeps_the_repository_fixture_cache(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "config-reads").mkdir()
+        repository = root / "config" / "accounts.conf"
+        repository.parent.mkdir()
+        _ = repository.write_text("# whole: 0..\ncount=42\n")
+        owner = module_run.GateModuleLease(root)
+
+        def use_config(log: Path, _run_root: Path, _violation_log: Path) -> None:
+            for _ in range(2):
+                self.assertEqual(conf.read_or_repository("accounts").whole("count"), 43)
+            self.assertEqual(set(log.read_text().splitlines()), {"accounts"})
+
+        with (patch.dict(os.environ, {"CONF_DIR": str(root / "live"), "USED_READS_LOG": str(root / "used-reads")}),
+              patch.object(conf, "repository_root", return_value=root),
+              patch.object(conf, "read_bytes", wraps=conf.read_bytes) as raw_read,
+              patch.object(conf_fixture, "config_lines", wraps=conf_fixture.config_lines) as parse,
+              patch.object(module_run, "run_module", side_effect=use_config)):
+            module_run.main(owner, root)
+            raw_read.assert_not_called()
+            parse.assert_called_once()
+
     outcomes: ClassVar[FixtureRun]
     empty: ClassVar[FixtureRun]
     success: ClassVar[FixtureRun]
