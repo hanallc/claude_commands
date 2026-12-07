@@ -935,13 +935,15 @@ def _path_change_names(paths: Iterable[Path], *, build: Path | None,
             matches = [gate_root] if path != gate_root else []
         else:
             matches = [root for root in managed if path != root and path.is_relative_to(root)]
+        if run is not None and path.is_relative_to(run):
+            # A live root above the test run is not a root of the test.
+            matches = [root for root in matches if not run.is_relative_to(root)]
         if not matches:
             roots = extra if gate_root is None else (gate_root, *extra)
             if path not in (*managed, *roots):
                 matches = [root for root in roots if path.is_relative_to(root)][:1]
-        if run is not None and path.is_relative_to(run):
-            # A live root above the test run is not a root of the test.
-            matches = [root for root in matches if not run.is_relative_to(root)]
+            if run is not None and path.is_relative_to(run):
+                matches = [root for root in matches if not run.is_relative_to(root)]
         names.update((PublicationName(root, path), None) for root in matches)
     return tuple(names)
 
@@ -1181,8 +1183,24 @@ def _publication_test_run() -> Path | None:
     return run.resolve() if run is not None else None
 
 
-def _publication_state(roots: Collection[Path]) -> Path:
-    """Select the lock namespace for the roots."""
+def _key_paths(keys: Iterable[PublicationKey]) -> tuple[Path, ...]:
+    return tuple(key.root.joinpath(*key.components) for key in keys)
+
+
+def _in_live_test_runs(paths: Collection[Path]) -> bool:
+    """Tell if every name is a test-runs folder, or inside one, below the live build root."""
+    if not paths:
+        return False
+    live = live_build_root()
+    folders = {TEST_RUNS_NAME, GATE_TEST_RUNS_NAME}
+    return all(path.is_relative_to(live) and not folders.isdisjoint(path.relative_to(live).parts) for path in paths)
+
+
+def _publication_state(roots: Collection[Path], *, paths: Collection[Path] = ()) -> Path:
+    """Select the lock namespace for the roots.
+
+    Names in the shared test-runs folders use the account state, as the sweep that removes them does.
+    """
     host = _publication_digest((socket.gethostname(),))
     if _host_publication_state.get():
         # Gate folders that host cleanup can move share the host namespace.
@@ -1200,7 +1218,7 @@ def _publication_state(roots: Collection[Path]) -> Path:
     config_tree = _private_publication_tree(fixture) if fixture is not None and fixture.is_dir() else None
     run_tree = _private_publication_tree(run) if run is not None else None
     if config_tree is None and run_tree is None:
-        return _account_publication_state(host, roots)
+        return _account_publication_state(host, roots, test_runs=_in_live_test_runs(paths))
     distinct_roots = set(roots)
     if config_tree is not None and fixture is not None and all(
             _publication_root_in_fixture(root, config_tree, run) for root in distinct_roots):
@@ -1219,21 +1237,24 @@ def _publication_state(roots: Collection[Path]) -> Path:
     trees = [tree for tree in (config_tree, run_tree) if tree is not None]
     if any(_publication_root_in_fixture(root, tree, run) for root in distinct_roots for tree in trees):
         raise LiveBuildRootInTest("publication cannot mix private fixture roots and account roots")
-    return _account_publication_state(host, roots)
+    return _account_publication_state(host, roots, test_runs=_in_live_test_runs(paths))
 
 
-def _account_publication_state(host: str, roots: Collection[Path] = ()) -> Path:
-
+def _account_publication_state(host: str, roots: Collection[Path] = (), *, test_runs: bool = False) -> Path:
+    """Refuse the account state in a test, except for names in the shared test-runs folders."""
     from scripts.lib.python_startup.sitecustomize import within_test_limit
 
+    account_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    if test_runs:
+        # The sweep that removes these names uses the account state, whatever HOME a fixture sets.
+        return account_home / ".local/state/build-publication" / host
     home = os.environ.get("HOME")
-    if (not home or active_test_run_folder() is not None or _publication_inherited_run
+    if not home or (active_test_run_folder() is not None or _publication_inherited_run
             or os.environ.get(GATE_MODULE_TEMP_DIR) or os.environ.get(TEST_LIVE_BUILD_ROOT_ENV)
             or os.environ.get(GATE_MODULE_FOLDER_ENV)
             or within_test_limit()):
         named = ", ".join(sorted({str(root) for root in roots}))
         raise LiveBuildRootInTest(f"publication requires a private test run or fixture configuration: {named}")
-    account_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     if Path(home).resolve() != account_home:
         raise LiveBuildRootInTest("publication requires private state when HOME differs from the process account home")
     return account_home / ".local/state/build-publication" / host
@@ -1521,7 +1542,7 @@ def _checked_inherited_publication_hold(paths: tuple[Path, ...], descriptors: It
         elif stat.S_ISDIR(info.st_mode):
             directories.append(info)
     names = {name: _publication_name(name) for name in path_change_names(paths)}
-    state = _publication_state(tuple(name.root for name in names)) if names else None
+    state = _publication_state(tuple(name.root for name in names), paths=tuple(name.path for name in names)) if names else None
     if state is not None:
         if state.resolve(strict=True) != state:
             raise CommandPublicationRefused(f"{state}: the publication state must identify a private directory")
@@ -1563,7 +1584,8 @@ def pin_publication_checkout(checkout: Path, *outputs: Path) -> Generator[int]:
             _ = opened.callback(os.close, descriptor)
             names = {name: _publication_name(name) for name in path_change_names((checkout, *outputs))}
             if names:
-                _check_publication_roots(_publication_state(tuple(name.root for name in names)), names.values(),
+                _check_publication_roots(_publication_state(tuple(name.root for name in names),
+                                                            paths=tuple(name.path for name in names)), names.values(),
                                          bind=True)
                 _recheck_publication_names(names)
             if not os.path.samestat(checkout.stat(follow_symlinks=False), os.fstat(descriptor)):
@@ -1579,7 +1601,8 @@ def hold_publication_names(names: Collection[PublicationName], *, wait: bool = F
                            shared: Collection[PublicationName] = ()) -> Generator[PublicationHold]:
     """Hold changed names exclusively. Hold shared names and ancestors shared."""
     requested = (*names, *shared)
-    state = _publication_state(tuple(name.root for name in requested)) if requested else None
+    state = (_publication_state(tuple(name.root for name in requested), paths=tuple(name.path for name in requested))
+             if requested else None)
     if state is not None:
         # Create the namespace before checking ancestors it can create.
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1757,7 +1780,7 @@ def publication_proof(operation: UUID, purpose: str, destination: PublicationNam
     """Verify the destination and find its outstanding journal on this host."""
     current = _publication_name(destination, allow_leaf_mount=not destination_is_managed)
     keys = {_publication_name(name).key for name in names}
-    state = _publication_state(tuple(key.root for key in keys))
+    state = _publication_state(tuple(key.root for key in keys), paths=_key_paths(keys))
     path = _publication_journal(state, operation)
     with _open_pending_directory(path.parent) as directory:
         pending = _read_publication_reservation(path, directory)
@@ -1914,7 +1937,8 @@ def pending_publication(purpose: str, names: Collection[PublicationName], *,
             if pending is not None:
                 raise ValueError("several staff publication journals match this operation")
             state, pending = candidate, journal
-        if pending is not None and _publication_state(tuple(key.root for key in pending.names)) != state:
+        if pending is not None and _publication_state(tuple(key.root for key in pending.names),
+                                                      paths=_key_paths(pending.names)) != state:
             raise ValueError("the staff publication journal uses the wrong publication state")
         for folder, directory in directories:
             _require_current_pending_directory(folder, directory)
@@ -1928,7 +1952,7 @@ def publication_removal_use(names: Collection[PublicationName]) -> str:
         return ""
     hold = _publication_hold.get()
     state = (hold.state if isinstance(hold, LockedPublicationHold) and all(map(hold.covers, keys))
-             else _publication_state(tuple(key.root for key in keys)))
+             else _publication_state(tuple(key.root for key in keys), paths=_key_paths(keys)))
     index = _publication_index(state)
     for key in keys:
         if (operation := index.overlaps(key)) is not None:

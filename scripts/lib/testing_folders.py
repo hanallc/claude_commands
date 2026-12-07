@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
+import contextvars
 import os
 from pathlib import Path
 import tempfile
@@ -89,14 +90,24 @@ def _test_run_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
     # The run mark stays during removal, so read the outer run before the mark.
     outer = build_folders.active_test_run_folder()
 
-    def leave(kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None) -> bool:
+    # The allocation's hold stays out of the tests' context, so a test starts with no outer hold.
+    lifetime = contextvars.copy_context()
+
+    def enter() -> Path:
+        with build_folders.test_run_publications(parent, outer):
+            return allocation.__enter__()
+
+    def exit_allocation(kind: type[BaseException] | None, error: BaseException | None,
+                        trace: TracebackType | None) -> bool:
         with build_folders.test_run_publications(parent, outer):
             return bool(allocation.__exit__(kind, error, trace))
 
+    def leave(kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None) -> bool:
+        return lifetime.run(exit_allocation, kind, error, trace)
+
     with ExitStack() as marker, ExitStack() as folder:
         # Create and remove the run folder in the host namespace. The run keeps its own namespace.
-        with build_folders.test_run_publications(parent, outer):
-            path = allocation.__enter__()
+        path = lifetime.run(enter)
         _ = folder.push(leave)
         # Keep the mark until the folder's removal scan finishes.
         marker.enter_context(build_folders.mark_test_run_folder(path))

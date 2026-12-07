@@ -2,7 +2,13 @@
 
 set -euo pipefail
 if [[ "${1:-}" != --fixture-environment ]]; then
-    exec env -i PATH="$PATH" bash "$0" --fixture-environment "$@"
+    # Keep the test run marker and private roots, so no child uses the live session or build state.
+    kept=(PATH="$PATH")
+    for name in DEVTOOLS_TEST_RUN_FOLDER GATE_MODULE_TEMP_DIR DEVTOOLS_TEST_LIVE_BUILD_ROOT \
+            SESSION_TEMP_ROOT SESSION_FORMER_ROOT SHOWRUNNER_STATE_DIR TMPDIR; do
+        [[ -n "${!name:-}" ]] && kept+=("$name=${!name}")
+    done
+    exec env -i "${kept[@]}" bash "$0" --fixture-environment "$@"
 fi
 shift
 unset MODELS_CONFIG_FILE
