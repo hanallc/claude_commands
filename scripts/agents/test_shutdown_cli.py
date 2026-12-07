@@ -298,6 +298,20 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 for forbidden in forbidden_text:
                     self.assertNotIn(forbidden, output)
 
+    def test_set_model_refuses_a_removal_with_a_missing_member_or_a_replacement(self) -> None:
+        member = "i1716-00e4a339-1-unit"
+        cases: tuple[list[str], ...] = (
+            [],
+            ["sol", "--member", member],
+            ["sol", "high", "--member", member],
+            ["--member", member, "--account", "codex2"],
+        )
+        for arguments in cases:
+            with self.subTest(arguments=arguments):
+                status, output, errors = self.invoke(["set-model", "units", *arguments, "--remove-override"])
+                self.assertEqual((status, output), (2, ""))
+                self.assertIn("--remove-override needs --member and accepts no model, effort or account", errors)
+
     def test_unknown_command_prints_usage_and_exits_two(self) -> None:
         status, output, errors = self.invoke(["unknown-command"])
         self.assertEqual(status, 2)

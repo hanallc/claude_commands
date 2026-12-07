@@ -11,16 +11,17 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar, cast, override
 from unittest.mock import patch
 
+from scripts.accounts import role_map, worker_names
 from scripts.agents import remote, set_model, shutdown, worker_lifecycle
 from scripts.herdr import herdr, herdr_types
-from scripts.lib import models_registry
+from scripts.lib import conf_fixture, models_registry, registry_rows
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -54,6 +55,7 @@ fable=fable
 OPUS_ID = "claude-opus-5-5"
 OPUS_COMMAND = f"/model {OPUS_ID}"
 DAEMON = codex_daemon.CodexDaemon(Path("/fixture"), Path("/fixture/control.sock"))
+PROFILE_FIXTURE = "i1716-00e4a339-1-"
 
 
 def codex_settings_record(thread: str, model: str, effort: str) -> str:
@@ -197,8 +199,10 @@ class SetModelTests(unittest.TestCase):
             "default_effort=high\n"
             + "# range: 0..10\nscreen_wait_seconds=0\n"
             + "# range: 0.1..120\npane_timeout_seconds=30\n")
+        _ = (config / "cli.conf").write_text("family=codex\ninteractive.codex.model=sol:high\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "0",
+            "MODELS_CONFIG_FILE": str(self.registry),
             "CODEX_MODELS_CACHE_FILE": str(self.root / "models-cache.json"),
             "CODEX_CONFIG_FILE": str(self.root / "codex.toml"),
             "CODEX_CATALOG_SYNC_STATE_FILE": str(self.root / "last_success"),
@@ -246,9 +250,9 @@ class SetModelTests(unittest.TestCase):
                               home=staff.SessionHome(self.root), current_session=staff.StaffId(f"native-{name}"),
                               unit_type=staff.UnitDetails("direct") if kind == "unit" else staff.NotUnit())
 
-    def row(self, name: str, observed: FakePane, kind: staff.Kind = "producer"
+    def row(self, name: str, observed: FakePane, kind: staff.Kind = "producer", *, member: staff.StaffRow | None = None
             ) -> tuple[staff.StaffRow, unit_lookup.LabeledSession]:
-        row = self.member(name, kind)
+        row = self.member(name, kind) if member is None else member
         if observed.family == "codex":
             observed.codex_rollout = self.root / "sessions" / f"rollout-{row.current_session}.jsonl"
         FakeHerdr.fixtures[name] = observed
@@ -607,6 +611,330 @@ class SetModelTests(unittest.TestCase):
         before = FakeHerdr.calls.copy()
         self.assert_panes(self.invoke("producers", "opus", panes=(pane,)), 1, "brain: could not resolve opus to one Claude model version\n")
         self.assertEqual(FakeHerdr.calls, before)
+
+    def profile_members(self) -> tuple[staff.StaffRow, staff.StaffRow, staff.StaffRow, staff.StaffRow]:
+        def row(identity: str, name: str, kind: staff.Kind,
+                parent: staff.ReportsTo | staff.StaffRoot) -> staff.StaffRow:
+            member = self.member(PROFILE_FIXTURE + name, kind)
+            return replace(member, id=staff.StaffId(PROFILE_FIXTURE + identity), parent=parent,
+                           current_session=staff.StaffId(PROFILE_FIXTURE + identity + "-native"))
+
+        east = row("east", "east#1", "showrunner", staff.StaffRoot())
+        west = row("west", "west=1", "showrunner", staff.StaffRoot())
+        first = row("unit-east", "duplicate", "unit", staff.ReportsTo(east.id))
+        second = row("unit-west", "duplicate", "unit", staff.ReportsTo(west.id))
+        return east, west, first, second
+
+    def protect_profile_fixture(self, members: tuple[staff.StaffRow, ...], *paths: Path) -> None:
+        for row in members:
+            self.assertTrue(row.id.startswith(PROFILE_FIXTURE), row.id)
+            self.assertTrue(row.current_session.startswith(PROFILE_FIXTURE), row.current_session)
+        for path in (self.registry, *paths):
+            self.assertTrue(path.resolve().is_relative_to(self.root.resolve()), path)
+
+    def profile_fixture_git(self, *arguments: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(self.root), "-c", "core.hooksPath=/dev/null",
+             "-c", "user.name=Profile Test", "-c", "user.email=profile@example.invalid", *arguments],
+            text=True, capture_output=True, check=True, timeout=15,
+        ).stdout
+
+    def profile_preview(self, *arguments: str, members: tuple[staff.StaffRow, ...]) -> set_model.ModelPreview:
+        status, output, errors = self.invoke(*arguments, absent=members)
+        self.assertEqual((status, errors), (0, ""), errors)
+        return cast(set_model.ModelPreview, json.loads(output))
+
+    def test_combined_preview_keeps_the_saved_catalog_and_private_git_state(self) -> None:
+        members = self.profile_members()
+        east, _, first, _ = members
+        remote_repo = self.root / "remote.git"
+        cli = self.registry.with_name("cli.conf")
+        index = self.root / ".git/index"
+        marker = self.root / "last_success"
+        with (patch.dict(os.environ, {"HOME": str(self.root), "MODELS_CONFIG_PUBLISH": "1"}),
+              patch.object(models_registry, "DEFAULT_PATH", self.registry)):
+            accounts_file = worker_names.accounts_config_file()
+            self.protect_profile_fixture(members, accounts_file, cli, index, marker, remote_repo)
+            accounts_file.parent.mkdir(parents=True)
+            _ = accounts_file.write_text('{"workers":"codex2"}\n')
+            self.write_cache("gpt-6.3-sol")
+            marker.unlink()
+            _ = self.profile_fixture_git("init", "-b", "main")
+            _ = self.profile_fixture_git("init", "--bare", "-b", "main", str(remote_repo))
+            _ = self.profile_fixture_git("remote", "add", "origin", str(remote_repo))
+            _ = self.profile_fixture_git("add", str(self.registry), str(cli))
+            _ = self.profile_fixture_git("commit", "-m", "Save the fixture configuration")
+            _ = self.profile_fixture_git("push", "origin", "main")
+
+            def saved_state() -> tuple[bytes, bytes, bytes, str, str, bool]:
+                return (self.registry.read_bytes(), cli.read_bytes(), index.read_bytes(),
+                        self.profile_fixture_git("show-ref"), self.profile_fixture_git("ls-remote", "origin"),
+                        marker.exists())
+
+            before = saved_state()
+            with ExitStack() as effects:
+                for module, name in (
+                    (models_registry, "_sync_catalog"), (models_registry, "save_registry"), (models_registry, "_publish"),
+                    (staff, "row_operation"), (set_model, "_update_sessions"), (remote, "run_remote"),
+                    (role_map, "_atomic_write"), (role_map, "ssh_role_map"),
+                ):
+                    _ = effects.enter_context(patch.object(module, name, side_effect=AssertionError(name)))
+                dry = self.profile_preview("units", "sol", "--dry-run", members=members)
+                self.assertEqual(dry["profile"], {"family": "codex", "model": "gpt-6.1-sol", "effort": "high"})
+                self.assertEqual(saved_state(), before)
+                arguments = ("units", "sol", "high", "--member", str(first.id), "--account", "codex2",
+                             "--request-id", PROFILE_FIXTURE + "request", "--dry-run")
+                preview = self.profile_preview(*arguments, members=members)
+                self.assertEqual((preview["owner"], preview["member"], preview["key"]),
+                                 (first.id, first.name, f"unit.{registry_rows.encode_component(east.name)}/{first.name}"))
+                self.assertEqual((preview["account"], preview["request_id"], preview["profile"]),
+                                 ("codex2", PROFILE_FIXTURE + "request", dry["profile"]))
+                self.assertEqual(saved_state(), before)
+                replay = self.profile_preview(*arguments, "--preview-id", preview["preview_id"], members=members)
+                self.assertEqual(replay, preview)
+                self.assertEqual(saved_state(), before)
+                changed = (*arguments[:8], PROFILE_FIXTURE + "other-request", "--preview-id", preview["preview_id"])
+                code, out, error = self.invoke(*changed, absent=members)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("the preview is stale", error)
+                self.assertEqual(saved_state(), before)
+
+    def test_mac_preview_reads_authority_and_leaves_the_cache_as_it_found_it(self) -> None:
+        members = self.profile_members()
+        with (patch.dict(os.environ, {"HOME": str(self.root)}),
+              patch.object(role_map, "is_role_map_host", return_value=False)):
+            cache = role_map.role_map_cache_file()
+            self.protect_profile_fixture(members, cache)
+            cache.parent.mkdir(parents=True)
+            _ = cache.write_text('{"at":"2026-12-06T23:00:00Z","map":{"groups":{},"workers":"codex9"}}\n')
+            authority = role_map.encode_role_map(role_map.RoleMap(role_map.StoredGroupSelections(), "codex3"))
+            member_target = ("units", "sol", "high", "--member", str(members[2].id))
+
+            def cached_state() -> tuple[bytes, int] | None:
+                return (cache.read_bytes(), cache.stat().st_mtime_ns) if cache.exists() else None
+
+            for present in (True, False):
+                if not present:
+                    cache.unlink()
+                before = cached_state()
+                for requested, reached, selected, reason in (
+                    ("", True, "codex3", ""),
+                    ("", False, "", "fixture authority unreachable"),
+                    ("codex3", True, "codex3", ""),
+                    ("codex999999", True, "", "the selected codex account is codex3"),
+                ):
+                    arguments = (*member_target, "--account", requested) if requested else member_target
+                    with (self.subTest(cache=present, authority=reached, account=requested), ExitStack() as effects):
+                        def transport(command: tuple[str, ...], *, record_timeout: bool = True) -> str:
+                            self.assertEqual(command, ("role-map-read",))
+                            self.assertFalse(record_timeout)
+                            if not reached:
+                                raise OSError("fixture authority unreachable")
+                            return authority
+
+                        _ = effects.enter_context(patch.object(role_map, "ssh_role_map", side_effect=transport))
+                        for module, name in (
+                            (role_map, "_atomic_write"), (models_registry, "_sync_catalog"),
+                            (models_registry, "save_registry"), (staff, "row_operation"),
+                            (set_model, "_update_sessions"), (remote, "run_remote"),
+                        ):
+                            _ = effects.enter_context(patch.object(module, name, side_effect=AssertionError(name)))
+                        preview = self.profile_preview(*arguments, "--dry-run", members=members)
+                        self.assertEqual(preview["account"], selected)
+                        self.assertEqual(preview["account_verified"], bool(selected))
+                        self.assertEqual(preview["eligible"], bool(selected))
+                        self.assertEqual(cached_state(), before)
+                        if reason:
+                            self.assertIn(reason, preview["reason"])
+                            code, out, error = self.invoke(
+                                *arguments, "--preview-id", preview["preview_id"], absent=members)
+                            self.assertEqual((code, out), (2, ""))
+                            self.assertIn(reason, error)
+                            self.assertEqual(cached_state(), before)
+
+    def test_group_submission_checks_the_preview_under_the_registry_lock(self) -> None:
+        name = PROFILE_FIXTURE + "group-producer"
+        identity = staff.StaffId(name + "-native")
+        member = replace(self.member(name), id=staff.StaffId(name), current_session=identity)
+        pane = self.row(name, FakePane("codex", "Fixture history", conversation=identity), member=member)
+        args = ("producers", "sol", "high", "--request-id", PROFILE_FIXTURE + "group-request")
+
+        with patch.dict(os.environ, {"HOME": str(self.root)}):
+            accounts_file = worker_names.accounts_config_file()
+            self.protect_profile_fixture((member,), accounts_file)
+            accounts_file.parent.mkdir(parents=True)
+            _ = accounts_file.write_text('{"workers":"codex2"}\n')
+            named = f"producer.{registry_rows.encode_component(name)}=codex:astra:medium\n"
+            for approved in (False, True):
+                base = REGISTRY + (conf_fixture.APPROVED_MODEL_PROFILES if approved else "")
+                target_row = "producer=claude:fable:high" if approved else "model=claude:fable:high"
+                changed_default = base.replace(target_row, target_row.replace("fable:high", "opus:medium"))
+                changes = [("change default", base, changed_default)]
+                if approved:
+                    changes.extend((
+                        ("add override", base, base + named),
+                        ("change override", base + named, base + named.replace("astra:medium", "astra:high")),
+                        ("remove override", base + named, base),
+                    ))
+                for change, initial, concurrent in changes:
+                    with self.subTest(approved=approved, change=change):
+                        self.check_group_submission_conflict(member, pane, args, initial, concurrent)
+
+    def check_group_submission_conflict(self, member: staff.StaffRow,
+                                        pane: tuple[staff.StaffRow, unit_lookup.LabeledSession],
+                                        args: tuple[str, ...], initial: str, concurrent: str) -> None:
+        save = models_registry.save_registry
+        _ = self.registry.write_text(initial)
+        preview = self.profile_preview(*args, "--dry-run", members=(member,))
+
+        def compete(path: Path, before: str, after: str, description: str, *,
+                    edit_latest: Callable[[str], str] | None = None,
+                    publish_conditionally: bool = False) -> models_registry.SavedRegistry:
+            _ = self.registry.write_text(concurrent)
+            return save(path, before, after, description, edit_latest=edit_latest,
+                        publish_conditionally=publish_conditionally)
+
+        with patch.object(models_registry, "save_registry", side_effect=compete):
+            code, output, error = self.invoke(*args, "--preview-id", preview["preview_id"], panes=(pane,))
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("changed after preview", error)
+        self.assertEqual(self.registry.read_text(), concurrent)
+        self.assertEqual(FakeHerdr.calls, [])
+
+    def test_member_edit_and_removal_preserve_the_other_namesake(self) -> None:
+        members = self.profile_members()
+        east, _, first, second = members
+        with patch.dict(os.environ, {"HOME": str(self.root)}):
+            accounts_file = worker_names.accounts_config_file()
+            groups = role_map.groups_file()
+            self.protect_profile_fixture(members, accounts_file, groups)
+            accounts_file.parent.mkdir(parents=True)
+            _ = accounts_file.write_text('{"workers":"codex2"}\n')
+            groups.parent.mkdir(parents=True)
+            _ = groups.write_text('{"units":"claude2"}\n')
+            for approved in (False, True):
+                with self.subTest(approved=approved):
+                    self.check_namesake_profiles(members, east, first, second, approved=approved)
+
+    def test_override_removal_retry_keeps_the_inherited_named_profile(self) -> None:
+        all_members = self.profile_members()
+        east, _, first, _ = all_members
+        members = (east, first)
+        bare = f"unit.{registry_rows.encode_component(first.name)}"
+        qualified = f"unit.{registry_rows.encode_component(east.name)}/{registry_rows.encode_component(first.name)}"
+        arguments = ("units", "--member", str(first.id), "--remove-override")
+        request_id = PROFILE_FIXTURE + "remove-qualified"
+        with patch.dict(os.environ, {"HOME": str(self.root)}):
+            accounts_file = worker_names.accounts_config_file()
+            self.protect_profile_fixture(all_members, accounts_file)
+            accounts_file.parent.mkdir(parents=True)
+            _ = accounts_file.write_text('{"workers":"codex2"}\n')
+            _ = self.registry.write_text(
+                REGISTRY + f"[roles]\nunit=codex:sol:medium\n{bare}=codex:sol:high\n{qualified}=codex:astra:high\n")
+            preview = self.profile_preview(*arguments, "--request-id", request_id, "--dry-run", members=members)
+            self.assertEqual(preview["key"], qualified)
+            submitted = (*arguments, "--preview-id", preview["preview_id"])
+            code, _, error = self.invoke(*submitted, "--request-id", request_id, absent=members)
+            self.assertEqual((code, error), (0, ""))
+            saved = self.registry.read_text()
+
+            code, output, error = self.invoke(*submitted, "--request-id", request_id + "-other", absent=members)
+            self.assertEqual((code, output), (2, ""))
+            self.assertIn("the preview is stale", error)
+            self.assertEqual(self.registry.read_text(), saved)
+
+            retry = self.profile_preview(*submitted, "--request-id", request_id, members=members)
+            self.assertEqual((retry["key"], retry["source"]), (qualified, bare))
+            self.assertEqual(retry["profile"], preview["profile"])
+            self.assertEqual(self.registry.read_text(), saved)
+
+            new = self.profile_preview(*arguments, members=members)
+            self.assertEqual((new["key"], new["source"]), (bare, "unit"))
+
+            for key, preview_members, retry_members, inherited in (
+                (qualified, all_members, members, bare),
+                (bare, members, all_members, "unit"),
+            ):
+                with self.subTest(selected_key=key):
+                    rows = f"[roles]\nunit=codex:sol:medium\n{bare}=codex:sol:high\n"
+                    if key == qualified:
+                        rows += f"{qualified}=codex:astra:high\n"
+                    _ = self.registry.write_text(REGISTRY + rows)
+                    request = (*arguments, "--request-id", request_id)
+                    preview = self.profile_preview(*request, "--dry-run", members=preview_members)
+                    self.assertEqual(preview["key"], key)
+                    submit = (*request, "--preview-id", preview["preview_id"])
+                    _ = self.profile_preview(*submit, members=preview_members)
+                    saved = self.registry.read_text()
+                    retry = self.profile_preview(*submit, members=retry_members)
+                    self.assertEqual((retry["key"], retry["source"]), (key, inherited))
+                    self.assertEqual(self.registry.read_text(), saved)
+
+    def test_designer_profiles_save_before_a_job_has_staff(self) -> None:
+        name = PROFILE_FIXTURE + "layout.#=% é"
+        named_key = f"designer.{registry_rows.encode_component(name)}"
+        legacy = (REGISTRY.replace("direct=codex", "direct=codex\ndesign_roles=codex")
+                  + "[design_roles.codex]\ndesigner=astra:high\nreviewer=astra:high\n")
+        approved = legacy + conf_fixture.APPROVED_MODEL_PROFILES.replace(":xhigh", ":high")
+        with patch.dict(os.environ, {"HOME": str(self.root)}):
+            accounts_file = worker_names.accounts_config_file()
+            self.protect_profile_fixture((), accounts_file)
+            accounts_file.parent.mkdir(parents=True)
+            _ = accounts_file.write_text('{"workers":"codex2"}\n')
+            _ = self.registry.write_text(legacy)
+            _ = self.profile_fixture_git("init", "-b", "main")
+            _ = self.profile_fixture_git("add", str(self.registry))
+            _ = self.profile_fixture_git("commit", "-m", "Save the legacy design profiles")
+            head = self.profile_fixture_git("rev-parse", "HEAD")
+            for role, member, before, section, key, value, publish in (
+                ("designer", name, legacy, "roles", named_key, "codex:sol:medium", ""),
+                ("designer", name, approved, "roles", named_key, "codex:sol:medium", ""),
+                ("astra-designer", "", legacy, "design_roles.codex", "designer", "sol:medium", ""),
+                ("designer", "", legacy, "design_roles.codex", "designer", "sol:medium", ""),
+                ("designer", "", approved, "roles", "designer", "codex:sol:medium", ""),
+                ("astra-designer", "", legacy, "design_roles.codex", "designer", "sol:medium", "later"),
+                ("designer", "", legacy, "design_roles.codex", "designer", "sol:medium", "0"),
+            ):
+                shared = patch.object(models_registry, "DEFAULT_PATH", self.registry) if publish else nullcontext()
+                with (self.subTest(role=role, member=member, section=section, publish=publish), shared,
+                      patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": publish or "0"})):
+                    _ = self.registry.write_text(before)
+                    scope = ("--member", member) if member else ()
+                    preview = self.profile_preview(role, "sol", "medium", *scope, members=())
+                    snapshot = models_registry.preview_snapshot()
+                    owner = models_registry.resolve_profile_owner("designer", member, staff.StaffSnapshot(()))
+                    selected = models_registry.resolve_owned_profile(owner, snapshot)
+                    self.assertEqual(selected.key, preview["source"])
+                    self.assertEqual(selected.triple.model, "sol")
+                    self.assertEqual(selected.triple.effort, "medium")
+                    rows = models_registry.parse_registry(self.registry.read_text())
+                    self.assertEqual(rows[section][key], value)
+                    if section == "design_roles.codex":
+                        self.assertNotIn("roles", rows)
+                    if publish:
+                        self.assertEqual(self.profile_fixture_git("rev-parse", "HEAD"), head)
+
+    def check_namesake_profiles(self, members: tuple[staff.StaffRow, ...], east: staff.StaffRow,
+                                first: staff.StaffRow, second: staff.StaffRow, *,
+                                approved: bool) -> None:
+        _ = self.registry.write_text(REGISTRY + ("[roles]\nunit=claude:opus:medium\n" if approved else ""))
+
+        def launch(row: staff.StaffRow) -> models_registry.ResolvedProfile:
+            record = staff.StaffSnapshot(members)
+            owner = models_registry.resolve_profile_owner("unit", row.id, record)
+            return models_registry.resolve_owned_profile(owner, models_registry.launch_snapshot())
+
+        prior = launch(second).triple
+        changed = self.profile_preview("units", "sol", "high", "--member", str(first.id), members=members)
+        self.assertEqual(launch(first).settings.model, "gpt-6.2-sol")
+        self.assertEqual(launch(second).triple, prior)
+        removed = self.profile_preview("units", "--member", f"{east.name}/{first.name}",
+                                       "--remove-override", members=members)
+        self.assertEqual(removed["profile"], {"family": "claude", "model": "opus", "effort": "medium"})
+        self.assertEqual(removed["key"], changed["key"])
+        self.assertNotEqual(removed["source"], removed["key"])
+        self.assertEqual(launch(first).triple, prior)
+        self.assertEqual(launch(second).triple, prior)
 
     def test_f007_update_live_codex_directors_and_showrunners(self) -> None:
         roles: tuple[tuple[str, staff.Kind, str], ...] = (

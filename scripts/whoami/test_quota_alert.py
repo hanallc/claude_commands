@@ -35,6 +35,7 @@ from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import Quota, Report
 from scripts.whoami import usage_store
 from scripts.whoami.agent_notes import local_reset
+from scripts.whoami.quota_alert import registry_assignments
 from scripts.accounts import accounts, moves, next_moves, refusals, role_map
 from scripts.message import send_budget
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
@@ -1008,6 +1009,17 @@ always=always-there
         self.assertEqual(len(self.noted), 1)
         self.assertIsNone(quota_alert.notice(lambda: "natedev"))
 
+    def test_codex_work_includes_legacy_and_canonical_worker_profiles(self) -> None:
+        registry = conf.path("models")
+        self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
+        for configuration, expected in (
+            ("[assignments]\ndirect=codex\n[direct.claude]\nimpl=opus:high\n", ["direct"]),
+            ("[roles]\nworker.implement=codex:sol:high\nworker.test=claude:opus:high\n", ["worker.implement"]),
+        ):
+            with self.subTest(configuration=configuration):
+                _ = registry.write_text(configuration)
+                self.assertEqual(quota_alert.codex_work(quota_alert.registry_assignments()), expected)
+
 
 class QuotaAlertRerunTests(support.CodexRerunFixture):
     def partially_restore(self) -> None:
@@ -1224,6 +1236,20 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
         self.assertEqual((routing[0]["fallback_at"], routing[0]["moved"], routing[0]["why"]),
                          (stamp, ["direct", "design_roles"], "auto: rerun-entry"))
         self.assertEqual(routing[0].get("claude_account"), "claude4")
+
+        with self.subTest(registry="canonical worker profiles"):
+            registry = conf.path("models")
+            self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
+            canonical = "[roles]\nworker.implement=codex:sol:high\n"
+            _ = registry.write_text(canonical)
+            with (mock.patch.object(quota_alert, "registry_assignments", new=registry_assignments),
+                  mock.patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as write_route,
+                  quota_alert.state_file() as state):
+                outcome = quota_alert.switch_to_claude(state, note, stamp, owner, hold=hold,
+                    why="auto: rerun-entry", claude_account=destination)
+            write_route.assert_not_called()
+            self.assertEqual(outcome, quota_alert.NoWorkOnCodex(note.label))
+            self.assertEqual(registry.read_text(), canonical)
 
     def test_failed_restore_keeps_only_failed_keys_for_the_next_pass(self) -> None:
         class Killed(BaseException):

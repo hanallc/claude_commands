@@ -56,7 +56,8 @@ Send messages to the clone by its new name.
 
 Use `agents add-producer NAME [--job TEXT]` to create a producer.
 Each producer starts with `producer_defaults.model` in `config/models.conf`. `agents set-model producers` writes it.
-It creates the README if needed and prints the staff id, account and tab.
+
+The creation command creates the README if needed and prints the staff ID, account and tab.
 Repeat the command with the same options after an interruption.
 
 First admission adopts one proved live Claude session or Codex thread with the producer name.
@@ -93,6 +94,23 @@ It saves the proved cleanup targets before the first change.
 A repeated command uses that record to complete failed steps.
 It deletes the cleanup record after every step completes.
 A repeated command prints `unchanged` when no cleanup record or selected resource remains.
+
+## Set a model
+
+`agents set-model units sol high` sets the group default. Add `--dry-run` to preview the change.
+
+Use `--member` with a unique name, a qualified path such as `east/duplicate`, or a staff ID.
+Use the exact profile name for a `designer` or `reviewer` job.
+
+```sh
+agents set-model units sol high --member STAFF_ID --account codex2 --request-id R --dry-run
+agents set-model units --member STAFF_ID --remove-override
+```
+
+The combined preview reports the numbered account, selected profile, request ID, and preview ID.
+Combined submission is unavailable in Phase 1. It uses the same request ID and adds `--preview-id P`.
+The removal command reports the profile that the member inherits.
+To retry a removal, use the same `--request-id` and `--preview-id`.
 
 ## Rename or retire a producer
 

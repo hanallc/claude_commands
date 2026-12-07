@@ -7,8 +7,9 @@
 ## Delegation Context
 
 - **Project:** Item 1716 adds one operation to choose a profile and reconcile its members. Keep the producer → showrunner → unit director → worker hierarchy.
+- **Project started:** 2026-12-06T23:07:40.380+00:00
 - **Stack:** Python and shell in the Claude commands repository, native Claude and Codex clients, Herdr 0.9.5, and Nix on Linux and Darwin.
-- **Layout:** All phases of this plan use the Claude commands repository. The Herdr input guard uses the Nix repository at `/etc/nixos`. It is in the Nix plan `docs/plans/item1716-plan-nix.md`, outside this production.
+- **Layout:** All phases of this plan use the Claude commands repository.
 - **Key files:** The inventory below gives the source entry points for the phases of this unit. Each Work Order gives its exact write set. Installed hook and skill files come from their tracked source.
 - **Test lanes:** The Python modules keep their tests beside the source. The repository has no separate test lane for these changes.
 - **Build, test and lint:** Run the affected gate from the phase checkout after committing the candidate. It checks a separate copy. Run the named focused test in that copy. Use the repository interpreter. See `scripts/direct/verify.sh:1062`.
@@ -19,7 +20,7 @@
 
 **Test isolation for every phase.** Give each test member a fresh name and staff ID. Use a distinct `i1716-<run>-<phase>-<name>` prefix. Create its own staff row, private registry, configuration, account state, checkout and work queue. Use test parents and fixture transports on both hosts. Use a private console, List store, timers and message destinations. Refuse a group action, send, stop or write if any target falls outside the test IDs or private paths. Generate histories and pending work from test tasks. Real staff never serve as targets or controls.
 
-**Live access.** These phases use installed services or files: Phases 3 and 4; pugsley phase 4; morticia phases 6, 7 and 8; the Nix plan item1716-plan-nix.md phase 1. pugsley phase 4 closes old admissions, retires drained roles and verifies the owner’s live guide. morticia phase 6 verifies both installed decoders before either host publishes new role keys. Other phases use private copies, including their native clients. Limit new role switches and pilot jobs to test IDs.
+**Live access.** These phases use installed services or files: Phases 3 and 4; pugsley phase 4; morticia phases 6, 7 and 8. pugsley phase 4 closes old admissions, retires drained roles and verifies the owner’s live guide. morticia phase 6 verifies both installed decoders before either host publishes new role keys. Other phases use private copies, including their native clients. Limit new role switches and pilot jobs to test IDs.
 
 **Configuration.** List 2399 approves one section for role assignments. The following named members illustrate the syntax. Migration preserves the operator’s actual values.
 
@@ -53,7 +54,7 @@ Try the qualified key first, then a unique bare key, then the unit default. Befo
 
 **Inventory.** File references below use the Claude repository unless a host or package is named. The previous scan checked 2,960 files and found 1,493 candidates. Its line anchors use revision `6099578c78`. The inventory uses main at `be077818d3`. Local and remote main lacked the built footer at that revision. For release, enumerate all configured routes and follow resolver callers, including pages without family literals.
 
-In the Phase column, a bare number is a phase of this plan. A unit name with a number is a phase of that unit. `Nix 1` is phase 1 of the Nix plan `item1716-plan-nix.md`.
+In the Phase column, a bare number is a phase of this plan. A unit name with a number is a phase of that unit.
 
 | Phase | Source location and behavior |
 |---|---|
@@ -72,7 +73,7 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 
 1. Measure one native switch and one matched account move in each direction before pricing the remaining pilot.
 2. Start both timers at the operator request. Stop each timer at the first verified action on the assigned work.
-3. Include configuration publication, host confirmation, indexing, guarded stop, start and ownership proof. Record pane readiness separately.
+3. Include configuration publication, host confirmation, indexing, stop, start and ownership proof. Record pane readiness separately.
 4. Run at least 20 matched pairs per direction. Match role, work, host, history length and starting state.
 5. Cover both hosts, remote and local history, cold and warm indexes, and busy and idle members.
 6. Require median and nearest-rank p95 times to equal or beat their matched account controls in each direction.
@@ -85,7 +86,7 @@ The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, 
 
 ## Phases
 
-### Phase 1 — Read both registry formats through the normal CLI  · status: todo
+### Phase 1 — Read both registry formats through the normal CLI  · status: done
 
 **Depends on:** none
 
@@ -190,7 +191,7 @@ Phase 1 supplies the named profile. morticia phase 1 supplies permissions. pugsl
 - `impl` — hub: `scripts/agents/member_launch.py`. Own the launch intent, native fork and producer lifecycle files marked impl.
 - `test` — opens as impl. Own the files marked test for parent launches, pane publication, admission and Accounts.
 
-**Constraints from prior phases:** Use Phase 1’s owner key, morticia phase 1’s permission report and pugsley phase 1’s verified address. These are on `familyplan-worktree` before this phase starts: pugsley phase 1 and morticia phase 1.
+**Constraints from prior phases:** Use Phase 1’s owner key, morticia phase 1’s permission report and pugsley phase 1’s verified address. Phase 1 review routed one defect here: `scripts/agents/member_launch.py` emits `model_reasoning_effort=""` when an approved-format profile has an empty effort; pass no effort argument so the native default applies. These are on `familyplan-worktree` before this phase starts: pugsley phase 1 and morticia phase 1.
 
 **Acceptance gate:** Set the default producer to Claude and a named producer to Codex. Launch, publish, clone and resume through their normal entries. Observe one Codex fork and its own staff ID. Verify the expected native owner and an unrelated producer’s default. Check a preconfigured clone and a clone that inherits its default. Repeat with the families reversed. In a launch fixture, keep the Claude units account configured. Launch a named Codex unit on the numbered Codex workers account. Verify its native home. Refuse a wrong-family account before any write or native start. Open the normal Accounts status and Models readers in a private fixture. Keep the configured Claude accounts and their live controls. Place the two Codex directors on observed numbered accounts with distinct native profiles. Require each director once under `units` or `showrunners`, with its live status, model and effort. Require zero stopped Claude entries for the two Codex owners. Use ordinary workers for the per-session worker controls at `scripts/accounts/test_status_board.py:221–233`. Run `./scripts/lib/py -m unittest scripts.accounts.test_status_board scripts.agents.test_clone_session scripts.herdr.test_pane_launch scripts.production.test_add_unit scripts.production.test_add_unit_accounts scripts.agents.test_member_launch scripts.production.test_add_showrunner` and the affected gate.
 
