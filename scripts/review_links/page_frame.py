@@ -1168,6 +1168,7 @@ border-bottom-width:2px;border-radius:4px;background:#fff;font:700 16px/18px sys
 [data-image-zoom-frame]{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;background:var(--bg,#121211)}
 [data-image-zoom-dialog] img{display:block;width:auto;height:auto;max-width:100%;margin:0 auto;
 border:0;border-radius:0;cursor:zoom-in;user-select:none}
+[data-image-zoom-dialog][data-image-zoom-most] img{cursor:zoom-out}
 [data-image-zoom-dialog][data-image-zoom-moves] img{cursor:grab}
 [data-image-zoom-dialog][data-image-zoom-moving] img{cursor:grabbing}
 '''
@@ -1231,6 +1232,7 @@ function layout(){
  panel.style.top=Math.max(top,Math.min(bounds.top,innerHeight-16-panel.offsetHeight))+'px';
  level.textContent=at ? LEVELS[at]+'×' : 'Fit';
  smaller.disabled=at===0;larger.disabled=at===LEVELS.length-1;
+ dialog.toggleAttribute('data-image-zoom-most',at===LEVELS.length-1);
  dialog.toggleAttribute('data-image-zoom-moves',frame.scrollWidth>frame.clientWidth || frame.scrollHeight>frame.clientHeight);
 }
 // The point under the pointer, or the middle of the panel, stays in place as the image grows or shrinks.
@@ -1300,11 +1302,12 @@ for(const {step,button} of steps) button.addEventListener('click',()=>{move(step
 smaller.addEventListener('click',()=>{zoomTo(at-1);keepKeys(smaller);});
 larger.addEventListener('click',()=>{zoomTo(at+1);keepKeys(larger);});
 closer.addEventListener('click',close);
-// A mouse press on a large image drags it. A press that moves less than 4px stays a click.
+// A mouse press that moves 4px or more is a drag, never a click. It moves an image larger than the panel.
 let drag=null, dragged=false;
 image.addEventListener('pointerdown',event=>{
+ if(drag) return;
  dragged=false;
- if(event.pointerType!=='mouse' || event.button!==0 || !dialog.hasAttribute('data-image-zoom-moves')) return;
+ if(event.pointerType!=='mouse' || event.button!==0) return;
  drag={id:event.pointerId,x:event.clientX,y:event.clientY,left:frame.scrollLeft,top:frame.scrollTop};
  image.setPointerCapture(event.pointerId);
 });
@@ -1312,7 +1315,9 @@ image.addEventListener('pointermove',event=>{
  if(drag?.id!==event.pointerId) return;
  const across=event.clientX-drag.x, down=event.clientY-drag.y;
  if(!dragged && Math.hypot(across,down)<4) return;
- dragged=true;dialog.toggleAttribute('data-image-zoom-moving',true);
+ dragged=true;
+ if(!dialog.hasAttribute('data-image-zoom-moves')) return;
+ dialog.toggleAttribute('data-image-zoom-moving',true);
  frame.scrollLeft=drag.left-across;frame.scrollTop=drag.top-down;
 });
 const stopDrag=event=>{
