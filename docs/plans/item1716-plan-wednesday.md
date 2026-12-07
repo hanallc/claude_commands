@@ -134,38 +134,22 @@ The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, 
 
 ### Phase 3 — Repair the producer review of Phases 1 and 2  · status: done
 
-**Depends on:** Phase 2
+#### As-built
 
-brain's producer review of checkpoint `e0ce86179d` (List 1716) is not go. This phase repairs its four findings.
-
-#### Work Order
-
-**Goal:** `agents set-model` changes only what a start reads, reports as before for current jobs, and adds no refusal nate did not ask for.
-
-**Spec:**
-
-1. `agents set-model astra-designer astra xhigh` and `agents set-model astra-reviewer ...`, in the installed format with no new flag, must not take the preview path (`scripts/agents/set_model.py:704,710,757`). Keep current jobs on their profile. Print the usual result lines, not preview JSON. Save through `edit_base`, so the Codex catalog refresh runs on normal edits (Phase 1 Work Order spec 7). Only `--request-id`, `--preview-id` or `--dry-run` selects the preview path.
-2. Remove the role map read in `preview_move` (`scripts/agents/set_model.py:625`) for an ad hoc role. An ad hoc job selects its account at start, so the preview does not use that read. Keep the read for a group default.
-3. Remove three refusals nobody asked for: `--account needs a continuing staff member` (`scripts/agents/set_model.py:701`), `a conditional edit requires immediate publication` (`scripts/lib/models_registry.py:1258`), and `role-store requires a role default` (`scripts/lib/models_registry.py:1392`). Each path then does what it did before Phase 1 or the plain operation it names. No plan line or nate statement asks for them.
-4. Remove `--member` and `--remove-override` from `agents set-model`, its parser in `scripts/agents/shutdown.py`, its help and `commands/set_model.md`/`commands/agents.md`. No start reads the `producer.NAME`, `unit.NAME` or `showrunner.NAME` rows it writes, and `set-model producers fable high` then skips the live session (List 2279: a saved value that no start reads is a fault). Remove the named-row skip in `_apply_default` (`scripts/agents/set_model.py:536–539`) and the member write path that exists only for these options. Keep `prepare_profile_edit`, the owner types and the shell resolver: Phase 4 uses them. They return with their start reader in Phase 4.
-5. Correct `docs/as-built/agent-registry.md:381`. A designer or reviewer change saves the default for the next job and checks no live session. Describe the `[roles]` format and the options `--account`, `--request-id`, `--preview-id` and `--dry-run`.
+- `agents set-model ROLE MODEL [EFFORT]` accepts `--account`, `--request-id`, `--preview-id` and `--dry-run`. Only `--request-id`, `--preview-id` or `--dry-run` selects the preview path and the conditional save.
+- `astra-designer` and `astra-reviewer` without those options save the next job's default through `edit_base`: the Codex catalog refresh runs, the usual result lines print, and current jobs keep their profile. An ad hoc preview reads no role map; its account is selected at job start.
+- A group edit updates every live session of the role, including a member with a named row.
+- `--member` and `--remove-override` do not exist. `prepare_profile_edit`, the owner types and the shell resolver remain for the native starts phase.
+- `save_registry` with deferred publication (`MODELS_CONFIG_PUBLISH=0|later`) saves a conditional edit locally. `models_registry.py role-store` saves any valid role key through `_store_role_profile`. `--account` is accepted without a member.
 
 **Files:**
+- `scripts/agents/set_model.py`, `scripts/agents/shutdown.py` — the `set-model` operation and parser.
+- `scripts/lib/models_registry.py` — `_store_role_profile` and the conditional save.
+- `commands/set_model.md`, `commands/agents.md`, `docs/as-built/agent-registry.md` — usage and the `[roles]` description.
 
-- `scripts/agents/set_model.py` — fix owns the ad hoc save path, the preview read and the option removal.
-- `scripts/agents/shutdown.py` — fix owns the `set-model` parser and usage.
-- `scripts/lib/models_registry.py` — fix owns the two refusals and the member-only write code.
-- `scripts/agents/test_set_model.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/lib/test_models_registry.py` — fix owns the tests of the changed behavior.
-- `commands/set_model.md`, `commands/agents.md` — fix owns the usage text.
-- `docs/as-built/agent-registry.md` — fix owns the `set-model` description.
+**Binds later work:** `--member` and `--remove-override` return only with a start reader of `producer.NAME`, `unit.NAME` and `showrunner.NAME` rows (List 2279: a saved value that no start reads is a fault).
 
-**Workers:** 1 writer
-
-- `fix` — hub: `scripts/agents/set_model.py`. Own every file above.
-
-**Constraints from prior phases:** Keep the encoding and `decode_model_configuration`. Keep the group conditional edit and its named-row check. Keep the dry-run zero-effect rule. Change no file outside the list.
-
-**Acceptance gate:** In the installed format, `agents set-model astra-designer astra xhigh` prints the usual result lines and refreshes the catalog through the normal edit. `set-model producers fable high` updates every live producer session in a fixture with a `producer.NAME` row. `--member` and `--remove-override` are unknown options. Run `./scripts/lib/py -m unittest scripts.agents.test_set_model scripts.agents.test_shutdown_cli scripts.lib.test_models_registry`. Then run the affected gate on the joined commit.
+**Ruled out:** CLI refusals that no plan line or nate statement asks for.
 
 ### Phase 4 — Resolve native starts, clones and pane publication  · status: todo
 
