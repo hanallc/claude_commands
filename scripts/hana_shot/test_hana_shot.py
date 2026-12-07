@@ -3035,6 +3035,10 @@ class MacLaunchTests(HanaShotTest):
     def capture_after_login(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         console = MAC_IOREG_NO_LOGIN.read_bytes()
         events: list[str] = []
+        (self.scratch / "crates" / "hana").mkdir(parents=True)
+        executable = self.scratch / "hana"
+        executable.touch()
+        start_process = subprocess.Popen
 
         def read_console(_remote: str | None, _timeout: float) -> hana_shot.MacConsole:
             return hana_shot.mac_console_state(console)
@@ -3048,23 +3052,28 @@ class MacLaunchTests(HanaShotTest):
             events.append("wait")
             console = MAC_IOREG_UNLOCKED.read_bytes()
 
-        def launch(*_args: object, **_kwargs: object) -> tuple[dict[str, object], object]:
+        def launch(command: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            if command[-1] != str(executable):
+                return start_process(command, **kwargs)  # pyright: ignore[reportCallIssue, reportArgumentType]
             if hana_shot.mac_console_state(console) is hana_shot.MacConsole.LOGIN_REQUIRED:
                 raise hana_shot.Failure("Hana cannot start before console login")
             events.append("launch")
             self.assertEqual(self.fake.calls, [])
-            return {}, mock.Mock()
+            return cast(subprocess.Popen[bytes], mock.Mock(pid=424242))
 
         with (
             mock.patch.object(hana_shot, "sys", mock.Mock(wraps=sys, platform="darwin", executable=sys.executable)),
             mock.patch.object(hana_shot, "time", mock.Mock(wraps=time, sleep=login)),
             mock.patch.object(hana_shot, "probe_mac_console", side_effect=read_console),
-            mock.patch.object(hana_shot, "launch", side_effect=launch),
+            mock.patch.object(hana_shot, "port_answers", return_value=False),
+            mock.patch.object(hana_shot, "wait_ready"),
+            mock.patch.object(subprocess, "Popen", side_effect=launch),
             mock.patch.object(shutil, "which", return_value=None),
             mock.patch.object(push_texts, "send_user_push", side_effect=send_alert) as send,
             mock.patch.object(push_texts, "user_retire_argv", return_value=[sys.executable, "-c", ""]) as retire,
         ):
-            result = self.run_script(*arguments, "--port", str(self.port), "--launch", "--purpose", "console login")
+            result = self.run_script(*arguments, "--port", str(self.port), "--launch", "--purpose", "console login",
+                                     "--worktree", str(self.scratch), "--binary", str(executable))
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(events, ["alert", "wait", "launch"])
@@ -3085,6 +3094,34 @@ class MacLaunchTests(HanaShotTest):
             result = self.capture_after_login("views", "check", "--views-file", str(views_path),
                                                "--out", str(self.scratch / "check"))
         self.assertIn("PASS home", result.stdout)
+
+    def assert_mac_launch_refused(self, *arguments: str, diagnostic: str) -> None:
+        with (
+            mock.patch.object(hana_shot, "sys", mock.Mock(wraps=sys, platform="darwin")),
+            mock.patch.object(hana_shot, "probe_mac_console", return_value=hana_shot.MacConsole.LOCKED) as probe,
+            mock.patch.object(hana_shot.Session, "send_mac_lock_alert") as alert,
+            mock.patch.object(hana_shot, "time", mock.Mock(wraps=time,
+                              sleep=mock.Mock(side_effect=AssertionError("Launch waited with invalid arguments")))),
+        ):
+            result = self.run_script(*arguments, "--port", str(self.port), "--launch")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(diagnostic, result.stderr)
+        probe.assert_not_called()
+        alert.assert_not_called()
+
+    def test_mac_launch_refuses_scene_before_waiting_or_alerting(self) -> None:
+        views_path = self.scratch / "views.toml"
+        _ = views_path.write_text('[views.home]\nmode = "home"\n')
+        for arguments in (
+            ("shot", "--mode", "home"),
+            ("views", "check", "--views-file", str(views_path), "--out", str(self.scratch / "check")),
+        ):
+            with self.subTest(command=arguments[0]):
+                self.assert_mac_launch_refused(*arguments, "--purpose", "invalid scene", "--scene",
+                                               str(self.scratch / "scene.hana.ron"), diagnostic="--scene needs Linux")
+
+    def test_mac_launch_refuses_missing_purpose_before_waiting(self) -> None:
+        self.assert_mac_launch_refused("shot", "--mode", "home", diagnostic="needs --purpose")
 
 
 class RemoteTests(HanaShotTest):

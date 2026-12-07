@@ -2727,9 +2727,15 @@ def check_saved_scene_kept(log: Path, port: int) -> None:
         raise Failure(f"Hana did not keep the saved scene: line {number} shows '{marker}': {line.strip()} (log kept at {kept})")
 
 
+def check_launch_port_available(port: int, *, hana_shot_settings: conf.ConfigRead) -> None:
+    if port_answers(port, hana_shot_settings=hana_shot_settings):
+        raise Refused(f"something already listens on port {port}; shut it down or pick another port")
+
+
 def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "", owner: str = "", *,
     scene: Path | None = None,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    capture_session: Session | Literal["no_capture"] = "no_capture",
 ) -> tuple[LaunchState, subprocess.Popen[bytes]]:
     """Start a Hana build on a test port with scratch config and wait until the scene shows."""
     if isinstance(hana_shot_settings, UseConfiguredValue):
@@ -2738,8 +2744,7 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
         raise Refused("a test Hana launch needs --purpose <feature under test>")
     saved = SavedScene.at(scene.expanduser().resolve()) if scene is not None else None
     check_port(port, hana_shot_settings=hana_shot_settings)
-    if port_answers(port, hana_shot_settings=hana_shot_settings):
-        raise Refused(f"something already listens on port {port}; shut it down or pick another port")
+    check_launch_port_available(port, hana_shot_settings=hana_shot_settings)
     root = Path(worktree).expanduser().resolve() if worktree else git_toplevel(hana_shot_settings=hana_shot_settings)
     if root is None or not (root / "crates" / "hana").is_dir():
         raise Refused("run inside a Hana worktree or pass --worktree")
@@ -2748,6 +2753,9 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
     if not executable.is_file():
         hint = f"; uncommitted edits in crates/ or the root Cargo files will be included by a build: {build_paths_label(uncommitted_paths, hana_shot_settings=hana_shot_settings)}" if uncommitted_paths else ""
         raise Refused(f"no Hana binary at {executable}; build it first (cargo build -p hana){hint}")
+    if isinstance(capture_session, Session) and capture_session.macos:
+        capture_session.wait_for_mac()
+        check_launch_port_available(port, hana_shot_settings=hana_shot_settings)
     if uncommitted_paths:
         print(
             f"hana_shot: warning: {executable} was built after uncommitted edits in crates/ or the root Cargo files, "
@@ -3027,9 +3035,8 @@ def instance(port: int, launch_first: bool, shutdown_after: bool, worktree: str 
         process: subprocess.Popen[bytes] | None = None
         owned_folder: Path | Literal["saved_launch"] = "saved_launch"
         if launch_first:
-            if isinstance(capture_session, Session):
-                capture_session.wait_for_mac()
-            state, process = launch(port, worktree, binary, purpose, owner, scene=scene, hana_shot_settings=hana_shot_settings)
+            state, process = launch(port, worktree, binary, purpose, owner, scene=scene,
+                                    hana_shot_settings=hana_shot_settings, capture_session=capture_session)
             if shutdown_after:
                 owned_folder = Path(state["scratch"])
                 _ = shutdown_actions.callback(shutil.rmtree, owned_folder, ignore_errors=True)
