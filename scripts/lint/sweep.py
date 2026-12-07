@@ -5981,7 +5981,8 @@ def _sweep_mac_unused_folders() -> None:
     from scripts.lib import waits
 
     timeout = waits.read(waits.WaitSize.MAXIMUM).seconds
-    cleanup_timeout = waits.read(waits.WaitSize.SHORT).seconds
+    # The queue confirms the remote stop and removes its receipts in this time.
+    cleanup_timeout = waits.read(waits.WaitSize.MEDIUM).seconds
     scripts = Path(__file__).resolve().parents[1]
     # The queue checks the installed script path.
     mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
@@ -6000,8 +6001,9 @@ def _sweep_mac_unused_folders() -> None:
             # Closing the pipe lets the queue clean up its remote run.
             caller_lifetime.close()
             try:
-                with suppress(subprocess.TimeoutExpired, ChildProcessError):
-                    process_group.wait_for_group_leader_exit(process, cleanup_timeout)
+                with suppress(subprocess.TimeoutExpired):
+                    # Read both pipes, so a full pipe cannot block the queue cleanup.
+                    _ = process.communicate(timeout=cleanup_timeout)
             finally:
                 process_group.stop_process_group(process)
                 with suppress(subprocess.TimeoutExpired):
