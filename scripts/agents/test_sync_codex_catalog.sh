@@ -436,6 +436,76 @@ assert_contains "$stderr_text" "direct.test is assigned to 'gpt-retired'" \
 [[ "$(grep -c '^gpt-retired=low,medium,high,xhigh$' <(effective_registry))" -eq 1 ]] \
     || fail "retired assigned agent's previous catalog row was not preserved exactly once"
 
+test_approved_role_pins() (
+    AGENTS="$TEST_DIR/approved/models.conf"
+    MODELS_CACHE="$TEST_DIR/approved-cache.json"
+    SYNC_STATE="$TEST_DIR/approved-state/last_success"
+    write_test_registry "$AGENTS" --replace-provided-sections assignments/cli=claude \
+        roles/producer=claude:opus:high \
+        roles/showrunner=claude:opus:high \
+        roles/unit=claude:opus:high \
+        roles/worker.implement=codex:gpt-retired:high \
+        roles/worker.test=codex:sol:high \
+        roles/worker.fix=claude:opus:high \
+        roles/worker.review=claude:opus:high \
+        roles/designer=claude:opus:high \
+        roles/reviewer=codex:sol:high \
+        roles/reviewer.layout=codex:gpt-retired:high \
+        'roles/reviewer.design%231=codex:gpt-retired:high' \
+        codex.families/sol=gpt-9-sol \
+        codex.agents/gpt-retired=low,medium,high,xhigh \
+        codex.agents/gpt-9-sol=medium,high \
+        claude.agents/opus=low,medium,high,max
+    printf '%s\n' 'family=claude' 'interactive.claude.model=opus:high' \
+        'merge_branch.claude.model=opus:high' > "$(dirname "$AGENTS")/cli.conf"
+    printf '%s\n' '{"models":[{"slug":"gpt-9-sol","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}' \
+        > "$MODELS_CACHE"
+    run_sync >/dev/null 2>"$STDERR_FILE" || fail "approved pin sync failed: $(<"$STDERR_FILE")"
+    for key in worker.implement reviewer.layout 'reviewer.design%231'; do
+        [[ "$(grep -Fc "$key is assigned to 'gpt-retired'" "$STDERR_FILE")" -eq 1 ]] \
+            || fail "expected one warning for $key: $(<"$STDERR_FILE")"
+    done
+    [[ "$(grep -c 'is assigned to ' "$STDERR_FILE")" -eq 3 ]] \
+        || fail "sync warned for a current alias or Claude assignment"
+    assert_contains "$(<"$STDERR_FILE")" 'agents set-model reviewer' "reviewer warning omits the correction command"
+    assert_contains "$(<"$STDERR_FILE")" '--member layout' "reviewer warning omits the member selector"
+    [[ "$(grep -c '^gpt-retired=low,medium,high,xhigh$' "$AGENTS")" -eq 1 ]] \
+        || fail "approved pin did not preserve one retired catalog row"
+)
+test_approved_role_pins
+
+test_legacy_sync_uses_only_the_loaded_registry_table() (
+    AGENTS="$TEST_DIR/legacy-table/models.conf"
+    CODEX_CONFIG="$TEST_DIR/legacy-table.toml"
+    MODELS_CACHE="$TEST_DIR/legacy-table.json"
+    SYNC_STATE="$TEST_DIR/legacy-table-state/last_success"
+    mkdir -p "$(dirname "$AGENTS")"
+    write_test_registry "$AGENTS" --replace-provided-sections --replace-section cli.codex \
+        assignments/direct=codex \
+        direct.codex/impl=gpt-current:high \
+        codex.agents/gpt-current=high
+    printf '%s\n' 'model = "gpt-current"' > "$CODEX_CONFIG"
+    printf '%s\n' '{"models":[{"slug":"gpt-current","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}' \
+        > "$MODELS_CACHE"
+    run_sync >/dev/null 2>"$STDERR_FILE" || fail "could not seed the legacy catalog: $(<"$STDERR_FILE")"
+    export TEST_PYTHON_EXECUTABLE TEST_PYTHON_CALLS
+    TEST_PYTHON_EXECUTABLE="$("$SCRIPT_DIR/../lib/py" -c 'import sys; print(sys.executable)')"
+    TEST_PYTHON_CALLS="$TEST_DIR/legacy-table-python-calls"
+    export CLAUDE_PYTHON="$TEST_DIR/legacy-table-python"
+    cat > "$CLAUDE_PYTHON" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1##*/}" == models_registry.py ]]; then
+    printf '%s\n' "$2" >> "$TEST_PYTHON_CALLS"
+fi
+exec "$TEST_PYTHON_EXECUTABLE" "$@"
+EOF
+    chmod +x "$CLAUDE_PYTHON"
+    run_sync --check >/dev/null 2>"$STDERR_FILE" || fail "legacy catalog check failed: $(<"$STDERR_FILE")"
+    registry_calls="$(<"$TEST_PYTHON_CALLS")"
+    [[ "$registry_calls" == $'shell\ncatalog\nshell' ]] || fail "legacy catalog registry calls changed: $registry_calls"
+)
+test_legacy_sync_uses_only_the_loaded_registry_table
+
 write_test_registry "$AGENTS" --replace-provided-sections \
     assignments/direct=codex \
     direct.codex/impl=gpt-current:high \

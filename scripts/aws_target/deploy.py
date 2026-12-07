@@ -36,7 +36,7 @@ from uuid import uuid4
 
 
 from scripts.aws_target.controller_lock import account_stack_lock, control_lock
-from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_image, ledger, machines, plan_identity, plan_run, quota_requests, remote, teardown
+from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_image, hana_removal, ledger, machines, plan_identity, plan_run, quota_requests, remote, teardown
 from scripts.aws_target.quota_amounts import REGION as REGION_NAME
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
@@ -55,7 +55,7 @@ QUOTA_PLAN_AUTH_FAILURES = frozenset(('InvalidClientTokenId', 'UnrecognizedClien
                                       'AuthFailure', 'SignatureDoesNotMatch'))
 PROBE_DENIED_CODES = frozenset(('AccessDenied', 'AccessDeniedException', 'UnauthorizedOperation',
                                'Client.UnauthorizedOperation', 'Forbidden', '401', '403'))
-CPU_GATE_IMAGE_PREFIX = 'nixos-cpu-gate-'
+CPU_GATE_IMAGE_PREFIX = teardown.CPU_GATE_IMAGE_PREFIX
 CPU_GATE_IMAGE_REGION = 'us-east-2'
 CPU_GATE_IMAGE_MONTHLY_LIMIT = Decimal('0.50')
 CPU_GATE_IMAGE_STATE = 'cpu-gate-image.json'
@@ -1292,6 +1292,33 @@ class Deployment:
               if removed else 'remove-images: nothing to remove; gates boot from the official image in the home region')
         return True
 
+    def hana_down(self, *, approve_destroy: bool = False) -> bool:
+        """List the old Hana parts, or remove them with approval; the gate target stays."""
+        command = 'down --workload hana'
+        self._check_credentials()
+        values = conf.read(self.settings_path)
+        try:
+            parts = hana_removal.saved_parts(self.directory, values.text('stack_name'))
+        except (OSError, ValueError) as error:
+            print(f'{command}: refused: {error}')
+            return False
+        if parts is None:
+            print(f'{command}: no Hana deployment is saved')
+            return True
+        api = self._api(replace(read_deployment_settings(self.settings_path), region=parts.region))
+        tag = (values.text('cost_explorer_tag_key'), values.text('cost_explorer_tag_value'))
+        try:
+            if not approve_destroy:
+                hana_removal.list_parts(api, parts, tag)
+                return True
+            with self._require_account_stack(command):
+                hana_removal.remove(api, parts, tag, self.directory, wait_s=values.whole('stack_wait_timeout_s'))
+        except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
+            print(f'{command}: refused: ' + self.admin.redact(str(error)))
+            return False
+        print(f'{command}: done')
+        return True
+
     def remove_hana_images(self, *, approve_destroy: bool = False) -> bool:
         command = 'remove-images --workload hana'
         self._check_credentials()
@@ -1317,7 +1344,8 @@ class Deployment:
                 if name == hana_image.RECORD and saved.get('state') == 'pending':
                     keep_snapshots.add(ledger.text(saved, 'snapshot'))
             if teardown.remove_hana_images(api, self.directory, scope, keep_images=keep_images,
-                                           keep_snapshots=keep_snapshots, approve_destroy=approve_destroy):
+                                           keep_snapshots=keep_snapshots, approve_destroy=approve_destroy,
+                                           clock=self.clock, pause=self.pause):
                 print(f'{command}: removed the old Hana images and snapshots')
             elif isinstance(scope, teardown.TaggedHanaImages) and approve_destroy:
                 print(f'{command}: no unused Hana images or snapshots to remove')
@@ -1325,13 +1353,15 @@ class Deployment:
             raise DeploymentRefused(f'{command}: Hana image cleanup failed. {error}\n'
                                     + 'Run the same command again to retry.') from None
 
-    def _gate_change(self, api: AwsCli, stack_id: str, template: Path, changes: list[dict[str, object]]) -> None:
+    def _gate_change(self, api: AwsCli, stack_id: str, template: Path | None,
+                     changes: list[dict[str, object]]) -> None:
         name = 'gate-' + uuid4().hex
         executed = False
+        template_option = ('--use-previous-template',) if template is None else ('--template-body', 'file://' + str(template))
         try:
             print('cloud-gate: preparing the stack change (about 1 minute)', flush=True)
             _ = api.call('create-change-set', '--stack-name', stack_id, '--change-set-name', name,
-                         '--change-set-type', 'UPDATE', '--template-body', 'file://' + str(template),
+                         '--change-set-type', 'UPDATE', *template_option,
                          '--capabilities', 'CAPABILITY_NAMED_IAM', '--parameters', json.dumps(changes),
                          service='cloudformation')
             try:
@@ -1350,9 +1380,13 @@ class Deployment:
                     raise DeploymentRefused(f"The gate change set is {change.get('Status')}: {change.get('StatusReason', 'no reason given')}")
                 for item in ledger.rows(change, 'Changes'):
                     resource = ledger.mapping(item['ResourceChange'])
-                    if not ledger.text(resource, 'LogicalResourceId').startswith('Gate'):
+                    name_in_stack = ledger.text(resource, 'LogicalResourceId')
+                    if template is None and (name_in_stack != 'GateScalerPolicy' or resource.get('Action') != 'Modify'
+                                             or resource.get('Replacement', 'False') != 'False'):
+                        raise DeploymentRefused('The CPU trial change must only modify GateScalerPolicy')
+                    if not name_in_stack.startswith('Gate'):
                         raise DeploymentRefused('The gate change set changes a Rust resource')
-                    print(f"cloud-gate: {resource.get('Action', 'Change')} {ledger.text(resource, 'LogicalResourceId')}", flush=True)
+                    print(f"cloud-gate: {resource.get('Action', 'Change')} {name_in_stack}", flush=True)
                 _ = api.call('execute-change-set', '--stack-name', stack_id, '--change-set-name', name,
                              service='cloudformation')
                 executed = True
@@ -1938,11 +1972,51 @@ class Deployment:
         if failures:
             raise DeploymentRefused('one or more gate regions failed')
 
+    def gate_trial_types(self, types: Sequence[str], *, approve_resources: bool = False) -> None:
+        """Change the home stack permission for the two extra CPU trial types."""
+        from scripts.aws_target import cloud_gate
+
+        values = cloud_gate.settings()
+        for size in types:
+            if size not in cloud_gate.CPU_TRIAL_VCPUS:
+                raise DeploymentRefused(f'{size} is not an extra CPU gate trial type')
+            _ = cloud_gate.cpu_trial_policy(values, size)
+        configured = machines.listed('cpu', values)
+        self._authorize(approve_resources)
+        with self._require_account_stack('up --trial-instance-types-only'):
+            settings = read_deployment_settings(self.settings_path)
+            stack_id = ledger.text(deployment_record(self.directory), 'stack_id')
+            manifest_path = self.directory / 'gate-deployment.json'
+            manifest = remote.read_record(manifest_path)
+            api = self._api(settings)
+            stacks = ledger.rows(api.call('describe-stacks', '--stack-name', stack_id, service='cloudformation'), 'Stacks')
+            if len(stacks) != 1 or stacks[0].get('StackId') != stack_id:
+                raise DeploymentRefused('The live StackId differs from the deployment record')
+            stack = stacks[0]
+            _ = self._stack_outputs(stack, require_outputs=False)
+            parameters = {ledger.text(row, 'ParameterKey'): row for row in ledger.rows(stack, 'Parameters')}
+            if 'GateInstanceTypes' not in parameters:
+                raise DeploymentRefused('The existing gate stack has no GateInstanceTypes parameter')
+            current = ledger.text(parameters['GateInstanceTypes'], 'ParameterValue')
+            allowed = tuple(size for size in current.split(',')
+                            if size not in cloud_gate.CPU_TRIAL_VCPUS or size in configured)
+            desired = ','.join(dict.fromkeys((*allowed, *types)))
+            if not desired:
+                raise DeploymentRefused('The update must keep at least one gate instance type')
+            if desired != current:
+                changes = gate_update_values(stack, {'GateInstanceTypes': desired}, parameters)
+                with step('up', 'updating the CPU trial types', self.settings_path, hint='can take several minutes'):
+                    self._gate_change(api, stack_id, None, changes)
+            if manifest.get('instance_types') != desired.split(','):
+                cloud_gate.save(manifest_path, {**manifest, 'instance_types': desired.split(',')})
+
     def gate_up(self, *, approve_resources: bool = False) -> bool:
         """Add the gate resources and preserve every Rust parameter."""
         from scripts.aws_target import aws_trial, cloud_gate, hana_placement_adapter
+
         self._authorize(approve_resources)
         with self._require_account_stack('up --workload gates'):
+            values = cloud_gate.settings()
             gate_probe.invalidate_record(self.directory)
             settings = read_deployment_settings(self.settings_path)
             regions = gate_regions(settings.region)
@@ -1956,7 +2030,6 @@ class Deployment:
             revision = aws_trial.host_nixpkgs_revision()
             account = ledger.text(api.call('get-caller-identity', service='sts'), 'Account')
             partition = stack_id.split(':')[1]
-            values = cloud_gate.settings()
             manifest_path = self.directory / 'gate-deployment.json'
             previous = remote.read_record(manifest_path) if manifest_path.exists() else {}
             previous_regions = ledger.rows(previous, 'regions') if 'regions' in previous else ()
@@ -1976,6 +2049,7 @@ class Deployment:
             gpu_caps = {size: min(trial_policy.cap, hana_caps.get(size, trial_policy.cap)) for size in gpu_types}
             deployment_id = ledger.text(saved, 'deployment_id')
             parameters = gate_parameters(settings, values, partition, account, deployment_id, networks, gpu_types)
+            cpu_types = machines.listed('cpu', values)
             allow_cpu_gate_images(parameters, partition, cpu_images)
             cpu_rollout = bool(cpu_images) or any(row.get('cpu_image') for row in previous_regions)
             transition = parameters.copy()
@@ -1988,12 +2062,8 @@ class Deployment:
                     if row.get('image') and row['image'] != official.get(region):
                         allow_cpu_gate_images(transition, partition, {region: ledger.text(row, 'image')})
             if not cpu_images:
-                book = ledger.CostLedger(self.directory)
-                inventory = book.read_snapshot().inventories
-                resources = tuple(resource for resource in inventory[-1].resources if resource.name != 'gate-shared') if inventory else ()
-                book.record_inventory(ledger.ResourceInventory(int(self.clock()), resources + (
-                    ledger.PricedResource('gate-shared', money(str(values.number('shared_usd_per_month')))),), 'gate deployment',
-                    builder_removed=bool(inventory and inventory[-1].builder_removed)))
+                teardown.record_gate_shared_cost(self.directory, self.clock,
+                    money(str(values.number('shared_usd_per_month'))), pause=self.pause)
             home_template = TEMPLATE.read_bytes()
             known = ledger.mapping(ledger.mapping(cast(object, json.loads(home_template)))['Parameters'])
             changes = gate_update_values(stack, transition, known)
@@ -2008,7 +2078,7 @@ class Deployment:
                 'security_group': outputs['GateSecurityGroup']}
             manifest: dict[str, object] = {
                 'deployment_id': deployment_id, 'revision': revision,
-                'instance_types': machines.listed('cpu', values),
+                'instance_types': cpu_types,
                 'gpu_instance_types': gpu_types,
                 'bucket': outputs['GateBucket'], 'artifact_prefix': 'artifacts/' + outputs['GateRoleId'] + ':',
                 'regions': [home],
@@ -2388,7 +2458,7 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
 
 
 def gate_update_values(stack: dict[str, object], parameters: dict[str, str],
-                       definitions: dict[str, object]) -> list[dict[str, object]]:
+                       definitions: Mapping[str, object]) -> list[dict[str, object]]:
     # Preserve the values of parameters that the template still uses.
     changes: list[dict[str, object]] = [
         {'ParameterKey': key, 'UsePreviousValue': True}
@@ -2518,6 +2588,8 @@ class DeploymentArguments(argparse.Namespace):
         self.trial_action: str | None = None
         self.trial_folder: Path = Path()
         self.image: Path | None = None
+        self.trial_instance_type: list[str] = []
+        self.trial_instance_types_only: bool = False
 
 
 def run_setup_plan(args: DeploymentArguments) -> int:
@@ -2538,6 +2610,15 @@ def run_setup_plan(args: DeploymentArguments) -> int:
     return 0
 
 
+def _refresh_image_page(args: DeploymentArguments) -> None:
+    if (args.settings == conf.path('aws_target') and args.directory == target_config.ssh_target_state_directory('aws')):
+        from scripts.lib import main_publish
+
+        started = main_publish.reader_start_notice('aws-page')
+        if not started.started:
+            print(started.notice, file=sys.stderr)
+
+
 def main() -> int:
     if sys.argv[1:2] == ['aws-trial']:
         from scripts.aws_target import aws_trial
@@ -2550,6 +2631,10 @@ def main() -> int:
                             help='Use quota-status to read Spot quotas with the plan key. Use quota-request to request increases with the admin key.')
     _ = parser.add_argument('trial_action', nargs='?', choices=('run',))
     _ = parser.add_argument('--trial-folder', type=Path)
+    _ = parser.add_argument('--trial-instance-type', action='append', default=[],
+                            help='Allow this extra CPU type. Repeat to allow both trial types.')
+    _ = parser.add_argument('--trial-instance-types-only', action='store_true',
+                            help='Change only the CPU trial types. Omit the types to remove both temporary permissions.')
     _ = parser.add_argument('--image', type=Path)
     _ = parser.add_argument('--workload', choices=('gates', 'hana', 'plan-identity'), default='gates')
     _ = parser.add_argument('--settings', type=Path)
@@ -2561,6 +2646,10 @@ def main() -> int:
     _ = parser.add_argument('--check', action='store_true', help='Verify the saved plan or test identity without a prompt.')
     _ = parser.add_argument('--dry-run', action='store_true', help='Print the CloudTrail export plan without making AWS calls.')
     args = parser.parse_args(namespace=DeploymentArguments())
+    if args.trial_instance_type and not args.trial_instance_types_only:
+        parser.error('Use --trial-instance-type with --trial-instance-types-only.')
+    if args.trial_instance_types_only and (args.command != 'up' or args.workload != 'gates' or args.plan):
+        parser.error('Use --trial-instance-types-only with up --workload gates.')
     if args.dry_run and args.command != 'cloudtrail-export':
         parser.error('Use --dry-run with cloudtrail-export.')
     if args.command == 'test-identity':
@@ -2604,8 +2693,16 @@ def main() -> int:
             with step('secrets', 'saving encrypted credentials', args.settings):
                 admin_secrets.configure(args.settings)
         elif args.command == 'up':
-            return 0 if deploy.gate_up(approve_resources=args.approve_resources) else 1
+            if args.trial_instance_types_only:
+                deploy.gate_trial_types(args.trial_instance_type, approve_resources=args.approve_resources)
+                return 0
+            passed = deploy.gate_up(approve_resources=args.approve_resources)
+            if args.approve_resources:
+                _refresh_image_page(args)
+            return 0 if passed else 1
         elif args.command == 'down':
+            if args.workload == 'hana':
+                return 0 if deploy.hana_down(approve_destroy=args.approve_destroy) else 1
             return 0 if deploy.down(approve_destroy=args.approve_destroy) else 1
         elif args.command == 'retire-gate-regions':
             if args.workload == 'hana':
@@ -2621,7 +2718,10 @@ def main() -> int:
         elif args.command == 'gate-image':
             if args.image is None:
                 raise DeploymentRefused('Use gate-image --image RESULT [--approve-resources]')
-            return 0 if deploy.cpu_gate_image(args.image, approve_resources=args.approve_resources) else 1
+            if deploy.cpu_gate_image(args.image, approve_resources=args.approve_resources):
+                _refresh_image_page(args)
+                return 0
+            return 1
         elif args.command == 'prepare':
             prepared = deploy.prepare()
             print(json.dumps({'at': prepared.at, 'fingerprint': prepared.fingerprint, 'output': str(args.output)}))

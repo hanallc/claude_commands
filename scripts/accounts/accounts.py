@@ -2647,8 +2647,9 @@ def prepare_claude_launch(label: str, *, resume: bool, starts_session: bool = Tr
 
 
 def account_for_group_launch(role: Literal["unit", "showrunner"], *, resume: bool,
-                             target: str = "", config_dir: str = "", source_fallback: bool = False) -> ClaudeLaunchAccount:
-    """Use the group account, except for a moved unit restored on its source."""
+                             target: str = "", config_dir: str = "", source_fallback: bool = False,
+                             prepare: bool = True) -> ClaudeLaunchAccount:
+    """Resolve the group account or the source account of a moved unit."""
     if source_fallback:
         if role != "unit" or not resume or not target or config_dir:
             raise AccountsError("a source fallback needs a unit restore and its source account")
@@ -2663,7 +2664,8 @@ def account_for_group_launch(role: Literal["unit", "showrunner"], *, resume: boo
     requested = claude_account_dir(target) if target else Path(config_dir).expanduser() if config_dir else directory
     if requested.resolve() != directory.resolve():
         raise AccountsError(f"accounts: {group} account is {label}; --account and --config-dir must name {label}")
-    _ = prepare_claude_launch(label, resume=resume)
+    if prepare:
+        _ = prepare_claude_launch(label, resume=resume)
     return selected
 
 

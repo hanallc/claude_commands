@@ -1242,6 +1242,23 @@ class ProcessUseTests(TmpSweepCase):
             used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
         self.assertEqual(used, tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17, 18, 20)))
 
+    def test_a_descriptor_that_closes_during_the_scan_keeps_the_scan_complete(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17, fds=(str(self.tmp / "other"), str(self.tmp / "held")))
+        fake_process_status(self.proc / "17", "S")
+        readlink = os.readlink
+        closing = os.fsencode(self.proc / "17/fd/0")
+
+        def close_descriptor(path: bytes) -> bytes:
+            if path == closing:
+                (self.proc / "17/fd/0").unlink()
+                raise FileNotFoundError("the descriptor closed")
+            return readlink(path)
+
+        with mock.patch.object(os, "readlink", side_effect=close_descriptor):
+            used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        self.assertEqual(used, tmp_sweep.ProcessUsesKnown([(str(self.tmp / "held"), 17, tmp_sweep.HOLDS_FILE)]))
+
     def test_worker_removal_descriptors_are_ignored_only_for_the_worker(self) -> None:
         fake_caller_capabilities(self.proc)
         held = str(self.tmp / "held")

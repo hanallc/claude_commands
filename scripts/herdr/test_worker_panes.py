@@ -37,6 +37,7 @@ from scripts.production.staff_test_support import (
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, fixture_session, fixture_worker,
 )
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib import models_registry, process_start, unit_runs
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.message import sessions
@@ -611,6 +612,63 @@ class WorkerPaneTests(StaffTestCase):
         final_reply(result)
         return result
 
+    def test_worker_launch_arguments_keep_tiers_in_both_configuration_formats(self) -> None:
+        registry = self.root / "conf/models.conf"
+        for approved in (False, True):
+            with self.subTest(approved=approved):
+                source = ('[roles]\nworker.implement=codex:gpt-fixture:high\nworker.test=codex:gpt-fixture:high\n'
+                          + 'worker.review=claude:opus:high\nworker.fix=codex:gpt-fixture:\n'
+                          + '[role_service_tiers]\nworker=flex\nworker.implement=fast\n'
+                          if approved else '[assignments]\ndirect=codex\ndirect.review=claude\n'
+                          + '[direct.codex]\nimpl=gpt-fixture:high\ntest=gpt-fixture:high\nfix=gpt-fixture:high\n'
+                          + '[direct.claude]\nreview=opus:high\n'
+                          + '[direct.options]\ncodex_service_tier=flex\ncodex_service_tier.impl=fast\n')
+                catalog = '[codex.agents]\ngpt-fixture=high\n[claude.agents]\nopus=high\n'
+                _ = registry.write_text(source + catalog)
+                launch = worker_panes.launch_arguments
+                tiers: tuple[tuple[staff.WorkerRole, str], ...] = (("impl", "fast"), ("test", "flex"))
+                for role, tier in tiers:
+                    self.assertIn(f'service_tier="{tier}"', launch(worker_panes.launch_policy(role), "", self.root))
+                claude = launch(worker_panes.launch_policy("review"), "", self.root)
+                self.assertTrue(all("service_tier" not in argument for argument in claude))
+                fallback = "worker=flex\n" if approved else "codex_service_tier=flex\n"
+                _ = registry.write_text(source.replace(fallback, "") + catalog)
+                native = launch(worker_panes.launch_policy("fix"), "", self.root)
+                self.assertTrue(all("service_tier" not in argument for argument in native))
+                if approved:
+                    self.assertTrue(all("model_reasoning_effort" not in argument for argument in native))
+
+    def test_worker_admission_checks_the_resolved_profile_in_the_launch_receipt(self) -> None:
+        row = self.worker("i1716-00e4a339-6-receipt", family="codex")
+        row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
+        registry = self.root / "conf/models.conf"
+        _ = write_registry(registry, {"roles": {"worker.implement": "codex:unavailable-default:high",
+                                                f"worker.{row.id}": "codex:gpt-test:high"},
+                                      "role_service_tiers": {f"worker.{row.id}": "flex"}}, update=True)
+        name = staff.WorkerName.parse(row.name)
+        binding = worker_panes.bind_worker_launch(staff.snapshot(), self.parent, name, "impl")
+        self.assertIsInstance(binding, worker_panes.WorkerLaunchBinding)
+        assert isinstance(binding, worker_panes.WorkerLaunchBinding)
+        expected = models_registry.LaunchSettings("codex", "gpt-test", "high", "flex")
+        self.assertEqual(binding.policy.settings, expected)
+        mutations = (expected._replace(model="gpt-kept-sol"), expected._replace(effort="medium"),
+                     expected._replace(service_tier="fast"))
+        launches = len(self.world.launches)
+        for settings in mutations:
+            with self.subTest(settings=settings):
+                stale = replace(binding, policy=replace(binding.policy, settings=settings))
+                with patch.dict(os.environ, stale.environment(os.environ), clear=True):
+                    result = self.start(row.name)
+                self.assertIsInstance(result, worker_panes.StartRefused)
+                assert isinstance(result, worker_panes.StartRefused)
+                self.assertIn("the selected worker launch changed before admission", result.detail)
+                self.assertEqual(len(self.world.launches), launches)
+        with patch.dict(os.environ, binding.environment(os.environ), clear=True):
+            started = self.start(row.name)
+        self.assertIsInstance(started, worker_panes.OpenWorker)
+        self.assertEqual(len(self.world.launches), launches + 1)
+        self.assertIn('service_tier="flex"', self.world.requests[-1][1])
+
     def observation(self, row: staff.StaffRow) -> worker_panes.WorkerPane:
         return next(item for item in worker_panes.observe(self.parent.id, staff.snapshot()) if item.row.id == row.id)
 
@@ -812,6 +870,28 @@ class WorkerPaneTests(StaffTestCase):
         with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
             code = worker_panes.main(list(arguments))
         return code, output.getvalue(), errors.getvalue()
+
+    def test_cli_hold_preflight_preserves_the_legacy_unreadable_policy_refusal(self) -> None:
+        test_holds.write_holds_config(self.root / "conf")
+        until = datetime.now(timezone.utc) + timedelta(hours=1)
+        hold = test_holds.add_fixture_hold("codex", self.root / "source.jsonl", until)
+        self.assertEqual(hold.returncode, 0, hold.stdout + hold.stderr)
+        for error in (OSError("cannot read models.conf"), ValueError("invalid model settings"),
+                      subprocess.SubprocessError("model settings command failed")):
+            with (self.subTest(error=error), patch.dict(os.environ, {"CODEX_THREAD_ID": self.parent.current_session}),
+                  patch.object(models_registry, "launch_snapshot", side_effect=error)):
+                self.assertEqual(self.command("start-or-resume", "i1716-00e4a339-6-held-pane", "--role", "impl"),
+                                 (worker_panes.ExitCode.REFUSED, "", f"invalid role configuration: impl: {error}\n"))
+        self.assertEqual(self.world.launches, [])
+
+    def test_caller_policy_without_configuration_starts_without_a_registry_read(self) -> None:
+        policy = worker_panes.worker_policy(models_registry.LaunchSettings("codex", "gpt-fixture", "high", ""))
+        name = staff.WorkerName.parse("i1716-00e4a339-6-caller-policy")
+        with patch.object(models_registry, "launch_snapshot", side_effect=OSError("cannot read models.conf")) as read:
+            result = worker_panes.start_or_resume(self.parent.id, name, "impl", policy=policy)
+        read.assert_not_called()
+        self.assertIsInstance(result, worker_panes.OpenWorker)
+        self.assertEqual(len(self.world.launches), 1)
 
     def resume_fixture(self) -> tuple[staff.StaffRow, Path, str]:
         row = self.worker("resume-worker")
@@ -3899,18 +3979,23 @@ class WorkerPaneTests(StaffTestCase):
         from scripts.agents import stop_results
 
         run = self.run_state()
-        pairs: tuple[tuple[Literal["claude", "codex"], Literal["claude", "codex"]], ...] = (("codex", "claude"), ("claude", "codex"))
-        for family, other in pairs:
-            with self.subTest(family=family):
+        cases: tuple[tuple[Literal["claude", "codex"], Literal["claude", "codex"], bool], ...] = (
+            ("codex", "claude", False), ("claude", "codex", False), ("claude", "codex", True))
+        for family, other, approved in cases:
+            with self.subTest(family=family, approved=approved):
                 if family == "codex":
                     self.select_codex_account("codex1")
                 _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
-                opened = self.start("keep-" + family)
+                name = "keep-approved-" + family if approved else "keep-" + family
+                opened = self.start(name)
                 assert isinstance(opened, worker_panes.OpenWorker)
                 row, pane = opened.row, opened.pane
                 self.world.record(row, pane, family)
                 self.world.locations[pane]["agent_status"] = "working"
                 _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": other}})
+                if approved:
+                    _ = write_registry(self.root / "conf/models.conf",
+                                       {"roles": {"worker.implement": "codex:gpt-test:high"}}, update=True)
                 target = self.root / (family + "2")
                 common = moves.MoveCommon(at="2026-11-13T21:21:24+00:00", tool=family, subject=row.id, move_id=row.name)
                 if family == "codex":
@@ -3933,6 +4018,39 @@ class WorkerPaneTests(StaffTestCase):
                                  models_registry.launch_settings("direct", "impl", family).model)
                 self.assertEqual(environment["CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"], str(target))
                 self.assertEqual(environment.get("CARGO_BERTH_SESSION_ID"), f"{self.parent.current_session}.phase-earlier")
+
+    def test_group_account_move_keeps_saved_document_job_settings(self) -> None:
+        from scripts.accounts.test_accounts import PaneWorkerMoveTests
+
+        for role in ("designer", "reviewer"):
+            with self.subTest(role=role), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests())
+                name = f"i1716-00e4a339-6-{role}-move"
+                identity = staff.native_id(fixture_runtime_id(name))
+                claim = staff.DesignWorkerClaim(identity, role)
+                row = staff.ensure_worker(identity, name, fixture.owner.id, design_claim=claim)
+                fixture.world.add(row, "w1:p1", family="claude", live=True)
+                dispatch_role = "astra-designer" if role == "designer" else "astra-reviewer"
+                fixture.dispatch(row, role=dispatch_role)
+                _ = write_registry(fixture.root / "conf/models.conf", {
+                    "roles": {"worker.implement": "codex:gpt-test:high", role: "codex:gpt-test:high"},
+                    "design_roles.claude": {role: "opus:high"},
+                }, update=True)
+                source = {"CLAUDE_CONFIG_DIR": str(fixture.root / ".claude1")}
+                saved = ["--model", "sonnet", "--effort", "medium"]
+                with patch.object(restart, "session_launch", return_value=("claude", source, saved)):
+                    result = fixture.move("claude2")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                (family, arguments, environment), = fixture.world.requests
+                self.assertEqual(family, "claude")
+                self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
+                self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
+                self.assertEqual(arguments[arguments.index("--effort") + 1], "medium")
+                self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(fixture.root / ".claude2"))
+                moved = staff.by_id(row.id)
+                assert moved is not None
+                self.assertEqual(moved.role, staff.KnownWorkerRole(dispatch_role))
+                self.assertEqual((moved.current_session, moved.design_claim), (row.current_session, claim))
 
     @staticmethod
     def select_codex_account(label: str) -> None:

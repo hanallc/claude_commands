@@ -803,7 +803,9 @@ def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, stric
                 try:
                     target = os.readlink(os.fsencode(fd.path))
                 except FileNotFoundError:
-                    read_errors.add(MissingProcessData.DESCRIPTOR)
+                    # A descriptor that closed after the listing holds nothing; a busy process such as kwin closes them often.
+                    if os.path.lexists(fd.path):
+                        read_errors.add(MissingProcessData.DESCRIPTOR)
                     continue
                 except OSError as error:
                     read_errors.add(error.errno)
