@@ -54,11 +54,11 @@ class JudgmentCells:
         verified = available(objects)
         def publish() -> None:
             if versions == self.facts.source_versions() and verified:
-                _ = self.connection.execute(
-                    "INSERT OR REPLACE INTO refill_cells "
-                    + "(consumer_key,catalog,rule,path,view,input_identity,state,verdict,dirty_version,objects,crate,family,tier) "
-                    + "VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?)",
-                    (key, self.facts.catalog, rule, path, self.view, identity, *result, json.dumps(objects), crate, family, tier))
+                state, verdict = result
+                self.facts.replace_row("refill_cells", {
+                    "consumer_key": key, "catalog": self.facts.catalog, "rule": rule, "path": path, "view": self.view,
+                    "input_identity": identity, "state": state, "verdict": verdict, "dirty_version": 0,
+                    "objects": json.dumps(objects), "crate": crate, "family": family, "tier": tier})
                 self.facts.dependencies("refill_cells", key, edges)
         self.facts.publish(publish)
         return result

@@ -75,6 +75,27 @@ class JudgmentCellsTests(LedgerTestCase):
             kinds = {kind for (kind,) in rows}
             self.assertLessEqual(kinds, {"judgments", "lint_tool"})
 
+    def test_a_new_tip_keeps_the_cell_rows_and_their_edges(self) -> None:
+        read = self.rule("read")
+        self.set_tip(self.initial_tip)
+        self.record(read, self.sources[0], self.initial_tip)
+        self.assert_full_recomputation()
+        # A replaced row gets a new rowid; an updated or untouched row keeps it (List 203).
+        rows = ("SELECT rowid FROM refill_cells UNION ALL SELECT -1 UNION ALL "
+                + "SELECT rowid FROM refill_dependencies WHERE consumer_table='refill_cells' ORDER BY 1")
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
+            before = cast(list[tuple[int]], connection.execute(rows).fetchall())
+            identities = cast(list[tuple[str]], connection.execute("SELECT input_identity FROM refill_cells").fetchall())
+        self.assertTrue(before)
+        self.write("crates/alpha/src/unrelated.rs", "pub fn unrelated() {}\n")
+        self.set_tip(self.commit("An unrelated file"))
+        self.assert_full_recomputation()
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
+            after = cast(list[tuple[int]], connection.execute(rows).fetchall())
+            changed = cast(list[tuple[str]], connection.execute("SELECT input_identity FROM refill_cells").fetchall())
+        self.assertNotEqual(set(changed) & set(identities), set(changed))
+        self.assertLessEqual(set(before), set(after))
+
     def test_unchanged_reopen_reads_no_historical_judgment_source(self) -> None:
         rule = self.rule("modules", "tier: C\nfamily: modules\ninput_scope: crate\n")
         self.write("rustfmt.toml", "ignore = []\n")
