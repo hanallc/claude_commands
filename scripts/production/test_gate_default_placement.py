@@ -30,7 +30,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.queue_fixture import write_memory_config
 from scripts.build_targets import mac_linux
 from scripts.build_targets import target_config
-from scripts.build_targets.gate_targets import PARENT_RESERVATION, TARGET_NOT_CONFIGURED, caller_gate_targets
+from scripts.build_targets.gate_targets import AWS_FIRST_REASON, PARENT_RESERVATION, TARGET_NOT_CONFIGURED, caller_gate_targets
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.direct.wait_for_test_state import wait_until
@@ -814,7 +814,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                         child_environment["BUILDLOG_GATE_TARGETS"] = caller_targets
                         expected_targets = caller_gate_targets((caller_targets,))
                     else:
-                        expected_targets = placement.GateTargets(("natedev", "mac-linux", "claude-aws"), ())
+                        expected_targets = placement.GateTargets(("claude-aws",),
+                            (("natedev", AWS_FIRST_REASON), ("mac-linux", AWS_FIRST_REASON)))
                     entry = [flag, "--repo", directory] if start == tree else [flag]
                     command = ["sh", "-c", f"gate.py {flag}" if start == tree else f"cd scripts && gate.py {flag}"]
 
