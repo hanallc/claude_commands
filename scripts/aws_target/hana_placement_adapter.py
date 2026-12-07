@@ -1,4 +1,4 @@
-"""Implement Hana placement behind the guest-safe boundary types."""
+"""Implement the Hana GPU route behind the hana_placement boundary types."""
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence

@@ -231,7 +231,7 @@ class SpotHoursScope:
 
 @dataclass(frozen=True)
 class HoursCheck:
-    """Compare billed Spot hours with recorded and reserved hours on billed days."""
+    """Compare billed Spot hours with recorded hours on billed days."""
     # None when no day has a bill read; box_hours then counts every day.
     billed_hours: Decimal | None
     box_hours: Decimal

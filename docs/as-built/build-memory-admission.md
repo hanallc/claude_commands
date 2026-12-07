@@ -3130,7 +3130,7 @@ On 2026-11-23, Nate approved the machine icons proposal of bob (List item 260): 
 - `aws` uses a plain cloud.
 - `claude-aws` uses the cloud with a small Tux badge.
 - Hana AWS runs use the cloud with a 🌸 badge on CPU machines and a ⚡ badge on GPU machines (List 2377).
-- If the machine type is unlisted, `hana-aws` keeps the 🌸 badge and `hana-gpu` keeps the ⚡ badge.
+- If the machine type is unlisted, `hana-gpu` keeps the ⚡ badge.
 
 The feed reads the Hana CPU and GPU type lists from `cloud_gate.conf`.
 A waiting or starting step uses the kind that Hana placement selects for its submitted Cargo command.
@@ -3199,7 +3199,7 @@ AWS uses a cloud icon. The `claude-aws` icon adds a Linux badge.
 The machine colors apply to SVG symbols and to machine names outside the tooltip.
 Emoji use their own colors.
 The `.machine` rules in `memory_live.html` are the one machine color map. `config/memory_feed.conf` sets the colors for `natedev`, `mac`, and `aws`.
-`mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `hana-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
+`mac-linux` is the Linux guest on the Mac, so it uses the `mac` color. `claude-aws` and `hana-gpu` are AWS boxes, so they use the `aws` color.
 Every match in the map ignores case, so `AWS` uses the color for `aws`.
 The queued heading has space for its text and count. If the Free bar would cover them, it sits below them in the same header.
 The bar keeps the chart scale. The table moves right when there is room for more heading text.
@@ -3258,7 +3258,7 @@ The layout starts with compact gaps and a label width of up to 9 rem.
 It evaluates normal gaps and a label width of up to 12 rem.
 Each larger layout must fit the minimum chart width and preserve the Step width.
 The Machine column reserves one icon per machine family and space for the last badge.
-This fits a gate wait with natedev, mac-linux, and hana-aws.
+This fits a gate wait with natedev, mac-linux, and hana-gpu.
 The chart, the top bar and the axis start one even gap after the label column.
 The Waiting title row shows the free room as a bar and a `Free <amount>` label at the bar end (List 1092). There is no separate room row.
 `memory_page_proof.mjs` fails when the table leaves the chart's side, a Stage or Step cell is cut, or the label column is wider than its labels.

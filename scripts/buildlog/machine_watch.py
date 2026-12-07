@@ -320,7 +320,7 @@ def _probe_idle_guest(settings: conf.ConfigRead, now: float) -> None:
 
 
 def unusable(target: Target, transport: Transport) -> Outage | Usable:
-    """Only a fixed cause counts. A busy, starting or unprovisioned Hana box is a temporary state."""
+    """Only a fixed cause counts: a refused GPU setup, a refused key, or an unreachable SSH target."""
     from scripts.aws_target import hana_placement
     from scripts.build_targets import targets
     from scripts.build_targets.execution_transport import HanaGpuNextestTransport
