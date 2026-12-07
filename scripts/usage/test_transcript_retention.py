@@ -1,5 +1,5 @@
 """Apply age bands without changing staff transcripts or summaries."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import io
@@ -14,7 +14,7 @@ from scripts.agents import catch_up
 from scripts.lib.machines import this_machine
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.transcripts import (
-    HistoryStore, TranscriptSource, TranscriptState, compress_transcript, open_transcript,
+    HistoryStore, ManifestId, TranscriptSource, TranscriptState, compress_transcript, open_transcript,
 )
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
@@ -37,6 +37,7 @@ class RetentionTests(StaffTestCase):
         config = self.root / "configuration"
         config.mkdir()
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)})))
+        _ = self.enterContext(patch.object(HistoryStore, "account_root", return_value=self.root / "history"))
         _ = (config / "machines.conf").write_text(
             "aliases=fixture-linux fixture-mac\n"
             + "fixture-linux.platform=linux\nfixture-linux.hosts=fixture-linux\n"
@@ -51,8 +52,7 @@ class RetentionTests(StaffTestCase):
             + f"# whole: 1..\ndelete_after_days={delete_days}\n"
             + f"# whole: 1..\nsample_files={sample_files}\n"
             + f"# whole: 1..\nsample_bytes={sample_bytes}\n"
-            + "# whole: 1..\nhistory_page_bytes=65536\n# whole: 1..\nnative_line_chars=1000\n"
-            + f"test_history_root={self.root / 'history'}\n")
+            + "# whole: 1..\nhistory_page_bytes=65536\n# whole: 1..\nnative_line_chars=1000\n")
         return retention.read_policy()
 
     def test_each_age_band_preserves_recent_and_staff_files_and_modes(self) -> None:
@@ -234,15 +234,20 @@ class RetentionTests(StaffTestCase):
         oldest_head = store.index(TranscriptSource(host, "codex", oldest_id, oldest), state=TranscriptState.SEALED)
         previous_head = store.index(TranscriptSource(host, "claude", previous_id, previous),
                                     state=TranscriptState.SEALED, predecessor=oldest_head)
+        heads: dict[staff.StaffId, ManifestId] = {}
         for member in (first, second):
             native_id = str(member.current_session)
             current = write_transcript(projects / f"{native_id}.jsonl", b'{"type":"session_start"}\n', 1, now)
             head = store.index(TranscriptSource(host, "claude", native_id, current),
                                state=TranscriptState.SEALED, predecessor=previous_head)
+            heads[member.id] = head
             with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "caller-state")}):
                 self.assertEqual(catch_up.main(["--history", "pin", f"{head.host}:{head.digest}", str(member.id)]), 0)
-        with self.assertRaisesRegex(OSError, "newer or different head"):
-            store.publish_reference(str(first.id), previous_head)
+        store.publish_reference(str(first.id), previous_head)
+        with self.assertRaisesRegex(OSError, "protects a different lineage"):
+            store.publish_reference(str(first.id), heads[second.id])
+        with store.cleanup_lock():
+            store.require_reference(str(first.id), heads[first.id])
         staged = store.stage(previous_head, f"i1716-{self.root.name}-p3-reader")
 
         timer_environment = {"XDG_STATE_HOME": str(self.root / "timer-state")}
@@ -251,9 +256,10 @@ class RetentionTests(StaffTestCase):
         self.assertEqual({total.root: total.lineage_skipped for total in preview}, {projects: 1, sessions: 1})
 
         store.remove_reference(str(first.id))
-        with patch.dict(os.environ, timer_environment):
+        with patch.dict(os.environ, timer_environment), redirect_stdout(io.StringIO()) as output:
             protected = retention.run(dry_run=False)
         self.assertEqual({total.root: total.lineage_skipped for total in protected}, {projects: 1, sessions: 1})
+        self.assertIn("2 lineage files skipped", output.getvalue())
         self.assertEqual(previous.read_bytes(), previous_bytes)
         with open_transcript(oldest) as stream:
             self.assertEqual(stream.read(), oldest_bytes)
@@ -271,6 +277,17 @@ class RetentionTests(StaffTestCase):
             self.assertEqual(stream.read(), previous_bytes)
         with self.assertRaises(FileNotFoundError):
             _ = oldest.read_bytes()
+
+    def test_main_reports_a_malformed_view_head(self) -> None:
+        self.staff_file.parent.mkdir(parents=True, exist_ok=True)
+        _ = self.staff_file.write_text(staff.StaffSnapshot(()).encode())
+        head = self.root / "history/views/fixture/source.head"
+        head.parent.mkdir(parents=True)
+        _ = head.write_text("[]")
+        with redirect_stderr(io.StringIO()) as output:
+            self.assertEqual(retention.main([]), 1)
+        self.assertIn("transcript retention:", output.getvalue())
+        self.assertIn("must be a mapping", output.getvalue())
 
     def test_real_savings_use_the_archive_size_at_replacement(self) -> None:
         now = datetime.now(timezone.utc)

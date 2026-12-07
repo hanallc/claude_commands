@@ -499,8 +499,8 @@ class HistoryManifest:
             coverage = fields["coverage"]
             observed = (MissingTranscriptBytes(**coverage) if "reason" in coverage else
                         CompletePrefix(**coverage))
-            if isinstance(observed, CompletePrefix) and (
-                    state is TranscriptState.SEALED and (observed.pending_bytes or not extents)):
+            if (isinstance(observed, CompletePrefix) and state is TranscriptState.SEALED
+                    and observed.pending_bytes):
                 raise ValueError("invalid transcript coverage")
             tool_results: list[SavedToolResult] = []
             names: set[str] = set()
@@ -620,14 +620,12 @@ def _scan_extents(stream: BinaryIO, size: int, extents: list[TranscriptExtent], 
                         else CompletePrefix(len(record), _digest(record)))
             break
         try:
-            item = cast(object, json.loads(record))
-            if not isinstance(item, dict):
-                raise ValueError("expected a JSON object")
-        except (ValueError, RecursionError):
-            coverage = MissingTranscriptBytes(record_at, "invalid transcript record")
-            break
-        for name in _saved_output_names(cast(dict[str, object], item), source):
-            _ = saved_outputs.setdefault(name, record_at)
+            fields = transcript_fields(record)
+        except RecursionError:
+            fields = None
+        if fields is not None:
+            for name in _saved_output_names(fields, source):
+                _ = saved_outputs.setdefault(name, record_at)
         if len(page) + len(record) > page_bytes and page:
             offset = _seal_extent(extents, offset, bytes(page))
             page.clear()
@@ -639,8 +637,6 @@ def _scan_extents(stream: BinaryIO, size: int, extents: list[TranscriptExtent], 
                 page.extend(chunk)
     if page:
         _ = _seal_extent(extents, offset, bytes(page))
-    if not extents and state is TranscriptState.SEALED and isinstance(coverage, CompletePrefix):
-        return MissingTranscriptBytes(0, "the transcript is empty")
     return coverage
 
 
@@ -652,7 +648,7 @@ def _index_tool_results(source: TranscriptSource, offset: int, references: dict[
         result = SavedToolResult(name, record_offset, offset, ())
         extents: list[TranscriptExtent] = []
         try:
-            path = _owned_tool_result(source, result)
+            path = result.path(source)
             before = SourceVersion.read(path)
             with path.open("rb") as stream:
                 if (old := prior.get(name)) is None:
@@ -672,14 +668,6 @@ def _index_tool_results(source: TranscriptSource, offset: int, references: dict[
             raise HistoryGap(f"cannot index saved tool result at byte {record_offset}: {error}") from error
         indexed.append(SavedToolResult(name, record_offset, result.start, tuple(extents)))
     return tuple(indexed)
-
-
-def _owned_tool_result(source: TranscriptSource, result: SavedToolResult) -> Path:
-    path = result.path(source)
-    resolved = path.resolve(strict=True)
-    if resolved != source.path.parent.resolve() / source.native_id / "tool-results" / result.name:
-        raise HistoryGap(f"saved tool result is outside its session: {path}")
-    return resolved
 
 
 def _verified_extents(stream: BinaryIO, path: Path, extents: tuple[TranscriptExtent, ...],
@@ -734,6 +722,10 @@ def _remote_history_unavailable(identity: ManifestId, extents: tuple[TranscriptE
     raise HistoryGap(f"no transport for {len(extents)} requested pages on {identity.host}")
 
 
+def _lineage_includes(lineage: Iterable[tuple[ManifestId, HistoryManifest]], head: ManifestId) -> bool:
+    return any(head == identity or head in manifest.observed_prefixes for identity, manifest in lineage)
+
+
 @final
 class HistoryStore:
     """Keep immutable manifests and file views in a private state directory."""
@@ -743,22 +735,8 @@ class HistoryStore:
         self.local_host = local_host
 
     @staticmethod
-    def _account_root() -> Path:
+    def account_root() -> Path:
         return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/transcript-history"
-
-    @staticmethod
-    def configured_root() -> Path:
-        from scripts.lib import conf
-
-        if "CONF_DIR" in os.environ and conf.path("transcript_retention").is_file():
-            settings = conf.read("transcript_retention")
-            if root := settings.value("test_history_root", str, default="", recover_invalid=False):
-                return settings.source.parent.resolve() / root
-        return HistoryStore._account_root()
-
-    @property
-    def uses_account_root(self) -> bool:
-        return self.root == self._account_root()
 
     @property
     def host(self) -> str:
@@ -875,8 +853,6 @@ class HistoryStore:
         return tuple(reversed(lineage))
 
     def _reference_path(self, member: str) -> Path:
-        if not member:
-            raise ValueError("a history reference requires a member or operation ID")
         return self.root / "references" / f"{_digest(member.encode('utf-8'))}.json"
 
     def require_reference(self, member: str, head: ManifestId) -> None:
@@ -899,9 +875,9 @@ class HistoryStore:
                 current = ManifestId.from_bytes(path.read_bytes())
             except FileNotFoundError:
                 current = head
-            if current != head and not any(current == identity or current in manifest.observed_prefixes
-                                           for identity, manifest in lineage):
-                raise HistoryGap(f"history reference for {member} has a newer or different head")
+            publish = current == head or _lineage_includes(lineage, current)
+            if not publish and not _lineage_includes(self.lineage(current), head):
+                raise HistoryGap(f"history reference for {member} protects a different lineage")
             if current != head and any(current in manifest.observed_prefixes and isinstance(
                     manifest.coverage, MissingTranscriptBytes) for _, manifest in lineage):
                 raise HistoryGap(f"the new history reference for {member} has missing bytes")
@@ -912,7 +888,8 @@ class HistoryStore:
                     self._record_gap(identity, error)
                     self._invalidate_source(source, str(error))
                     raise error
-            write_bytes_atomic(path, json.dumps(asdict(head)).encode("utf-8"), mode=0o600)
+            if publish:
+                write_bytes_atomic(path, json.dumps(asdict(head)).encode("utf-8"), mode=0o600)
 
     def remove_reference(self, member: str, expected: ManifestId | ReleaseReference = ReleaseReference.CURRENT
                          ) -> None:
@@ -1047,7 +1024,7 @@ class HistoryStore:
             manifest.require_coverage()
             yield from self._export_transcript(identity, manifest, requested)
             for result in manifest.tool_results:
-                path = _owned_tool_result(manifest.source, result)
+                path = result.path(manifest.source)
                 before = SourceVersion.read(path)
                 with path.open("rb") as stream:
                     yield from _verified_extents(stream, path, result.extents, requested, base=result.start)
@@ -1133,8 +1110,6 @@ class HistoryStore:
         """Stage the complete lineage before giving a reader any page paths."""
         from scripts.lib.atomic_file import write_bytes_atomic
 
-        if not access:
-            raise ValueError("history staging requires an access ID")
         limits = history_page_limits()
         root = self.root / "views" / _digest(access.encode("utf-8"))
         inventory = root / f"{head.digest}.jsonl"
@@ -1180,7 +1155,7 @@ class HistoryStore:
                         "path": str(path), "raw_path": str(path),
                         "tool_result": result.name, "record_offset": result.record_offset,
                     }))
-            write_bytes_atomic(inventory, ("\n".join(lines) + "\n").encode("utf-8"), mode=0o400)
+            write_bytes_atomic(inventory, "".join(f"{line}\n" for line in lines).encode("utf-8"), mode=0o400)
         return StagedHistory(head, inventory, tuple(pages), mode)
 
 

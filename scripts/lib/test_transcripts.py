@@ -2,7 +2,6 @@
 from collections.abc import Generator
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
-from functools import partial
 from hashlib import sha256
 import io
 import json
@@ -207,10 +206,22 @@ class HistoryTests(StaffTestCase):
         _ = (config / "catch_up.conf").write_text(
             "# whole: 1..\nblocks=10\n# whole: 1..\nmessage_chars=200\n"
             + "# whole: 1..\nwindow_bytes=1024\n# whole: 1..\ntool_chars=120\n")
-        with (mock.patch.dict(os.environ, {"CONF_DIR": str(config), "USER_ZONE": "UTC"}),
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(catch_up.main(["history", "--blocks=5"]), 0)
-        self.assertIn("Keep this prompt.", output.getvalue())
+        checkout = Path(catch_up.__file__).resolve().parents[2]
+        proof = f"""
+import sys
+sys.path.insert(0, {str(checkout)!r})
+from scripts.agents import catch_up
+for module in ("scripts.lib.machines", "scripts.lib.atomic_file", "scripts.production.staff"):
+    assert module not in sys.modules, module
+status = catch_up.main(["history", "--blocks=5"])
+for module in ("scripts.lib.machines", "scripts.production.staff"):
+    assert module not in sys.modules, module
+raise SystemExit(status)
+"""
+        result = subprocess.run([sys.executable, "-I", "-c", proof], capture_output=True, text=True, check=False,
+                                env={**os.environ, "CONF_DIR": str(config), "USER_ZONE": "UTC"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Keep this prompt.", result.stdout)
 
     def test_remote_history_commands_use_the_private_state_root(self) -> None:
         source_state = self.root / "source-state"
@@ -221,32 +232,39 @@ class HistoryTests(StaffTestCase):
         source_host, destination_host = "source-fixture", "destination-fixture"
         platform = "darwin" if sys.platform == "darwin" else "linux"
         line_chars = 128
-        for config, state, first, second, page_bytes in (
-            (source_config, source_state, source_host, destination_host, 4096),
-            (destination_config, destination_state, destination_host, source_host, 1024),
+        for config, first, second, page_bytes in (
+            (source_config, source_host, destination_host, 4096),
+            (destination_config, destination_host, source_host, 1024),
         ):
             config.mkdir()
             _ = (config / "machines.conf").write_text(
                 f"aliases={first} {second}\n{first}.platform={platform}\n{first}.hosts={first}\n"
                 + f"{second}.platform={platform}\n{second}.hosts={second}\n")
             _ = (config / "transcript_retention.conf").write_text(
-                f"test_history_root={state / 'transcript-history'}\n"
-                + "# whole: 1..\ncompress_after_days=14\n# whole: 1..\ndelete_after_days=60\n"
+                "# whole: 1..\ncompress_after_days=14\n# whole: 1..\ndelete_after_days=60\n"
                 + "# whole: 1..\nsample_files=20\n# whole: 1..\nsample_bytes=1048576\n"
                 + f"# whole: 1..\nhistory_page_bytes={page_bytes}\n# whole: 1..\nnative_line_chars={line_chars}\n")
         (source_home / ".claude").mkdir(parents=True)
         (source_home / ".claude/scripts").symlink_to(Path(catch_up.__file__).resolve().parents[1], target_is_directory=True)
         ssh = self.root / "history-ssh" / "ssh"
         ssh.parent.mkdir()
+        checkout = Path(catch_up.__file__).resolve().parents[2]
+        source_root = source_state / "transcript-history"
         _ = ssh.write_text(f"""#!{sys.executable}
-import os, shlex, sys
+import os, runpy, shlex, sys
+from pathlib import Path
+from unittest.mock import patch
 assert sys.argv[1:-1] == ["-o", "BatchMode=yes", {source_host!r}]
 command = shlex.split(sys.argv[-1])
 assert command[0].startswith("$HOME/") and command[1].startswith("$HOME/")
 os.environ["HOME"] = {str(source_home)!r}
 os.environ["XDG_STATE_HOME"] = {str(self.root / 'source-xdg')!r}
 os.environ["CONF_DIR"] = {str(source_config)!r}
-os.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])
+sys.path.insert(0, {str(checkout)!r})
+from scripts.lib.transcripts import HistoryStore
+sys.argv = [os.path.expandvars(command[1]), *command[2:]]
+with patch.object(HistoryStore, "account_root", return_value=Path({str(source_root)!r})):
+    runpy.run_path(sys.argv[0], run_name="__main__")
 """)
         ssh.chmod(0o700)
         native_id = str(uuid4())
@@ -257,19 +275,20 @@ os.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])
         source = self.root / f"{native_id}.jsonl"
         content = _jsonl({"type": "assistant", "message": {"content": "History on the source host. " * 50}})
         _ = source.write_bytes(content)
-        origin = transcripts.HistoryStore(source_state / "transcript-history", local_host=source_host)
+        origin = transcripts.HistoryStore(source_root, local_host=source_host)
         with mock.patch.dict(os.environ, {"CONF_DIR": str(source_config)}):
             head = origin.index(transcripts.TranscriptSource(source_host, "claude", native_id, source),
                                 state=transcripts.TranscriptState.SEALED)
         head_text = f"{head.host}:{head.digest}"
         env = {"CONF_DIR": str(destination_config), "XDG_STATE_HOME": str(self.root / "destination-xdg"),
                "PATH": f"{ssh.parent}{os.pathsep}{os.environ['PATH']}"}
+        destination = transcripts.HistoryStore(destination_state / "transcript-history", local_host=destination_host)
+        _ = self.enterContext(mock.patch.object(transcripts.HistoryStore, "account_root", return_value=destination.root))
         with mock.patch.dict(os.environ, env), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(catch_up.main(["--history", "prepare", head_text, member, native_id]), 0)
             with self.assertRaises(SystemExit) as refused:
                 _ = catch_up.main(["--history", "--store", str(self.root / "other"), "pin", head_text, member])
             self.assertEqual(refused.exception.code, 2)
-        destination = transcripts.HistoryStore(destination_state / "transcript-history", local_host=destination_host)
         with origin.cleanup_lock(), destination.cleanup_lock():
             origin.require_reference(member, head)
             destination.require_reference(member, head)
@@ -307,7 +326,9 @@ os.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])
             saved_result = root / claude_id / "tool-results" / "toolu_saved.txt"
             saved_result.parent.mkdir(parents=True)
             saved_body = ("saved output Ω\n" * 10000).encode("utf-8")
-            _ = saved_result.write_bytes(saved_body)
+            result_target = root / "saved-result.txt"
+            _ = result_target.write_bytes(saved_body)
+            saved_result.symlink_to(result_target)
             ordinary_record = _jsonl({
                 "type": "user", "message": {"content": [{
                     "type": "tool_result", "tool_use_id": "toolu_ordinary",
@@ -389,7 +410,9 @@ os.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])
                 catch_up.TakeoverEvidence(path, sha256(path.read_bytes()).hexdigest())
                 for path in (work, receipt)
             )
-            passages = (catch_up.TakeoverPassage(sealed, len(first), 6),)
+            passage_size = limits.page_bytes + 24
+            passages = (catch_up.TakeoverPassage(sealed, len(first), 6),
+                        catch_up.TakeoverPassage(sealed, len(first), passage_size))
             proof_record = root / "takeover.json"
             owner = fixture_member("showrunner", name=f"{member}-owner")
             unit = fixture_member("unit", name=f"{member}-unit", parent=owner.id)
@@ -447,7 +470,9 @@ os.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])
                     self.assertEqual(packet["receipts"], [str(receipt)])
                     self.assertEqual(packet["passages"], [
                         {"manifest": f"{sealed.host}:{sealed.digest}", "offset": len(first), "size": 6,
-                         "text": middle[:6].decode("utf-8")}
+                         "text": middle[:6].decode("utf-8")},
+                        {"manifest": f"{sealed.host}:{sealed.digest}", "offset": len(first), "size": passage_size,
+                         "text": middle[:passage_size].decode("utf-8", errors="backslashreplace")},
                     ])
 
             saved_result.unlink()
@@ -460,6 +485,57 @@ os.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])
                 if isinstance(page.content, transcripts.SavedToolResult):
                     with self.assertRaises(FileNotFoundError):
                         _ = page.raw_path.read_bytes()
+
+    def test_history_stages_complete_non_json_and_empty_transcripts(self) -> None:
+        store = transcripts.HistoryStore(self.root / "history", local_host="fixture")
+        original_id = str(uuid4())
+        original = self.root / f"{original_id}.jsonl"
+        original_bytes = b'{"type":"assistant"}\n'
+        _ = original.write_bytes(original_bytes)
+        predecessor = store.index(transcripts.TranscriptSource(store.host, "claude", original_id, original),
+                                  state=transcripts.TranscriptState.SEALED)
+        for content in (b"complete plain text\n", b""):
+            with self.subTest(content=content):
+                native_id = str(uuid4())
+                path = self.root / f"{native_id}.jsonl"
+                _ = path.write_bytes(content)
+                source = transcripts.TranscriptSource(store.host, "codex", native_id, path)
+                head = store.index(source, state=transcripts.TranscriptState.SEALED, predecessor=predecessor)
+                history = store.stage(head, native_id)
+                self.assertEqual(b"".join(page.raw_path.read_bytes() for page in history.pages), original_bytes + content)
+                if not content:
+                    empty_head = store.index(source, state=transcripts.TranscriptState.SEALED)
+                    empty_history = store.stage(empty_head, native_id)
+                    self.assertEqual(empty_history.inventory.read_bytes(), b"")
+
+    def test_history_scopes_explicit_empty_access_and_member_ids(self) -> None:
+        store = transcripts.HistoryStore(self.root / "history", local_host="fixture")
+        native_id = str(uuid4())
+        path = self.root / f"{native_id}.jsonl"
+        content = b'{"type":"assistant"}\n'
+        _ = path.write_bytes(content)
+        source = transcripts.TranscriptSource(store.host, "claude", native_id, path)
+        head = store.index(source, state=transcripts.TranscriptState.SEALED)
+        store.publish_reference("", head)
+        with store.cleanup_lock():
+            store.require_reference("", head)
+        empty_access = store.stage(head, "")
+        named_access = store.stage(head, native_id)
+        self.assertNotEqual(empty_access.inventory.parent, named_access.inventory.parent)
+        self.assertEqual(b"".join(page.raw_path.read_bytes() for page in empty_access.pages), content)
+
+    def test_index_requires_the_source_host_and_matching_prefix(self) -> None:
+        store = transcripts.HistoryStore(self.root / "history", local_host="fixture")
+        native_id = str(uuid4())
+        path = self.root / f"{native_id}.jsonl"
+        _ = path.write_bytes(b'{"type":"assistant"}\n')
+        source = transcripts.TranscriptSource(store.host, "claude", native_id, path)
+        prefix = store.index(source, state=transcripts.TranscriptState.GROWING)
+        with self.assertRaisesRegex(ValueError, "index the transcript on other-fixture"):
+            _ = store.index(replace(source, host="other-fixture"), state=transcripts.TranscriptState.SEALED)
+        with self.assertRaisesRegex(ValueError, "prefix belongs to a different or sealed transcript"):
+            _ = store.index(replace(source, native_id=str(uuid4())), state=transcripts.TranscriptState.SEALED,
+                            prefix=prefix)
 
     def test_history_blocks_torn_changed_and_deleted_sources(self) -> None:
         for failure in ("torn", "changed prefix", "truncated observed tail", "changed observed tail",
@@ -492,7 +568,7 @@ os.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])
                     staged = store.stage(head, member)
                     if failure == "explicit deletion":
                         path.unlink()
-                        store.reconcile_deleted_views(partial(catch_up.check_remote_history_source, store))
+                        store.reconcile_deleted_views(catch_up.check_remote_history_source)
                         for page in staged.pages:
                             with self.assertRaises(FileNotFoundError):
                                 _ = page.path.read_bytes()
