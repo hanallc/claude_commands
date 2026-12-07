@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from scripts.lib import file_lock, transcripts
 from scripts.message import rca
-from scripts.production import refused_actions, staff, stall_watch, update_registration
+from scripts.production import investigation, refused_actions, staff, stall_watch, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import review_events
 
@@ -208,8 +208,14 @@ class RefusedActionTests(RefusedActionFixture):
         self.scan()
         self.assertIn(self.identity("move"), self.pending())
         self.assertNotIn(self.identity("retry"), self.pending())
-        self.run_command("resumed", self.identity("move"))
+        with redirect_stdout(io.StringIO()) as first, redirect_stderr(io.StringIO()) as errors:
+            self.run_command("resumed", self.identity("move"))
+        self.assertEqual(first.getvalue(), "")
+        self.assertEqual(errors.getvalue(), "")
         self.assertEqual(self.pending(), "")
+        with redirect_stdout(io.StringIO()) as retry:
+            self.run_command("resumed", self.identity("move"), now=NOW + 1)
+        self.assertEqual(retry.getvalue(), "unchanged\n")
         self.assertEqual(self.questions(), [])
 
     def test_resume_all_covers_unread_refusals_through_the_cutoff(self) -> None:
@@ -309,7 +315,9 @@ class RefusedActionTests(RefusedActionFixture):
         self.file("second")
         second, = [question for question in self.questions() if question.path != first.path]
         self.assertEqual(second.item.get("permission_refusals"), [self.identity("second")])
-        self.run_command("resumed", self.identity("first"))
+        with redirect_stdout(io.StringIO()) as output:
+            self.run_command("resumed", self.identity("first"))
+        self.assertEqual(output.getvalue(), "")
         closed = update_registration.read_question_record(first.path, first.owner)
         self.assertEqual(closed.status, "closed")
         self.assertEqual(closed.item.get("closed_by"), UNIT.name)
@@ -318,6 +326,50 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(update_registration.read_question_record(second.path, second.owner), second)
         self.scan(NOW + MINUTE)
         self.assertCountEqual(self.questions(), [closed, second])
+
+    def test_resume_reports_unchanged_for_a_closed_card(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.file("move")
+        question, = self.questions()
+        update_registration.write_question_record(replace(question, status="closed"))
+        self.run_command("resumed", "--all")
+        self.assertEqual(self.pending(), "")
+        saved = question.path.read_bytes()
+        with redirect_stdout(io.StringIO()) as output:
+            self.run_command("resumed", self.identity("move"))
+        self.assertEqual(output.getvalue(), "unchanged\n")
+        self.assertEqual(question.path.read_bytes(), saved)
+
+        archive = question.path.parent / "archive"
+        archive.mkdir()
+        archived = question.path.rename(archive / question.path.name)
+        with redirect_stdout(io.StringIO()) as output:
+            self.run_command("resumed", self.identity("move"))
+        self.assertEqual(output.getvalue(), "unchanged\n")
+        self.assertEqual(archived.read_bytes(), saved)
+
+    def test_resume_reports_unchanged_for_a_withdrawn_card(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.file("move")
+        question, = self.questions()
+        withdrawal = update_registration.ListQuestionWithdrawal(
+            investigation.ListDestination(PRODUCER.id, 1), PRODUCER.id, "List", "This request is obsolete.",
+            datetime.fromtimestamp(NOW, timezone.utc), update_registration.WithdrawalListState.CHECK_LOG)
+        with update_registration.wrap_question_locks(question.owner):
+            withdrawn = update_registration.save_list_question_withdrawal(question, withdrawal)
+        self.run_command("resumed", "--all")
+        self.assertEqual(self.pending(), "")
+        with redirect_stdout(io.StringIO()) as output:
+            self.run_command("resumed", self.identity("move"))
+        self.assertEqual(output.getvalue(), "unchanged\n")
+        self.assertEqual(self.questions(), [withdrawn])
+
+    def test_resume_refuses_an_unknown_id(self) -> None:
+        with (staff.supplied_snapshot(self.members), redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(refused_actions.main(["resumed", self.identity("unknown")]), 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(errors.getvalue(), "refused-actions: Use pending to find a refusal ID for this staff row.\n")
 
     def test_resume_with_an_empty_id_keeps_the_card_open(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)

@@ -1555,17 +1555,25 @@ def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: da
     return record
 
 
-def close_refusal_questions(asker: staff.StaffRow, now: datetime, identity: str | None = None) -> bool:
+class RefusalQuestionClose(Enum):
+    CLOSED = "closed an open card"
+    ALREADY_CLOSED = "found only closed cards"
+    ABSENT = "found no cards"
+
+
+def close_refusal_questions(asker: staff.StaffRow, now: datetime,
+                            identity: str | None = None) -> RefusalQuestionClose:
     """Close matching refusal cards, including cards saved under former owners."""
     prefix = f"question-{asker.id}-refusal-"
-    folders = tuple(record_store.owner_state_paths(state_root(), "questions", strict=True))
-    found = False
-    for folder in folders:
-        paths = [path for path in folder.iterdir()
-                 if path.name.startswith(prefix) and path.suffix == ".md" and path.is_file()]
+    folders = record_store.owner_state_paths(state_root(), "questions", "archive", strict=True)
+    owners = dict.fromkeys(staff.StaffId(folder.parent.name) for folder in folders)
+    outcome = RefusalQuestionClose.ABSENT
+    for owner in owners:
+        folder = record_store.default_question_folder(owner)
+        paths = [path for path in record_store.stored_paths((folder,), strict=True)
+                 if path.name.startswith(prefix)]
         if not paths:
             continue
-        owner = staff.StaffId(folder.parent.name)
         with wrap_question_locks(owner, wait=False):
             for path in paths:
                 record = read_question_record(path, owner)
@@ -1574,8 +1582,9 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime, identity: str 
                 ids = record.item["permission_refusals"]
                 if identity is not None and identity not in ids and identity.removeprefix(f"{asker.id}/") not in ids:
                     continue
-                found = True
                 if record.status != "open":
+                    if outcome is RefusalQuestionClose.ABSENT:
+                        outcome = RefusalQuestionClose.ALREADY_CLOSED
                     continue
                 item = record.item.copy()
                 events = review_events.decode(item.get("review_log", ""))
@@ -1583,7 +1592,8 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime, identity: str 
                 item["review_log"] = review_events.encode(review_events.append(events, event))
                 item["closed_by"] = asker.name
                 _ = _publish_question(replace(record, item=item, status="closed"), wait=False)
-    return found
+                outcome = RefusalQuestionClose.CLOSED
+    return outcome
 
 
 @contextmanager

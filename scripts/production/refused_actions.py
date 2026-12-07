@@ -573,12 +573,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(card.item.get("review_id", card.path.stem))
             else:
                 identity = options.identity
-                matched = update_registration.close_refusal_questions(
+                closed = update_registration.close_refusal_questions(
                     member, datetime.fromtimestamp(job.now, user_zone()), identity)
-                if not matched and identity not in state["refusals"] and identity not in state["resumed"]:
+                if closed is update_registration.RefusalQuestionClose.CLOSED or identity in state["refusals"]:
+                    state["resumed"][identity] = job.now
+                    _discard(state, frozenset((identity,)))
+                elif closed is update_registration.RefusalQuestionClose.ALREADY_CLOSED or identity in state["resumed"]:
+                    print("unchanged")
+                else:
                     raise _unknown_refusal(discovery)
-                state["resumed"][identity] = job.now
-                _discard(state, frozenset((identity,)))
         return 0
     except (OSError, ValueError, staff.StaffRefused, update_registration.RegistrationFailure, subprocess.SubprocessError) as error:
         print(f"refused-actions: {error}", file=sys.stderr)
