@@ -1317,6 +1317,10 @@ class UnitAdmissionOptions(TypedDict, total=False):
     allow_namesakes: bool
 
 
+class UnitResumeOptions(TypedDict, total=False):
+    retained_owner: staff.StaffRow
+
+
 def verify_codex_director(place: herdr.HerdrPlace, home: Path, folder: Path,
                           settings: models_registry.LaunchSettings) -> VerifiedDirectorPane:
     """Read the exact foreground process before publishing its staff owner."""
@@ -1472,6 +1476,7 @@ def launch_session(
     model: str = "",
     autocompact_window: str = "",
     intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent = member_launch.NO_UNIT_LAUNCH_INTENT,
+    retained_owner: staff.StaffRow | None = None,
 ) -> herdr.PromptSubmitOutcome:
     """Start the selected director in a tab of the shared Herdr session."""
     from scripts.accounts import accounts
@@ -1483,6 +1488,12 @@ def launch_session(
                      if isinstance(director.configuration, models_registry.FreshLaunchConfiguration)
                      else director.configuration)
     environment = configuration.environment(environment)
+    owner = (retained_owner if isinstance(request.session, ResumedSession) and retained_owner is not None
+             and retained_owner.current_session == request.session.session_id else None)
+    if owner is not None:
+        from scripts.direct import phase_reservation
+
+        environment.update(phase_reservation.retained_phase_environment(owner))
     launched_at = None
     if isinstance(intent, member_launch.UnitLaunchIntent):
         launched_at = datetime.now(UTC)
@@ -1506,7 +1517,8 @@ def launch_session(
             _ = environment.pop(key, None)
     else:
         environment.update(named_account_environment(selected.dir))
-    owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
+    if owner is None:
+        owner = staff.initial_snapshot().by_id(staff.StaffId(request.unit_id))
     configured = (intent.launch() if isinstance(intent, member_launch.UnitLaunchIntent) else
                   member_launch.configured_launch(owner.id) if owner is not None and owner.kind == "unit"
                   else member_launch.director_launch("unit"))
@@ -2284,6 +2296,13 @@ def _main(argv: list[str]) -> int:
                 registry = snapshot.path if snapshot is not None else models_registry.registry_path()
                 intent = save_director_intent(request, registry, preparation, intent_id, unit_account, prior_intent, login, pilot)
             request = ready.launch
+            resume_options: UnitResumeOptions = {}
+            if test_role and isinstance(request.session, ResumedSession):
+                owner = identity_record.by_current_session(request.session.session_id)
+                if (owner is not None and owner.kind == "unit" and owner.name == request.unit_id
+                        and owner.parent == staff.ReportsTo(request.production.owner.id)
+                        and isinstance(owner.run, staff.OpenRun)):
+                    resume_options["retained_owner"] = owner
             if isinstance(intent, member_launch.UnitLaunchIntent):
                 ready = ready._replace(director=director_agent(request, intent=intent))
             if isinstance(unit_account, accounts.CodexWorkersAccount):
@@ -2291,7 +2310,8 @@ def _main(argv: list[str]) -> int:
                 reservation = reserve_admission(request, identity_record, publication_scope)
                 _ = publish_unit(ready, record=identity_record)
                 recovered_codex = recover_codex_unit(request, intent)
-                outcome = (launch_session(request, ready.director, prompt_for(request), unit_account, intent=intent)
+                outcome = (launch_session(request, ready.director, prompt_for(request), unit_account, intent=intent,
+                                          **resume_options)
                            if isinstance(recovered_codex, NoPendingOpening) else recovered_codex)
                 if isinstance(outcome, herdr.PromptNotSubmitted):
                     raise Refusal(f"{request.unit_id}: {outcome.publication_error or outcome.reason}")
@@ -2346,10 +2366,10 @@ def _main(argv: list[str]) -> int:
                 target = unit_account.label if isinstance(request.session, ResumedSession) else ""
                 if isinstance(intent, member_launch.UnitLaunchIntent):
                     outcome = launch_session(request, ready.director, prompt, unit_account, target=target,
-                        model=explicit_model, autocompact_window=resume_autocompact, intent=intent)
+                        model=explicit_model, autocompact_window=resume_autocompact, intent=intent, **resume_options)
                 else:
                     outcome = launch_session(request, ready.director, prompt, unit_account, target=target,
-                        model=explicit_model, autocompact_window=resume_autocompact)
+                        model=explicit_model, autocompact_window=resume_autocompact, **resume_options)
             elif opening_record(request.production, request.unit_id).exists():
                 recovered = finish_opening(request, labeled_session, intent=intent)
                 if not isinstance(recovered, NoPendingOpening):
