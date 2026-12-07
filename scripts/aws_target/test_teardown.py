@@ -8,14 +8,137 @@ import subprocess
 from unittest import mock
 from typing import cast
 
-from scripts.aws_target import admin_secrets, box, ledger, teardown
+from scripts.aws_target import admin_secrets, box, ledger, remote, teardown
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
 from scripts.aws_target.ledger_test_support import CostFixture
 from scripts.lib import conf
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import mac_test
 
 
 FIXTURE_ACCOUNT = '0' * 12
+
+
+class ImageRemovalTests(CostFixture):
+    def test_hana_image_removal_retries_the_snapshot_after_deregistration(self) -> None:
+        region = 'us-east-2'
+        mappings = [{'Ebs': {'SnapshotId': snapshot}}
+                    for snapshot in ('snap-old', 'snap-shared', 'snap-pending')]
+        images = [{'ImageId': 'ami-old', 'Name': 'nixos-hana-old', 'BlockDeviceMappings': mappings,
+                   'Tags': [{'Key': 'BuildTarget', 'Value': 'aws-build'}]},
+                  {'ImageId': 'ami-untagged', 'Name': 'nixos-hana-untagged', 'BlockDeviceMappings': [mappings[1]]}]
+        mutations: list[tuple[str, str]] = []
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            operation = arguments[6]
+            reply: dict[str, object] = {}
+            if operation == 'describe-images':
+                reply = {'Images': images}
+            elif operation == 'get-caller-identity':
+                reply = {'Account': FIXTURE_ACCOUNT}
+            elif operation == 'describe-instances':
+                reply = {'Reservations': []}
+            elif operation in ('deregister-image', 'delete-snapshot'):
+                mutations.append((operation, arguments[8]))
+                if operation == 'deregister-image':
+                    del images[0]
+                elif len(mutations) == 2:
+                    return subprocess.CompletedProcess(arguments, 1, '', 'snapshot deletion failed')
+            else:
+                raise AssertionError(arguments)
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        api = AwsCli('fixture', region, 1, execute=execute)
+        scope = teardown.TaggedHanaImages('BuildTarget', 'aws-build')
+        path = self.state / 'hana/approved-hana-images' / f'{FIXTURE_ACCOUNT}-{region}.json'
+        with self.assertRaisesRegex(AwsUnavailable, 'snapshot deletion failed'):
+            _ = teardown.remove_hana_images(api, self.state, scope,
+                                            keep_images=set(), keep_snapshots={'snap-pending'}, approve_destroy=True)
+        self.assertTrue(ledger.mapping(remote.read_record(path)['ami-old'])['deregistered'])
+        self.assertTrue(teardown.remove_hana_images(api, self.state, scope,
+            keep_images=set(), keep_snapshots={'snap-pending'}, approve_destroy=True))
+        self.assertEqual(json.loads(path.read_text()), {})
+        self.assertEqual(mutations, [('deregister-image', 'ami-old'),
+                                     ('delete-snapshot', 'snap-old'), ('delete-snapshot', 'snap-old')])
+
+    def test_hana_setup_retries_only_recorded_creations_in_the_current_account_and_region(self) -> None:
+        region = 'us-east-2'
+        scope = teardown.RecordedHanaImages()
+        legacy = self.state / 'hana/retiring-images.json'
+        legacy.parent.mkdir()
+        write_text_atomic(legacy, json.dumps({
+            f'{region}:ami-legacy': {'region': region, 'image': 'ami-legacy',
+                                    'snapshots': ['snap-legacy'], 'deregistered': True},
+        }))
+        tags = [{'Key': 'BuildTarget', 'Value': 'aws-build'}]
+        images = [{'ImageId': image, 'Name': f'nixos-hana-{image}', 'Tags': tags,
+                   'BlockDeviceMappings': [{'Ebs': {'SnapshotId': snapshot}}]}
+                  for image, snapshot in (('ami-foreign', 'snap-foreign'), ('ami-adopted-snapshot', 'snap-adopted'),
+                                          ('ami-old', 'snap-old'))]
+        mutations: list[tuple[str, str]] = []
+        account = FIXTURE_ACCOUNT
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            operation = arguments[6]
+            reply: dict[str, object] = {}
+            if operation == 'get-caller-identity':
+                reply = {'Account': account}
+            elif operation == 'describe-images':
+                reply = {'Images': images}
+            elif operation == 'describe-instances':
+                self.assertNotIn('ami-foreign', ' '.join(arguments))
+                self.assertNotIn('ami-legacy', ' '.join(arguments))
+                reply = {'Reservations': []}
+            elif operation == 'deregister-image':
+                mutations.append((operation, arguments[8]))
+                images[:] = [row for row in images if row['ImageId'] != arguments[8]]
+            elif operation == 'delete-snapshot':
+                mutations.append((operation, arguments[8]))
+                if mutations.count((operation, arguments[8])) == 1:
+                    return subprocess.CompletedProcess(arguments, 1, '', 'snapshot deletion failed')
+            else:
+                raise AssertionError(arguments)
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        api = AwsCli('fixture', region, 1, execute=execute)
+        creations = teardown.HanaImageCreations(self.state, api)
+        creations.record_registration('ami-adopted-snapshot', 'snap-adopted')
+        creations.record_upload('snap-old')
+        creations.record_registration('ami-old', 'snap-old')
+        account = '1' * 12
+        other = teardown.HanaImageCreations(self.state, api)
+        other.record_registration('ami-foreign', 'snap-foreign')
+        account = FIXTURE_ACCOUNT
+        other_region = teardown.HanaImageCreations(self.state, api.in_region('us-west-2'))
+        other_region.record_registration('ami-foreign', 'snap-foreign')
+        with self.assertRaisesRegex(AwsUnavailable, 'snapshot deletion failed'):
+            _ = teardown.remove_hana_images(api, self.state, scope, keep_images=set(), keep_snapshots=set(),
+                                            approve_destroy=True)
+        self.assertTrue(teardown.remove_hana_images(api, self.state, scope, keep_images=set(),
+                                                    keep_snapshots=set(), approve_destroy=True))
+        self.assertEqual([row['ImageId'] for row in images], ['ami-foreign'])
+        self.assertEqual(mutations, [('deregister-image', 'ami-adopted-snapshot'), ('deregister-image', 'ami-old'),
+                                     ('delete-snapshot', 'snap-old'), ('delete-snapshot', 'snap-old')])
+
+    def test_cpu_replacement_keeps_images_in_regions_without_a_ready_copy(self) -> None:
+        home, unavailable = 'us-east-2', 'us-west-2'
+        saved: dict[str, dict[str, object]] = {
+            region: {'region': region, 'cpu_gate': True, 'image': 'ami-' + region, 'snapshots': []}
+            for region in (home, unavailable)}
+        path = self.state / 'regional-images.json'
+        write_text_atomic(path, json.dumps(saved))
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(list(arguments[3:9]), ['--region', home, 'ec2', 'deregister-image', '--image-id',
+                                                    'ami-' + home])
+            return subprocess.CompletedProcess(arguments, 0, '{}', '')
+
+        api = AwsCli('fixture', home, 1, execute=execute)
+        self.assertFalse(teardown.remove_regional_images(api, self.state, teardown.SupersededCpuImages(frozenset())))
+        self.assertEqual(remote.read_record(path), saved)
+        self.assertTrue(teardown.remove_regional_images(api, self.state,
+            teardown.SupersededCpuImages(frozenset({(home, 'ami-new')}))))
+        self.assertEqual(json.loads(path.read_text()), {unavailable: saved[unavailable]})
 
 
 class RoutingRemovalTests(CostFixture):

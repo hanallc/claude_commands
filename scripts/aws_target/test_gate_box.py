@@ -310,7 +310,7 @@ subprocess.run = fail_log_put
                 self.assertLessEqual(len(parallel.encode()), 16384)
                 _, parallel = unpack_boot_script(parallel)
                 self.assertIn('gate_profile() {', trial_tests.boot_session(parallel))
-                self.assertIn('sys.exit(boot_with_source(bootstrap))', parallel)
+                self.assertIn('sys.exit(boot_with_source(bootstrap, image_tools=False))', parallel)
                 for url in signed.values():
                     self.assertIn(url, parallel)
         result = subprocess.run(['sh', '-n'], input=script, text=True, capture_output=True,
@@ -485,7 +485,8 @@ subprocess.run = fail_log_put
         self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable',
                                     'source ready', 'tests start', 'result upload', 'overlap', 'overlap bwrap unavailable',
                                     'overlap version start', 'overlap copy exited', 'overlap signal',
-                                    'overlap timing 503', 'saved guest', 'old summary'))
+                                    'overlap timing 503', 'saved guest', 'old summary',
+                                    'image tools', 'image bwrap unavailable', 'image overlap'))
 
     def test_transfer_failures_remove_signed_urls_from_boot_and_result(self) -> None:
         self.production_boot_stubs(('source download', 'timings download', 'final log upload',
@@ -571,8 +572,10 @@ with mock.patch.object(gate, 'process_memory_mib'):
             'paired request download': 'The box failed at stage tools ready (exit 7)',
             'source rejection upload': 'GuestSourceRejected: source checksum differs',
         }
-        for failure in failures:
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary, ExitStack() as pipes:
+        for boot_case in failures:
+            image_tools = boot_case.startswith('image ')
+            failure = '' if boot_case == 'image tools' else boot_case.removeprefix('image ')
+            with self.subTest(boot_case=boot_case), tempfile.TemporaryDirectory() as temporary, ExitStack() as pipes:
                 root = Path(temporary)
                 tools, box, repo = root / 'bin', root / 'box', root / 'repo'
                 tools.mkdir()
@@ -854,7 +857,9 @@ esac
                     'loginctl': fail_at('boot') + fail_at('boot error record') + fail_at('boot error write'),
                     'shutdown': expect('-h', 'now') + 'echo "shutdown -h now" >> "$FIXTURE/trace"\n',
                     # The boot links each tool of each Nix store folder on PATH.
-                    **dict.fromkeys(('systemd-run', 'chown', 'ln', 'cp', 'install'), ''),
+                    **dict.fromkeys(('systemd-run', 'chown', 'ln', 'install'), ''),
+                    'cp': 'case "$1" in */image-profile/fonts.conf) exec '
+                          + shlex.quote(shutil.which('cp') or 'cp') + ' "$@" ;; esac\n',
                     **dict.fromkeys(('cargo', 'rustc', 'rustdoc', 'rustup', 'cargo-nextest', 'uv', 'sqlite3'),
                                     'echo fixture-version\n'),
                 }
@@ -887,6 +892,18 @@ esac
                     links['module_seconds'] = 'https://fixture.invalid/artifacts/attempt/module_seconds.json'
                 if failure == 'source rejection upload':
                     links['source_sha256'] = '0' * 64
+                image_profile = root / 'image-profile'
+                if image_tools:
+                    links['image_tools'] = 'true'
+                    (image_profile / 'bin').mkdir(parents=True)
+                    font = root / 'image-font-package' / 'share/fonts'
+                    _ = (image_profile / 'fonts.conf').write_text(f'<fontconfig><dir>{font}</dir></fontconfig>')
+                    cargo = image_profile / 'bin/cargo'
+                    _ = cargo.write_text('#!/bin/sh\nprintf "image cargo version\\n"\n')
+                    cargo.chmod(0o700)
+                    git = image_profile / 'bin/git'
+                    _ = git.write_text('#!/bin/sh\necho "image git $1" >> "$FIXTURE/trace"\nexec "$FIXTURE/bin/git" "$@"\n')
+                    git.chmod(0o700)
                 session_token = '&token=' + 'a' * 900 if failure == 'overlap' else ''
                 signed = {key: value + '?key=' + key + '&signature=' + TRANSFER_MARKER + session_token
                           if key != 'origin' and value.startswith('https://') else value for key, value in links.items()}
@@ -896,12 +913,16 @@ esac
                 # The stub mount binds no profile, so the stub folder takes the place of the linked system profile.
                 profile_path = 'export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'
                 self.assertIn(profile_path, boot)
-                boot = boot.replace(profile_path, f'export PATH="{tools}:$tool_path:$PATH"')
+                fixture_profile = f'{image_profile}/bin:{tools}' if image_tools else str(tools)
+                boot = boot.replace(profile_path, f'export PATH="{fixture_profile}:$tool_path:$PATH"')
+                if image_tools:
+                    boot = boot.replace('/etc/gate-tools/profile', str(image_profile))
                 if failure == 'boot error record':
                     boot = boot.replace('"error":"%s (exit %s)"', '"error":"%s (exit %s)","detail":"%s"')
                     boot = boot.replace('"$message" "$status" > "$file"',
                                             '"$message" "$status" "$FIXTURE_SIGNED_LINK" > "$file"')
-                self.assertLess(boot.index('push_logs &'), boot.rindex('nix --extra-experimental-features'))
+                if not image_tools:
+                    self.assertLess(boot.index('push_logs &'), boot.rindex('nix --extra-experimental-features'))
                 self.assertNotIn('#awscli2', boot)
                 self.assertNotIn('instance-id', boot)
                 script = script.replace(packed, base64.b64encode(gzip.compress(boot.encode(), mtime=0)).decode()) if packed else boot
@@ -941,7 +962,12 @@ esac
                 results = [ledger.mapping(cast(object, json.loads(ledger.text(row, 'body'))))
                            for row in uploads if ledger.text(row, 'destination').endswith(('/result.json', '/boot-error.json'))]
                 trace = (root / 'trace').read_text().splitlines()
-                if failure == '' and not candidate_change:
+                if image_tools:
+                    self.assertNotIn('nix', trace)
+                    self.assertNotIn('tools shell', trace)
+                    self.assertLess(trace.index('upload log'), trace.index('bwrap'))
+                    self.assertEqual((box / 'fonts.conf').read_text(), (image_profile / 'fonts.conf').read_text())
+                elif failure == '' and not candidate_change:
                     linked = [path for folder in store_tools for path in folder.iterdir() if os.access(path, os.X_OK)]
                     made = {line.split()[2] for line in trace if line.startswith('ln -sf ')}
                     self.assertLessEqual({str(path) for path in linked}, made)
@@ -1113,7 +1139,11 @@ esac
                     self.assertEqual(record['dirty_path_count'], 1)
                     if deadline_stop:
                         self.assertIs(result.get('history_limit_stopped'), True)
-                    self.assertLess(trace.index('upload log'), trace.index('tools shell'))
+                    if image_tools:
+                        self.assertEqual(ledger.mapping(result['tools'])['cargo'], 'image cargo version')
+                        self.assertIn('image git clone', trace)
+                    else:
+                        self.assertLess(trace.index('upload log'), trace.index('tools shell'))
                     print('Production boot stages: ' + ' -> '.join(stages))
 
     def test_result_sends_one_job_list_and_leaves_test_times_and_reads_to_the_record(self) -> None:
@@ -1402,7 +1432,8 @@ class GateResourcesTests(unittest.TestCase):
         self.assertEqual(rules[0]['ExpirationInDays'], {'Ref': 'GateArtifactDays'})
 
     def test_scaler_grants_have_workload_and_resource_scopes(self) -> None:
-        properties = ledger.mapping(ledger.mapping(self.resources()['GateScalerPolicy'])['Properties'])
+        resources = self.resources()
+        properties = ledger.mapping(ledger.mapping(resources['GateScalerPolicy'])['Properties'])
         everything = ledger.rows(ledger.mapping(properties['PolicyDocument']), 'Statement')
         # The regional image grant exists only when another gate region has an image.
         regional_images = [row for row in everything if 'Fn::If' in row]
@@ -1436,6 +1467,16 @@ class GateResourcesTests(unittest.TestCase):
         self.assertEqual(ledger.rows(by_action[str(['s3:GetObject'])], 'Resource'), (
             {'Fn::Sub': '${GateBucket.Arn}/artifacts/*'}, {'Fn::Sub': '${GateBucket.Arn}/source/*'},
             {'Fn::Sub': '${GateBucket.Arn}/requests/*'}))
+
+        image_policy = ledger.mapping(resources['GateImageReadScalerPolicy'])
+        self.assertEqual(image_policy['Type'], 'AWS::IAM::ManagedPolicy')
+        self.assertEqual(image_policy['Condition'], 'Gates')
+        image_properties = ledger.mapping(image_policy['Properties'])
+        self.assertEqual(image_properties['Users'], [{'Ref': 'ScalerUser'}])
+        self.assertEqual(ledger.rows(ledger.mapping(image_properties['PolicyDocument']), 'Statement'), ({
+            'Effect': 'Allow', 'Action': ['ec2:DescribeImages', 'ec2:DescribeSnapshots'], 'Resource': '*',
+            'Condition': {'StringEquals': {'aws:RequestedRegion': {'Ref': 'GateImageReadRegions'}}},
+        },))
 
     def test_guest_role_has_no_object_permissions(self) -> None:
         role = ledger.mapping(ledger.mapping(self.resources()['GateRole'])['Properties'])

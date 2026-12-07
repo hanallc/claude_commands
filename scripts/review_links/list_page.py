@@ -6360,18 +6360,20 @@ async function readClosedRows(list){
  return undefined;
 }
 function loadClosedRows(){
- const list=content;
- if(!list.dataset.closedRowsUrl || closedRowsRead || list.dataset.closedVersion===closedRowsVersion) return closedRowsRead;
+ const readFrom=content,version=readFrom.dataset.closedVersion;
+ if(!readFrom.dataset.closedRowsUrl || closedRowsRead || version===closedRowsVersion) return closedRowsRead;
  // A List with no Closed items has no rows to read.
- if(!closedFilterRows(list).length){
-  closedRowsFailed=false;closedRowsVersion=list.dataset.closedVersion;
+ if(!closedFilterRows(readFrom).length){
+  closedRowsFailed=false;closedRowsVersion=version;
   return null;
  }
  closedRowsRead=(async()=>{
-  const markup=await readClosedRows(list);
+  const markup=await readClosedRows(readFrom);
   // Add the rows after the first contentful paint, so that paint never waits for them.
   await firstContentfulPaint();
-  if(list!==content) return;
+  // A refresh can replace the list without changing the Closed rows.
+  const list=content;
+  if(version!==list.dataset.closedVersion) return;
   closedRowsFailed=markup===undefined;
   if(closedRowsFailed){
    // A link to a closed item now shows its notice; the next refresh reads the rows again.
@@ -6395,12 +6397,15 @@ function loadClosedRows(){
    else if(existing.hasAttribute('data-closed-row') && existing!==tableView.openItem) existing.replaceWith(row);
   }
   closedPending=[];closedRowsLoaded=true;
-  closedRowsVersion=list.dataset.closedVersion;
+  closedRowsVersion=version;
   // A link that named a closed item before its row loaded opens the item now.
   if(linkedArrives || linked && closedKeys.has(linked) && !tableView.opened.has(linked))
    tableView.followItemLink({inheritFilters:true});
   else tableView.preserveRecordRowTop(()=>tableView.apply(false));
- })().finally(()=>{closedRowsRead=null;});
+ })().finally(()=>{
+  closedRowsRead=null;
+  if(version!==content.dataset.closedVersion) loadClosedRowsWhenShown();
+ });
  return closedRowsRead;
 }
 // A Closed row can show under the Closed chip, for a search or a link, when no open row matches,

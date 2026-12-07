@@ -16,13 +16,15 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import astuple, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
-from scripts.disks import measure
-from scripts.lib import conf, copy_record, scratch, session_folder, transcripts
+from scripts.lib import build_folders, conf, copy_record, scratch, session_folder, transcripts
 from scripts.lint import tmp_sweep
 from scripts.message import session_records
 from scripts.production import staff
+
+if TYPE_CHECKING:
+    from scripts.disks import measure
 
 
 CLAUDE_TREE = re.compile(r"claude-[0-9]+")
@@ -178,6 +180,14 @@ class DestinationNames:
         }
 
     def destination(self, session_id: str, root_fd: int) -> SessionDestination:
+        indexed = self.indexed_destination(session_id, root_fd)
+        if isinstance(indexed, SessionDestination):
+            return indexed
+        base, claimant, rule = self.fallback_name(session_id)
+        folder = session_folder.select_folder(self.root, base, claimant, selection=session_folder.FolderSelection.SESSION_MOVE)
+        return SessionDestination(folder, rule, session_id, claimant["owner"], indexed)
+
+    def indexed_destination(self, session_id: str, root_fd: int) -> SessionDestination | IndexUpdate | StaleSessionIndex:
         if not session_folder.SESSION_ID.fullmatch(session_id):
             raise MoveRefused(f"invalid session id {session_id!r}")
         index_path = self.root / session_folder.INDEX
@@ -199,6 +209,9 @@ class DestinationNames:
                     if owner is None or owner["session_id"] in ("", session_id):
                         return SessionDestination(indexed, NamingRule.INDEX, session_id)
                 index_update = StaleSessionIndex(indexed)
+        return index_update
+
+    def fallback_name(self, session_id: str) -> tuple[str, session_folder.FolderRecord, NamingRule]:
         row = self.staff.by_current_session(session_id) or self.staff.by_member_reference(session_id)
         if row is not None:
             member = session_folder.member_for(row, self.staff)
@@ -215,8 +228,15 @@ class DestinationNames:
         owner = member.id if member is not None else session_id
         claimant = (session_folder.staff_folder_record(owner, session_id) if row is not None
                     else session_folder.FolderRecord(owner=owner, session_id=session_id))
-        folder = session_folder.select_folder(self.root, base, claimant, selection=session_folder.FolderSelection.SESSION_MOVE)
-        return SessionDestination(folder, rule, session_id, owner, index_update)
+        return base, claimant, rule
+
+    def publication_folders(self, session_id: str, root_fd: int) -> list[Path]:
+        """Read possible destination names before acquiring the selection lock."""
+        indexed = self.indexed_destination(session_id, root_fd)
+        if isinstance(indexed, SessionDestination):
+            return [indexed.folder]
+        base, _, _ = self.fallback_name(session_id)
+        return session_folder.folder_publication_candidates(self.root, base)
 
     def remember(self, name: SessionDestination, root_fd: int, mount: int, writes: CopyWriteState) -> None:
         session_id = name.session_id
@@ -1820,6 +1840,12 @@ def start_copy(validated: ValidatedCopy, names: DestinationNames, roots: MoveRoo
         raise
 
 
+def source_publication_names(roots: MoveRoots, source: Path) -> tuple[build_folders.PublicationName, ...]:
+    boundary = roots.former_sessions if source.is_relative_to(roots.former_sessions) else (
+        roots.former_temp / source.relative_to(roots.former_temp).parts[0])
+    return build_folders.path_change_names((source,)) or (build_folders.PublicationName(boundary, source),)
+
+
 def move_candidates(roots: MoveRoots, root_fd: int, names: DestinationNames, holds: tuple[OpenScratchHold, ...],
                     mounts: Sequence[measure.Mount], summary: MoveSummary, *, dry_run: bool) -> None:
     """Hold the root lock from each folder choice to its reservation, never during a copy."""
@@ -1870,7 +1896,12 @@ def move_candidates(roots: MoveRoots, root_fd: int, names: DestinationNames, hol
                 summary.refused_other += 1
                 return
             try:
-                summary.record_move(resume_copy(pending, journal, roots, root_fd, session_pids))
+                with (build_folders.hold_publication_names(source_publication_names(roots, pending.move.source),
+                                                          extend=True),
+                      session_folder.hold_folder_publication(roots.sessions, (pending.move.target,))):
+                    if read_journal(journal, roots) != pending:
+                        raise MoveRefused("the saved move changed during hold acquisition")
+                    summary.record_move(resume_copy(pending, journal, roots, root_fd, session_pids))
             except LiveSource as error:
                 summary.keep_live(pending.move.source, error, journaled=True)
                 return
@@ -1889,10 +1920,19 @@ def move_candidates(roots: MoveRoots, root_fd: int, names: DestinationNames, hol
     uses = process_uses(tuple(leaf.source for leaf in leaves), session_pids)
     for leaf in leaves:
         try:
-            with ExitStack() as selection:
+            with ExitStack() as publication, ExitStack() as selection:
+                folders: list[Path] = []
                 if not dry_run:
-                    selection.enter_context(session_folder.selection_lock(roots.sessions))
+                    check_source_idle(leaf.source, names.registry, lambda: uses)
+                    folders = names.publication_folders(leaf.source.name, root_fd)
+                    _ = publication.enter_context(build_folders.hold_publication_names(
+                        source_publication_names(roots, leaf.source), extend=True))
+                    _ = publication.enter_context(session_folder.hold_folder_publication(
+                        roots.sessions, folders, migrate=True))
+                    _ = selection.enter_context(session_folder.selection_lock(roots.sessions))
                 validated = validate_copy(leaf, roots, root_fd, names, mounts, uses)
+                if not dry_run and validated.destination.folder not in folders:
+                    raise MoveRefused("the destination changed during hold acquisition")
                 size = validated.size_bytes
                 show_copy(validated.move, size)
                 if not dry_run:
@@ -1911,12 +1951,17 @@ def move_candidates(roots: MoveRoots, root_fd: int, names: DestinationNames, hol
 
 
 def moves(roots: MoveRoots, summary: MoveSummary, *, dry_run: bool) -> None:
+    from scripts.disks import measure
+
     if any(roots.sessions.is_relative_to(path) or path.is_relative_to(roots.sessions)
            for path in (roots.scratch, roots.former_sessions)):
         raise MoveRefused("the session root overlaps a source root")
     scratch_settings = conf.read("scratch")
     holds_path = scratch.holds_file(scratch_settings=scratch_settings)
+    journal = roots.sessions / JOURNAL
+    journal_names = build_folders.path_change_names((journal,)) or (build_folders.PublicationName(roots.sessions, journal),)
     with (open_directory(roots.sessions) as root,
+          nullcontext() if dry_run else build_folders.hold_publication_names(journal_names, extend=True),
           nullcontext() if dry_run else scratch.locked_holds(scratch_settings=scratch_settings)):
         move_candidates(
             roots, root, DestinationNames(roots.sessions), open_scratch_holds(holds_path),

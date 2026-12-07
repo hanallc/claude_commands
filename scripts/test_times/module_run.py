@@ -23,7 +23,7 @@ import json
 import os
 import fcntl
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, EnumType, StrEnum
 from functools import wraps
@@ -1357,17 +1357,28 @@ def runner_folder(owner: RunnerFolderOwner, name: str) -> Generator[Path]:
         creator = os.getpid()
         from scripts.lib import build_folders, conf_reads
 
-        with build_folders.authorized_removal_parent(folder, root=owner.root) as parent:
-            os.mkdir(folder.name, mode=0o700, dir_fd=parent.directory)
-            allocated = parent.check_entry(folder.name)
+        stage = build_folders.removal_stage_path(folder)
+        with ExitStack() as scope:
+            with conf_reads.without_recording():
+                gate = build_folders.gate_module_boundary(owner.root, configured=False)
+                parent = scope.enter_context(build_folders.authorized_removal_parent(folder, root=gate or owner.root))
+                shared = gate is not None and any(
+                    name.root == gate for name in build_folders.removal_publication_names(parent, folder, gate=gate))
+                publication = build_folders.host_publications if shared else nullcontext
+                with publication():
+                    _ = scope.enter_context(build_folders.hold_removal_names(folder, parent, stage, gate=gate if shared else None))
+                os.mkdir(folder.name, mode=0o700, dir_fd=parent.directory)
+                allocated = parent.check_entry(folder.name)
             try:
-                yield folder
+                with build_folders.independent_publications():
+                    yield folder
             finally:
                 # The supervisor reaps all descendants before it removes the folders.
                 if os.getpid() == creator:
-                    with conf_reads.without_recording():
+                    boundary = build_folders.use_gate_publication_root(gate) if shared and gate is not None else nullcontext()
+                    with conf_reads.without_recording(), publication(), boundary:
                         removed = build_folders.remove_build_folder(
-                            folder, parent=parent, expected=allocated, repair_access=True)
+                            folder, parent=parent, expected=allocated, repair_access=True, reserved_stage=stage)
                     if not removed:
                         print(f"kept {folder}: the gate module folder could not be removed", file=sys.stderr)
     elif isinstance(owner, DirectModuleRun):
@@ -1616,5 +1627,10 @@ if __name__ == "__main__":
         guest_root = build_folders.GuestRemovalRoot.from_environment()
         if isinstance(guest_root, build_folders.GuestRemovalRoot):
             _ = runner_cleanup.enter_context(build_folders.use_guest_removal_root(guest_root))
+            _ = runner_cleanup.enter_context(build_folders.use_gate_publication_root(guest_root.path))
+            _ = runner_cleanup.enter_context(build_folders.inherited_guest_publication_home())
         folder_owner = runner_folder_owner(Path(sys.argv[1]).resolve())
+        if isinstance(folder_owner, GateModuleLease):
+            if (boundary := build_folders.gate_module_boundary(folder_owner.root)) is not None:
+                _ = runner_cleanup.enter_context(build_folders.use_gate_publication_root(boundary))
         run_with_descendant_cleanup(folder_owner, runner_cleanup)

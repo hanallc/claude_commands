@@ -1649,6 +1649,12 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
             if "login_since" in stretch:
                 stretch = Stretch(pane_hash=pane_hash, since=now, bump_sent=False, tell_sent=False,
                                   reported_status="")
+            if isinstance(row.paused, staff.Paused):
+                # A paused unit waits for its resume: it gets no bump, and its showrunner gets no idle notice.
+                save_stretch(path, Stretch(pane_hash=pane_hash, since=now, bump_sent=False, tell_sent=False,
+                                           reported_status=""))
+                report.decision = "paused"
+                continue
             # A resumed or compacted pane can retain an older turn. The session's last
             # assistant text is authoritative when it supplies a turn-end status.
             turn = transcript_turn_end(session_id) or (turns[-1] if turns else None)
