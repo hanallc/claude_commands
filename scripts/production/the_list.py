@@ -1143,7 +1143,7 @@ class ListItem:
                 if entry.time == self.unread_since:
                     return
                 break
-            if (isinstance(entry.what, MarkedRead) and entry.time >= self.unread_since
+            if (isinstance(entry.what, MarkedRead) and _read_through(entry) >= self.unread_since
                     or isinstance(entry.what, FieldChange) and entry.what.action == "Closed"):
                 break
         object.__setattr__(self, "unread_since", NoTimestamp.UNSET)
@@ -1405,7 +1405,15 @@ class QuestionClosed:
 
 @dataclass(frozen=True)
 class MarkedRead:
-    pass
+    """nate read the item. `through` is the last reply time the page showed when it differs from the log time."""
+
+    through: Timestamp = NoTimestamp.UNSET
+
+
+def _read_through(change: ItemChange) -> datetime:
+    """Give the time up to which a read covers replies: the shown time of a page read, else the log time."""
+    content = change.what
+    return content.through if isinstance(content, MarkedRead) and isinstance(content.through, datetime) else change.time
 
 
 @dataclass(frozen=True)
@@ -2774,6 +2782,8 @@ def _log_content(content: LogContent) -> dict[str, object]:
     if isinstance(content, QuestionClosed):
         return {"action": "Question closed with item", "question": question_record.stored(content.question)}
     if isinstance(content, MarkedRead):
+        if isinstance(content.through, datetime):
+            return {"action": "Marked read", "through": content.through.isoformat()}
         return {"action": "Marked read"}
     if isinstance(content, Reopened):
         return {"action": "Reopened"}
@@ -2898,6 +2908,8 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
                 content = QuestionClosed(question)
             case {"action": "Marked read"} if len(fields) == 1:
                 content = MarkedRead()
+            case {"action": "Marked read", "through": str(through)} if len(fields) == 2:
+                content = MarkedRead(_required_time(through))
             case {"action": "Reopened"} if len(fields) == 1:
                 content = Reopened()
             case {"action": "Unparked", "delivered_change": str(key)} if len(fields) == 2:
@@ -5632,7 +5644,10 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 event = replace(event, fields=log_fields)
             elif mark_fields:
                 entries.append(ItemChange(moment, FieldChange("Updated", mark_fields), source))
-            entries.append(ItemChange(cutoff if isinstance(cutoff, datetime) else moment, event, source))
+            # The log keeps the time of the read; a page read also keeps the last reply time it showed.
+            if isinstance(event, MarkedRead) and isinstance(cutoff, datetime) and cutoff != moment:
+                event = replace(event, through=cutoff)
+            entries.append(ItemChange(moment, event, source))
             if tags_changed and not tags_only:
                 entries.append(ItemChange(moment, TagsChanged(changed.tags), source))
             if follow is not None:
@@ -8231,7 +8246,7 @@ def prepare_published_change_move(key: str, separate_id: str, work_id: str) -> P
     work_text = _moved_change_text(work, separate.item, key)
     if work_text != work_path.read_bytes():
         destination_writes[work_path] = work_text
-    read_times = tuple(entry.time for entry in separate.item.log[2:] if isinstance(entry.what, MarkedRead))
+    read_times = tuple(_read_through(entry) for entry in separate.item.log[2:] if isinstance(entry.what, MarkedRead))
     return PublishedChangeMove(destination_writes, (separate_path,), read_times)
 
 
@@ -9452,7 +9467,7 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
         content = change.what
         if (isinstance(content, MarkedRead) or content == "Marked read"
                 or isinstance(content, QuestionRequestReceipt) and content.followup):
-            read_times.append(change.time)
+            read_times.append(_read_through(change))
         elif isinstance(content, (QuestionAnswered, ReturnedAnswer)):
             identity = content.question_id if isinstance(content, QuestionAnswered) else content.identity
             if identity not in item.legacy_read_replies and question_path.answer_is_unread(change.time, read_times):
@@ -9475,7 +9490,7 @@ def unread_reply_times(item: ListItem) -> dict[UnreadAnswerId, datetime]:
               or isinstance(content, FieldChange) and content.action == "Parked"
               and content.fields.get("parked_until", NoTimestamp.UNSET) is not NoTimestamp.UNSET
               or isinstance(content, PageRequest) and content.action == "park"):
-            read_times.append(change.time)
+            read_times.append(_read_through(change))
     return answers
 
 
