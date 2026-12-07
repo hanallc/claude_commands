@@ -502,6 +502,33 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(guest_off["mac_linux"], {})
         self.assertIn("bevy_brp", guest_off["mac"])
 
+    def test_disabled_mac_shows_its_stored_quota_and_refuses_placement(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(directory)}))
+        _ = (directory / "build_targets.conf").write_text("enabled.mac=off\nlanes.mac.hana=1\n")
+        registry = conf.read("build_targets")
+        snapshot = targets.TargetSnapshot(target_config.SshTarget("mac", "macos", directory / "mac.conf"),
+                                          (targets.Free(),), (), eligibility.NO_BACKOFF)
+        table = limits_view.lane_table_settings(registry)
+        saved = limits_view.Background(frozenset({"hana"}), limits_view.Metric("money", None, None))
+        shown = limits_view.build_limits(head_reading(), (snapshot,), (), {}, {}, saved, UTC,
+            mac=limits_view.read_mac(snapshot), settings=table.edits, table_settings=table)
+        row, = shown.repositories
+
+        self.assertEqual(eligibility.mac_step_eligibility(registry, directory, "hana", "nextest"),
+                         eligibility.IneligibleMacStep("off"))
+        self.assertEqual(row.mac.limit, 1)
+        html = test_memory_hover.MemoryHoverTests().page_expression("""(() => {
+            renderBuildLimits(data.build_limits);
+            return $('build-limits-content').innerHTML;
+        })()""", {"build_limits": snapshot_codec.snapshot_value(shown)}, limits=True)
+        assert isinstance(html, str)
+        cell = ElementTree.fromstring(f"<root>{html}</root>").find(".//td[@data-tip='limit:cell:mac:hana']")
+        assert cell is not None
+        self.assertEqual(cell.get("class"), "build-limit-target-off")
+        self.assertEqual(cell.findtext(".//span[@class='build-limit-value']"), "1")
+        self.assertEqual(len(cell.findall(".//button[@disabled]")), 2)
+
     def test_aws_parent_closures_override_configured_and_saved_values(self) -> None:
         with (tempfile.TemporaryDirectory() as directory,
               mock.patch.dict(os.environ, {"CONF_DIR": directory, "BUILD_TARGETS_STATE_DIR": directory})):

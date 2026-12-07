@@ -220,7 +220,7 @@ def lane_settings(config: conf.ConfigRead) -> dict[str, dict[str, LaneSetting]]:
     entries = config.settings
     if not isinstance(entries, dict):
         return settings
-    # A Mac target that is off keeps its lanes at 0, so the page cannot change them.
+    # The page disables edits while the Mac target is off.
     cells: dict[str, list[tuple[str, str]]] = {
         machine: [(match[1], key) for key in entries
                   if (match := re.fullmatch(rf"lanes\.{re.escape(target)}\.([a-z0-9][a-z0-9_-]*)", key))]
@@ -617,7 +617,7 @@ def read_cloud_slots() -> CloudGateLimit:
 
 
 def read_guest_lanes() -> int:
-    limit = target_config.enabled_lane_limit(conf.read("build_targets"), "mac-linux", "claude_commands")
+    limit = target_config.lane_limit(conf.read("build_targets"), "mac-linux", "claude_commands")
     assert not isinstance(limit, target_config.UnlimitedLane)
     return limit.count if isinstance(limit, target_config.CappedLane) else 0
 
@@ -811,8 +811,7 @@ def configured_mac_limits(path: Path, stamp: conf.ConfigurationStamp, target: st
     if registry.stamp != stamp or not isinstance(registry.settings, dict):
         raise conf.Unusable("The target registry is unavailable or changed during the read.")
     lanes = target_config.repository_lanes(registry, target)
-    enabled = target_config.target_enabled(registry, target)
-    return {name: limit.count if enabled and isinstance(limit, target_config.CappedLane) else 0
+    return {name: limit.count if isinstance(limit, target_config.CappedLane) else 0
             for name, limit in lanes.items() if not isinstance(limit, target_config.UnlimitedLane)}
 
 
@@ -1044,7 +1043,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     settings = {machine: cells for machine, cells in (settings or {}).items()
                 if machine != "natedev" or local == "natedev"}
     prefix = ("natedev" if policy.configured else local) + "."
-    local_limits = {key.removeprefix(prefix): limit if policy.enabled else 0 for key, limit in policy.by_machine_and_repository.items()
+    local_limits = {key.removeprefix(prefix): limit for key, limit in policy.by_machine_and_repository.items()
                     if key.startswith(prefix)}
     origins = saved.origins
     keys = saved.repository_keys if isinstance(saved.repository_keys, frozenset) else ()
@@ -1278,7 +1277,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                      if target_config.lane_repository_name(key) == "hana"}
     natedev_hana_gpu: Metric | AbsentHanaGpuReading = HANA_GPU_READING_ABSENT
     for count_key in sorted({gpu.count_key(word) for word in gpu.repositories}):
-        limit = gpu.limit(count_key) if policy.enabled else 0
+        limit = gpu.limit(count_key)
         used = gpu_used[count_key] if occupancy is not None else None
         if count_key in hana_gpu_keys:
             natedev_hana_gpu = Metric("gpu", used, limit, waits=hana_gpu_waits)
