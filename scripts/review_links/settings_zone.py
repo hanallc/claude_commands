@@ -4,13 +4,21 @@ from __future__ import annotations
 import html
 from datetime import datetime, timezone
 from functools import cache
-from zoneinfo import ZoneInfo, available_timezones
+from importlib.resources import files
+from pathlib import Path
+from zoneinfo import TZPATH, ZoneInfo, available_timezones
 
 from scripts.lib import user_zone
 from scripts.review_links import page_frame, record_table
 
 CITY_REGIONS = frozenset(("Africa", "America", "Antarctica", "Arctic", "Asia", "Atlantic",
                           "Australia", "Europe", "Indian", "Pacific"))
+OLD_CITY_NAMES = {
+    "America/Buenos_Aires": "America/Argentina/Buenos_Aires",
+    "America/Louisville": "America/Kentucky/Louisville",
+    "Asia/Calcutta": "Asia/Kolkata",
+    "Europe/Kiev": "Europe/Kyiv",
+}
 
 
 def city(name: str) -> str:
@@ -19,13 +27,37 @@ def city(name: str) -> str:
 
 @cache
 def cities() -> tuple[str, ...]:
-    """List the IANA city zones in city order."""
-    return tuple(sorted((name for name in available_timezones() if name.partition("/")[0] in CITY_REGIONS),
-                        key=lambda name: (city(name).casefold(), name)))
+    """List the geographic zones and UTC in city order."""
+    available = available_timezones()
+    table = _zone_table()
+    if table:
+        listed = {fields[2] for line in table.splitlines() if not line.startswith("#")
+                  if len(fields := line.split("\t")) >= 3}
+        names = available & listed
+    else:
+        names = {name for name in available if OLD_CITY_NAMES.get(name) not in available}
+    names = {name for name in names if name.partition("/")[0] in CITY_REGIONS}
+    return tuple(sorted(names | {"UTC"}, key=lambda name: (city(name).casefold(), name)))
+
+
+def _zone_table() -> str:
+    """Read the IANA table that keeps one entry for each geographic zone."""
+    for folder in TZPATH:
+        try:
+            return (Path(folder) / "zone.tab").read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+    try:
+        return files("tzdata.zoneinfo").joinpath("zone.tab").read_text(encoding="utf-8")
+    except (ImportError, OSError, UnicodeError):
+        return ""
 
 
 def _clock(name: str, instant: datetime) -> str:
-    return instant.astimezone(ZoneInfo(name)).strftime("%H:%M %Z")
+    local = instant.astimezone(ZoneInfo(name))
+    offset = local.strftime("%z")
+    label = "UTC" if offset == "+0000" else f"UTC{offset[:3]}:{offset[3:]}"
+    return f"{local:%H:%M} {label}"
 
 
 def form(path: str, token: str) -> str:
@@ -99,11 +131,15 @@ SCRIPT = r'''
   if(!formatters.has(name)){
    try{
     formatters.set(name,new Intl.DateTimeFormat('en-US',{timeZone:name,hour:'2-digit',minute:'2-digit',
-     hourCycle:'h23',timeZoneName:'short'}));
+     hourCycle:'h23',timeZoneName:'longOffset'}));
    }catch{formatters.set(name,null);}
   }
-  const text=formatters.get(name)?.format(now);
-  if(text) button.querySelector('time').textContent=text;
+  const parts=formatters.get(name)?.formatToParts(now);
+  if(parts){
+   const {hour,minute,timeZoneName}=Object.fromEntries(parts.map(({type,value})=>[type,value]));
+   const offset=timeZoneName.replace(/^GMT/,'UTC').replace(/[+-]00:00$/,'');
+   button.querySelector('time').textContent=hour+':'+minute+' '+offset;
+  }
  }
  function clocks(){
   const now=new Date();
@@ -182,7 +218,10 @@ SCRIPT = r'''
    const saved=toast=heldFetch.showSaved({hold:remaining>0 ? result.hold : '',
     seconds:remaining>0 ? remaining : 3,reason:result.reason,undoLabel:'Undo time zone change'});
    saved.done.then(undone=>{
-    if(undone && toast===saved) select(result.previous);
+    if(undone && toast===saved){
+     select(result.previous);
+     toast=heldFetch.showSaved({hold:'',seconds:3,reason:'Restored. The Mac gets it when it is on.'});
+    }
    }).catch(failure=>{
     if(toast===saved) showActionFailure(error,failure.message);
    });

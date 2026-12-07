@@ -259,13 +259,19 @@ class SavedZone(TypedDict):
     reason: str
 
 
-def save_zone(root: Path, name: str, seconds: int) -> SavedZone:
+def save_zone(root: Path, name: str, seconds: int, *, report: Callable[[str], None] = LOGGER.info,
+              defer: zone.DeferDelivery | None = None) -> SavedZone:
     """Apply the time zone and save the receipt for Undo."""
     if name not in settings_zone.cities():
         raise ValueError("Choose a city from the time zone menu.")
     with file_lock.exclusive(ZONE_UNDO.lock_path(root)):
-        change = zone.change_zone(name, report=LOGGER.info)
-        reason = "" if change.delivered else "Saved. Some sessions did not receive the time zone update."
+        change = zone.change_zone(name, report=report, defer=defer)
+        if change.delivered is None:
+            reason = "Saved. The Mac gets it when it is on."
+        elif change.delivered:
+            reason = ""
+        else:
+            reason = "Saved. Some sessions did not receive the time zone update."
         receipt = ZONE_UNDO.read(root)
         if change.previous != change.current:
             if seconds:
@@ -283,12 +289,13 @@ def save_zone(root: Path, name: str, seconds: int) -> SavedZone:
                 "remaining_seconds": 0.0, "reason": reason}
 
 
-def undo_zone(root: Path, undo_id: str) -> send_hold.UndoResult:
+def undo_zone(root: Path, undo_id: str, *, report: Callable[[str], None] = LOGGER.info,
+              defer: zone.DeferDelivery | None = None) -> send_hold.UndoResult:
     """Restore the previous time zone if the active zone still matches."""
     def restore(receipt: UndoReceipt[str]) -> None:
         if receipt.previous is None:
             raise zone.ZoneChanged("The previous time zone is missing.")
-        _ = zone.change_zone(receipt.previous, report=LOGGER.info, expected=receipt.current)
+        _ = zone.change_zone(receipt.previous, report=report, expected=receipt.current, defer=defer)
 
     try:
         return ZONE_UNDO.undo(root, undo_id, restore=restore)

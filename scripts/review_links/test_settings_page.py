@@ -152,7 +152,7 @@ folder, hold, now, before, chosen = sys.argv[1:]
 with patch.object(zone, 'change_zone') as change, patch.object(time, 'time_ns', return_value=int(now)):
     result = settings_page.undo_zone(Path(folder), hold)
     if result is send_hold.UndoResult.UNDONE:
-        change.assert_called_once_with(before, report=ANY, expected=chosen)
+        change.assert_called_once_with(before, report=ANY, expected=chosen, defer=None)
     else:
         change.assert_not_called()
     print(result.value)
@@ -172,12 +172,36 @@ with patch.object(zone, 'change_zone') as change, patch.object(time, 'time_ns', 
 
 
 class TimeZoneMenuTests(TestCase):
-    def check_menu(self, probe: bytes) -> None:
+    def check_menu(self, probe: bytes, *, current: str = "America/New_York") -> None:
         config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
-        with (TemporaryDirectory() as folder, patch.dict(os.environ, {"USER_ZONE": "America/New_York"}),
+        with (TemporaryDirectory() as folder, patch.dict(os.environ, {"USER_ZONE": current}),
               patch.object(settings_page, "unlock_card", return_value="")):
             page = settings_page.render(Path(folder), config, "fixture-token")
         self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
+
+    def test_the_menu_shows_utc_and_one_city_per_old_name(self) -> None:
+        self.check_menu(br"""<script>
+(async()=>{
+ const failures=[];
+ const picker=document.getElementById('time-zone-picker'), clock=picker.querySelector('time');
+ const dubai=/^\d{2}:\d{2} UTC\+04:00$/;
+ if(!dubai.test(clock.textContent)) failures.push('The first clock has the wrong format.');
+ picker.click();
+ if(!dubai.test(clock.textContent)) failures.push('The refreshed clock has the wrong format.');
+ const rows=Array.from(document.querySelectorAll('#time-zone-cities button'));
+ const shown=rows.map(row=>row.dataset.city);
+ for(const name of ['UTC','Kyiv','Kolkata','Buenos Aires','Louisville']){
+  if(shown.filter(city=>city===name).length!==1) failures.push('Expected one row for '+name+'.');
+ }
+ if(shown.includes('Kiev') || shown.includes('Calcutta')) failures.push('The menu has an old city name.');
+ const utc=rows.find(row=>row.dataset.zone==='UTC');
+ const utcTime=utc?.querySelector('time').textContent;
+ if(!/^\d{2}:\d{2} UTC$/.test(utcTime)){
+  failures.push('The UTC clock has the wrong format: '+utcTime);
+ }
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""", current="Asia/Dubai")
 
     def test_city_matches_rank_by_prefix_and_span(self) -> None:
         self.check_menu(b"""<script>

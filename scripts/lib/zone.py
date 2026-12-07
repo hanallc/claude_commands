@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo, available_timezones
 from scripts.lib import conf as config, live_settings, mac_wake, main_publish, user_zone  # noqa: E402
 from scripts.lib.main_publish import Refusal as Refusal
 from scripts.lib.main_publish import checkout_of, first_line as _first_line, queue, read_queue
+from scripts.lib.waiting_rows import locked_journal
 
 MAC = "mac"
 SENDER = "zone"
@@ -198,21 +199,24 @@ class ZoneChange:
 
     current: str
     previous: str
-    delivered: bool
+    delivered: bool | None
 
 
 class ZoneChanged(Refusal):
     """Another change replaced the zone before Undo."""
 
 
-def change_zone(name: str, *, report: Callable[[str], None], expected: str = "") -> ZoneChange:
-    """Save the zone now, notify the sessions, and leave the row for main."""
+type DeferDelivery = Callable[[Callable[[], bool]], None]
+
+
+def change_zone(name: str, *, report: Callable[[str], None], expected: str = "",
+                defer: DeferDelivery | None = None) -> ZoneChange:
+    """Save the zone locally. Deliver the change now or let the caller schedule delivery."""
     if platform.system() == "Darwin":
         raise Refusal("run /zone on natedev: the Mac pulls ~/.claude main from there")
     zone = resolve(name)
     checkout = checkout_of(config.path(STEM))
     report(f"zone: {describe(zone)}")
-    delivered = True
     label = datetime.now(ZoneInfo(zone)).tzname() or zone
     message = f"{SUBJECT}{zone}): set with /zone ({label})"
     def undo_message(current: str) -> str:
@@ -222,30 +226,46 @@ def change_zone(name: str, *, report: Callable[[str], None], expected: str = "")
 
     saved = live_settings.stage_save(live_settings.WaitingChange(STEM, KEY, zone, message),
                                      describe=undo_message if expected else None)
-    before = zone
+    before = saved.replaced_value if isinstance(saved, live_settings.StagedSave) else zone
     if isinstance(saved, live_settings.UnchangedSave):
         report("was: the same; nothing to change")
     else:
-        before = saved.replaced_value
         report(f"was: {before}")
         report(f"live now: {KEY}={zone}")
-        mac = live_settings.write_mac(STEM, KEY, zone, order=saved.order)
-        report(mac)
-        if not isinstance(mac, live_settings.MacWriteSuperseded):
-            text = notice(zone, before)
-            if mac.startswith("mac: live now"):
-                delivered, summary = broadcast(text, here=False)
-            else:
-                since = datetime.now(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M %Z")
-                queue(main_publish.PendingMacPull(label=zone, text=text, since=since, reason=mac))
-                _ = mac_wake.start()
-                delivered, summary = broadcast(text, here=True)
-            report(f"broadcast: {summary}")
-    if not isinstance(saved, live_settings.UnchangedSave):
-        report("main: waiting; the next merge or the notes timer adds this row")
-    for line in drain(checkout, pulled=None):
-        report(line)
-    return ZoneChange(zone, before, delivered)
+
+    def current() -> bool:
+        if defer is None or isinstance(saved, live_settings.UnchangedSave):
+            return True
+        with locked_journal(live_settings.journal_path()) as pending:
+            return pending.order(STEM, KEY) == saved.order
+
+    def deliver() -> bool:
+        delivered = True
+        if isinstance(saved, live_settings.StagedSave):
+            if not current():
+                report(f"zone: a newer save replaced {zone} before delivery")
+                return True
+            mac = live_settings.write_mac(STEM, KEY, zone, order=saved.order)
+            report(mac)
+            if not isinstance(mac, live_settings.MacWriteSuperseded) and current():
+                text = notice(zone, before)
+                if mac.startswith("mac: live now"):
+                    delivered, summary = broadcast(text, here=False)
+                else:
+                    since = datetime.now(ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M %Z")
+                    queue(main_publish.PendingMacPull(label=zone, text=text, since=since, reason=mac))
+                    _ = mac_wake.start()
+                    delivered, summary = broadcast(text, here=True)
+                report(f"broadcast: {summary}")
+            report("main: waiting; the next merge or the notes timer adds this row")
+        for line in drain(checkout, pulled=None):
+            report(line)
+        return delivered
+
+    if defer is None:
+        return ZoneChange(zone, before, deliver())
+    defer(deliver)
+    return ZoneChange(zone, before, True if isinstance(saved, live_settings.UnchangedSave) else None)
 
 
 def set_zone(name: str) -> int:

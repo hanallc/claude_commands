@@ -9,7 +9,7 @@ except FileNotFoundError:
 import argparse
 import base64
 from collections import deque
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache, partial
@@ -4252,15 +4252,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     self.json_response(200, {"show_closed": shown})
                 return
             if set(fields) == {"zone"} and len(fields["zone"]) == 1:
-                try:
-                    seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
-                    choice = settings_page.save_zone(server.store_folder, fields["zone"][0], seconds)
-                except zone.Refusal as error:
-                    self.json_response(400, {"reason": str(error)})
-                except OSError as error:
-                    self.browser_failure(503, "The time zone could not be saved.", error)
-                else:
-                    self.json_response(200, {**choice, "processing_seconds": time.monotonic() - started})
+                with server.zone_delivery_after_reply() as defer:
+                    try:
+                        seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
+                        choice = settings_page.save_zone(server.store_folder, fields["zone"][0], seconds,
+                                                         report=journal_line, defer=defer)
+                    except zone.Refusal as error:
+                        self.json_response(400, {"reason": str(error)})
+                    except OSError as error:
+                        self.browser_failure(503, "The time zone could not be saved.", error)
+                    else:
+                        self.json_response(200, {**choice, "processing_seconds": time.monotonic() - started})
                 return
             if set(fields) != {"seconds"} or len(fields["seconds"]) != 1:
                 raise ValueError("Choose one Undo time.")
@@ -4973,15 +4975,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not isinstance(holds, FixtureSendHolds):
                 if outcome is send_hold.UndoResult.MISSING:
                     outcome = settings_page.undo(server.store_folder, hold_id)
-                if outcome is send_hold.UndoResult.MISSING:
-                    try:
-                        outcome = settings_page.undo_zone(server.store_folder, hold_id)
-                    except (zone.Refusal, OSError, ValueError) as error:
-                        self.browser_failure(503, "The previous time zone could not be restored.", error)
-                        return
-                    if outcome is send_hold.UndoResult.ALREADY_SENT:
-                        self.json_response(409, {"reason": "The time zone change can no longer be undone."})
-                        return
+                if outcome is send_hold.UndoResult.MISSING and self.zone_undo_post(server, hold_id):
+                    return
                 if outcome is send_hold.UndoResult.UNDONE:
                     server.review_attempts.undo(hold_id)
         except settings_page.SettingsSyncUnconfirmed as error:
@@ -4996,6 +4991,23 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         status = {send_hold.UndoResult.UNDONE: 200, send_hold.UndoResult.ALREADY_SENT: 409}.get(outcome, 404)
         self.json_response(status, {"outcome": outcome.value})
+
+    def zone_undo_post(self, server: ReviewLinksServer, hold_id: str) -> bool:
+        """Reply to time zone Undo after the local write."""
+        with server.zone_delivery_after_reply() as defer:
+            try:
+                outcome = settings_page.undo_zone(server.store_folder, hold_id, report=journal_line, defer=defer)
+            except (zone.Refusal, OSError, ValueError) as error:
+                self.browser_failure(503, "The previous time zone could not be restored.", error)
+                return True
+            if outcome is send_hold.UndoResult.MISSING:
+                return False
+            if outcome is send_hold.UndoResult.ALREADY_SENT:
+                self.json_response(409, {"reason": "The time zone change can no longer be undone."})
+            else:
+                server.review_attempts.undo(hold_id)
+                self.json_response(200, {"outcome": outcome.value})
+            return True
 
     def hold_admission_refusal(self, path: str, status: int, reason: str) -> None:
         """Keep the attempt ID so the page can report an Undo refusal."""
@@ -5470,6 +5482,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
         self.new_item_token: str = secrets.token_urlsafe()
+        self.zone_delivery: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zone-delivery")
+        self.last_zone_delivery: Future[None] | None = None
         self.kill_actions: kill_action.KillActions = kill_action.KillActions(
             self.store_folder, memory_feed.live_outside_kill_targets)
         self.capture_slot: threading.BoundedSemaphore = threading.BoundedSemaphore()
@@ -5589,6 +5603,26 @@ class ReviewLinksServer(ThreadingHTTPServer):
         except (OSError, RuntimeError) as error:
             print(f"review-links New item notices could not start: {error}", file=sys.stderr)
             return None
+
+    @contextmanager
+    def zone_delivery_after_reply(self) -> Generator[zone.DeferDelivery]:
+        """Queue delivery in save order. Start it after the reply leaves the handler."""
+        replied = threading.Event()
+
+        def schedule(deliver: Callable[[], bool]) -> None:
+            def send() -> None:
+                _ = replied.wait()
+                try:
+                    _ = deliver()
+                except Exception as error:
+                    journal_line(f"zone delivery: {error}")
+
+            self.last_zone_delivery = self.zone_delivery.submit(send)
+
+        try:
+            yield schedule
+        finally:
+            replied.set()
 
     def recover_page_captures(self) -> None:
         """Recover capture work from committed native submissions."""
@@ -5942,6 +5976,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def server_close(self) -> None:
         self.review_cache.close()
         self.studio_cache.close()
+        self.zone_delivery.shutdown(wait=False)
         super().server_close()
 
     @contextmanager
@@ -6034,6 +6069,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     with self.branch_deletions_lock:
                         if self.branch_deletions:
                             return
+                    delivery = self.last_zone_delivery
+                    if delivery is not None and not delivery.done():
+                        return
                     # A restart waits for each replay, and no replay starts after this stop.
                     if not self.send_holds.stop_if_idle():
                         return
