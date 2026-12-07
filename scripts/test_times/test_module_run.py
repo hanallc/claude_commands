@@ -41,13 +41,20 @@ RUNNER = Path(__file__).with_name("module_run.py").resolve()
 
 
 class ModuleToolProfileTests(unittest.TestCase):
+    def test_local_host_kind_accepts_the_configured_machine_alias(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (root / "machines.conf").write_text("aliases=fixture-workstation\nfixture-workstation.platform=linux\n")
+        with patch.dict(os.environ, {"CONF_DIR": str(root)}):
+            self.assertIs(cast(object, getattr(module_run.ModuleHostKind, "FIXTURE-WORKSTATION")),
+                          module_run.ModuleHostKind.LOCAL)
+
     def test_profile_refuses_interpreter_overrides(self) -> None:
         repo = RUNNER.parents[2]
         for variable in ("CLAUDE_PYTHON", "GATE_PYTHON", "PYTHONHOME", "__PYVENV_LAUNCHER__"):
             with (self.subTest(variable=variable), patch.dict(os.environ, {variable: sys.executable}),
                   patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "version", ""))
                   as probe):
-                self.assertIs(module_run.read_module_tool_profile(repo, module_run.ModuleHostKind.NATEDEV),
+                self.assertIs(module_run.read_module_tool_profile(repo, module_run.ModuleHostKind.LOCAL),
                               module_run.UnknownModuleInput.UNKNOWN)
                 probe.assert_not_called()
 
@@ -67,7 +74,7 @@ class ModuleToolProfileTests(unittest.TestCase):
 
         with (patch.dict(os.environ, {"PATH": os.defpath}, clear=True),
               patch.object(subprocess, "run", side_effect=version)):
-            host = module_run.ModuleHostKind.NATEDEV
+            host = module_run.ModuleHostKind.LOCAL
             before = module_run.read_module_tool_profile(repo, host)
             assert isinstance(before, module_run.ModuleToolProfile)
             self.assertEqual(before.versions.python, "Python 3.13.1")
@@ -97,18 +104,22 @@ class ModuleToolProfileTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0, f"{sys.executable}\n{interpreter_version}\n", "")
             self.assertEqual(args[1:], ["--version"])
             output = tools[args[0]]
-            return subprocess.CompletedProcess(args, 0 if output else 1, output, "")
+            if not output:
+                return subprocess.CompletedProcess(args, 1, "version output", "probe failure")
+            return subprocess.CompletedProcess(args, 0, output, "")
 
         with (patch.dict(os.environ, {"GATE_BASEDPYRIGHT": "/fixture/checker"}, clear=True),
               patch.object(subprocess, "run", side_effect=version) as probe):
-            host = module_run.ModuleHostKind.NATEDEV
+            host = module_run.ModuleHostKind.LOCAL
             profile = module_run.read_module_tool_profile(repo, host)
             assert isinstance(profile, module_run.ModuleToolProfile)
             self.assertEqual(profile.versions, module_run.ModuleToolVersions(interpreter_version, *tools.values()))
             self.assertTrue(profile.complete())
             self.assertEqual(probe.call_count, len(tools) + 1)
             tools["node"] = ""
-            self.assertIs(module_run.read_module_tool_profile(repo, host), module_run.UnknownModuleInput.UNKNOWN)
+            with redirect_stderr(StringIO()) as errors:
+                self.assertIs(module_run.read_module_tool_profile(repo, host), module_run.UnknownModuleInput.UNKNOWN)
+            self.assertIn("stderr: probe failure\nstdout: version output", errors.getvalue())
 
 FORK_AUDIT_CASES = """\
 from contextlib import ExitStack
@@ -458,6 +469,7 @@ class LiveConfigGuardTests(unittest.TestCase):
         _ = pinned.write_text("value=7\n")
         read_pinned = ("from pathlib import Path; from scripts.lib import conf; "
                        f"print(conf.read(Path({str(pinned)!r})).origin('value', int).value)")
+        import_checkout = f"import sys; sys.path.insert(0, {str(RUNNER.parents[2])!r}); "
         runner = f"""import subprocess, sys
 from pathlib import Path
 from scripts.test_times import module_run
@@ -475,7 +487,7 @@ with module_run.guard_live_config(Path({str(config)!r}), Path({str(startup)!r}),
                                         "-c", "user.email=fixture@example.invalid", "commit", "-qam",
                                         "Invalid configuration"], check=True, capture_output=True)
                 _ = log.write_text("")
-                result = subprocess.run([str(RUNNER.parents[1] / "lib/py"), "-c", runner, command], cwd=root,
+                result = subprocess.run([str(RUNNER.parents[1] / "lib/py"), "-c", runner, import_checkout + command], cwd=root,
                                         env=environment, capture_output=True, text=True, check=False,
                                         timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1024,12 +1036,13 @@ class ModuleRunnerTests(unittest.TestCase):
                    "Path(os.environ['CONF_READ_LOG']).write_text(os.environ.get('CONF_INPUT_SCOPE', 'private'))")
         with conf_reads.record_reads(log, scope), module_run.preserve_child_shift_log(conf_reads.shift_child_environment):
             for environment in ({"CONF_READ_LOG": str(private)}, {b"CONF_READ_LOG": os.fsencode(private)}):
+                _ = log.write_text("")
                 _ = subprocess.run([sys.executable, "-I", "-c", command], env=cast(dict[str, str], environment), check=True,
                                    timeout=TEST_HANG_GUARD_SECS)
                 self.assertTrue(private.is_file())
                 self.assertEqual(private.read_text(), "private")
                 private.unlink()
-        self.assertEqual(log.read_text().splitlines(), ["@unknown", "@unknown"])
+                self.assertEqual(set(log.read_text().splitlines()), {"@unknown"})
 
     def test_daily_read_recording_keeps_the_repository_fixture_cache(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

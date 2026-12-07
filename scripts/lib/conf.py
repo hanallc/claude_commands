@@ -38,6 +38,7 @@ RECOVERY_COMMITS_ENV = "CLAUDE_CONFIG_RECOVERY_COMMITS"
 
 
 _warning_sink: ContextVar[Callable[[str, bool], None] | None] = ContextVar("configuration_warning_sink", default=None)
+_defer_path_record: ContextVar[bool] = ContextVar("defer_config_path_record", default=False)
 
 
 def _print_warning(message: str) -> None:
@@ -447,7 +448,7 @@ def _live_stem(file: str | Path) -> str | Path:
 
 def read(file: str | Path, *, load: Callable[[Path], ConfigurationBytes] | None = None) -> ConfigRead:
     """Read and parse the live file once; resolve faults when a setting is used."""
-    return _read_file(_live_stem(file), path(file, deferred=True), load=load)
+    return _read_file(_live_stem(file), _read_path(file), load=load)
 
 
 def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], ConfigurationBytes] | None = None,
@@ -493,12 +494,12 @@ def read_or_repository(stem: str, *, missing_keys_from_repository: bool = False)
     """
     source = _repository_override(stem)
     fixture_stem = stem if isinstance(source, Path) and conf_reads.shift_reads_enabled() else None
-    config = _read_file(source, path(source, deferred=True), fixture_stem=fixture_stem)
+    config = _read_file(source, _read_path(source), fixture_stem=fixture_stem)
     return replace(config, repository_allowed=True) if missing_keys_from_repository else config
 
 
 def _repository_override(stem: str) -> str | Path:
-    if _uses_directory_override() and not path(stem, deferred=True).exists():
+    if _uses_directory_override() and not _read_path(stem).exists():
         return _repository_path(stem)
     return stem
 
@@ -513,8 +514,19 @@ def directory() -> Path:
     return Path(os.environ.get("CONF_DIR") or "~/.claude/config").expanduser()
 
 
-def path(file: str | Path, *, deferred: bool = False) -> Path:
-    conf_reads.record(file if isinstance(file, str) else file.stem, deferred=deferred)
+def _read_path(file: str | Path) -> Path:
+    """Leave the input record to the reader and use the public path resolver."""
+    if not conf_reads.input_enabled():
+        return path(file)
+    token = _defer_path_record.set(True)
+    try:
+        return path(file)
+    finally:
+        _defer_path_record.reset(token)
+
+
+def path(file: str | Path) -> Path:
+    conf_reads.record(file if isinstance(file, str) else file.stem, deferred=_defer_path_record.get())
     if isinstance(file, Path):
         return file.expanduser()
     if not file or Path(file).name != file or file.endswith(".conf"):

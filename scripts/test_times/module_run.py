@@ -25,7 +25,7 @@ import fcntl
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from enum import Enum, StrEnum
+from enum import Enum, EnumType, StrEnum
 from functools import wraps
 from hashlib import file_digest, sha256
 from inspect import currentframe, getsource, signature
@@ -83,8 +83,27 @@ class NoLiveConfig(Enum):
     MISSING = "no live config file"
 
 
-class ModuleHostKind(StrEnum):
-    NATEDEV = "natedev"
+class _ModuleHostKindType(EnumType):
+    def __getattr__(cls, name: str) -> ModuleHostKind:
+        """Resolve the configured Linux workstation alias to the local host kind."""
+        member = cls.__members__.get(name)
+        if isinstance(member, ModuleHostKind):
+            return member
+        if name.isupper() and not name.startswith("_"):
+            from scripts.lib import conf
+
+            try:
+                settings = conf.read_or_repository("machines")
+                for alias in settings.words("aliases"):
+                    if name == alias.upper() and settings.text(f"{alias}.platform") == "linux":
+                        return ModuleHostKind.LOCAL
+            except conf.Unusable:
+                pass
+        raise AttributeError(name)
+
+
+class ModuleHostKind(StrEnum, metaclass=_ModuleHostKindType):
+    LOCAL = "linux-workstation"
     MAC_LINUX = "mac-linux"
     AWS = "aws"
 
@@ -171,6 +190,8 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
                              controller: ControllerInputs | None = None
                              ) -> ModuleToolProfile | UnknownModuleInput:
     """Read the versions once on the machine that runs the modules."""
+    from scripts.lib.process_failure import failure_detail
+
     overrides = {"CLAUDE_PYTHON", "GATE_PYTHON", "PYTHONHOME", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__",
                  "VIRTUAL_ENV", "CONDA_PREFIX"}
     if (overrides.intersection(os.environ) or not _known_nix_profile(host, nix_profile)
@@ -186,8 +207,11 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
         program = "import sys; print(sys.executable); print('Python', sys.version.split()[0])"
         probe = subprocess.run([str(python), "-I", "-c", program],
                                cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)
+        if probe.returncode:
+            print(f"{python}: {failure_detail(probe)}", file=sys.stderr)
+            return UnknownModuleInput.UNKNOWN
         parts = probe.stdout.splitlines()
-        if probe.returncode or len(parts) != 2 or not Path(parts[0]).is_absolute() or not parts[1].strip():
+        if len(parts) != 2 or not Path(parts[0]).is_absolute() or not parts[1].strip():
             return UnknownModuleInput.UNKNOWN
         interpreter = _observe_launcher(Path(parts[0]))
         if interpreter is None:
@@ -196,8 +220,13 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
         for command in commands:
             probe = subprocess.run([command, "--version"], cwd=repo, stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True, timeout=5, check=False)
-            version = (probe.stdout.strip() or probe.stderr.strip())
-            if probe.returncode or not version:
+            if probe.returncode:
+                print(f"{command} --version: {failure_detail(probe)}", file=sys.stderr)
+                return UnknownModuleInput.UNKNOWN
+            version = probe.stdout.strip()
+            if not version:
+                version = probe.stderr.strip()
+            if not version:
                 return UnknownModuleInput.UNKNOWN
             versions.append(version)
         if not launcher.unchanged() or not interpreter.unchanged():
