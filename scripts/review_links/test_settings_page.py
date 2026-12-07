@@ -172,12 +172,47 @@ with patch.object(zone, 'change_zone') as change, patch.object(time, 'time_ns', 
 
 
 class TimeZoneMenuTests(TestCase):
-    def test_ordered_city_letters_filter_the_menu_and_enter_chooses_the_first_match(self) -> None:
+    def check_menu(self, probe: bytes) -> None:
         config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
         with (TemporaryDirectory() as folder, patch.dict(os.environ, {"USER_ZONE": "America/New_York"}),
               patch.object(settings_page, "unlock_card", return_value="")):
             page = settings_page.render(Path(folder), config, "fixture-token")
-        probe = br"""<script>
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
+
+    def test_city_matches_rank_by_prefix_and_span(self) -> None:
+        self.check_menu(b"""<script>
+(async()=>{
+ const failures=[];
+ try{
+  document.getElementById('time-zone-picker').click();
+  const search=document.getElementById('time-zone-search');
+  function results(query){
+   search.value=query;
+   search.dispatchEvent(new Event('input'));
+   const rows=Array.from(document.querySelectorAll('#time-zone-cities button:not([hidden])'));
+   if(search.getAttribute('aria-activedescendant')!==rows[0]?.id){
+    failures.push('The first match is not active for '+query+'.');
+   }
+   return rows.map(row=>row.dataset.zone);
+  }
+  function before(zones,first,second){
+   if(!zones.includes(first) || zones.indexOf(first)>=zones.indexOf(second)){
+    failures.push(first+' did not rank before '+second+'.');
+   }
+  }
+  const lo=results('lo');
+  before(lo,'Europe/London','America/Los_Angeles');
+  before(lo,'America/Los_Angeles','America/Blanc-Sablon');
+  before(results('yo'),'America/New_York','Asia/Tokyo');
+  before(results('slo'),'Europe/Oslo','America/Blanc-Sablon');
+  if(results('ny')[0]!=='America/New_York') failures.push('New York did not rank first for ny.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""")
+
+    def test_ordered_city_letters_filter_the_menu_and_enter_chooses_the_first_match(self) -> None:
+        self.check_menu(br"""<script>
 (async()=>{
  const failures=[], picker=document.getElementById('time-zone-picker');
  try{
@@ -211,8 +246,7 @@ class TimeZoneMenuTests(TestCase):
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
-</script>"""
-        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
+</script>""")
 
 
 class GitHubUnlockCardTests(TestCase):

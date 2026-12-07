@@ -84,8 +84,14 @@ SCRIPT = r'''
  const picker=document.getElementById('time-zone-picker'), menu=document.getElementById('time-zone-menu');
  const search=document.getElementById('time-zone-search'), list=document.getElementById('time-zone-cities');
  const empty=document.getElementById('time-zone-empty');
- const letters=text=>text.normalize('NFKD').toLowerCase().replace(/[\p{M}\s]/gu,'');
- const options=Array.from(list.children,button=>({button,city:letters(button.dataset.city)}));
+ const fold=text=>text.normalize('NFKD').toLowerCase().replace(/\p{M}/gu,'');
+ const withoutSpaces=text=>text.replace(/\s/gu,'');
+ const options=Array.from(list.children,button=>{
+  const city=fold(button.dataset.city);
+  const words=city.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const initials=words.map(word=>word[0]).join('');
+  return {button,city,words,initials,joined:withoutSpaces(city)};
+ });
  const formatters=new Map();
  let visible=[], active, toast, saving=false;
  function clock(button,now){
@@ -113,15 +119,36 @@ SCRIPT = r'''
    if(scroll) active.scrollIntoView({block:'nearest'});
   }else search.removeAttribute('aria-activedescendant');
  }
- function filter(){
-  const wanted=letters(search.value);
-  visible=[];
-  for(const option of options){
-   let next=0;
-   for(const letter of option.city) if(letter===wanted[next]) next++;
-   option.button.hidden=next<wanted.length;
-   if(!option.button.hidden) visible.push(option.button);
+ function shortestSpan(city,wanted){
+  if(!wanted) return 0;
+  let shortest=Infinity;
+  for(let start=city.indexOf(wanted[0]);start!==-1;start=city.indexOf(wanted[0],start+1)){
+   let end=start;
+   for(let next=1;next<wanted.length;next++){
+    end=city.indexOf(wanted[next],end+1);
+    if(end===-1) return shortest;
+   }
+   shortest=Math.min(shortest,end-start+1);
+   if(shortest===wanted.length) break;
   }
+  return shortest;
+ }
+ function filter(){
+  const wanted=withoutSpaces(fold(search.value));
+  const matches=[];
+  for(const option of options){
+   const span=shortestSpan(option.city,wanted);
+   option.button.hidden=span===Infinity;
+   if(option.button.hidden) continue;
+   let rank=2;
+   if(option.joined.startsWith(wanted)) rank=0;
+   else if(option.words.some(word=>word.startsWith(wanted)) || option.initials.startsWith(wanted)) rank=1;
+   matches.push({button:option.button,rank,span});
+  }
+  // Keep the original city order when the rank and span match.
+  matches.sort((a,b)=>a.rank-b.rank || a.span-b.span);
+  visible=matches.map(match=>match.button);
+  list.append(...visible);
   empty.hidden=visible.length>0;
   list.scrollTop=0;
   activate(visible[0]);
