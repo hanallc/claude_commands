@@ -58,8 +58,6 @@ def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.Scale
     """Read the reason when a scaler cannot start a gate."""
     from scripts.aws_target.config import AwsOn, cloud_gate_launch_switch, cloud_gate_off_reason
 
-    if not is_gate_scaler(target):
-        return f"The AWS gate provider does not own the {target.name} target"
     try:
         if not target_config.target_enabled(registry, target.name, missing=conf.UseConfiguredValue.CURRENT):
             return target_config.CLOUD_GATE_OFF_REASON
@@ -70,19 +68,25 @@ def scaler_gate_exclusion(registry: conf.ConfigRead, target: target_config.Scale
 
 
 def scaler_candidate(registry: conf.ConfigRead, target: target_config.ScalerTarget) -> placement.PlacementCandidate:
+    """Check whether the AWS provider can take a new request for this target."""
+    reason = (scaler_gate_exclusion(registry, target) if is_gate_scaler(target)
+              else f"The AWS gate provider does not own the {target.name} target")
+    return _scaler_candidate(target, reason)
+
+
+def _scaler_candidate(target: target_config.ScalerTarget, reason: str) -> placement.PlacementCandidate:
     destination = placement.PlacementDestination("scaler", target.name, target.name, WHOLE_MAC)
-    reason = scaler_gate_exclusion(registry, target)
     return placement.PlacementCandidate(destination,
         placement.FixedExclusion(reason) if reason else placement.AllowedHost(),
         placement.ExplicitProviderSettings(target.settings))
 
 
 def configured_scaler_gate(registry: conf.ConfigRead, name: str) -> placement.PlacementCandidate:
-    """Read the named scaler in the current registry."""
+    """Read the live registry for an existing placement candidate or assignment."""
     for target in target_config.read_registered_targets(selected=name,
             purpose=target_config.RegistryRead.PLACEMENT, configuration=registry):
         if isinstance(target, target_config.ScalerTarget):
-            return scaler_candidate(registry, target)
+            return _scaler_candidate(target, scaler_gate_exclusion(registry, target))
     raise conf.Unusable(f"The scaler {name} is absent from the target registry")
 
 
