@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import select
 import shlex
 import signal
 import subprocess
@@ -25,7 +26,7 @@ from scripts.agents import (
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.lib import atomic_file, conf, finished_output, git_exclude, waiting_rows
+from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, waiting_rows
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, send as message_send, send_budget, sessions
@@ -129,6 +130,50 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         self.assertTrue(self.integration.is_dir())
         self.assertTrue(self.git("branch", "--list", "integration"))
         self.assertTrue(self.git("ls-remote", "--heads", "origin", "integration"))
+
+    def test_retirement_git_keeps_the_checkout_prefix_after_its_parent_exits(self) -> None:
+        tools = self.root / "retirement-git-bin"
+        tools.mkdir()
+        ready = self.root / "git-ready"
+        resume = self.root / "git-resume"
+        for fifo in (ready, resume):
+            os.mkfifo(fifo)
+        git = tools / "git"
+        _ = git.write_text('#!/bin/sh\nprintf "ready\\n" > "$RETIRE_GIT_READY"\nread -r answer < "$RETIRE_GIT_RESUME"\n')
+        git.chmod(0o700)
+        settings = self.root / "production.conf"
+        _ = write_config_fixture(settings, "retire_command_timeout_seconds=15\n")
+        environment = {**self.environment, "PATH": str(tools) + os.pathsep + self.environment["PATH"],
+                       "RETIRE_GIT_READY": str(ready), "RETIRE_GIT_RESUME": str(resume)}
+        launch = """
+import sys
+from pathlib import Path
+from scripts.agents import shutdown
+from scripts.lib import build_folders, conf
+root, checkout, settings = map(Path, sys.argv[1:])
+name = build_folders.PublicationName(root, checkout)
+with build_folders.hold_publication_names((name,)):
+    shutdown.retirement_run(["git", "-C", str(root), "worktree", "remove", str(checkout)],
+                            settings=conf.read(settings))
+"""
+        command = [sys.executable, "-c", launch, str(self.root), str(self.integration), str(settings)]
+        with ExitStack() as scope:
+            ready_fd = os.open(ready, os.O_RDWR)
+            _ = scope.callback(os.close, ready_fd)
+            resume_fd = os.open(resume, os.O_RDWR)
+            _ = scope.callback(os.close, resume_fd)
+            with subprocess.Popen(command, env=environment) as parent:
+                try:
+                    self.assertTrue(select.select([ready_fd], [], [], 10)[0])
+                    self.assertEqual(os.read(ready_fd, 64), b"ready\n")
+                    parent.kill()
+                    _ = parent.wait(timeout=10)
+                    name = build_folders.PublicationName(self.root, self.integration)
+                    with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                            (name,), borrow=False):
+                        self.fail("the checkout prefix was free while Git could remove it")
+                finally:
+                    _ = os.write(resume_fd, b"continue\n")
 
     def test_retirement_moves_list_items_before_removal_and_keeps_them_on_retry(self) -> None:
         parent = self.owner
@@ -318,6 +363,13 @@ def pending_resume_row(row: staff.StaffRow) -> staff.StaffRow:
 
 
 class PauseWorkersTests(StaffTestCase):
+    @override
+    def setUp(self) -> None:
+        from scripts.production.staff_test_support import private_publication_peer
+
+        super().setUp()
+        _ = self.enterContext(private_publication_peer(self.root))
+
     def test_named_pause_keeps_the_worker_and_resume_sends_one_continuation(self) -> None:
         owner = fixture_member("showrunner", name="production")
         director = local_unit("selected", owner.id)

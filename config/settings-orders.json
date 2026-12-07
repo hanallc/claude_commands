@@ -2,6 +2,7 @@
   "accounts": {
     "claude_credit_accounts": 90,
     "codex_credit_accounts": 63,
+    "github_unlock_days": 104,
     "login_sitting_interval_days": 25,
     "next_move_percent": 82
   },
