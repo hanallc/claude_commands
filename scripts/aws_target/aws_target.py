@@ -62,6 +62,7 @@ HOURS_GAP_ALERT = 24
 SNAPSHOT_FAILED_ALERT = 27
 HOURS_GAP_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
+TICK_HEALTH_NAME = 'tick-health.json'
 
 
 def largest_gate_vcpus(instance_types: tuple[str, ...]) -> int:
@@ -777,13 +778,48 @@ def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[
     return 0
 
 
+def read_tick_health(directory: Path) -> dict[str, object]:
+    try:
+        return ledger.mapping(cast(object, json.loads((directory / TICK_HEALTH_NAME).read_text())))
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def tick_commit(root: Path) -> str:
+    try:
+        return subprocess.check_output(["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+                                       stderr=subprocess.DEVNULL, text=True, timeout=2).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def tick_journal(directory: Path) -> Callable[[str, str], None]:
+    """Record each tick and preserve the last healthy commit across restarts."""
+    last_healthy = read_tick_health(directory).get("last_healthy_commit")
+
+    def record(commit: str, failure: str) -> None:
+        nonlocal last_healthy
+        if not failure and commit:
+            last_healthy = commit
+        row = {"finished_at": time.time(), "commit": commit, "failure": failure,
+               "last_healthy_commit": last_healthy}
+        print("aws_target: tick " + json.dumps(row), file=sys.stderr, flush=True)
+        try:
+            write_text_atomic(directory / TICK_HEALTH_NAME, json.dumps(row) + "\n")
+        except OSError as error:
+            print(f"aws_target: cannot save tick health: {error}", file=sys.stderr)
+
+    return record
+
+
 def serve(settings_path: Path, directory: Path, *,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
           pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True,
-          code_version: Callable[[], str] | None = None) -> int:
+          code_version: Callable[[], str] | None = None,
+          record_tick: Callable[[str, str], None] | None = None) -> int:
     """Bound each tick in a child process and release all tick locks between attempts."""
+    source_root = Path(__file__).resolve().parents[2]
     if code_version is None:
-        source_root = Path(__file__).resolve().parents[2]
         paths = loaded_source_paths(source_root)
         code_version = partial(source_version, source_root, paths)
         started_version = code_version()
@@ -795,12 +831,20 @@ def serve(settings_path: Path, directory: Path, *,
         if code_version() != started_version:
             print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
             return 1
+        commit = tick_commit(source_root) if record_tick is not None else ""
         settings = conf.read(settings_path)
         try:
-            _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
+            result = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
                 '--directory', str(directory)], timeout=settings.whole('refresh_timeout_s'), check=False, text=True)
+            failure = f"Tick exited with status {result.returncode}" if result.returncode else ""
+        except subprocess.TimeoutExpired:
+            failure = "Tick timed out"
         except (OSError, subprocess.SubprocessError) as error:
-            print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
+            failure = f"Tick could not finish ({type(error).__name__})"
+        if record_tick is not None:
+            record_tick(commit, failure)
+        elif failure:
+            print(f"aws_target: {failure}", file=sys.stderr)
         pause(settings.whole('refresh_interval_s'))
     return 0
 
@@ -881,7 +925,7 @@ def main() -> int:
     if args.command == 'snapshot':
         return hourly(args.settings, args.directory)
     if args.command == 'serve':
-        return serve(args.settings, args.directory)
+        return serve(args.settings, args.directory, record_tick=tick_journal(args.directory))
     return controller_tick(args.settings, args.directory)
 
 

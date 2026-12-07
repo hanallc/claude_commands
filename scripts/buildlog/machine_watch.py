@@ -19,10 +19,12 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
+from uuid import uuid4
 
 from scripts.alerts import switch
 from scripts.buildlog import mac_idle, mac_idle_alert, store
@@ -455,7 +457,7 @@ def cause_text(cause: Unusable | StepsWait) -> str:
     return f"{mac_idle_alert.waiting_steps_text(cause.count)} for it, and nobody turned it off."
 
 
-def send_session(to: str, text: str, key: str) -> bool:
+def send_session(to: str, text: str, key: str, *, require_delivery: bool = False) -> bool:
     """Send one session message. A key that the sender already has gives no second delivery."""
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
@@ -469,9 +471,16 @@ def send_session(to: str, text: str, key: str) -> bool:
         print(f"Machine watch: message to {to} failed: {error}", file=sys.stderr)
         return False
     outcome = send_result.send_outcome(result.returncode, result.stdout)
-    if isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in (
-            "sent", "skipped", "queued", "kept"):
-        return True
+    if isinstance(outcome, send_result.ConfirmedSendOutcome):
+        header = outcome.header
+        if header.outcome == "sent":
+            return True
+        if not require_delivery and header.outcome in ("skipped", "queued", "kept"):
+            return True
+        if header.outcome == "skipped" and (
+                header.detail.startswith("postmaster confirmed delivery of entry ")
+                or header.detail == "the transcript contains the relay receipt"):
+            return True
     print(f"Machine watch: message to {to} not confirmed: {result.stdout.strip() or result.returncode}",
           file=sys.stderr)
     return False
@@ -504,6 +513,134 @@ HELD_IDLE_ALERT = 2
 AWS_ALERT = 66
 # The AWS cloud gate target in build_targets.conf. AWS_ALERT applies to it.
 AWS_TARGET = "claude-aws"
+AWS_SERVICE_ALERT = 69
+ADMISSION_SERVICE_ALERT = 70
+AWS_TICK_ALERT = 71
+ADMISSION_PASS_ALERT = 72
+AWS_UNIT = "aws-target.service"
+ADMISSION_UNIT = "build-admission.service"
+
+
+@dataclass(frozen=True)
+class ServiceHealth:
+    fault: str | None
+    active_seconds: float = 0
+
+
+def service_health(unit: str) -> ServiceHealth:
+    """Read the service state and the time since it started."""
+    try:
+        result = subprocess.run(["systemctl", "--user", "show",
+                                 "--property=ActiveState,LoadState,ActiveEnterTimestampMonotonic", "--", unit],
+                                capture_output=True, text=True, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Machine watch: cannot read {unit}: {error}", file=sys.stderr)
+        return ServiceHealth(None)
+    states = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    active = states.get("ActiveState")
+    if states.get("LoadState") == "not-found":
+        return ServiceHealth(f"{unit} is missing")
+    if active in ("failed", "inactive"):
+        return ServiceHealth(f"{unit} is {active}")
+    if result.returncode or active not in ("active", "reloading"):
+        return ServiceHealth(None)
+    started = states.get("ActiveEnterTimestampMonotonic", "")
+    started_us = int(started) if started.isascii() and started.isdecimal() else 0
+    uptime = time.monotonic() - started_us / 1_000_000 if started_us else 0
+    return ServiceHealth("", uptime)
+
+
+def health_alert(paths: WatchPaths, number: int, fault: str | None, last_healthy: Callable[[], str]) -> None:
+    """Keep one key per outage and confirm delivery to each recipient."""
+    path = paths.state / "health" / f"alert-{number}.json"
+    if fault == "" or not switch.allowed(number):
+        path.unlink(missing_ok=True)
+        return
+    saved = mac_idle.read_record(path)
+    key, text, delivered = saved.get("key"), saved.get("text"), saved.get("delivered")
+    if isinstance(key, str) and isinstance(text, str) and isinstance(delivered, list):
+        confirmed = cast(list[object], delivered)
+    else:
+        if fault is None:
+            return
+        key = f"machine-watch-{number}-{uuid4().hex}"
+        text = f"Machine watch: {fault}.\nLast healthy commit: {last_healthy() or 'unavailable'}."
+        confirmed = list[object]()
+        mac_idle.write_record(path, {"key": key, "text": text, "delivered": confirmed})
+    for to in SESSION_RECEIVERS:
+        if to not in confirmed and send_session(to, text, key, require_delivery=True):
+            confirmed.append(to)
+            mac_idle.write_record(path, {"key": key, "text": text, "delivered": confirmed})
+
+
+def evidence_time(record: dict[str, object], key: str) -> float | None:
+    value = record.get(key)
+    return float(cast(float, value)) if mac_idle_alert.nonnegative_time(value) else None
+
+
+def admission_commit(written_at: float | None) -> str:
+    """Find the admission revision that was ready before the last completed pass."""
+    if written_at is None:
+        return ""
+    prefix = "memory admission: ready with git revision "
+    try:
+        result = subprocess.run(["journalctl", "--user", "-u", ADMISSION_UNIT, "--no-pager", "-o", "cat", "-n", "1",
+                                 f"--until=@{written_at:.6f}", f"--grep=^{prefix}"],
+                                capture_output=True, text=True, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    revision = result.stdout.strip().removeprefix(prefix)
+    return revision if result.returncode == 0 and re.fullmatch(r"[a-f0-9]{40,64}", revision) else ""
+
+
+def watch_admission_health(paths: WatchPaths, now: float) -> None:
+    queue = mac_idle.read_record(store.root() / "admission" / "queue.json")
+    written_at = evidence_time(queue, "written_at")
+    seen_path = paths.state / "health" / "admission-pass-seen.json"
+    seen = evidence_time(mac_idle.read_record(seen_path), "written_at")
+    if written_at is not None and (seen is None or written_at > seen):
+        mac_idle.write_record(seen_path, {"written_at": written_at})
+        seen = written_at
+    commit = lambda: admission_commit(seen)
+    health_alert(paths, ADMISSION_SERVICE_ALERT, service_health(ADMISSION_UNIT).fault, commit)
+    if written_at is None:
+        health_alert(paths, ADMISSION_PASS_ALERT, "The admission pass record is missing or unreadable", commit)
+        return
+    config = conf.read("build_admission")
+    interval = max(config.number("running_pass_seconds"), config.number("waiting_pass_seconds"),
+                   config.number("min_pass_gap_seconds"))
+    deadline = interval + config.number("query_timeout_seconds")
+    fault = f"The last admission pass is older than {deadline:g} s" if now - written_at > deadline else ""
+    health_alert(paths, ADMISSION_PASS_ALERT, fault, commit)
+
+
+def watch_aws_health(paths: WatchPaths, now: float) -> None:
+    from scripts.mac_test.mac_test import machine_switched_off
+
+    if machine_switched_off(AWS_TARGET):
+        for number in (AWS_SERVICE_ALERT, AWS_TICK_ALERT):
+            health_alert(paths, number, "", lambda: "")
+        return
+    from scripts.aws_target.aws_target import read_tick_health
+    from scripts.build_targets.target_config import ssh_target_state_directory
+
+    tick = read_tick_health(ssh_target_state_directory("aws"))
+    saved_commit = tick.get("last_healthy_commit")
+    revision = saved_commit if isinstance(saved_commit, str) and re.fullmatch(r"[a-f0-9]{40,64}", saved_commit) else ""
+    service = service_health(AWS_UNIT)
+    health_alert(paths, AWS_SERVICE_ALERT, service.fault, lambda: revision)
+    finished = evidence_time(tick, "finished_at")
+    failure = tick.get("failure")
+    if finished is not None and isinstance(failure, str) and failure:
+        fault: str | None = f"AWS tick failed: {display_field(failure)}"
+    else:
+        config = conf.read("aws_target")
+        deadline = config.whole("refresh_interval_s") + config.whole("refresh_timeout_s")
+        if finished is None or not isinstance(failure, str):
+            fault = f"No AWS tick record after {deadline} s" if service.active_seconds > deadline else None
+        else:
+            fault = f"The last AWS tick is older than {deadline} s" if now - finished > deadline else ""
+    health_alert(paths, AWS_TICK_ALERT, fault, lambda: revision)
 
 
 def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | UnreachableMacAlert,
@@ -650,6 +787,11 @@ def watch_once(paths: WatchPaths, now: float) -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
+        for check in (watch_admission_health, watch_aws_health):
+            try:
+                check(paths, now)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"Machine watch: {check.__name__} failed: {error}", file=sys.stderr)
         settings = conf.read("build_targets")
         for target in machines():
             try:

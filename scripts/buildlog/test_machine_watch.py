@@ -20,7 +20,7 @@ from typing import cast, final, override
 from unittest import mock
 
 from scripts.alerts import switch
-from scripts.aws_target import hana_placement
+from scripts.aws_target import aws_target, hana_placement
 from scripts.build_targets import mac_linux, target_config, targets
 from scripts.build_queue import admission_protocol, admission_records, placement, queue_snapshot
 from scripts.build_targets.target_config import RegisteredTarget, Target
@@ -39,6 +39,8 @@ use_test_log()
 START = 100_000.0
 QUOTA_WAIT = placement.TemporaryExclusion("quota")
 HOUR = 3600.0
+AWS_COMMIT = "a" * 40
+ADMISSION_COMMIT = "b" * 40
 
 
 def write_block(path: Path, block: mac_test.ActiveMacBlock) -> None:
@@ -57,6 +59,9 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.gpu: tuple[str, ...] | hana_placement.HanaStepRefused = ("g6.xlarge",)
         self.ssh_state: targets.TargetState = targets.Free()
         self.refused: set[str] = set()
+        self.service_states: dict[str, str] = {}
+        self.send_results: dict[str, tuple[int, str]] = {}
+        self.service_queries: list[str] = []
 
     @override
     def setUp(self) -> None:
@@ -74,8 +79,10 @@ class MachineWatchTests(NotificationGuardedTestCase):
             "BUILDLOG_DIR": str(self.root / "buildlog"),
             "BUILD_HOLD_DIR": str(self.root / "holds"),
         }))
-        for stem in ("build_targets", "mac_test", "mac_linux", "cloud_gate", "lint", "user_zone"):
+        for stem in ("build_targets", "mac_test", "mac_linux", "cloud_gate", "lint", "user_zone",
+                     "aws_target", "build_admission"):
             _ = write_config_fixture(config / f"{stem}.conf")
+        _ = write_config_fixture(config / "aws_target.conf", "refresh_interval_s=60\nrefresh_timeout_s=45\n")
         (self.root / "mac-state").mkdir()
         self.paths = machine_watch.watch_paths()
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
@@ -83,6 +90,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
         _ = self.enterContext(mock.patch.object(send_budget, "seconds", return_value=30.0))
         _ = self.enterContext(mock.patch.object(hana_placement, "gpu_setup", side_effect=self.gpu_setup))
         _ = self.enterContext(mock.patch.object(targets, "ssh_target_state", side_effect=self.read_ssh_state))
+        self.write_pass(START)
+        self.write_tick(START)
 
     def gpu_setup(self, _transport: object) -> tuple[str, ...] | hana_placement.HanaStepRefused:
         return self.gpu
@@ -92,13 +101,33 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
     def fake_run(self, command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         """Record each send.py call. No push or message leaves the test. A receiver in `refused` gets no message."""
+        if command[0] == "systemctl":
+            unit = command[-1]
+            self.service_queries.append(unit)
+            state = self.service_states.get(unit, "active")
+            return subprocess.CompletedProcess(command, 0, f"LoadState=loaded\nActiveState={state}\n", "")
+        if command[0] == "journalctl":
+            return subprocess.CompletedProcess(command, 0, f"memory admission: ready with git revision {ADMISSION_COMMIT}\n", "")
         if not any(word.endswith("send.py") for word in command):
             return subprocess.CompletedProcess(command, 1, "", "")
         self.commands.append(command)
         self.texts.append(str(kwargs.get("input", "")))
-        if "--to" in command and command[command.index("--to") + 1] in self.refused:
+        to = command[command.index("--to") + 1] if "--to" in command else ""
+        if to in self.refused:
             return subprocess.CompletedProcess(command, 1, "", "")
-        return subprocess.CompletedProcess(command, 0, "SENT\n", "")
+        code, output = self.send_results.get(to, (0, "SENT\n"))
+        return subprocess.CompletedProcess(command, code, output, "")
+
+    def write_pass(self, written: float) -> None:
+        mac_idle.write_record(self.root / "buildlog/admission/queue.json", {"written_at": written})
+
+    def write_tick(self, finished: float, failure: str = "") -> None:
+        path = self.root / "targets/aws" / aws_target.TICK_HEALTH_NAME
+        mac_idle.write_record(path, {"finished_at": finished, "failure": failure, "last_healthy_commit": AWS_COMMIT})
+
+    def health_sample(self, now: float) -> None:
+        with mock.patch.object(mac_idle, "watch_once"):
+            machine_watch.watch_once(self.paths, now)
 
     def target(self, name: str) -> RegisteredTarget:
         return next(target for target in machine_watch.machines() if target.name == name)
@@ -110,7 +139,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         return found
 
     def notice(self, name: str) -> float:
-        key = "excluded_notice_seconds.mac" if name == "mac" else "excluded_notice_seconds"
+        key = f"excluded_notice_seconds.{name}" if name in ("mac", "claude-aws") else "excluded_notice_seconds"
         return conf.read(self.root / "config/build_targets.conf").value(
             key, conf.positive_whole_seconds, host_override=conf.HostOverride.IGNORED)
 
@@ -325,15 +354,122 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.watch("claude-aws", START + 600 + notice)
         self.assertEqual(self.option("--key"), f"machine-watch-claude-aws-{int(START + 600)}")
 
+    def test_empty_queue_service_faults_retry_only_pending_recipients(self) -> None:
+        self.publish_view(())
+        self.service_states.update({machine_watch.AWS_UNIT: "failed", machine_watch.ADMISSION_UNIT: "inactive"})
+        self.send_results["builds"] = (1, "QUEUED: waiting for session\n")
+        self.health_sample(START)
+        self.assertEqual(self.receivers(), ["bob", "builds", "bob", "builds"])
+        self.assertIn("build-admission.service is inactive", self.texts[0])
+        self.assertIn(f"Last healthy commit: {ADMISSION_COMMIT}", self.texts[0])
+        self.assertIn("aws-target.service is failed", self.texts[2])
+        self.assertIn(f"Last healthy commit: {AWS_COMMIT}", self.texts[2])
+        admission_key, aws_key = self.option("--key", 1), self.option("--key", 3)
+        self.assertNotEqual(admission_key, aws_key)
+        self.assertEqual(admission_key, self.option("--key", 0))
+        self.assertEqual(aws_key, self.option("--key", 2))
+
+        self.send_results["builds"] = (0, "SKIPPED: postmaster confirmed queue acceptance of entry first\n")
+        self.health_sample(START + 1)
+        self.assertEqual(self.receivers()[4:], ["builds", "builds"])
+        self.assertEqual([self.option("--key", index) for index in (4, 5)], [admission_key, aws_key])
+
+        self.send_results["builds"] = (0, "SKIPPED: postmaster confirmed delivery of entry second\n")
+        self.health_sample(START + 2)
+        self.health_sample(START + 3)
+        self.assertEqual(self.receivers()[6:], ["builds", "builds"])
+        self.assertEqual([self.option("--key", index) for index in (6, 7)], [admission_key, aws_key])
+
+        self.service_states.clear()
+        self.health_sample(START + 4)
+        self.service_states[machine_watch.AWS_UNIT] = "inactive"
+        self.send_results.clear()
+        self.health_sample(START + 5)
+        self.assertEqual(self.receivers()[8:], ["bob", "builds"])
+        self.assertNotEqual(self.option("--key"), aws_key)
+
+    def test_tick_and_pass_use_the_configured_deadlines(self) -> None:
+        self.health_sample(START + 5.5)
+        self.assertEqual(self.commands, [])
+        self.health_sample(START + 5.51)
+        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertIn("admission pass is older than 5.5 s", self.texts[-1])
+        self.write_pass(START + 105)
+        self.health_sample(START + 105)
+        self.assertEqual(len(self.commands), 2)
+        self.health_sample(START + 105.01)
+        self.assertEqual(self.receivers()[2:], ["bob", "builds"])
+        self.assertIn("AWS tick is older than 105 s", self.texts[-1])
+
+    def test_missing_aws_tick_waits_for_the_first_deadline(self) -> None:
+        (self.root / "targets/aws" / aws_target.TICK_HEALTH_NAME).unlink()
+        with mock.patch.object(machine_watch, "service_health", return_value=machine_watch.ServiceHealth("", 105)):
+            self.health_sample(START)
+        self.assertEqual(self.commands, [])
+        with mock.patch.object(machine_watch, "service_health", return_value=machine_watch.ServiceHealth("", 106)):
+            self.health_sample(START + 1)
+        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertIn("No AWS tick record after 105 s", self.texts[-1])
+
+    def test_missing_admission_pass_does_not_use_the_fresh_view(self) -> None:
+        self.publish_view(())
+        self.health_sample(START)
+        (self.root / "buildlog/admission/queue.json").unlink()
+        self.health_sample(START + 1)
+        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertIn("admission pass record is missing", self.texts[-1])
+        self.assertIn(f"Last healthy commit: {ADMISSION_COMMIT}", self.texts[-1])
+
+    def test_failed_tick_alert_has_its_own_switch(self) -> None:
+        self.service_states[machine_watch.AWS_UNIT] = "failed"
+        self.write_tick(START, "Tick timed out")
+
+        def allowed(number: int) -> bool:
+            return number != machine_watch.AWS_SERVICE_ALERT
+
+        with mock.patch.object(switch, "allowed", side_effect=allowed):
+            self.health_sample(START)
+        self.assertEqual(self.receivers(), ["bob", "builds"])
+        self.assertIn("AWS tick failed: Tick timed out", self.texts[-1])
+        self.assertIn(f"Last healthy commit: {AWS_COMMIT}", self.texts[-1])
+        self.assertTrue(self.option("--key").startswith("machine-watch-71-"))
+
+    def test_tick_journal_records_a_hold_failure_and_timeout(self) -> None:
+        directory = self.root / "journal"
+        settings = self.root / "config/aws_target.conf"
+        with mock.patch.object(aws_target, "key_refusal_holds", return_value=True):
+            held = aws_target.controller_tick(settings, directory)
+
+        def serve_tick(commit: str, run: mock.Mock) -> None:
+            while_once = iter((True, False))
+            with mock.patch.object(subprocess, "check_output", return_value=commit + "\n"):
+                self.assertEqual(aws_target.serve(settings, directory, run=run, pause=mock.Mock(),
+                    keep_running=while_once.__next__, code_version=lambda: "fixture",
+                    record_tick=aws_target.tick_journal(directory)), 0)
+
+        serve_tick(AWS_COMMIT, mock.Mock(return_value=subprocess.CompletedProcess([], held)))
+        self.assertEqual(aws_target.read_tick_health(directory)["failure"], "")
+        serve_tick(ADMISSION_COMMIT, mock.Mock(return_value=subprocess.CompletedProcess([], 4)))
+        failed = aws_target.read_tick_health(directory)
+        self.assertEqual(failed["commit"], ADMISSION_COMMIT)
+        self.assertEqual(failed["last_healthy_commit"], AWS_COMMIT)
+        self.assertEqual(failed["failure"], "Tick exited with status 4")
+        serve_tick(ADMISSION_COMMIT, mock.Mock(side_effect=subprocess.TimeoutExpired("tick", 45)))
+        self.assertEqual(aws_target.read_tick_health(directory)["failure"], "Tick timed out")
+
     def test_aws_switched_off_sends_nothing(self) -> None:
         notice = self.notice("claude-aws")
         self.publish_view((START,))
         self.assertFalse(mac_test.machine_switched_off("claude-aws"))
         _ = write_config_fixture(self.root / "config/build_targets.conf", "enabled.claude-aws=off\n")
         self.assertTrue(mac_test.machine_switched_off("claude-aws"))
+        self.service_states[machine_watch.AWS_UNIT] = "failed"
+        self.write_tick(START, "Tick timed out")
         for now in (START, START + notice, START + 2 * notice):
-            self.watch("claude-aws", now)
+            self.write_pass(now)
+            self.health_sample(now)
         self.assertEqual(self.commands, [])
+        self.assertNotIn(machine_watch.AWS_UNIT, self.service_queries)
         self.assertFalse((self.paths.state / "claude-aws.json").exists())
 
     def test_a_running_aws_gate_a_fixed_exclusion_or_a_stale_view_sends_nothing(self) -> None:
