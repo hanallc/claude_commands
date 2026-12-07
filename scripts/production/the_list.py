@@ -9264,7 +9264,8 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
         if change.source == _IMAGE_ANSWER_SOURCE:
             continue
         content = change.what
-        if isinstance(content, MarkedRead) or content == "Marked read":
+        if (isinstance(content, MarkedRead) or content == "Marked read"
+                or isinstance(content, QuestionRequestReceipt) and content.followup):
             read_times.append(change.time)
         elif isinstance(content, (QuestionAnswered, ReturnedAnswer)):
             identity = content.question_id if isinstance(content, QuestionAnswered) else content.identity
@@ -9326,6 +9327,30 @@ def feedback_recipient(item: ListItem) -> staff.StaffId:
     if item.question_kind is not NoQuestionItem.ORDINARY and not isinstance(item.owner, UnassignedOwner):
         return item.owner
     return item.producer
+
+
+def mark_read_after_action(keeper: staff.StaffId, identity: str, shown: ListItem) -> ListItem | None:
+    """Mark the answers and changes that the page showed as read after an action of nate.
+
+    `shown` is the item as the page showed it. The question state does not move.
+    An answer or change that the page did not show keeps the item unread.
+    """
+    current = load(keeper, identity)
+    if not (isinstance(current.unread_at, datetime) or unread_reply_times(current)
+            or ItemMark.NEW_ANSWER in current.marks):
+        return None
+    seen = max((change.time for change in shown.log), default=NoTimestamp.UNSET)
+    cutoff: Timestamp = NoTimestamp.UNSET
+
+    def edit(item: ListItem, _moment: datetime) -> ListItem:
+        nonlocal cutoff
+        if set(unread_reply_times(item)) - set(unread_reply_times(shown)) or any(
+                change not in shown.log and not is_page_source(change.source) for change in _unread_changes(item)):
+            return item
+        cutoff = seen
+        return _with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
+
+    return _change(keeper, identity, edit, MarkedRead(), PAGE_SOURCE, unread=False, reply_cutoff=lambda: cutoff).item
 
 
 def mark_read(keeper: staff.StaffId, identity: str, *, source: str,
@@ -10170,6 +10195,8 @@ class _ListQuestionStore:
         moment = now()
         if self.followup and item.state in (ItemState.NEW, ItemState.ANSWERED):
             item = _move_question(item, QuestionMove.FOLLOW_UP, ItemState.WORKING, moment, PAGE_SOURCE)
+        if self.followup:
+            item = _with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
         receipt = ItemChange(moment, QuestionRequestReceipt(request, question.question_id, self.followup), PAGE_SOURCE)
         _ = _save_page_request(_store(self.keeper), self.keeper, replace(item, log=(*item.log, receipt)), request)
 
