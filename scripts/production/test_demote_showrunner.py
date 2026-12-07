@@ -1010,7 +1010,8 @@ class ProfileDemotionTests(unittest.TestCase):
 
     def test_group_profile_changes_recover_as_one_operation(self) -> None:
         for direction, stop_at in (("demote", "registry"), ("demote", "staff"), ("restore", "registry"),
-                                   ("restore", "staff"), ("demote", "collision"), ("restore", "later edit")):
+                                   ("restore", "staff"), ("demote", "collision"), ("restore", "later edit"),
+                                   ("restore", "legacy destination"), ("restore", "no registry change")):
             with self.subTest(direction=direction, stop_at=stop_at), self.fixture() as case:
                 names = (case.child_name + "-alpha", case.child_name + "-beta")
                 children = tuple(case.retired_unit(name, "missing-" + name) for name in names)
@@ -1023,8 +1024,9 @@ class ProfileDemotionTests(unittest.TestCase):
                 triples = ("claude:sonnet:medium", "claude:opus:high")
                 models = models_registry.registry_path()
                 baseline = models.read_text() + "\n[roles]\nunit=claude:opus:high\n"
-                for key, value in zip(old_keys, triples, strict=True):
-                    baseline += f"{key}={value}\n"
+                if stop_at not in ("legacy destination", "no registry change"):
+                    for key, value in zip(old_keys, triples, strict=True):
+                        baseline += f"{key}={value}\n"
                 baseline += f"{neighbor_key}=claude:opus:low\n{worker_key}=codex:sol:medium\n"
                 if stop_at == "collision":
                     baseline += f"{new_keys[1]}=claude:opus:high\n"
@@ -1045,15 +1047,45 @@ class ProfileDemotionTests(unittest.TestCase):
                     code, _, errors = case.run_command()
                     self.assertEqual(code, 1, errors)
                     self.assertIn(demote.restore_line(case.journal()), errors)
+                    if stop_at in ("legacy destination", "no registry change"):
+                        self.assertEqual(models.read_text(), baseline)
+                        journal = case.journal()
+                        fields = cast(dict[str, object], json.loads(journal.read_text()))
+                        self.assertIn("profile_operation", fields)
+                        staff_path = Path(os.environ["STAFF_FILE"])
+                        receipt_dir = staff_path.with_name(staff_path.name + "-profiles")
+                        self.assertEqual(list(receipt_dir.glob("*.json")), [])
+                        if stop_at == "legacy destination":
+                            del fields["profile_operation"]
+                            write_text_atomic(journal, json.dumps(fields))
+                            edited = baseline + f"{old_keys[1]}=claude:opus:medium\n"
+                            write_text_atomic(models, edited)
+                            with (mock.patch.object(stop_resume, "stop") as stop,
+                                  self.assertRaisesRegex(staff.StaffRefused, str(children[1].id))):
+                                _ = demote.restore(journal)
+                            stop.assert_not_called()
+                            self.assertEqual(models.read_text(), edited)
+                            self.assertEqual(tuple(staff.by_id(row.id) for row in children),
+                                             tuple(replace(row, parent=staff.ReportsTo(case.parent.id)) for row in children))
+                        else:
+                            with (mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(case.child.current_session)) as stop,
+                                  mock.patch.object(herdr, "shared_session", return_value="fixture"),
+                                  mock.patch.object(herdr, "launch_agent",
+                                                    return_value=herdr.AgentLaunched("w1:p2", herdr.PromptSubmissionNotRequired()))):
+                                self.assertEqual(demote.restore(journal), 0)
+                            self.assertEqual(tuple(staff.by_id(row.id) for row in children), children)
+                            self.assertEqual(models.read_text(), baseline)
+                            self.assertEqual(list(receipt_dir.glob("*.json")), [])
+                        continue
                     self.assert_group_profiles(case, children, new_keys, old_keys, triples, case.parent.id)
 
-                target = staff.ProfileOperationStage.PUBLISHED if stop_at == "registry" else staff.ProfileOperationStage.COMPLETE
+                target = staff.ProfilePublished if stop_at == "registry" else staff.ProfileComplete
                 save_stage = staff.record_profile_stage
 
-                def interrupt(identity: str, stage: staff.ProfileOperationStage, revision: str = "") -> None:
-                    if stage == target:
+                def interrupt(identity: str, stage: staff.ProfilePublished | staff.ProfileComplete | staff.ProfileRejected) -> None:
+                    if isinstance(stage, target):
                         raise OSError(f"interrupt after {stop_at}")
-                    save_stage(identity, stage, revision)
+                    save_stage(identity, stage)
 
                 if direction == "demote":
                     with mock.patch.object(staff, "record_profile_stage", side_effect=interrupt):
@@ -1066,7 +1098,7 @@ class ProfileDemotionTests(unittest.TestCase):
                     case.start.assert_called_once()
                     self.assert_group_profiles(case, children, new_keys, old_keys, triples, case.parent.id)
                 else:
-                    with (mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(case.child.current_session)),
+                    with (mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(case.child.current_session)) as stop,
                           mock.patch.object(herdr, "shared_session", return_value="fixture"),
                           mock.patch.object(herdr, "launch_agent", side_effect=[
                               herdr.AgentLaunched("w1:p2", herdr.AgentNotStarted("fixture restart failed")),
@@ -1081,6 +1113,7 @@ class ProfileDemotionTests(unittest.TestCase):
                             self.assertEqual(tuple(staff.by_id(row.id) for row in children),
                                              tuple(replace(row, parent=staff.ReportsTo(case.parent.id)) for row in children))
                             launch.assert_not_called()
+                            stop.assert_not_called()
                             continue
                         with (mock.patch.object(staff, "record_profile_stage", side_effect=interrupt),
                               self.assertRaisesRegex(OSError, f"interrupt after {stop_at}")):

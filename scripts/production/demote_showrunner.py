@@ -224,9 +224,7 @@ def restore(path: Path) -> int:
         if profile_operation and not test_group:
             raise staff.StaffRefused(f"{source.id}: the saved test director group changed")
         if test_group:
-            current = staff.authority_snapshot().by_id(source.id)
-            if current is None or current.current_session != source.current_session or current.ownership != source.ownership:
-                raise staff.StaffRefused(f"{source.id}: the saved director's owner changed")
+            _ = staff.restore_profile_directors(profile_operation, source, children, validate_only=True)
         result = stop_resume.stop(source.current_session)
         if not isinstance(result, (stop_resume.Stopped, stop_resume.NotRunning)):
             return 1
@@ -276,7 +274,7 @@ def finish_demotion(child: Production, parent: Production, plan: Path) -> None:
     update_registration.remove_updates(child.owner)
 
 
-def apply(request: Demotion, path: Path, fields: dict[str, object]) -> int:
+def apply(request: Demotion, path: Path, fields: dict[str, object], record: staff.StaffSnapshot) -> int:
     completed = saved_step(fields)
     if completed < Step.DETACHED:
         if showrunners.main(["detach", request.child.name]) != 0:
@@ -299,12 +297,10 @@ def apply(request: Demotion, path: Path, fields: dict[str, object]) -> int:
             return 1
         save(path, fields, Step.STOPPED)
     if completed < Step.CONVERTED:
-        from scripts.production.development_roles import is_test_role
-
         profile_operation = cast(str, fields.get("profile_operation", ""))
         children = tuple(staff.StaffId(identity) for identity in cast(list[str], fields["directors"]))
-        if not profile_operation and is_test_role(request.child.name) and staff.test_director_group(
-                staff.authority_snapshot(), request.child.owner, request.parent.owner.id, children):
+        if not profile_operation and staff.test_director_group(
+                record, request.child.owner, request.parent.owner.id, children):
             profile_operation = uuid4().hex
             fields["profile_operation"] = profile_operation
             save(path, fields, Step.STOPPED)
@@ -398,7 +394,7 @@ def _main(argv: list[str]) -> int:
                   "launch": retained, "directors": [row.id for row in record.rows
                       if row.parent == staff.ReportsTo(request.child.owner.id) and row.kind in {"unit", "showrunner"}]}
         save(path, fields, Step.PREPARED)
-    return apply(request, path, fields)
+    return apply(request, path, fields, record)
 
 
 def main(argv: list[str]) -> int:

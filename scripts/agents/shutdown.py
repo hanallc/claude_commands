@@ -1135,18 +1135,7 @@ def main(argv: list[str] | None = None) -> int:
                                         options.who, options.account or "")
             return int(isinstance(result, remote_control.Failed))
         if options.command == "rename":
-            pending = staff.pending_profile_rename(options.old, options.new) if is_test_role(options.new) else None
-            producer = pending.kind == "producer" if pending is not None else (
-                producer_lifecycle.pending_rename(options.old) or producer_lifecycle.pending_admission(options.old)
-                or producer_lifecycle.lookup(options.old, staff.initial_snapshot()) is not None)
-            if producer:
-                if options.to_doc or options.to_branch:
-                    raise ValueError("producer rename keeps the document folder and has no branch option")
-                if pending is not None:
-                    _ = staff.recover_profile_rename(options.old, options.new)
-                return producer_lifecycle.rename(options.old, options.new, rename_repair_displays)
-            return rename_named_member(options.old, options.new, to_doc=options.to_doc or "",
-                                       to_branch=options.to_branch or "")
+            return _rename_command(options)
         if options.command == "retire":
             return _retire_member(options)
         if options.command in ("pause", "exit", "resume"):
@@ -4239,8 +4228,10 @@ def rename_qualified_workers(owner: staff.StaffRow) -> bool:
 def rename_showrunner_log(row: staff.StaffRow, name: str, document: Path) -> staff.StaffRow:
     """Keep the original log accessible until the staff row points to its new name."""
     folder = session_staff.showrunner_folder(document)
-    with exclusive(live_paths_lock_file(folder)), ExitStack() as locks:
-        current = staff.by_id(row.id)
+    with ExitStack() as locks:
+        _ = locks.enter_context(exclusive(live_paths_lock_file(folder)))
+        record = staff.snapshot()
+        current = record.by_id(row.id)
         if current is None or (current.name, current.showrunner_log, current.doc) != (row.name, row.showrunner_log, row.doc):
             raise RenameRefused(f"{row.id}: the staff name, log, or document changed during rename")
         source = session_staff.showrunner_log(document, row.showrunner_log, folder)
@@ -4251,9 +4242,12 @@ def rename_showrunner_log(row: staff.StaffRow, name: str, document: Path) -> sta
         if not replacements or row.name == name:
             filename = f"{name}-log{source.suffix}"
         target = source.with_name(filename)
-        if target == source:
-            return staff.rename(row.id, name, showrunner_log=staff.ShowrunnerLog(source.relative_to(folder)))
         binding = staff.ShowrunnerLog(target.relative_to(folder))
+        move_profile = row.name != name and _test_profile_rename(row, name, record)
+        if target == source:
+            if move_profile:
+                locks.close()
+            return staff.rename(row.id, name, showrunner_log=binding)
         if session_staff.showrunner_log(document, binding, folder) != target:
             raise RenameRefused(f"{target}: the new log path is a symbolic link")
         relative = binding.path.as_posix()
@@ -4268,6 +4262,9 @@ def rename_showrunner_log(row: staff.StaffRow, name: str, document: Path) -> sta
             os.link(source, target)
             linked = True
             sync_folder(source.parent)
+        if move_profile:
+            locks.close()
+            return _rename_test_showrunner_log(row, name, binding, linked=linked)
         try:
             renamed = staff.rename(row.id, name, showrunner_log=binding)
         except BaseException:
@@ -4275,15 +4272,29 @@ def rename_showrunner_log(row: staff.StaffRow, name: str, document: Path) -> sta
             if saved is not None:
                 if saved.showrunner_log == binding:
                     source.unlink(missing_ok=True)
-                elif (linked and saved.showrunner_log == row.showrunner_log
-                      and not (is_test_role(row.name) and is_test_role(name)
-                               and staff.pending_profile_rename(row.id, name) is not None)):
+                elif linked and saved.showrunner_log == row.showrunner_log:
                     target.unlink()
             raise
         if source.exists():
             source.unlink()
             sync_folder(source.parent)
         return renamed
+
+
+def _rename_test_showrunner_log(row: staff.StaffRow, name: str, binding: staff.ShowrunnerLog, *,
+                                linked: bool) -> staff.StaffRow:
+    try:
+        renamed = staff.rename(row.id, name, showrunner_log=binding)
+    except BaseException:
+        saved = staff.by_id(row.id)
+        if saved is not None and saved.showrunner_log == binding:
+            _finish_renamed_log(row, saved)
+        elif (linked and saved is not None and saved.showrunner_log == row.showrunner_log
+              and staff.pending_profile_rename(row.id, name) is None):
+            _finish_renamed_log(replace(row, showrunner_log=binding), saved)
+        raise
+    _finish_renamed_log(row, renamed)
+    return renamed
 
 
 def log_name_differs(log: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled, name: str) -> bool:
@@ -4379,23 +4390,35 @@ def _finish_renamed_log(previous: staff.StaffRow, current: staff.StaffRow) -> No
             if source.samefile(target):
                 source.unlink()
                 sync_folder(source.parent)
+            else:
+                print(f"anomaly: {source} and {target} contain separate log files", file=sys.stderr)
+
+
+def _test_profile_rename(row: staff.StaffRow, new: str, record: staff.StaffSnapshot) -> bool:
+    if row.kind not in ("producer", "showrunner", "unit") or not (is_test_role(row.name) and is_test_role(new)):
+        return False
+    parent = record.parent_of(row)
+    return ((parent is None or is_test_role(parent.name))
+            and (row.kind != "showrunner" or all(is_test_role(child.name) for child in record.rows
+                                                if child.kind == "unit" and child.parent == staff.ReportsTo(row.id))))
 
 
 def _recover_named_profile_rename(old: str, new: str) -> staff.StaffRow | None:
-    """Recover a profile rename before selecting the member by name."""
-    if not is_test_role(new) or (previous := staff.pending_profile_rename(old, new)) is None:
+    """Recover a profile rename for the selected staff ID."""
+    identity = staff.StaffId(old)
+    if (previous := staff.pending_profile_rename(identity, new)) is None:
         return None
     if previous.kind != "showrunner":
-        with staff.row_operation(previous.id):
-            return staff.recover_profile_rename(old, new)
+        with staff.row_operation(identity):
+            return staff.recover_profile_rename(identity, new)
     if not isinstance(previous.doc, staff.DocUnfilled) and previous.doc.machine != remote.local_machine():
         raise RenameRefused(f"{previous.name}: run rename on {previous.doc.machine}")
 
     from scripts.production import change_review
 
     def recover() -> staff.StaffRow | None:
-        recovered = staff.recover_profile_rename(old, new)
-        current = staff.by_id(previous.id)
+        recovered = staff.recover_profile_rename(identity, new)
+        current = staff.by_id(identity)
         if current is not None and current.name == new:
             _finish_renamed_log(previous, current)
         return recovered
@@ -4409,8 +4432,19 @@ def _recover_named_profile_rename(old: str, new: str) -> staff.StaffRow | None:
 
 def rename_apply(old: str, new: str, *, to_doc: str = "", to_branch: str = "") -> RenamePlan:
     """Rename worker panes before the owner, then repair the other displays."""
-    recovered = _recover_named_profile_rename(old, new)
-    request = rename_plan(recovered.id if recovered is not None else old, new, to_doc=to_doc, to_branch=to_branch)
+    recovered = None
+    if is_test_role(new):
+        record = staff.snapshot()
+        with staff.supplied_snapshot(record):
+            request = rename_plan(old, new, to_doc=to_doc, to_branch=to_branch)
+        row = request.member
+        if ((old in (row.id, row.current_session) or all(is_test_role(part) for part in old.split("/")))
+                and _test_profile_rename(row, request.name, record)):
+            recovered = _recover_named_profile_rename(row.id, request.name)
+            if recovered is not None:
+                request = rename_plan(recovered.id, new, to_doc=to_doc, to_branch=to_branch)
+    else:
+        request = rename_plan(old, new, to_doc=to_doc, to_branch=to_branch)
     if request.member.kind == "unit":
         return rename_apply_unit(request)
     with staff.operation():
@@ -4680,6 +4714,25 @@ def rename_named_member(old: str, new: str, *, to_doc: str = "", to_branch: str 
             return 1
         return 0
     return staff.cli_result(run)
+
+
+def _rename_command(options: CommandLine) -> int:
+    old, new = options.old, options.new
+    source = None
+    if not (producer_lifecycle.pending_rename(old) or producer_lifecycle.pending_admission(old)):
+        source = producer_lifecycle.lookup(old, staff.initial_snapshot())
+        if source is None:
+            return rename_named_member(old, new, to_doc=options.to_doc or "", to_branch=options.to_branch or "")
+    if options.to_doc or options.to_branch:
+        raise ValueError("producer rename keeps the document folder and has no branch option")
+
+    def repair_producer_displays(row: staff.StaffRow) -> bool:
+        if (is_test_role(new) and is_test_role(row.name)
+                and (is_test_role(old) or source is not None and is_test_role(source.name))):
+            _ = staff.recover_profile_rename(row.id, new)
+        return rename_repair_displays(row)
+
+    return producer_lifecycle.rename(old, new, repair_producer_displays)
 
 
 if __name__ == "__main__":

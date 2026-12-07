@@ -42,7 +42,7 @@ from scripts.herdr.herdr import HerdrPlace
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib import (
     atomic_file, build_folder_lock, build_folders, build_copies, build_copies_test_support, conf, git_files,
-    merged_branch, origin_deletion, process_group, process_start, scratch, unit_runs,
+    merged_branch, models_registry, origin_deletion, process_group, process_start, scratch, unit_runs,
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
@@ -5074,24 +5074,50 @@ print(json.dumps(profiles))
     def test_unit_and_worker_rename_keep_their_profiles(self) -> None:
         owner = fixture_member("showrunner", name=self.prefix + "owner")
         unit = fixture_member("unit", name=self.prefix + "unit", parent=owner.id)
+        namesake_owner = fixture_member("showrunner", name=self.prefix + "namesake-owner")
+        namesake = fixture_member("unit", name=self.prefix + "shared-name", parent=namesake_owner.id)
+        unique = fixture_member("unit", name=self.prefix + "unique-name", parent=owner.id)
         worker = fixture_worker(self.prefix + "worker", unit.id)
         worker = staff.set_worker_role(worker.id, staff.KnownWorkerRole("review"))
         control = fixture_member("unit", name="control-old", parent=owner.id)
         unit_key, worker_key = f"unit.{unit.name}", f"worker.{worker.id}"
+        unique_key, namesake_key = f"unit.{unique.name}", f"unit.{namesake_owner.name}/{namesake.name}"
         new_unit = self.prefix + "renamed-unit-member"
         _ = write_registry(self.registry, {"roles": {
             unit_key: "claude:opus:high", worker_key: "codex:gpt-test:medium", "unit.control-old": "claude:haiku:low",
+            unique_key: "claude:opus:low", namesake_key: "claude:sonnet:medium",
         }})
-        for row, target in ((unit, new_unit), (worker, self.prefix + "renamed-worker"), (control, "control-new")):
+        for row, target in ((unit, new_unit), (unique, namesake.name), (worker, self.prefix + "renamed-worker"),
+                            (control, "control-new")):
             result = self.invoke_rename(row.id, target)
             self.assertEqual(result.returncode, 0, result.stderr)
         saved = self.registry.read_text(encoding="utf-8").splitlines()
         self.assertFalse(any(line.startswith(unit_key + "=") for line in saved))
+        self.assertFalse(any(line.startswith((unique_key + "=", f"unit.{namesake.name}=")) for line in saved))
         self.assertIn("unit.control-old=claude:haiku:low", saved)
         self.assertEqual(staff.by_id(control.id), replace(control, name="control-new", former_names=(control.name,)))
-        self.assertEqual(self.resolve_profiles(unit, worker), [
+        self.assertEqual(self.resolve_profiles(unit, worker, unique, namesake), [
             [f"unit.{new_unit}", "claude:opus:high", ""], [worker_key, "codex:gpt-test:medium", ""],
+            [f"unit.{owner.name}/{namesake.name}", "claude:opus:low", ""], [namesake_key, "claude:sonnet:medium", ""],
         ])
+
+    def test_live_rename_to_a_test_name_skips_profile_receipts(self) -> None:
+        runner = fixture_member("showrunner", name=self.prefix + "gate-owner")
+        live = fixture_member("unit", name="control-live", parent=runner.id)
+        test = fixture_member("unit", name=self.prefix + "gate-source", parent=runner.id)
+        live_target, test_target = self.prefix + "from-live", self.prefix + "from-test"
+        _ = write_registry(self.registry, {"roles": {
+            f"unit.{live.name}": "claude:haiku:high", f"unit.{test.name}": "claude:opus:high",
+        }})
+        for member, target, queries in ((live, live_target, 0), (test, test_target, 1)):
+            with (self.subTest(source=member.name),
+                  mock.patch.object(staff, "pending_profile_rename", wraps=staff.pending_profile_rename) as pending):
+                result = self.invoke_rename(member.id, target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(pending.call_count, queries)
+        self.assertEqual(staff.by_id(live.id), replace(live, name=live_target, former_names=(live.name,)))
+        self.assertIn(f"unit.{live.name}=claude:haiku:high", self.registry.read_text(encoding="utf-8"))
+        self.assertEqual(self.resolve_profiles(test), [[f"unit.{test_target}", "claude:opus:high", ""]])
 
     def test_rename_collision_keeps_the_original_profiles(self) -> None:
         old, new = self.prefix + "collision-source", self.prefix + "collision-target"
@@ -5135,14 +5161,26 @@ print(json.dumps(profiles))
             f"showrunner.{old}": "claude:opus:high", "showrunner.control-old": "claude:haiku:low",
         }})
         real_write = atomic_file.write_text_atomic
+        publish = models_registry.publish_profile_ownership
+
+        def publish_with_log_unlocked(*arguments: object, **options: object) -> str:
+            descriptor = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(descriptor)
+            return cast(Callable[..., str], publish)(*arguments, **options)
 
         def fail_staff_write(path: Path, contents: str, **options: object) -> None:
             if path == self.staff_file:
                 raise OSError("interrupted the staff publication")
             cast(Callable[..., None], real_write)(path, contents, **options)
 
-        with mock.patch.object(atomic_file, "write_text_atomic", side_effect=fail_staff_write):
+        with (mock.patch.object(atomic_file, "write_text_atomic", side_effect=fail_staff_write),
+              mock.patch.object(models_registry, "publish_profile_ownership", side_effect=publish_with_log_unlocked)
+              as publication):
             result = self.invoke_rename(old, new)
+        publication.assert_called_once()
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("interrupted the staff publication", result.stderr)
         self.assertEqual(staff.by_id(owner.id), owner)

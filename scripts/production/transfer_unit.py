@@ -14,6 +14,7 @@ from typing import cast
 
 
 from scripts.production import add_unit, showrunners, staff, staff_move, staff_sources
+from scripts.production.development_roles import is_test_role
 from scripts.production.production_doc import Production, Refusal, read_production
 
 
@@ -38,33 +39,64 @@ def build(from_name: str, given: str, to_name: str) -> UnitTransfer:
     return UnitTransfer(found.row, parent.row, receiving, found.row.name)
 
 
+def _test_transfer_parents(from_name: str, to_name: str, record: staff.StaffSnapshot,
+                           ) -> tuple[staff.StaffRow, staff.StaffRow] | None:
+    try:
+        giving = showrunners.owner_for(from_name, record)
+        receiving = showrunners.owner_for(to_name, record)
+    except ValueError:
+        return None
+    if not (is_test_role(giving.name) and is_test_role(receiving.name)):
+        return None
+    return giving, receiving
+
+
 def apply(from_name: str, unit: str, to_name: str) -> UnitTransfer:
-    saved = staff.recover_profile_transfer(from_name, unit, to_name)
-    request = (UnitTransfer(saved.member, saved.parent, read_production(saved.parent), saved.member.name)
-               if saved is not None else build(from_name, unit, to_name))
+    selectors = None
+    if is_test_role(unit):
+        record = staff.snapshot()
+        parents = _test_transfer_parents(from_name, to_name, record)
+        recovered = None if parents is None else staff.recover_profile_transfer(parents[0].id, unit, parents[1].id)
+        if recovered is None:
+            with staff.supplied_snapshot(record):
+                request = build(from_name, unit, to_name)
+        else:
+            assert parents is not None
+            receiving = parents[1]
+            request = UnitTransfer(recovered.member, receiving, read_production(receiving), recovered.member.name)
+        if parents is not None and is_test_role(request.member.name):
+            selectors = parents[0].id, request.member.id, request.parent.id
+    else:
+        request = build(from_name, unit, to_name)
     with staff.row_operation(str(request.member.id)):
-        changed = request.member.parent != staff.ReportsTo(request.parent.id)
+        saved = staff.recover_profile_transfer(*selectors) if selectors is not None else None
+        changed = saved is None and request.member.parent != staff.ReportsTo(request.parent.id)
+        if saved is not None:
+            request = UnitTransfer(saved.member, request.parent, request.receiving, saved.member.name)
         if changed:
             assert isinstance(request.member.unit_type, staff.UnitDetails)
             add_unit.require_serving_merge_unit(request.receiving, request.member.unit_type.value,
                                                  add_unit.document_paths(request.receiving))
             _ = staff.move(request.member.id, staff.ReportsTo(request.parent.id))
-        if changed or saved is not None:
-            saved = staff.recover_profile_transfer(from_name, unit, to_name)
-        notify = changed if saved is None else not saved.notified
-        notified = saved is not None and saved.notified
+            if selectors is not None:
+                saved = staff.recover_profile_transfer(*selectors)
+        notified = saved is not None and saved.notice == staff.ProfileNoticeState.ACCEPTED
+        notify = changed if saved is None else not notified
         if notify:
+            if saved is not None and saved.notice == staff.ProfileNoticeState.UNSENT:
+                staff.record_profile_transfer_delivery(saved.operation, staff.ProfileNoticeState.STARTED)
+            delivery = {"delivery_id": f"profile-transfer:{saved.operation}"} if saved is not None else {}
             notice = showrunners.send_to_address(
                 str(request.member.id), f"transfer:{request.member.id}:{request.parent.id}",
-                f"Your unit now belongs to production {request.receiving.name}.", recipient=request.unit)
+                f"Your unit now belongs to production {request.receiving.name}.", recipient=request.unit, **delivery)
             for line in notice.lines:
                 print(line)
             if saved is not None and not notice.failed:
-                staff.record_profile_transfer_delivery(saved.operation)
+                staff.record_profile_transfer_delivery(saved.operation, staff.ProfileNoticeState.ACCEPTED)
                 notified = True
         place_unit(from_name, request)
         if saved is not None and notified:
-            staff.record_profile_transfer_delivery(saved.operation, placed=True)
+            staff.record_profile_transfer_delivery(saved.operation, staff.ProfileNoticeState.PLACED)
         print("done" if changed or notify else "unchanged")
         return request
 

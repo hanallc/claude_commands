@@ -15,7 +15,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 from enum import StrEnum
@@ -389,11 +389,32 @@ def _profile_keys(role: str, name: str, parent: str, staff_id: str, task: str,
     return (qualified_key, bare_key, default_key) if unique_name else (qualified_key, default_key)
 
 
-def _unit_address(record: staff.StaffSnapshot, row: staff.StaffRow) -> str:
+def _unit_parent(record: staff.StaffSnapshot, row: staff.StaffRow) -> staff.StaffRow:
     parent = record.parent_of(row)
     if parent is None or parent.kind != "showrunner":
         raise ValueError(f"unit {row.name!r} ({row.id}) has no verified showrunner")
-    return f"{parent.name}/{row.name}"
+    return parent
+
+
+def _unit_address(record: staff.StaffSnapshot, row: staff.StaffRow) -> str:
+    return f"{_unit_parent(record, row).name}/{row.name}"
+
+
+def _unit_namesakes(record: staff.StaffSnapshot, row: staff.StaffRow,
+                    members: Sequence[staff.StaffRow]) -> tuple[staff.StaffRow, ...]:
+    namesakes = tuple(other for other in members if other.kind == "unit" and other.name == row.name)
+    if any(other.id != row.id and other.parent == row.parent for other in namesakes):
+        raise ValueError(f"unit address {_unit_address(record, row)!r} has multiple owners")
+    return namesakes
+
+
+def member_profile_keys(record: staff.StaffSnapshot, row: staff.StaffRow) -> tuple[str, ...]:
+    """Return the named keys a staff row can own in this snapshot."""
+    if row.kind == "unit":
+        parent = _unit_parent(record, row)
+        unique = len(_unit_namesakes(record, row, record.rows)) == 1
+        return _profile_keys("unit", row.name, parent.name, row.id, "", unique)[:-1]
+    return _profile_keys(row.kind, row.name, "", row.id, "", True)[:-1]
 
 
 class ProfileChangePending(ValueError):
@@ -448,21 +469,20 @@ def resolve_profile_owner(role: str, selector: str,
         owner = matches[0]
     parent = record.parent_of(owner)
     parent_name = parent.name if parent is not None else ""
-    namesakes = [row for row in (record.rows if is_test_role(owner.name) and kind == "unit" else members)
-                 if row.kind == kind and row.name == owner.name]
-    unique_name = len(namesakes) == 1
     if kind == "unit":
-        _ = _unit_address(record, owner)
-        if not unique_name and any(row.id != owner.id and row.parent == owner.parent for row in namesakes):
-            raise ValueError(f"unit address {_unit_address(record, owner)!r} has multiple owners")
-    elif kind == "worker":
+        _ = _unit_parent(record, owner)
+        namesakes = _unit_namesakes(record, owner, record.rows if is_test_role(owner.name) else members)
+    else:
+        namesakes = tuple(row for row in members if row.kind == kind and row.name == owner.name)
+    unique_name = len(namesakes) == 1
+    if kind == "worker":
         if not isinstance(owner.role, staff.KnownWorkerRole):
             raise ValueError(f"worker {owner.id} has no known pass")
         actual_task = _WORKER_TASKS.get(owner.role.value, "")
         if not actual_task or (task and task != actual_task):
             raise ValueError(f"worker {owner.id} does not own pass {task or owner.role.value}")
         task = actual_task
-    elif not unique_name:
+    elif kind != "unit" and not unique_name:
         raise ValueError(f"{kind} name {owner.name!r} has multiple owners")
     keys = _profile_keys(kind, owner.name, parent_name, owner.id, task, unique_name)
     key = keys[-2] if kind == "unit" and unique_name else keys[0]
@@ -598,21 +618,26 @@ def _edit_profiles(text: str, changes: tuple[registry_rows.RowChange, ...]) -> s
 
 
 def matches_profile_ownership(path: Path, transitions: Sequence[staff.ProfileRowTransition], *, after: bool) -> bool:
+    from scripts.production import staff
+
     values = registry_rows.values(conf_reads.read_text(path))
-    return all(values.get((row.section, row.key)) == (row.after if after else row.before) for row in transitions)
+    return all(staff.profile_row_presence(values.get((row.section, row.key))) == (row.after if after else row.before)
+               for row in transitions)
 
 
 def publish_profile_ownership(path: Path, transitions: tuple[staff.ProfileRowTransition, ...],
                               operation: str, members: Sequence[str],
                               already_published: Callable[[], bool]) -> str:
     """Publish one conditional edit and return the revision of the saved registry."""
+    from scripts.production import staff
+
     text = conf_reads.read_text(path)
     changes = tuple(registry_rows.RowChange(row.section, row.key,
-                                          "" if row.after is None else f"{row.key}={row.after}")
+                                          f"{row.key}={row.after.value}" if isinstance(row.after, staff.ProfileRowPresent) else "")
                     for row in transitions if row.before != row.after)
     if not changes:
         if not matches_profile_ownership(path, transitions, after=False):
-            raise ValueError(f"profile rows changed for {', '.join(members)}")
+            raise staff.ProfileRowsChanged("profile rows changed")
         return _revision(text)
     addresses = tuple((row.section, row.key) for row in transitions)
     before = tuple(row.before for row in transitions)
@@ -622,22 +647,25 @@ def publish_profile_ownership(path: Path, transitions: tuple[staff.ProfileRowTra
         if already_published():
             return latest
         values = registry_rows.values(latest)
-        found = tuple(values.get(address) for address in addresses)
+        found = tuple(staff.profile_row_presence(values.get(address)) for address in addresses)
         if found == after:
             return latest
         if found != before:
-            raise ValueError(f"profile rows changed for {', '.join(members)}")
+            raise staff.ProfileRowsChanged("profile rows changed")
         return _edit_profiles(latest, changes)
 
+    confirmed_revision = ""
+
+    def confirm(revision: str) -> None:
+        nonlocal confirmed_revision
+        confirmed_revision = revision
+
     saved = save_registry(path, text, _edit_profiles(text, changes), f"move role profiles {operation}",
-                          edit_latest=edit_latest, publish_conditionally=True, profile_operation=operation)
+                          edit_latest=edit_latest, publish_conditionally=True, profile_operation=operation,
+                          confirm_revision=confirm)
     if saved.publication in (RegistryPublication.DEFERRED, RegistryPublication.UNCONFIRMED):
         raise OSError(f"profile publication pending for {', '.join(members)}: {saved.detail}")
-    if saved.publication == RegistryPublication.SHARED:
-        repository = _publish_repository(path)
-        if isinstance(repository, SharedRegistry):
-            return _git(repository.repository, "rev-parse", "HEAD")
-    return _revision(saved.text)
+    return confirmed_revision if saved.publication == RegistryPublication.SHARED else _revision(saved.text)
 
 
 def prepare_profile_edit(role: str, owner: ProfileOwner, task: str,
@@ -1116,9 +1144,10 @@ def _fast_forward(repo: Path, path: Path, target: str, *, registry_already_share
             raise OSError(f"registry fast-forward failed for {path}: {error}") from error
 
 
-def _reconcile_shared(repo: Path, path: Path, target: str, expected_head: str) -> bool:
+def _reconcile_shared(repo: Path, path: Path, target: str, expected_head: str, *,
+                      keep_local_rows: bool = False) -> bool:
     try:
-        _fast_forward(repo, path, target, registry_already_shared=True, expected_head=expected_head)
+        _fast_forward(repo, path, target, registry_already_shared=not keep_local_rows, expected_head=expected_head)
     except OSError as error:
         raise OSError(f"{path} is shared, but local reconciliation failed: {error}") from error
     return True
@@ -1154,10 +1183,28 @@ def _catalog_replay(before: str, written: str, catalog: list[registry_rows.RowCh
     return replay
 
 
+class PublishedRegistryUpdate(NamedTuple):
+    changed: bool
+    revision: str
+
+
+@contextmanager
+def _registry_publication_lock(path: Path) -> Generator[None]:
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_rows.RegistryReplay, *,
-             edit_after_fetch: Callable[[str], str] | None = None) -> bool:
+             edit_after_fetch: Callable[[str], str] | None = None,
+             local_lock: Path | None = None) -> PublishedRegistryUpdate:
     from scripts.lib import land_main, waiting_rows
-    head_and_branch = _git(repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
+
+    def local_edit() -> AbstractContextManager[None]:
+        return _registry_publication_lock(local_lock) if local_lock is not None else nullcontext()
+
+    with local_edit():
+        head_and_branch = _git(repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
     if len(head_and_branch) != 2 or not head_and_branch[1].startswith("refs/heads/"):
         raise OSError("registry publication refused: HEAD is not on a branch")
     base, reference = head_and_branch
@@ -1167,15 +1214,22 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
     except OSError as error:
         raise OSError(f"registry publication refused: fetch failed: {error}") from error
     try:
-        _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
+        with local_edit():
+            _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
+            if foreign := _git(repo, "rev-list", "--abbrev-commit", f"{remote}..HEAD").split():
+                raise OSError(f"registry publication refused: HEAD has {len(foreign)} commits that are not on "
+                              + f"origin/{branch}: {' '.join(foreign[:5])}")
     except FastForwardCheckFailed as error:
         raise OSError(f"registry publication refused: fast-forward check failed: {error}") from error
-    if foreign := _git(repo, "rev-list", "--abbrev-commit", f"{remote}..HEAD").split():
-        raise OSError(f"registry publication refused: HEAD has {len(foreign)} commits that are not on "
-                      + f"origin/{branch}: {' '.join(foreign[:5])}")
+
+    def reconcile(confirmed: str, expected_head: str) -> PublishedRegistryUpdate:
+        with local_edit():
+            changed = _reconcile_shared(repo, path, confirmed, expected_head, keep_local_rows=local_lock is not None)
+            return PublishedRegistryUpdate(changed, confirmed)
+
     last_error = ""
     for attempt in range(3):
-        with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
+        with local_edit(), waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
             journal.restore(repo, "HEAD")
             base = _git(repo, "rev-parse", "HEAD")
             previous = _git(repo, "show", f"{base}:{REGISTRY_PATH}", strip_output=False)
@@ -1185,12 +1239,12 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
                 if edit_after_fetch(previous) == previous:
                     if contents != latest:
                         raise ValueError("the local configuration differs from the confirmed profile")
-                    return False
+                    return PublishedRegistryUpdate(False, base)
             else:
                 contents = registry_text(path)
-        if not registry_rows.changes(previous, contents):
-            return False
-        commit = _registry_commit(repo, base, registry_rows.space_groups(contents), description)
+            if not registry_rows.changes(previous, contents):
+                return PublishedRegistryUpdate(False, base)
+            commit = _registry_commit(repo, base, registry_rows.space_groups(contents), description)
         try:
             landed = land_main.land(repo, commit, branch)
         except (OSError, land_main.LandError) as error:
@@ -1207,23 +1261,24 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
             if shared:
                 if edit_after_fetch is not None and edit_after_fetch(remote_text) != remote_text:
                     raise ValueError("the shared configuration changed after publication")
-                return _reconcile_shared(repo, path, remote, base)
+                return reconcile(remote, base)
             try:
                 if attempt < 2:
-                    _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
+                    with local_edit():
+                        _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
             except OSError as retry_error:
                 last_error = f"retry fast-forward check failed: {retry_error}"
                 break
             continue
         if isinstance(landed.hook, land_main.HookFailed):
             print(land_main.hook_report(landed.hook), file=sys.stderr)
+        confirmed = commit
         if edit_after_fetch is not None and isinstance(landed.push, land_main.AlreadyLanded):
-            remote = _fetch(repo, branch)
-            remote_text = _git(repo, "show", f"{remote}:{REGISTRY_PATH}", strip_output=False)
+            confirmed = _fetch(repo, branch)
+            remote_text = _git(repo, "show", f"{confirmed}:{REGISTRY_PATH}", strip_output=False)
             if edit_after_fetch(remote_text) != remote_text:
                 raise ValueError("the shared configuration changed after publication")
-            return _reconcile_shared(repo, path, remote, base)
-        return _reconcile_shared(repo, path, commit, base)
+        return reconcile(confirmed, base)
     state = "is edited but not shared; " if edit_after_fetch is None else ""
     raise OSError(f"{path}: {state}publish failed after at most 3 tries: {last_error}")
 
@@ -1262,7 +1317,7 @@ def publish_pending(registry: Path, *, leave_to_merge: bool = False) -> bool:
                 return False
         lock = locks.enter_context(_publish_lock_path(target, path).open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _publish(target.repository, path, "rows written while main was busy", registry_rows.replay_pending)
+        return _publish(target.repository, path, "rows written while main was busy", registry_rows.replay_pending).changed
 
 
 class RegistryPublication(StrEnum):
@@ -1291,7 +1346,7 @@ def store_registry(registry: Path, before: str, after: str, description: str, *,
 def save_registry(registry: Path, before: str, after: str, description: str, *,
                   additive_catalog: bool = False, edit_latest: Callable[[str], str] | None = None,
                   read_after_failed_publish: bool = False, publish_conditionally: bool = False,
-                  profile_operation: str = "") -> SavedRegistry:
+                  profile_operation: str = "", confirm_revision: Callable[[str], None] | None = None) -> SavedRegistry:
     """Return the local save and the outcome of publication."""
     path = registry.resolve()
     changes = [row for row in registry_rows.changes(before, after)
@@ -1318,7 +1373,8 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     shared = isinstance(target, SharedRegistry) and path == DEFAULT_PATH.resolve()
     if (publish_conditionally and edit_latest is not None and shared and isinstance(target, SharedRegistry)
             and publish not in ("0", "later")):
-        return _save_conditional_registry(target, path, description, edit_latest)
+        return _save_conditional_registry(target, path, description, edit_latest, profile_operation=profile_operation,
+                                          confirm_revision=confirm_revision)
     with ExitStack() as locks:
         lock = locks.enter_context(lock_path.open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1370,22 +1426,26 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
 
 
 def _save_conditional_registry(target: SharedRegistry, path: Path, description: str,
-                               edit_latest: Callable[[str], str]) -> SavedRegistry:
+                               edit_latest: Callable[[str], str], *, profile_operation: str,
+                               confirm_revision: Callable[[str], None] | None) -> SavedRegistry:
     """Validate against the shared tip before committing a conditional row edit."""
     from scripts.lib import main_push_lock
 
     try:
         with ExitStack() as locks:
-            if _on_main(target):
-                locks.enter_context(main_push_lock.main_push_lock(target.repository))
-            lock = locks.enter_context(_publish_lock_path(target, path).open("a"))
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock_path = _publish_lock_path(target, path)
+            if not profile_operation:
+                if _on_main(target):
+                    locks.enter_context(main_push_lock.main_push_lock(target.repository))
+                locks.enter_context(_registry_publication_lock(lock_path))
             if main_push_lock.merge_running(target.repository):
                 return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.UNCONFIRMED,
                                      "retry the same edit after the running merge")
-            changed = _publish(target.repository, path, description, registry_rows.replay_pending,
-                               edit_after_fetch=edit_latest)
-            return SavedRegistry(conf_reads.read_text(path), changed, RegistryPublication.SHARED)
+            result = _publish(target.repository, path, description, registry_rows.replay_pending,
+                              edit_after_fetch=edit_latest, local_lock=lock_path if profile_operation else None)
+            if confirm_revision is not None:
+                confirm_revision(result.revision)
+            return SavedRegistry(conf_reads.read_text(path), result.changed, RegistryPublication.SHARED)
     except (OSError, subprocess.SubprocessError) as error:
         return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.UNCONFIRMED,
                              " ".join(str(error).splitlines()))
