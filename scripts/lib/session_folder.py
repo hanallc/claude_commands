@@ -35,13 +35,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import atomic_file, conf
+from scripts.lib import atomic_file, build_folders, conf
 
 if TYPE_CHECKING:
     from scripts.message import session_records
     from scripts.production import staff
 
 ROOT_ENV = "SESSION_TEMP_ROOT"
+# A fixture can clear the environment after the gate starts the module.
+_INHERITED_MODULE_TEMP_DIR = os.environ.get(build_folders.GATE_MODULE_TEMP_DIR)
 # Tests point the former root elsewhere.
 FORMER_ROOT_ENV = "SESSION_FORMER_ROOT"
 FORMER_ROOT = Path("/tmp/claude/session")
@@ -86,10 +88,12 @@ class ClaudeLaunch:
 
 
 def configured_root(environment: Mapping[str, str] = os.environ) -> Path:
-    """The session root from the environment or build_folders.conf, not yet checked."""
+    """Select the session root before checking the directory."""
     from_environment = environment.get(ROOT_ENV) or os.environ.get(ROOT_ENV)
     if from_environment:
         return Path(from_environment)
+    if module := os.environ.get(build_folders.GATE_MODULE_TEMP_DIR) or _INHERITED_MODULE_TEMP_DIR:
+        return Path(module) / "session"
     return Path(conf.read_or_repository("build_folders").text("roots.session")).expanduser()
 
 
@@ -391,8 +395,6 @@ def legacy_publication_paths(root: Path) -> tuple[Path, ...]:
 @contextmanager
 def hold_folder_publication(root: Path, folders: Iterable[Path], *, migrate: bool = False) -> Generator[None]:
     """Hold session folders and their records before taking the root lock."""
-    from scripts.lib import build_folders
-
     boundary = root.resolve()
     legacy = legacy_publication_paths(root) if migrate else ()
     paths = tuple(boundary / path.relative_to(root) for path in (*folders, *legacy, root / HOLDS, root / INDEX, root / LOCK))
@@ -766,8 +768,6 @@ def restore(session_id: str) -> None:
                         return
         folder = former_folder(session_id)
         if not os.path.lexists(folder):
-            from scripts.lib import build_folders
-
             boundary = folder.parent.resolve()
             path = boundary / folder.name
             names = build_folders.path_change_names((path,)) or (build_folders.PublicationName(boundary, path),)

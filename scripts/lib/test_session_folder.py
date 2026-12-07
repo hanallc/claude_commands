@@ -51,6 +51,28 @@ class SessionFolderTests(unittest.TestCase):
         self.assertIsNone(session_folder.launch_folder(Member("m1", "verify"), "abc"))
         self.assertFalse(self.root.exists())
 
+    def test_gate_module_keeps_its_private_session_root_after_environment_clear(self) -> None:
+        config = self.root.parent / "config"
+        config.mkdir()
+        _ = (config / "build_folders.conf").write_text("roots.session=/session\n", encoding="utf-8")
+        module = self.root.parent / "module"
+        module.mkdir()
+        environment = {**os.environ, build_folders.GATE_MODULE_TEMP_DIR: str(module),
+                       session_folder.ROOT_ENV: str(module / "session")}
+        _ = environment.pop(build_folders.GATE_MODULE_FOLDER_ENV, None)
+        program = """\
+import os
+import sys
+from scripts.lib import session_folder
+
+os.environ.clear()
+os.environ['CONF_DIR'] = sys.argv[1]
+print(session_folder.configured_root())
+"""
+        result = subprocess.run([sys.executable, "-c", program, str(config)], env=environment,
+                                capture_output=True, text=True, timeout=5, check=True)
+        self.assertEqual(result.stdout, f"{module / 'session'}\n")
+
     def test_folder_publication_precedes_the_root_lock_and_last_index_write(self) -> None:
         self.root.mkdir()
         folder = self.root / "verify"
