@@ -5413,8 +5413,10 @@ assert not loaded, loaded
         guest_root = "roots.build=~/build\nroots.build.natedev=~/build\n"
         _ = write_config_fixture(guest_config / "build_folders.conf", guest_root)
         _ = repository_config.write_text("roots.build=~/build\n")
+        # The guest home sits outside the run, so its allocation holds use a state in the run.
         with (self.subTest(run="outside", action="guest allocation"),
               mock.patch.dict(os.environ, {**repository_pin, "CONF_DIR": str(guest_config), "HOME": str(home)}),
+              mock.patch.object(folders, "_publication_state", return_value=outside_run / "publication-state"),
               folders.mark_test_run_folder(outside_run)):
             root = folders.build_root(form=folders.FixedRepositoryBuildFolders("mac"))
             self.assertEqual(root, home / "build")
