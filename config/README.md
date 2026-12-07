@@ -732,8 +732,8 @@ The Build limits table shows one row for each repository in this list.
 `enabled.<target>` controls new work on one target.
 `lanes.<target>.<repository>` sets the concurrent run limit.
 A missing lane or zero disables new work for that repository.
-The value `unlimited` permits any count.
-The native Mac, Mac Linux, and Hana AWS lanes accept zero or one.
+Each lane is 0 or a positive whole number.
+The native Mac and Mac Linux lanes accept zero or one.
 The Mac Linux lane and native Mac lane use separate claims.
 `lanes.natedev.hana.gpu_tests` limits the local Hana test steps.
 `lanes.exempt_unit` permits one unit to exceed a positive local run limit.

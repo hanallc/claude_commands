@@ -2050,7 +2050,8 @@ Current readers also read records written before List 846: the `_natedev_hold` f
 GPU slot waits use the same shape with a `_gpu_slot` field.
 Repository run limits use `lanes.<target>.<repository>` in `build_targets.conf`.
 A missing key or a value of zero closes the lane to new runs.
-Use `unlimited` to admit runs without a repository limit.
+Each lane is 0 or a positive whole number. There is no unlimited value.
+A step that waits on a lane of 0 shows "the <repository> lane on <machine> is 0" on the Builds page.
 `lanes.natedev.hana` permits one Hana Verify run at a time on natedev.
 `lanes.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
 A run limit holds only candidates on that machine.

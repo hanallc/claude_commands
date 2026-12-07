@@ -7279,7 +7279,7 @@ const refresh = createPageRefresh(tick);
         settings = conf.path("build_targets")
         original = settings.read_bytes() if settings.exists() else None
         _ = settings.write_text("lanes.natedev.cargo-liner=0\nlanes.natedev.claude_commands=1\n"
-            + "lanes.natedev.hana=1\nlanes.natedev.bevy_brp=unlimited\n"
+            + "lanes.natedev.hana=1\nlanes.natedev.bevy_brp=99\n"
             + f"lanes.natedev.hana.gpu_tests={gpu_slots}\nlanes.claude-aws.claude_commands=8\n"
             + "lanes.hana-gpu.hana.gpu_tests=4\nlanes.natedev.nateroids.mac=5\n")
         try:

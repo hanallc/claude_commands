@@ -109,8 +109,7 @@ FUNCTION_IMPORT_MODULES = (
     "scripts.production.change_routing", "scripts.mac_test.offload",
     "scripts.build_hold.build_hold", "scripts.mac_test.mac_test",
 )
-BUILD_LIMIT_ICONS = {"run": "loader-circle", "wait": "hourglass", "merge": "git-merge",
-                     "unlimited": "infinity", "gpu": "microchip"}
+BUILD_LIMIT_ICONS = {"run": "loader-circle", "wait": "hourglass", "merge": "git-merge", "gpu": "microchip"}
 
 
 def feed_code_paths() -> tuple[str, ...]:
@@ -2178,7 +2177,7 @@ class MemoryPage(TypedDict):
     mac_idle_alert: str
     targets: list[target_availability.TargetRow]
     cloud_slots_used: int
-    cloud_slots: int | None
+    cloud_slots: int
     tokens: TokenPool | TokenPoolUnavailable
     # Empty when the Tokens column holds counts; otherwise why the counts are unknown.
     token_counts: str

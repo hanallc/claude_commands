@@ -7048,7 +7048,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
         registry = self.config.with_name("build_targets.conf")
         for limit in (0, 2, 3):
             _ = write_config_fixture(registry,
-                f"lanes.natedev.claude_commands={limit}\nlanes.natedev.hana=unlimited\nlanes.exempt_unit=natemerge\n")
+                f"lanes.natedev.claude_commands={limit}\nlanes.natedev.hana=99\nlanes.exempt_unit=natemerge\n")
             runs = admission_records.read_memory_config().policy.repository_runs
             self.assertEqual(runs.for_step("natedev", "claude_commands", "gate"),
                              admission_records.RepositoryRunLimit(limit))

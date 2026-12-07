@@ -829,7 +829,7 @@ class StatusTests(IsolatedBuildTargetTest):
     def test_command_uses_config_order_and_recorded_hold(self) -> None:
         config = self.write_config(
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
-            + "enabled.natedev=on\nlanes.natedev.hana=unlimited\n"
+            + "enabled.natedev=on\nlanes.natedev.hana=99\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\nenabled.mac=on\n"
         )
         self.write_block()
