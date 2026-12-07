@@ -1677,7 +1677,7 @@ def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnap
         if refusal_studio_item(record) is None:
             _file_list_exchange(record, members, required=True)
         return
-    if record.item.get("closed_by") != the_list.PAGE_SOURCE:
+    if record.item.get("closed_by") not in (the_list.PAGE_SOURCE, list_exchange.Nate.USER):
         return
     linked = refusal_studio_item(record, require_receipt=False)
     if linked is None:
