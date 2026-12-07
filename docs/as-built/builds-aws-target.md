@@ -116,7 +116,7 @@ Then run `deploy.py plan-identity --approve-resources` to create a new key.
 
 The policy allows setup reads, IAM simulation for users in the account, and S3 object listings in account buckets.
 The policy allows reads of applied service quotas and quota request history.
-The command prints the configured names and regions of the home, regional gate, and Hana stacks.
+The command prints the configured names and regions of the home stack and the regional gate stacks.
 The policy limits CloudFormation stack details and templates to those stacks.
 It allows creation and deletion of change sets named `aws-build-plan-*` on those stacks.
 The policy blocks the `TemplateURL` request parameter.
@@ -703,7 +703,7 @@ An idle day skips usage linked to runs.
 The carry excludes Cost Explorer request rows. The ledger counts each day's Cost Explorer reads.
 The page, spending guard, and admission use the same idle-day rule.
 The guard keeps any higher established charges.
-The ledger and hours table exclude a closed Hana exposure only when its START record has a valid `start_refusal_code`.
+The ledger excludes a closed Hana exposure only when its START record has a valid `start_refusal_code`.
 A possible start or an observed acceptance in any generation of the exposure keeps the full exposure.
 Legacy cancellations and stopped states retain the full exposure when the journal has no refusal code.
 Reports keep the existing reconciliation floors.
@@ -759,11 +759,6 @@ The pane displays all other counted bills as “Billed, not final”.
 The pane displays other days as “Estimate”.
 An estimate can show the newest valid AWS amount in `aws_amount_so_far` while the day remains unsettled.
 The tooltip labels this value “AWS amount so far”.
-The pane's “Time on AWS” row reads `run_cost.hana_billed_hours` for one UTC day.
-The reader returns billed Spot hours for Hana's configured region and machine types.
-The file name, day label, and bounds must match the requested full UTC day.
-A valid bill with no matching usage gives zero hours.
-A missing or damaged bill gives no record.
 Missing cost rows contribute zero.
 The configured allowance supplies the cost when no needed bill rows exist or the S3 share has no launch count.
 The spending limits do not change.
@@ -945,13 +940,12 @@ It uses `run_cost.hours_checks` over the days with a bill in the configured wind
 When a higher bill exceeds the limit, the answer sums the displayed differences for those rows and gives their count.
 If only lower bills exceed the limit, the answer sums the displayed differences for those rows and gives their count.
 If all comparisons pass, the answer gives the total billed hours and the total recorded hours.
-If the answer is “No” and the displayed billed total is higher, a second sentence explains the limit and the Hana allowance.
+If the answer is “No” and the displayed billed total is higher, a second sentence gives the limit above each row's recorded hours.
 The visible table includes only higher bills that exceed the limit.
 The closed “All rows” control opens a table for every type and region with hours in the selected regions.
 The tables show billed hours, recorded hours and the signed difference to one decimal place.
 The difference subtracts the full values before rounding.
 If a marked difference or its sum rounds to zero, it shows as “less than 0.1 hours.”
-The Hana reserved column shows the hours set aside for Hana where the check uses them.
 If the bill for a row is due, the billed hours and the difference show a dash in “All rows.”
 The hours tables show checks for configured regions.
 
