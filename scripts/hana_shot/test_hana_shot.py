@@ -1022,6 +1022,49 @@ class LaunchBuildWarningTests(BuildLogIsolatedTest):
         self.assertIn(f"no Hana binary at {self.executable}; build it first (cargo build -p hana)", str(refused.exception))
         self.assertIn("uncommitted edits in crates/ or the root Cargo files will be included by a build: crates/hana/main.rs", str(refused.exception))
 
+    def test_launch_reads_a_binary_replaced_during_the_mac_wait(self) -> None:
+        self.modify_source(3_000_000_000)
+        rebuilt = self.executable.with_name("rebuilt-hana")
+        _ = rebuilt.write_text("#!/bin/sh\nprintf '%s\\n' 'rebuilt Hana'\n")
+        rebuilt.chmod(0o755)
+        os.utime(rebuilt, ns=(4_000_000_000, 4_000_000_000))
+        session = hana_shot.Session(hana_shot.Brp(15797))
+        session.macos = True
+        state_path = self.root / "launch.json"
+
+        with (
+            mock.patch.object(session, "wait_for_mac", side_effect=lambda: rebuilt.replace(self.executable)) as mac_wait,
+            mock.patch.object(hana_shot, "port_answers", return_value=False),
+            mock.patch.object(hana_shot, "wait_ready"),
+            mock.patch.object(hana_shot, "launch_state_path", return_value=state_path),
+            redirect_stderr(io.StringIO()) as diagnostics,
+        ):
+            state, process = hana_shot.launch(15797, str(self.root), str(self.executable), purpose="rebuilt binary",
+                                              capture_session=session)
+
+        mac_wait.assert_called_once_with()
+        self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+        self.assertEqual(Path(state["log"]).read_text(), "rebuilt Hana\n")
+        self.assertIn("so this Hana runs that code: crates/hana/main.rs", diagnostics.getvalue())
+        saved = cast(hana_shot.LaunchState, json.loads(state_path.read_text()))
+        self.assertEqual(saved.get("uncommitted_paths"), ["crates/hana/main.rs"])
+
+    def test_launch_refuses_a_binary_removed_during_the_mac_wait(self) -> None:
+        session = hana_shot.Session(hana_shot.Brp(15797))
+        session.macos = True
+        with (
+            mock.patch.object(session, "wait_for_mac", side_effect=self.executable.unlink) as mac_wait,
+            mock.patch.object(hana_shot, "port_answers", return_value=False),
+            mock.patch.object(scratch_folders, "new") as make_scratch,
+            self.assertRaises(hana_shot.Refused) as refused,
+        ):
+            _ = hana_shot.launch(15797, str(self.root), str(self.executable), purpose="removed binary",
+                                 capture_session=session)
+
+        mac_wait.assert_called_once_with()
+        self.assertIn(f"no Hana binary at {self.executable}; build it first", str(refused.exception))
+        make_scratch.assert_not_called()
+
     def test_launch_warns_before_start_and_saves_all_uncommitted_paths_with_capped_text(self) -> None:
         paths: list[str] = []
         for index in range(12):
