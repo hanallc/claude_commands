@@ -287,6 +287,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lib/build_copies_test_support.py` | write | StaffSnapshot(()).encode() writes an empty private fixture. |
 | `scripts/lib/conf_fixture.py` | read | None; the pinned `fast_track.conf` text names `staff.json` and `staff.py` in `refused_paths`. |
 | `scripts/lib/finished_output.py` | read | local_snapshot, active, PresentWorktree, worktree_host. The sweep protects output from active local unit worktrees. |
+| `scripts/lib/models_registry.py` | read | active finds profile owners and unit namesakes. StaffSnapshot, StaffRow and KnownWorkerRole supply the owner and role. |
 | `scripts/lib/origin_deletion.py` | read | operation_fds; retains the operation locks during the Git command |
 | `scripts/lib/python_startup/sitecustomize.py` | read | `TEST_RUNNER_FILES` lists `staff.py` for the removal guard in test checkouts. |
 | `scripts/lib/relaunch.py` | read | snapshot, by_current_session |
@@ -483,7 +484,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/worktree/worktrees.py` | read | snapshot, StaffSnapshot, StaffAbsent, StaffRefused |
 | `~/rust/cargo-liner-handler/crates/cargo-handler/src/census/hierarchy.rs` | read | StaffFileReader reads staff.json (Rust, direct) |
 
-The table has 293 accessor rows (50 write, 242 read, and 1 owner).
+The table has 294 accessor rows (50 write, 243 read, and 1 owner).
 
 ## Approved copies
 

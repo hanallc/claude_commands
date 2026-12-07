@@ -25,8 +25,11 @@ from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, cast, final, ge
 from scripts.lib import conf, conf_reads, registry_rows
 from scripts.lib.registry_rows import parse_registry as parse_registry
 from scripts.lib.registry_rows import registry_path as registry_path
+from scripts.lib.operation_environment import CliConfiguration as CliConfiguration
 from scripts.lib.operation_environment import OPERATION_ENVIRONMENT as OPERATION_ENVIRONMENT
+from scripts.lib.operation_environment import UncapturedCliConfiguration as UncapturedCliConfiguration
 from scripts.lib.operation_environment import agent_environment as agent_environment
+from scripts.lib.operation_environment import decode_model_configuration
 from scripts.lib.atomic_file import write_text_atomic
 
 if TYPE_CHECKING:
@@ -36,15 +39,6 @@ if TYPE_CHECKING:
 DEFAULT_PATH = Path("~/.claude/config/models.conf").expanduser()
 REGISTRY_PATH = "config/models.conf"
 CLI_PATH = "config/cli.conf"
-
-
-class CliConfiguration(NamedTuple):
-    path: Path
-    text: str
-
-
-class UncapturedCliConfiguration(NamedTuple):
-    """The caller supplied only model rows."""
 
 
 class ConfigurationSources(NamedTuple):
@@ -125,7 +119,7 @@ def _environment(environment: Mapping[str, str], variable: str,
 def _snapshot(environment: Mapping[str, str], variable: str, path: Path, *,
               synchronize: bool = False, frozen_catalog: bool = False) -> ConfigurationSources:
     if encoded := environment.get(variable, ""):
-        path, text, cli, frozen = _decoded(encoded)
+        path, text, cli, frozen = decode_model_configuration(encoded)
         if isinstance(cli, UncapturedCliConfiguration):
             cli = _read_cli(_cli_path(environment))
         frozen_catalog = frozen_catalog or frozen
@@ -222,18 +216,6 @@ def _sync_catalog(path: Path, environment: Mapping[str, str]) -> None:
     except OSError:
         pass
     print("WARNING: Codex catalog sync failed; using the current model registry.", file=sys.stderr)
-
-
-def _decoded(encoded: str) -> tuple[Path, str, CliConfiguration | UncapturedCliConfiguration, bool]:
-    match cast(object, json.loads(encoded)):
-        case [str() as path, str() as text, [str() as cli, str() as contents], bool() as frozen]:
-            return Path(path), text, CliConfiguration(Path(cli), contents), frozen
-        case [str() as path, str() as text, [], bool() as frozen]:
-            return Path(path), text, UncapturedCliConfiguration(), frozen
-        case [str() as path, str() as text]:
-            return Path(path), text, UncapturedCliConfiguration(), False
-        case _:
-            raise ValueError("invalid model configuration; start a new operation")
 
 
 class LaunchSettings(NamedTuple):
@@ -1386,8 +1368,9 @@ def main() -> int:
     arguments = parser.parse_args(namespace=Arguments())
     try:
         if arguments.command == "cli-refresh":
-            path, text, _, frozen = _decoded(os.environ.get(OPERATION_ENVIRONMENT[0], ""))
-            updated = RegistryEditBase(path, text, (), _read_cli(_cli_path(os.environ)), frozen)
+            snapshot = decode_model_configuration(os.environ.get(OPERATION_ENVIRONMENT[0], ""))
+            updated = RegistryEditBase(
+                snapshot.path, snapshot.text, (), _read_cli(_cli_path(os.environ)), snapshot.frozen_catalog)
             print(f"{OPERATION_ENVIRONMENT[0]}={shlex.quote(_encoded(updated))}")
             return 0
         if arguments.command in ("cli-tier", "cli-value", "cli-family", "cli-rows"):

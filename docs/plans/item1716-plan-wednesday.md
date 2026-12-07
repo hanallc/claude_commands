@@ -113,7 +113,7 @@ The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, 
 
 **Gotchas:** `member_launch.codex_command` emits `model_reasoning_effort=""` for an empty effort. Readers of `MODELS_LAUNCH_CONFIGURATION` outside `models_registry` must decode the current encoding.
 
-### Phase 2 — Repair the Phase 1 checkpoint gate failures  · status: todo
+### Phase 2 — Repair the Phase 1 checkpoint gate failures  · status: done
 
 **Depends on:** Phase 1
 

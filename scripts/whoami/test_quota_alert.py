@@ -1237,12 +1237,14 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                          (stamp, ["direct", "design_roles"], "auto: rerun-entry"))
         self.assertEqual(routing[0].get("claude_account"), "claude4")
 
-        with self.subTest(registry="canonical worker profiles"):
-            registry = conf.path("models")
+        with (self.subTest(registry="canonical worker profiles"),
+              tempfile.TemporaryDirectory(dir=self.root) as directory):
+            registry = Path(directory) / "models.conf"
             self.assertTrue(registry.resolve().is_relative_to(self.root.resolve()))
             canonical = "[roles]\nworker.implement=codex:sol:high\n"
             _ = registry.write_text(canonical)
-            with (mock.patch.object(quota_alert, "registry_assignments", new=registry_assignments),
+            with (mock.patch.dict(os.environ, {"CONF_DIR": directory, "MODELS_CONFIG_FILE": str(registry)}),
+                  mock.patch.object(quota_alert, "registry_assignments", new=registry_assignments),
                   mock.patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as write_route,
                   quota_alert.state_file() as state):
                 outcome = quota_alert.switch_to_claude(state, note, stamp, owner, hold=hold,
