@@ -1522,7 +1522,11 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
             roots = record_roots(Path(__file__).absolute().parents[2],
                                             Path(os.environ.get("TMPDIR", "/tmp")))
             suite = unittest.defaultTestLoader.loadTestsFromNames(names)
-            result = TimedRunner(warnings=None if cast(list[str], sys.warnoptions) else "default").run(suite)
+            from scripts.lib import build_folders
+
+            # The guest host home is for this runner's folders. A test uses its own fixture home.
+            with build_folders.without_guest_publication_home():
+                result = TimedRunner(warnings=None if cast(list[str], sys.warnoptions) else "default").run(suite)
             if used_log:
                 log_imports(roots, used_log)
         sys.exit(1 if not result.wasSuccessful() else 5 if result.testsRun == 0 and not result.skipped else 0)

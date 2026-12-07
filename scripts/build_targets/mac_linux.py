@@ -4183,7 +4183,12 @@ def run_sandboxed_gate(tmp: Path, jobs: int, request_path: Path, copy: Path, env
     """Forward the gate's reply pipe to SSH. Send the gate's standard output to standard error."""
     with build_folders.authorized_removal_parent(gate_parent / ".gate-root", root=gate_parent) as parent:
         identity = os.fstat(parent.directory)
-        guest_environment = {**environment, "MAC_LINUX_GUEST_GATE_IDENTITY": f"{identity.st_dev}:{identity.st_ino}"}
+        # The sandbox mounts a private tmpfs, so the suite can see another root identity than the host.
+        root = build_folders.configured_target_gate_root(TARGET).resolve()
+        info = root.stat()
+        host_root = build_folders.HostGateRoot(root, (info.st_dev, info.st_ino))
+        guest_environment = {**environment, "MAC_LINUX_GUEST_GATE_IDENTITY": f"{identity.st_dev}:{identity.st_ino}",
+                             "MAC_LINUX_GUEST_GATE_ROOT": host_root.text()}
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, 'rb') as incoming, os.fdopen(write_fd, 'wb') as outgoing:
             command = gate_entry_command(jobs, Path(__file__).resolve(), request_path, write_fd)
@@ -4383,12 +4388,13 @@ def run_copy(request_path: Path, reply: int) -> None:
     home = Path(os.environ.pop('MAC_LINUX_GUEST_HOME'))
     gate_parent = Path(os.environ.pop('MAC_LINUX_GUEST_GATE_PARENT'))
     device, inode = os.environ.pop('MAC_LINUX_GUEST_GATE_IDENTITY').split(':')
+    host_root = build_folders.HostGateRoot.parse(os.environ.pop('MAC_LINUX_GUEST_GATE_ROOT'))
     print(guest_start_line(request['attempt'], repo, home), file=sys.stderr, flush=True)
     try:
         with (build_folders.use_build_root(Path(os.environ.pop('MAC_LINUX_GUEST_BUILD_ROOT'))),
               build_folders.inherit_build_lock(RUN_LOCK_FD),
               build_folders.inherit_build_lock(folder_descriptor),
-              build_folders.verified_guest_removal_root(gate_parent, (int(device), int(inode))),
+              build_folders.verified_guest_removal_root(gate_parent, (int(device), int(inode)), host_root=host_root),
               os.fdopen(reply, 'w', encoding='utf-8') as output):
             with GuestSuiteReportStream(output) as report, redirect_stdout(report):
                 def send_use() -> None:
