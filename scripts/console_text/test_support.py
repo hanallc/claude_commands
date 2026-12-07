@@ -1,5 +1,5 @@
 """Use a fixed Console text verdict in filing tests."""
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -18,12 +18,22 @@ def _accept(_key: review.QuestionKey, words: str, *_args: object, **_options: ob
     return review.QuestionAccepted(words)
 
 
-def rewriting_reader(failed: review.QuestionOutcome, simple: str) -> Callable[..., review.QuestionOutcome]:
-    """Return a reader that refuses the Console draft and gives `simple` as the checked rewrite (List 2495)."""
-    def read(_key: review.QuestionKey, _words: str, *_args: object, console_kind: str = "",
-             **_options: object) -> review.QuestionOutcome:
-        return failed if console_kind else review.QuestionAccepted(simple)
-    return read
+@contextmanager
+def rewriting_reader(simple: str) -> Generator[list[str]]:
+    """Refuse each Console draft but `simple`, and give `simple` as the rewrite (List 2495).
+
+    The list holds each draft that the reader saw.
+    """
+    seen: list[str] = []
+
+    def read(_key: review.QuestionKey, words: str, *_args: object, **_options: object) -> review.QuestionOutcome:
+        seen.append(words)
+        return (review.QuestionAccepted(words) if words == simple
+                else review.QuestionReviewFailed(words, ("Write it simply.",)))
+
+    with (patch.object(review, "review_question", new=read),
+          patch.object(review, "rewrite_question", return_value=simple)):
+        yield seen
 
 
 @contextmanager

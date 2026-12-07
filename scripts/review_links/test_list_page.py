@@ -6824,18 +6824,22 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertNotIn('<dt>Evidence</dt>', unchanged)
 
     def test_late_mark_shows_after_the_owner_and_producer_orders(self) -> None:
-        """List 2495: nate's approved Late mark shows after both orders, until the question has an answer."""
+        """List 2495: nate's approved Late mark shows after the producer order, until the question has an answer."""
         item = self.add("Answer the question")
         question = question_record.Question("Q1", NOW.isoformat(), "Why did the run stop?")
         item = replace(item, questions=(question,))
         late = '<span class="list-state state-blocked" data-question-late>Late</span>'
-        settings = conf.read("the_list")
-        both = (settings.whole("question_answer.owner_minutes") + settings.whole("question_answer.producer_minutes"))
-        for minutes, shown in ((both - 1, False), (both, True)):
-            with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=minutes)):
-                self.assertEqual(late in list_page.item_state_badges(item), shown, minutes)
-                answered = replace(question, answer=question_record.Answer("It ran out of disk.", NOW.isoformat()))
-                self.assertNotIn(late, list_page.item_state_badges(replace(item, questions=(answered,))))
+        self.assertFalse(the_list.question_late(item, MORTY.id))
+        self.assertNotIn(late, list_page.item_state_badges(item))
+        receipts = the_list.folder(MORTY.id) / ".question-reminders"
+        receipts.mkdir()
+        _ = (receipts / f"{item.id}-Q1-owner").write_text(NOW.isoformat())
+        self.assertFalse(the_list.question_late(item, MORTY.id))
+        _ = (receipts / f"{item.id}-Q1-producer").write_text(NOW.isoformat())
+        self.assertTrue(the_list.question_late(item, MORTY.id))
+        self.assertIn(late, list_page.item_state_badges(item, question_late=True))
+        answered = replace(question, answer=question_record.Answer("It ran out of disk.", NOW.isoformat()))
+        self.assertFalse(the_list.question_late(replace(item, questions=(answered,)), MORTY.id))
 
     def test_answer_state_names_the_newest_answer_and_its_time(self) -> None:
         """List 2495 (List 2397): the status names who gave the newest answer."""

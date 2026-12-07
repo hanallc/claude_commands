@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Literal, NoReturn, cast, override
 from unittest import mock
@@ -994,8 +995,8 @@ class NewItemServerTests(unittest.TestCase):
                     _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
 
     def test_submission_title_cuts_a_long_line_at_its_last_full_word(self) -> None:
-        # morty, List 2495: a cut title never ends in a part of a word.
-        title = review_submissions.submission_title
+        # morty, List 2495: a cut Bug or Enhancement title never ends in a part of a word.
+        title = partial(review_submissions.submission_title, word_cut=True)
         self.assertEqual(title("Fix the page.\nMore."), "Fix the page.")
         self.assertEqual(title("a" * 120), "a" * 120)
         words = ("word " * 30).strip()
@@ -1003,6 +1004,10 @@ class NewItemServerTests(unittest.TestCase):
         self.assertEqual(cut, ("word " * 24).strip() + "…")
         self.assertLessEqual(len(cut), 120)
         self.assertEqual(title("x" * 130), "x" * 119 + "…")
+        # A first part of only punctuation keeps its characters.
+        self.assertEqual(title("- " * 59 + "x" * 20), ("- " * 59).rstrip() + "…")
+        # Other kinds keep the first 120 characters.
+        self.assertEqual(review_submissions.submission_title(words), words[:120].rstrip())
 
     def test_new_item_send_files_a_long_bug_or_enhancement_description(self) -> None:
         # List 2493: nate's words for a Bug or an Enhancement are the description, not a title.

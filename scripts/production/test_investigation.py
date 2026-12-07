@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TextIO, cast, override
 from unittest.mock import patch
 
-from scripts.console_text.test_support import accepting_console_text, real_review_question
+from scripts.console_text.test_support import accepting_console_text, real_review_question, rewriting_reader
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
 from scripts.production import investigation, list_exchange, staff, the_list
@@ -61,19 +61,31 @@ class InvestigationTests(unittest.TestCase):
             result = investigation.main(arguments)
         return result, output.getvalue(), errors.getvalue()
 
-    def test_answer_refuses_a_draft_and_records_a_model_outage(self) -> None:
+    def test_answer_saves_a_refused_draft_in_its_simple_form(self) -> None:
+        """List 2495: an Investigation answer is never refused. A failed draft saves in its simple form."""
+        report = investigation.file(OWNER.id, "Find the cause", "Why did it stop?", waiting_why="The owner answers.")
+        draft = "Read /tmp/result.txt."
+        simple = "The download stopped when the disk filled."
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              rewriting_reader(simple) as seen):
+            code, _, errors = self.command("answer", "--id", report.id, "--text", draft)
+            self.assertEqual(code, 0, errors)
+            saved = investigation.load(OWNER.id, report.id)
+            self.assertEqual(saved.answer, simple)
+            reads = list(seen)
+            self.assertEqual(reads[-1], simple)
+            # A repeat with the same original words is a success with no second save.
+            code, _, errors = self.command("answer", "--id", report.id, "--text", draft)
+            self.assertEqual(code, 0, errors)
+            self.assertEqual(investigation.load(OWNER.id, report.id), saved)
+            self.assertEqual(seen, reads)
+
+    def test_answer_records_a_model_outage(self) -> None:
         self.assertEqual(self.command("file", "--title", "Find the cause", "--question", "Why did it stop?")[0], 0)
-        before = investigation.load(OWNER.id, "I1")
         directory = self.root / "notify"
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(directory)}),
               patch.object(review, "review_question", new=real_review_question),
               patch.object(review, "_review", return_value=review.Unreviewed("reviewer unavailable")) as reader):
-            code, _, errors = self.command("answer", "--id", "I1", "--text", "Read /tmp/result.txt.")
-            self.assertEqual(code, 1)
-            self.assertIn("Revise the investigation answer draft. omit-file-path: /tmp/result.txt", errors)
-            self.assertEqual(investigation.load(OWNER.id, "I1"), before)
-            reader.assert_not_called()
-
             answer = "The download stopped when the disk filled."
             code, _, errors = self.command("answer", "--id", "I1", "--text", answer)
             self.assertEqual(code, 0, errors)
@@ -81,21 +93,18 @@ class InvestigationTests(unittest.TestCase):
             self.assertIn("unreviewed: reviewer unavailable", (directory / "review.jsonl").read_text())
             reader.assert_called_once()
 
-    def test_answer_saves_an_edit_after_one_model_refusal(self) -> None:
+    def test_answer_saves_the_words_when_the_reader_gives_no_rewrite(self) -> None:
+        """List 2495: a model refusal with no rewrite saves the words as given, at the first call."""
         report = investigation.file(OWNER.id, "Find the cause", "Which check failed?",
                                     waiting_why="The owner answers.")
         first = "The check failed."
-        revised = "The display check failed."
-        with patch.object(review, "review_question",
-                          return_value=review.QuestionReviewFailed(first, ("Name the check.",))) as reader:
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question",
+                           return_value=review.QuestionReviewFailed(first, ("Name the check.",))),
+              patch.object(review, "rewrite_question", return_value="")):
             code, _, errors = self.command("answer", "--id", report.id, "--text", first)
-            self.assertEqual(code, 1)
-            self.assertIn("Name the check.", errors)
-            self.assertEqual(investigation.load(OWNER.id, report.id), report)
-            code, _, errors = self.command("answer", "--id", report.id, "--text", revised)
             self.assertEqual(code, 0, errors)
-            self.assertEqual(investigation.load(OWNER.id, report.id).answer, revised)
-            reader.assert_called_once()
+            self.assertEqual(investigation.load(OWNER.id, report.id).answer, first)
 
     def test_answer_reviews_without_the_owner_lock_and_refuses_a_changed_record(self) -> None:
         report = investigation.file(OWNER.id, "Find the cause", "Which check failed?",

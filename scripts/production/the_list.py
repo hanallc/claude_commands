@@ -6662,20 +6662,57 @@ class QuestionReminder(StrEnum):
 _QUESTION_WATCH_FIELDS = frozenset({"questions", "state"})
 
 
-def _question_reminder_due(asked: datetime, moment: datetime) -> tuple[QuestionReminder, ...]:
+def _question_receipts(keeper_folder: Path) -> Path:
+    return keeper_folder / ".question-reminders"
+
+
+def _question_receipt(receipts: Path, item: ListItem, question: question_record.Question,
+                      reminder: QuestionReminder) -> Path:
+    return receipts / f"{item.id}-{question.question_id}-{reminder.value}"
+
+
+def _stored_moment(text: str) -> datetime | None:
+    """Read a stored time. A time with no offset is UTC; a bad time gives None."""
+    try:
+        moment = datetime.fromisoformat(text.strip())
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
+def _question_reminder_due(item: ListItem, question: question_record.Question, receipts: Path,
+                           moment: datetime) -> QuestionReminder | None:
+    """Return the next order that is due, or None.
+
+    The owner order comes first. The producer wait starts at the owner order's receipt,
+    so the owner always gets its full wait.
+    """
     settings = conf.read("the_list")
-    first = asked + timedelta(minutes=settings.whole("question_answer.owner_minutes"))
-    second = first + timedelta(minutes=settings.whole("question_answer.producer_minutes"))
-    return tuple(reminder for reminder, due in ((QuestionReminder.OWNER, first), (QuestionReminder.PRODUCER, second))
-                 if moment >= due)
+    owner_receipt = _question_receipt(receipts, item, question, QuestionReminder.OWNER)
+    try:
+        owner_sent = _stored_moment(owner_receipt.read_text())
+    except FileNotFoundError:
+        asked = _stored_moment(question.asked_at)
+        if asked is None or moment < asked + timedelta(minutes=settings.whole("question_answer.owner_minutes")):
+            return None
+        return QuestionReminder.OWNER
+    if _question_receipt(receipts, item, question, QuestionReminder.PRODUCER).exists():
+        return None
+    if owner_sent is None:
+        # An unreadable receipt starts the wait at its file time.
+        owner_sent = datetime.fromtimestamp(owner_receipt.stat().st_mtime, UTC)
+    if moment < owner_sent + timedelta(minutes=settings.whole("question_answer.producer_minutes")):
+        return None
+    return QuestionReminder.PRODUCER
 
 
-def question_late(item: ListItem, moment: datetime) -> bool:
-    """List 2495: a question of nate is Late when the owner and the producer both had their order."""
-    if item.state is ItemState.CLOSED:
+def question_late(item: ListItem, keeper: staff.StaffId) -> bool:
+    """List 2495: a question of nate is Late after its producer order was sent, until it has an answer."""
+    if item.state is ItemState.CLOSED or not any(question.answer is None for question in item.questions):
         return False
+    receipts = _question_receipts(folder(keeper))
     return any(question.answer is None
-               and QuestionReminder.PRODUCER in _question_reminder_due(datetime.fromisoformat(question.asked_at), moment)
+               and _question_receipt(receipts, item, question, QuestionReminder.PRODUCER).exists()
                for question in item.questions)
 
 
@@ -6699,13 +6736,11 @@ def _question_reminder_text(item: ListItem, question: question_record.Question, 
             f"nate's question: {question.words}")
 
 
-def remind_unanswered_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot) -> None:
-    """Send the urgent orders for a question of nate with no answer (List 2495).
-
-    The owner gets an order after the first wait; the producer gets one after the second wait.
-    A receipt file keeps each order to one send.
-    """
-    receipts = store.folder() / ".question-reminders"
+def due_question_reminders(store: record_store.NumberedRecords, moment: datetime
+                           ) -> list[tuple[ListItem, question_record.Question, QuestionReminder]]:
+    """Return the orders that are due now. A Closed or Parked item gets no order."""
+    receipts = _question_receipts(store.folder())
+    due: list[tuple[ListItem, question_record.Question, QuestionReminder]] = []
     for path in sorted(store.folder().glob("L*.md")):
         operation_deadline.check()
         try:
@@ -6713,26 +6748,39 @@ def remind_unanswered_questions(store: record_store.NumberedRecords, members: st
             if fields.get("state") == [ItemState.CLOSED.value] or "null" not in "".join(fields.get("questions", [])):
                 continue
             item = load(store.owner, path.stem)
-            moment = now()
-            for question in item.questions:
-                if question.answer is not None:
-                    continue
-                asked = datetime.fromisoformat(question.asked_at)
-                for reminder in _question_reminder_due(asked, moment):
-                    receipt = receipts / f"{item.id}-{question.question_id}-{reminder.value}"
-                    if receipt.exists():
-                        continue
-                    target = members.by_id(_question_reminder_target(item, question, reminder, store.owner))
-                    if target is None:
-                        continue
-                    owner = members.by_id(_question_reminder_target(item, question, QuestionReminder.OWNER, store.owner))
-                    text = _question_reminder_text(item, question, reminder, asked,
-                                                   owner.name if owner is not None else "its owner", store.owner)
-                    _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
-                    receipts.mkdir(mode=0o700, exist_ok=True)
-                    write_text_atomic(receipt, moment.isoformat() + "\n", new_file_mode=0o600)
-        except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
+            if item.parked_until is not NoTimestamp.UNSET:
+                continue
+            due.extend((item, question, reminder) for question in item.questions if question.answer is None
+                       for reminder in (_question_reminder_due(item, question, receipts, moment),)
+                       if reminder is not None)
+        except (ListError, ValueError, OSError) as error:
             print(f"the_list: {path.stem}: question reminder: {error}", file=sys.stderr)
+    return due
+
+
+def remind_unanswered_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot) -> None:
+    """Send the urgent orders for a question of nate with no answer (List 2495).
+
+    The owner gets an order after the first wait. The producer gets one after the second wait,
+    measured from the owner order. A receipt file keeps each order to one send.
+    """
+    receipts = _question_receipts(store.folder())
+    moment = now()
+    for item, question, reminder in due_question_reminders(store, moment):
+        try:
+            target = members.by_id(_question_reminder_target(item, question, reminder, store.owner))
+            if target is None:
+                continue
+            owner = members.by_id(_question_reminder_target(item, question, QuestionReminder.OWNER, store.owner))
+            asked = _stored_moment(question.asked_at) or moment
+            receipt = _question_receipt(receipts, item, question, reminder)
+            text = _question_reminder_text(item, question, reminder, asked,
+                                           owner.name if owner is not None else "its owner", store.owner)
+            _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
+            receipts.mkdir(mode=0o700, exist_ok=True)
+            write_text_atomic(receipt, now().isoformat() + "\n", new_file_mode=0o600)
+        except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"the_list: {item.id}: question reminder: {error}", file=sys.stderr)
 
 
 def start_scheduled_job(interval: timedelta) -> None:

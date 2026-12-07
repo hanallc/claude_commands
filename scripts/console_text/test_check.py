@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.console_text import check
+from scripts.console_text.test_support import rewriting_reader
 from scripts.notify import review
 
 
@@ -57,23 +58,26 @@ class ConsoleTextCheckTests(unittest.TestCase):
         """List 2495: an answer saves at the first call; a failed answer saves in its simple form."""
         key = check.draft_key("test-reply", "2495")
         simple = "The display check passed."
-        rewrites: list[str] = []
-
-        def read(asked: review.QuestionKey, words: str, *, console_kind: str = "") -> review.QuestionOutcome:
-            # The Console reader refuses the draft; the plain reader gives its checked rewrite.
-            if console_kind:
-                return review.QuestionReviewFailed(words, ("Name the check.",))
-            rewrites.append(asked.name)
-            return review.QuestionAccepted(simple)
-
-        with patch.object(review, "review_question", side_effect=read):
-            self.assertEqual(check.settle("The check passed.", "reply", key=key), check.Settled(simple))
-            self.assertEqual(check.settle("Read /tmp/proof.", "reply", key=check.draft_key("test-reply", "2496")),
-                             check.Settled(simple))
-            self.assertTrue(rewrites and all(name.endswith("/simple-form") for name in rewrites))
-            self.assertEqual(len(rewrites), 2)
+        with TemporaryDirectory() as folder, patch.object(review, "state_path", return_value=Path(folder)):
+            with rewriting_reader(simple) as seen:
+                self.assertEqual(check.settle("The check passed.", "reply", key=key), check.Settled(simple))
+                # The rewrite is checked once as a reply; a repeat reads the saved form with no reader call.
+                self.assertEqual(seen, ["The check passed.", simple])
+                self.assertEqual(check.settle("The check passed.", "reply", key=key), check.Settled(simple))
+                self.assertEqual(len(seen), 2)
+                self.assertEqual(check.saved_form("The check passed.", key), simple)
+                self.assertEqual(check.settle("Read /tmp/proof.", "reply", key=check.draft_key("test-reply", "2496")),
+                                 check.Settled(simple))
+            failed = review.QuestionReviewFailed("x", ("Name the check.",))
+            with (patch.object(review, "review_question", return_value=failed),
+                  patch.object(review, "rewrite_question", return_value="Read the proof file.")):
+                # A rewrite that fails the same check saves the words as given.
+                words = "The check is done."
+                self.assertEqual(check.settle(words, "reply", key=check.draft_key("test-reply", "2499")),
+                                 check.Settled(words))
         refused = review.QuestionAwaitingFacts("x", ("Name the check.",))
-        with patch.object(review, "review_question", return_value=refused):
+        with (patch.object(review, "review_question", return_value=refused),
+              patch.object(review, "rewrite_question", return_value="")):
             words = "The check passed again."
             self.assertEqual(check.settle(words, "reply", key=check.draft_key("test-reply", "2497")),
                              check.Settled(words))

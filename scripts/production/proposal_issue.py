@@ -634,8 +634,9 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the reply and return a function that checks and saves it."""
     selected = Issue(path, frontmatter(path))
-    reply = "Answer: " + words
     review_key = console_text.key_for_identity("reply", f"{path}/{key.request_id}")
+    # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
+    reply = "Answer: " + console_text.saved_form(words, review_key)
     if not _submission_reply_is_repeat(selected, key, reply, token, owner, review_log(selected)):
         # List 2495: a failed answer saves in its simple form at the first call.
         reply = "Answer: " + console_text.settle(words, "reply", key=review_key).words

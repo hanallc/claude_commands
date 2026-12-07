@@ -2996,8 +2996,10 @@ def _submission_reply_target(path: Path, key: new_item_dialog.ScopedSubmissionKe
         raise record_store.SubmissionError("The selected Question changed.")
     new_item_dialog.require_reply_token(details, token)
     exchanges = current.item.get("followups", [])
+    # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
+    saved = console_text.saved_form(words, reply_review_key(current, key.request_id))
     repeated = current.status == "open" and "followup" not in current.item and bool(
-        exchanges and exchanges[-1]["reply"] == words)
+        exchanges and exchanges[-1]["reply"] == saved)
     if not repeated and not pending_review_reply(current):
         raise record_store.SubmissionError("This item no longer accepts this reply.")
     return current, repeated
@@ -3050,7 +3052,8 @@ def _native_reply_target(record: QuestionRecord, text: str, question_id: str
         raise RegistrationFailure("reply", "Use the scoped reply from the Review item.")
     exchange = change_routing.delivery_slots(delivery).question
     if question_id or isinstance(exchange, delivery_state.OpenQuestion):
-        _ = delivery_state.question_exchange_for_reply(exchange, question_id, text.strip())
+        saved = console_text.saved_form(text.strip(), reply_review_key(current, question_id))
+        _ = delivery_state.question_exchange_for_reply(exchange, question_id, saved)
     if "followup" not in current.item:
         raise RegistrationFailure("reply", f"{current.item['text']}: no open follow-up waits for a reply")
     return current, exchange

@@ -781,12 +781,14 @@ class QuestionIdentityTests(RegistrationFixture):
 
         # List 2495: a failed reply saves at the first call, in the reader's simple form.
         words = "Use the layout settings."
-        failed = review.QuestionReviewFailed("Use /tmp/layout.toml.", ("omit-file-path",))
         with mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(self.state / "notify")}):
-            with mock.patch.object(review, "review_question", side_effect=rewriting_reader(failed, words)):
+            with rewriting_reader(words):
                 replied = self.run_command("reply", "--item", "Choose the layout", "--text", "Use /tmp/layout.toml.")
+                # A repeat with the same original words is a success with no second save.
+                repeated = self.run_command("reply", "--item", "Choose the layout", "--text", "Use /tmp/layout.toml.")
         self.assertEqual(replied.returncode, 0, replied.stdout + replied.stderr)
         self.assertIn("reply: ok", replied.stdout)
+        self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         again = self.run_command("reply", "--item", "Choose the layout", "--text", "Again")
         self.assertNotEqual(again.returncode, 0)
         listed = self.run_command("open")

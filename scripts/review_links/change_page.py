@@ -1979,10 +1979,11 @@ class DeliveryStatus:
         """Return the saved reply time when a new answer is written."""
         if not text.strip():
             raise question_record.AnswerRefused("enter an answer")
-        text = text.strip()
+        key = console_text.key_for_identity("reply", f"{page.review_list}/{row}/{question_id}")
+        # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
+        text = console_text.saved_form(text.strip(), key)
         if isinstance(self.question_for_reply(self.slots(page, row), question_id, text), AnsweredQuestion):
             return NO_ANSWER_TIME
-        key = console_text.key_for_identity("reply", f"{page.review_list}/{row}/{question_id}")
         # List 2495: an answer to a question of nate saves at the first call, in its simple form when it fails.
         saved_words = console_text.settle(text, "reply", key=key).words
         with self.locked():
@@ -4352,10 +4353,12 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
 
     record = read_current()
     slots = status.slots(page, row)
+    review_key = update_registration.reply_review_key(record, question_id)
+    # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
+    text = console_text.saved_form(text, review_key)
     selected = reply_target(record, slots)
     if not text:
         raise update_registration.RegistrationFailure("reply", "the reply is empty")
-    review_key = update_registration.reply_review_key(record, question_id)
     if isinstance(selected, OpenQuestion):
         # List 2495: a failed reply saves in its simple form at the first call.
         settled = update_registration.review_console_reply(record, text, question_id, key=review_key)
@@ -4405,7 +4408,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
             update_registration.write_question_record(current)
             finish_slot = latest
         if finish_slot:
-            answered = AnsweredQuestion(question_id, question.text, text)
+            answered = AnsweredQuestion(question_id, question.text, saved_words)
             status.write_slots(status.metadata_page(page), row, replace(slots, question=answered))
     console_text.clear_refusal(review_key)
     file_saved_question(current, members)
@@ -4451,6 +4454,14 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
         text = words.strip()
         if question_id and isinstance(source, review_items.QuestionSource) and "review_submission" not in source.record.item:
             return answer_native_question(source.record, page, row, item.key, question_id, text, who, status, members)
+        if isinstance(source, review_items.QuestionSource):
+            review_key = update_registration.reply_review_key(source.record, question_id)
+        elif isinstance(source, review_items.InvestigationSource):
+            review_key = investigation.answer_review_key(source.record.owner, source.record.id, question_id)
+        else:
+            review_key = console_text.key_for_identity("reply", f"{path}/{row}/{question_id}")
+        # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
+        text = console_text.saved_form(text, review_key)
         slots = status.slots(page, row)
         selected = slots.question
         tracked = not isinstance(selected, NoQuestion) or bool(question_id)
@@ -4461,7 +4472,6 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
             return False
 
         save: Callable[[], bool | investigation.Investigation | None]
-        review_key = None
         if isinstance(source, review_items.QuestionSource):
             save = update_registration.prepare_reply_record(
                 source.record, words, who, identities=update_registration.QuestionStaff.read(), question_id=question_id)
@@ -4469,7 +4479,6 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
             save = investigation.prepare_answer(
                 source.record.owner, source.record.id, words, question_id=question_id)
         else:
-            review_key = console_text.key_for_identity("reply", f"{path}/{row}/{question_id}")
             # Capture the proposal before the review, so a change during the review refuses the answer.
             answer = decision_store.prepare_answer(item, who)
             # List 2495: a failed answer saves in its simple form at the first call.
@@ -4490,11 +4499,12 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
                 except decision_store.NoOpenQuestion as error:
                     raise question_record.AnswerRefused(str(error)) from error
                 if isinstance(question, OpenQuestion):
+                    # The native record holds the saved form, so the slot holds it too.
+                    saved = console_text.saved_form(words.strip(), review_key)
                     status.write_slots(page, row, replace(slots, question=AnsweredQuestion(question.question_id,
-                                                                                           question.text, text)))
-        if review_key is not None:
-            console_text.clear_refusal(review_key)
+                                                                                           question.text, saved)))
         if file_decision_reply:
+            console_text.clear_refusal(review_key)
             file_exchange()
         return changed
     if isinstance(source,review_items.ChangeSource):

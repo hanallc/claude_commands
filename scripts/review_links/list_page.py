@@ -881,13 +881,13 @@ class ItemBadgeLocation(Enum):
     SEQUENCE = "Sequence"
 
 
-def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None, *,
-                      show_saved_answer: bool = True, location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY) -> str:
+def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None, *, show_saved_answer: bool = True,
+                      location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY, question_late: bool = False) -> str:
     """Show the marks and omit the state pill for a Blocked or Paused item."""
     hides_state = state_pill_hidden(item)
     # List 2495: nate approved the Late mark (image 53eec4561609).
     late = ('<span class="list-state state-blocked" data-question-late>Late</span>'
-            if location is ItemBadgeLocation.SUMMARY and the_list.question_late(item, the_list.now()) else '')
+            if location is ItemBadgeLocation.SUMMARY and question_late else '')
     if pill is not None and not hides_state:
         return f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(pill.label)}</span>' + late
     primary = primary_mark(item.state, item.marks)
@@ -3239,7 +3239,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if item.tags:
         tags = html.escape(json.dumps([tag.text for tag in item.tags], ensure_ascii=False), quote=True)
         attrs += f' data-tags="{tags}"'
-    state = item_state_badges(item, pill, show_saved_answer=False) + waits_html(item, links)
+    question_late = the_list.question_late(item, entry.keeper)
+    state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late) + waits_html(item, links)
     if reply.chip is ListChip.ANSWERED:
         state += question_path.NEW_ANSWER_HTML
     if pill is None or state_pill_hidden(item):
@@ -3290,8 +3291,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
                      if prose_targets or inline_targets else '')
     sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
-    # The Late mark turns on with time alone, so the card version carries it.
-    version_data = (item, mark, visibility, parked, sequence, the_list.question_late(item, the_list.now()),
+    # The Late mark turns on when the producer order is sent, so the card version carries it.
+    version_data = (item, mark, visibility, parked, sequence, question_late,
                     linked_review_versions, replies.read_data(), change_versions,
                     linked_picture_version(pictures, entry, today, names, progress.next_step), prose_version)
     # A new signing key needs fresh forms even when the item stays the same.
@@ -4724,7 +4725,8 @@ def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNa
                     + titled_item_link(entry)
                     + '<div class="list-top-next">' + field_html("next_step", item.next_step, today, names)
                     + '</div></div>'
-                    + '<div class="list-top-meta">' + item_state_badges(item)
+                    + '<div class="list-top-meta">'
+                    + item_state_badges(item, question_late=the_list.question_late(item, entry.keeper))
                     + '<small>ETA ' + html.escape(eta) + '</small></div>')
 
 

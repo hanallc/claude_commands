@@ -213,12 +213,15 @@ class TheListTests(unittest.TestCase):
                             changes=changes if changes is not None else {})
 
     def test_unanswered_question_orders_the_owner_then_the_producer(self) -> None:
-        """List 2495: after 10 minutes the owner gets an urgent order; after 10 more, the producer gets one."""
+        """List 2495: the owner gets an urgent order first. The producer wait starts at the owner order."""
         item = self.add("Answer nate")
         asked = question_record.Question("Q1", START.isoformat(), "Why did the run stop?")
         store = the_list._store(MORTY.id)  # pyright: ignore[reportPrivateUsage]
         the_list._save(store, replace(item, producer=BOB.id, questions=(asked,)))  # pyright: ignore[reportPrivateUsage]
         members = staff.snapshot()
+        settings = conf.read("the_list")
+        owner_wait = settings.whole("question_answer.owner_minutes")
+        producer_wait = settings.whole("question_answer.producer_minutes")
         sent: list[tuple[staff.StaffId, bool]] = []
 
         def record(recipient: staff.StaffRow, text: str, *, urgent: bool = False, once_key: str = "",
@@ -228,13 +231,18 @@ class TheListTests(unittest.TestCase):
             self.assertTrue(once_key)
             sent.append((recipient.id, urgent))
 
+        # The first run comes after both waits, as for an old question: only the owner gets an order.
+        first = owner_wait + producer_wait + 30
+        owner, both = [(RUNNER.id, True)], [(RUNNER.id, True), (BOB.id, True)]
         with patch.object(the_list, "_send_assignment_notice", side_effect=record):
-            for minutes, expected in ((9, []), (10, [(RUNNER.id, True)]), (15, [(RUNNER.id, True)]),
-                                      (20, [(RUNNER.id, True), (BOB.id, True)]),
-                                      (40, [(RUNNER.id, True), (BOB.id, True)])):
+            for minutes, expected in ((owner_wait - 1, []), (first, owner), (first + producer_wait - 1, owner),
+                                      (first + producer_wait, both), (first + 3 * producer_wait, both)):
                 with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
                     the_list.remind_unanswered_questions(store, members)
                 self.assertEqual(sent, expected, minutes)
+                # The Late mark shows only after the producer order.
+                late = the_list.question_late(the_list.load(MORTY.id, item.id), MORTY.id)
+                self.assertEqual(late, expected == both, minutes)
             current = the_list.load(MORTY.id, item.id)
             answered = replace(asked, answer=question_record.Answer("It ran out of disk.", START.isoformat()))
             the_list._save(store, replace(current, questions=(answered,)))  # pyright: ignore[reportPrivateUsage]
@@ -242,6 +250,22 @@ class TheListTests(unittest.TestCase):
             with patch.object(the_list, "now", return_value=START + timedelta(hours=2)):
                 the_list.remind_unanswered_questions(store, members)
             self.assertEqual(sent, [])
+
+    def test_question_reminder_reads_a_time_with_no_offset_as_utc_and_skips_a_parked_item(self) -> None:
+        """List 2495: a time with no offset never stops the run, and a Parked item gets no order."""
+        item = self.add("Answer nate")
+        naive = question_record.Question("Q1", START.replace(tzinfo=None).isoformat(), "Why did the run stop?")
+        store = the_list._store(MORTY.id)  # pyright: ignore[reportPrivateUsage]
+        the_list._save(store, replace(item, questions=(naive,)))  # pyright: ignore[reportPrivateUsage]
+        owner_wait = conf.read("the_list").whole("question_answer.owner_minutes")
+        moment = START + timedelta(minutes=owner_wait)
+        due = the_list.due_question_reminders(store, moment)
+        self.assertEqual([(question.question_id, reminder) for _, question, reminder in due],
+                         [("Q1", the_list.QuestionReminder.OWNER)])
+        self.assertEqual(the_list.due_question_reminders(store, moment - timedelta(minutes=1)), [])
+        current = the_list.load(MORTY.id, item.id)
+        the_list._save(store, replace(current, parked_until=moment + timedelta(days=1)))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(the_list.due_question_reminders(store, moment), [])
 
     def old_record(self, title: str = "Deliver the page", *,
                    changes: the_list.ItemChanges | None = None) -> the_list.ListItem:

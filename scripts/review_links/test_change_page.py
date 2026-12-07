@@ -668,14 +668,15 @@ class ChangePageTests(unittest.TestCase):
         assert isinstance(question, change_page.QuestionDelivery)
         arguments = ["answer-question", "--production", "page-owner", "--list", str(self.review_list),
                      "--row", "C1", "--question", question.question_id, "--text"]
-        failed = review.QuestionReviewFailed("Read /tmp/report.txt.", ("omit-file-path",))
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.temporary / "notify")}),
-              patch.object(review, "review_question", side_effect=rewriting_reader(
-                  failed, "The window stays open."))):
+              rewriting_reader("The window stays open.")):
             self.assertEqual(change_page.main([*arguments, "Read /tmp/report.txt."]), 0)
             saved = status.slots(self.page, "C1").question
             self.assertEqual(saved, change_page.AnsweredQuestion(
                 question.question_id, question.text, "The window stays open."))
+            # A repeat with the same original words is a success with no second save.
+            self.assertEqual(change_page.main([*arguments, "Read /tmp/report.txt."]), 0)
+            self.assertEqual(status.slots(self.page, "C1").question, saved)
 
     def test_reply_reader_runs_before_the_delivery_lock_and_fits_the_ssh_timeout(self) -> None:
         status = change_page.DeliveryStatus(self.root)

@@ -1613,6 +1613,18 @@ def save_question_review(key: QuestionKey, result: QuestionOutcome) -> None:
         path.unlink(missing_ok=True)
 
 
+def rewrite_question(key: QuestionKey, question: str, *, runner: ProcessRunner = run_process) -> str:
+    """Return the reader's rewrite of a failed draft, or "" when it gives none (List 2495).
+
+    One model call. The caller checks the rewrite against its own rules.
+    """
+    context = QuestionReview(key)
+    draft = Draft(key.name, "0", "", NoActionRequired(), question, False)
+    outcome = _review(draft, False, runner, context, timeout_seconds=review_timeout_seconds())
+    log_review(draft, outcome, sample=context)
+    return outcome.version.body if isinstance(outcome, Rewritten) else ""
+
+
 def review_question(key: QuestionKey, question: str, revision: bool = False, *,
                     runner: ProcessRunner = run_process, console_kind: str = "",
                     caption_layout: CaptionLayout | None = None) -> QuestionOutcome:
