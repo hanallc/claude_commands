@@ -454,9 +454,10 @@ def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> No
             f"{_RUN_ANSWER_HELP}"
         )
         recipient = f"staff:{notice.recipient}"
+        send_key = f"{notice.identity}@{notice.recipient}"
         command = session_send.send_argv(
             "--to", recipient, "--recipient-key", recipient, "--from", "refused-actions",
-            "--once-per-key", "--key", notice.identity, "--text", words, send_script=job.send)
+            "--once-per-key", "--key", send_key, "--text", words, send_script=job.send)
         result = subprocess.run(command, capture_output=True, check=False, timeout=budget)
         if result.returncode and not (result.returncode == 1 and (result.stdout or b"").startswith(b"QUEUED:")):
             reason = (result.stderr or b"").decode(errors="replace").strip()

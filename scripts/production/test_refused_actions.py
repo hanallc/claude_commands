@@ -202,11 +202,14 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(len(self.alerts), 4)
         for tool_id, refused in (("close", close), ("resume", resume)):
             identity = self.identity(tool_id)
-            messages = [command for command in self.alerts if command[command.index("--key") + 1] == identity]
+            messages = [command for command in self.alerts
+                        if command[command.index("--key") + 1].rsplit("@", 1)[0] == identity]
             self.assertEqual({words[words.index("--to") + 1] for words in messages},
                              {f"staff:{UNIT.id}", f"staff:{OWNER.id}"})
             for words in messages:
                 message = words[words.index("--text") + 1]
+                recipient = words[words.index("--to") + 1].removeprefix("staff:")
+                self.assertEqual(words[words.index("--key") + 1], f"{identity}@{recipient}")
                 self.assertIn("--once-per-key", words)
                 self.assertIn(refused, message)
                 self.assertIn("[Git Destructive].", message)
@@ -281,6 +284,34 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.alerts[:2], self.alerts[2:])
         self.assertEqual(len(self.alerts), 4)
         self.assertEqual(self.questions(), [])
+
+    def test_showrunner_receipt_does_not_suppress_a_unit_retry(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        identity = self.identity("move")
+        delivered: dict[str, str] = {}
+
+        def send(command: list[str], *, capture_output: bool, check: bool,
+                 timeout: float) -> subprocess.CompletedProcess[bytes]:
+            result = self.send(command, capture_output=capture_output, check=check, timeout=timeout)
+            self.assertIn("--once-per-key", command)
+            key = command[command.index("--key") + 1]
+            if len(self.alerts) == 1:
+                return subprocess.CompletedProcess(command, 3)
+            if key in delivered:
+                return subprocess.CompletedProcess(command, 0, stdout=b"SKIPPED: key already accepted\n")
+            delivered[key] = command[command.index("--to") + 1]
+            return result
+
+        with patch("scripts.production.refused_actions.subprocess.run", side_effect=send), redirect_stderr(io.StringIO()):
+            self.scan()
+            self.assertEqual(delivered, {f"{identity}@{OWNER.id}": f"staff:{OWNER.id}"})
+            self.scan()
+            self.scan()
+
+        self.assertEqual(delivered, {f"{identity}@{OWNER.id}": f"staff:{OWNER.id}",
+                                     f"{identity}@{UNIT.id}": f"staff:{UNIT.id}"})
+        self.assertEqual(len(self.alerts), 3)
+        self.assertEqual(self.alerts[0], self.alerts[2])
 
     def test_file_saves_the_command_reason_and_each_answer(self) -> None:
         command = "mv " + "x" * 320 + "\n  archive"
@@ -365,7 +396,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.scan()
         for notice in self.alerts:
             message = notice[notice.index("--text") + 1]
-            if notice[notice.index("--key") + 1] == identity:
+            if notice[notice.index("--key") + 1].rsplit("@", 1)[0] == identity:
                 self.assertIn(f"Command: {text}\n{cut}\n", message)
                 self.assertNotIn("Tool:", message)
             else:
@@ -774,7 +805,7 @@ class RefusedActionTests(RefusedActionFixture):
                 self.call(tool, "mv draft archive", moment - 1)
                 self.scan(moment)
                 self.assertEqual([words[words.index("--key") + 1] for words in self.alerts[-2:]],
-                                 [self.identity(tool)] * 2)
+                                 [f"{self.identity(tool)}@{recipient}" for recipient in (UNIT.id, OWNER.id)])
         self.assertEqual(len(self.alerts), 4)
         self.assertEqual(file.call_count, 2)
         self.assertEqual(errors.getvalue().count("The old Studio filing failed."), 2)
@@ -815,7 +846,7 @@ class RefusedActionTests(RefusedActionFixture):
                 self.call(tool, "mv draft archive", moment - 1)
                 self.scan(moment)
                 self.assertEqual([words[words.index("--key") + 1] for words in self.alerts[-2:]],
-                                 [self.identity(tool)] * 2)
+                                 [f"{self.identity(tool)}@{recipient}" for recipient in (UNIT.id, OWNER.id)])
                 self.assertEqual(sum(isinstance(the_list.exchange_reservation(key), the_list.ExchangeDestination)
                                      for key in keys), count)
 
@@ -1233,7 +1264,8 @@ class RefusedActionTests(RefusedActionFixture):
             self.assertEqual(self.alerts, [])
             self.scan(NOW + MINUTE)
         self.assertEqual(len(self.alerts), 2)
-        self.assertTrue(all(self.identity("helper") in words for words in self.alerts))
+        self.assertEqual([words[words.index("--key") + 1] for words in self.alerts],
+                         [f"{self.identity('helper')}@{recipient}" for recipient in (UNIT.id, OWNER.id)])
 
     def test_manual_file_reports_incomplete_discovery_without_a_question(self) -> None:
         with (staff.supplied_snapshot(self.members), redirect_stderr(io.StringIO()) as output,
