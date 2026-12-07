@@ -63,11 +63,6 @@ The command keeps Git refs and folders.
   Registration and the log and question commands call it before their work.
   Scheduled prompt delivery reads the current owner and document schedule without adopting state.
 
-### Showrunner write guard
-
-`max_shell_target_scopes` in `config/showrunner_write_guard.conf` defaults to 32.
-The guard merges alternative shell states when their count exceeds this limit.
-
 ### Unit start: `add_unit.py` and `/showrunner:add_unit`
 
 `add_unit.py` runs through `scripts/lib/py`.
@@ -868,7 +863,7 @@ Other producers can list only their own items, including with `--all`.
 If the directory or a record is unreadable, the producer's list reports an incomplete result and exits nonzero.
 The command shows any readable items in scope and omits details of the read error.
 Producers can use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, and `--next-check` on their own items.
-They can also use `--owner`, `--related-to`, `--blocked-by`, `--evidence`, `--add-evidence`, and `--description`.
+They can also use `--owner`, `--producer`, `--related-to`, `--blocked-by`, `--evidence`, `--add-evidence`, and `--description`.
 Their updates use the caller's staff name as the log source.
 Their `add` can set `--producer` to their own name or staff ID. The item goes to the caller by default.
 The CLI refuses another producer and `--number` on their `add`.

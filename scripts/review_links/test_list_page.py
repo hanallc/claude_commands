@@ -7734,6 +7734,56 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         self.assertIn("(controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();", list_page.SCRIPT)
         self.assertIn('rows="4"', words)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_bug_and_enhancement_button_rows_match_list_1235(self) -> None:
+        states, kinds = the_list.ItemState, the_list.ItemType
+        bug_actions = ("Works", "Not fixed", "Mark read", "Make top priority", "Park ▾")
+        other_actions = ("Close item", "Mark read", "Make top priority", "Park ▾")
+        cases = (
+            (self.add("Delivered bug", states.DELIVERED, item_type=kinds.BUG), bug_actions, "Works", "Tell morty", ()),
+            (self.add("Working bug", states.WORKING, item_type=kinds.BUG), bug_actions, "Mark read", "Tell morty", ()),
+            (self.add("Bug: The old menu hides choices", item_type=the_list.NoItemType.ABSENT),
+             bug_actions, "Mark read", "Tell morty", ()),
+            (self.add("Delivered enhancement", states.DELIVERED, item_type=kinds.ENHANCEMENT),
+             other_actions, "Mark read", "Tell morty", ()),
+            (self.file_repaired_report("Enhancement with a report", kind=the_list.ReportKind.ENHANCEMENT),
+             other_actions, "Works", "Tell dwight", ("Works", "Not fixed")),
+        )
+        members = staff.snapshot()
+        forms = [
+            list_page.feedback_form(
+                list_page.ListRecord(MORTY.id, item), "fixture-secret", members=members, parking_label="",
+                schedule=the_list.NoSchedule.UNSET, today=NOW, routing=the_list.ListQuestionRouting(members),
+                unread_answers=frozenset(), mark=list_page.TopPriorityMark.MAKE_TOP)
+            for item, *_ in cases
+        ]
+        expected = [(item.title, actions, suggested, tell, repair) for item, actions, suggested, tell, repair in cases]
+        probe = """<script>
+const failures=[];
+const labels=buttons=>[...buttons].filter(button=>!button.closest('[hidden]'))
+ .map(button=>button.textContent.trim());
+const cases=CASES;
+const forms=[...document.querySelectorAll('[data-feedback-form]')];
+const check=(actual,expected,label)=>{
+ if(JSON.stringify(actual)!==JSON.stringify(expected))
+  failures.push(label+' has '+JSON.stringify(actual)+'. Expected '+JSON.stringify(expected)+'.');
+};
+for(const [index,[title,actions,suggested,tell,repair]] of cases.entries()){
+ const form=forms[index];
+ check(labels(form.querySelectorAll('.list-composer-bar .list-actions button')),actions,title+' main row');
+ check(labels(form.querySelectorAll('.list-tell button')),['Ask question',tell],title+' send row');
+ check(labels(form.querySelectorAll('button[data-suggested]')),[suggested],title+' suggested button');
+ check(labels(form.querySelectorAll('.list-repair-actions button')),repair,title+' repair row');
+ const verdicts=labels(form.querySelectorAll('button')).filter(label=>label==='Works'||label==='Not fixed');
+ check(verdicts,actions[0]==='Works' ? ['Works','Not fixed'] : repair,title+' verdict buttons');
+}
+const result=document.createElement('p');
+result.id='probe-results';
+result.textContent=JSON.stringify(failures);
+document.body.append(result);
+</script>""".replace("CASES", json.dumps(expected))
+        self.browser_actions("<!doctype html><html><head></head><body>" + "".join(forms) + "</body></html>", "", probe)
+
     def test_suggested_action_prefers_works_then_mark_read(self) -> None:
         state = the_list.ItemState
         action = list_page.SuggestedAction
@@ -7742,6 +7792,8 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             (state.DELIVERED, True, True, action.WORKS),
             (state.DELIVERED, False, False, action.NONE),
             (state.DELIVERED, False, True, action.MARK_READ),
+            (state.WORKING, True, True, action.MARK_READ),
+            (state.WORKING, True, False, action.NONE),
             (state.WORKING, False, True, action.MARK_READ),
             (state.ANSWERED, False, True, action.MARK_READ),
             (state.WORKING, False, False, action.NONE),
@@ -13415,13 +13467,24 @@ document.body.append(result);
         """Each held action moves the row out of its chip once; it stays gone while the server delivers (L853/I211)."""
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         park = "form.querySelector('[data-later-toggle]').click();form.querySelector('[data-later-choose]').click();"
-        for action, words, before in (("not works", "Two choices are still missing.", ""), ("works", "", ""),
-                                      ("read", "", ""), ("park", "", park), ("remove", "", "")):
-            with self.subTest(action=action):
+        for action, words, before, show in (
+            ("not works", "Two choices are still missing.", "", "delivered"),
+            ("works", "", "", "delivered"),
+            ("works", "The menu works.", "", "working"),
+            ("read", "", "", "answered"),
+            ("park", "", park, "delivered"),
+            ("remove", "", "", "delivered"),
+        ):
+            with self.subTest(action=action, show=show):
                 title = f"The menu hides choices for {action}"
-                # Mark read removes the item from Answered. The verdict stays under Delivered.
-                item = self.answered_item(title) if action == "read" else self.file_repaired_report(title)
-                show = "answered" if action == "read" else "delivered"
+                if action == "read":
+                    item = self.answered_item(title)
+                elif action == "remove":
+                    item = self.file_repaired_report(title, kind=the_list.ReportKind.ENHANCEMENT)
+                elif show == "working":
+                    item = self.add(title, item_type=the_list.ItemType.BUG)
+                else:
+                    item = self.file_repaired_report(title)
                 self.assertEqual(self.held_action_steps(item, action, words, before, show), [])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")

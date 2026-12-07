@@ -8,7 +8,6 @@ import subprocess
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
 from enum import Enum
 from importlib import import_module
 from pathlib import Path, PurePosixPath
@@ -17,20 +16,18 @@ from typing import NamedTuple, cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.agents import remote
-from scripts.hooks.showrunner_guard_writes import matched_tools
 from scripts.lib import conf, git_files
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff, showrunners
 from scripts.production.production_names import (
-    BACKUP_CHECKOUT, BACKUP_ROOT, GUARD_READY_FILE, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY,
+    BACKUP_CHECKOUT, BACKUP_ROOT, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY,
 )
 
 
 WRAPPED = "> **Status: PRODUCTION — wrapped.**"
 DEMOTED = ("> **Status: ended {date}.** The user demoted this production to the one unit {child} under {parent}. "
            "That unit's plan is `{plan}`. This doc is a record and no session reads it as live state.")
-GUARD_REPOSITORY = Path(__file__).resolve().parents[2]
 
 
 def production_backup_root() -> Path:
@@ -714,130 +711,6 @@ def _legacy_checkouts(row: staff.StaffRow) -> tuple[ProtectedCheckout, ...]:
         branch = head.name if isinstance(head, git_files.OnBranch) else ""
         result.append(ProtectedCheckout(path, checkout.common_dir, branch))
     return tuple(result)
-
-
-@dataclass(frozen=True)
-class ClaudeGuardHook:
-    settings: Path
-    event: str
-    matcher: str
-    command: str
-
-
-@dataclass(frozen=True)
-class CodexGuardHook:
-    codex_home: Path
-    event: str
-    tool: str
-    matcher: str
-    command: str
-
-
-@dataclass(frozen=True)
-class GuardReady:
-    revision: str
-    recorded_at: datetime
-    claude: tuple[ClaudeGuardHook, ...]
-    codex: tuple[CodexGuardHook, ...]
-
-
-def _json_fields(path: Path) -> dict[str, object]:
-    return _fields(cast(object, json.loads(path.read_text(encoding="utf-8"))))
-
-
-def _fields(value: object) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise ValueError("expected a JSON object")
-    return cast(dict[str, object], value)
-
-
-def _rows(value: object) -> tuple[object, ...]:
-    if not isinstance(value, list):
-        raise ValueError("expected a JSON list")
-    return tuple(cast(list[object], value))
-
-
-def _text(fields: dict[str, object], key: str) -> str:
-    value = fields[key]
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"{key} must contain text")
-    return value
-
-
-def _hook_present(path: Path, event: str, matcher: str, command: str) -> bool:
-    events = _fields(_json_fields(path)["hooks"])
-    for value in _rows(events[event]):
-        group = _fields(value)
-        # The recorder reads a group with no matcher as "*"; Claude runs it for every tool.
-        if group.get("matcher", "*") != matcher:
-            continue
-        for row in _rows(group["hooks"]):
-            hook = _fields(row)
-            if hook.get("type") == "command" and hook.get("command") == command:
-                return True
-    return False
-
-
-def _claude_guard(value: object) -> ClaudeGuardHook:
-    fields = _fields(value)
-    entry = ClaudeGuardHook(Path(_text(fields, "settings")), _text(fields, "event"),
-                            _text(fields, "matcher"), _text(fields, "command"))
-    if not entry.settings.is_absolute() or entry.event not in ("PreToolUse", "PostToolUse"):
-        raise ValueError("invalid Claude guard entry")
-    return entry
-
-
-def _codex_guard(value: object) -> CodexGuardHook:
-    fields = _fields(value)
-    matcher = fields["matcher"]
-    if not isinstance(matcher, str):
-        raise ValueError("invalid Codex guard matcher")
-    entry = CodexGuardHook(Path(_text(fields, "codex_home")), _text(fields, "event"),
-                           _text(fields, "tool"), matcher, _text(fields, "command"))
-    if (not entry.codex_home.is_absolute() or entry.event not in ("PreToolUse", "PostToolUse")
-            or entry.tool not in matched_tools(matcher, frozenset(("Bash", "apply_patch")))):
-        raise ValueError("invalid Codex guard entry")
-    return entry
-
-
-def read_guard_ready() -> GuardReady | None:
-    """Accept the guard proof only when main and both clients still match it."""
-    try:
-        fields = _json_fields(showrunners.SHOWRUNNER_STATE_DIR / GUARD_READY_FILE)
-        if type(fields["version"]) is not int or fields["version"] != 1:
-            return None
-        revision = _text(fields, "revision")
-        if not re.fullmatch(r"[0-9a-f]{40}", revision):
-            return None
-        recorded_at = datetime.fromisoformat(_text(fields, "recorded_at"))
-        if recorded_at.utcoffset() != timedelta(0):
-            return None
-        claude = tuple(_claude_guard(entry) for entry in _rows(fields["claude"]))
-        codex = tuple(_codex_guard(entry) for entry in _rows(fields["codex"]))
-        events = {"PreToolUse", "PostToolUse"}
-        if not claude or not codex:
-            return None
-        if any({entry.event for entry in claude if entry.settings == path} != events
-               for path in {entry.settings for entry in claude}):
-            return None
-        if any({(entry.event, entry.tool) for entry in codex if entry.codex_home == home}
-               != {(event, tool) for event in events for tool in ("Bash", "apply_patch")}
-               for home in {entry.codex_home for entry in codex}):
-            return None
-        ancestor = subprocess.run(
-            ["git", "--no-replace-objects", "-C", str(GUARD_REPOSITORY),
-             "merge-base", "--is-ancestor", revision, "refs/heads/main"],
-            capture_output=True, check=False,
-        )
-        if ancestor.returncode:
-            return None
-        if all(_hook_present(entry.settings, entry.event, entry.matcher, entry.command) for entry in claude) and all(
-            _hook_present(entry.codex_home / "hooks.json", entry.event, entry.matcher, entry.command) for entry in codex
-        ):
-            return GuardReady(revision, recorded_at, claude, codex)
-    except (OSError, UnicodeError, KeyError, ValueError, RuntimeError):
-        return None
-    return None
 
 
 def promotion_from_doc(lines: list[str]) -> NoPromotion | PromoteTo:

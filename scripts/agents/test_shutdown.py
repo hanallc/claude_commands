@@ -33,7 +33,6 @@ from scripts.message import roster, send as message_send, send_budget, sessions
 from scripts.production import (
     change_review, production_admission, production_doc, record_store, showrunners, staff, the_list, unit_move, worker,
 )
-from scripts.production.add_showrunner_test_support import write_guard_proof
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.production.test_production_doc import enrolled_document
 from scripts.whoami import quota_state
@@ -272,9 +271,7 @@ with build_folders.hold_publication_names((name,)):
         excludes = self.repository / ".git/info/exclude"
         with excludes.open("a", encoding="utf-8") as output:
             _ = output.write(f"\n/{self.document.relative_to(self.repository).as_posix()}\n/docs/plans/fixture-log.md\n")
-        write_guard_proof(self.root, state, self.repository)
-        with (patch.object(showrunners, "SHOWRUNNER_STATE_DIR", state),
-              patch.object(production_doc, "GUARD_REPOSITORY", self.repository)):
+        with patch.object(showrunners, "SHOWRUNNER_STATE_DIR", state):
             production_admission.require_admission(production_doc.read_production(self.owner))
         tracked = production_doc.legacy_document_path(self.document)
         historical = self.repository / "former-proposals"
