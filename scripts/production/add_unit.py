@@ -8,10 +8,12 @@ except FileNotFoundError:
 
 
 import argparse
+import http.client
 import json
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack, chdir, nullcontext
+from contextlib import ExitStack, chdir, closing, nullcontext
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -674,21 +676,19 @@ class PilotAssignment(NamedTuple):
     unit: str
     worker: str
     parent_assignment_id: str
+
+
+class PilotWorkerResult(NamedTuple):
     worker_dispatch_id: str
-
-
-class PilotAcknowledgment(NamedTuple):
-    assignment: PilotAssignment
     result: str
 
 
-def _pilot_assignment(parent: str, unit: str, worker: str,
-                      parent_assignment_id: str, worker_dispatch_id: str) -> PilotAssignment:
+def _pilot_assignment(parent: str, unit: str, worker: str, parent_assignment_id: str) -> PilotAssignment:
     if not all(development_roles.is_test_role(name) for name in (parent, unit, worker)):
         raise Refusal("the pilot assignment requires a test parent, unit and worker")
-    if not parent_assignment_id.strip() or not worker_dispatch_id.strip():
-        raise Refusal("the pilot assignment requires both IDs")
-    return PilotAssignment(parent, unit, worker, parent_assignment_id, worker_dispatch_id)
+    if not parent_assignment_id.strip():
+        raise Refusal("the pilot assignment requires a parent assignment ID")
+    return PilotAssignment(parent, unit, worker, parent_assignment_id)
 
 
 def _save_pilot_evidence(path: Path, fields: Mapping[str, object], conflict: str) -> None:
@@ -705,40 +705,13 @@ def _require_pilot_evidence(path: Path, fields: Mapping[str, object], conflict: 
         raise Refusal(conflict)
 
 
-def reserve_pilot_assignment(path: Path, parent: str, unit: str, worker: str,
-                             parent_assignment_id: str, worker_dispatch_id: str) -> PilotAssignment:
-    """Save both IDs before dispatch and return the same assignment on retry."""
-    assignment = _pilot_assignment(parent, unit, worker, parent_assignment_id, worker_dispatch_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _save_pilot_evidence(path, assignment._asdict(), "the request does not match the saved pilot assignment")
-    return assignment
+class PilotAssignmentStaff(NamedTuple):
+    unit: staff.StaffRow
+    worker_id: staff.StaffId
+    checkout: Path
 
 
-def record_pilot_worker_result(path: Path, parent: str, unit: str, worker: str,
-                               parent_assignment_id: str, worker_dispatch_id: str, result: str) -> None:
-    """Save the result after the unit accepts the worker's reply."""
-    assignment = _pilot_assignment(parent, unit, worker, parent_assignment_id, worker_dispatch_id)
-    fields = assignment._asdict()
-    _require_pilot_evidence(path, fields, "the result does not match the saved pilot assignment")
-    _save_pilot_evidence(path.with_suffix(".worker-result.json"), {**fields, "result": result},
-                         "the result differs from the accepted worker result")
-
-
-def consume_pilot_result(path: Path, parent: str, unit: str, worker: str,
-                         parent_assignment_id: str, worker_dispatch_id: str, result: str) -> PilotAcknowledgment:
-    """Acknowledge one accepted result for the parent and replay the acknowledgment on retry."""
-    assignment = _pilot_assignment(parent, unit, worker, parent_assignment_id, worker_dispatch_id)
-    fields = assignment._asdict()
-    _require_pilot_evidence(path, fields, "the result does not match the saved pilot assignment")
-    accepted = {**fields, "result": result}
-    _require_pilot_evidence(path.with_suffix(".worker-result.json"), accepted,
-                            "the result differs from the accepted worker result")
-    _save_pilot_evidence(path.with_suffix(".parent-ack.json"), accepted,
-                         "the result differs from the saved parent acknowledgment")
-    return PilotAcknowledgment(assignment, result)
-
-
-def _pilot_assignment_checkout(assignment: PilotAssignment, *, parent_call: bool) -> Path:
+def _pilot_assignment_staff(assignment: PilotAssignment, *, parent_call: bool) -> PilotAssignmentStaff:
     record = staff.local_snapshot()
     parents = [row for row in staff.active(record, "showrunner") if row.name == assignment.parent]
     if len(parents) != 1:
@@ -755,15 +728,66 @@ def _pilot_assignment_checkout(assignment: PilotAssignment, *, parent_call: bool
     if staff.runtime_id() != caller.current_session:
         raise Refusal(f"run this pilot assignment operation from {caller.name}")
     assert isinstance(unit.worktree, staff.PresentWorktree)
-    return unit.worktree.path.resolve()
+    return PilotAssignmentStaff(unit, workers[0].id, unit.worktree.path.resolve())
+
+
+def _pilot_result_fields(text: str, assignment: PilotAssignment) -> dict[str, object]:
+    result = cast(object, json.loads(text))
+    if not isinstance(result, dict):
+        raise Refusal("the pilot result must be a JSON object")
+    fields = cast(dict[str, object], result)
+    if fields.get("parent_assignment_id") != assignment.parent_assignment_id:
+        raise Refusal("the result does not match the saved pilot assignment")
+    return fields
+
+
+def _pilot_worker_result(run: Path, source: Path, members: PilotAssignmentStaff,
+                         assignment: PilotAssignment) -> PilotWorkerResult:
+    """Read the dispatch ID and result from the ordinary worker completion."""
+    from scripts.direct import pass_record
+    from scripts.lib import unit_runs
+    from scripts.production import worker_admission
+
+    open_run = members.unit.run
+    if not (run.is_relative_to(members.checkout)
+            or isinstance(open_run, staff.OpenRun) and run == open_run.path.resolve()):
+        raise Refusal("--run must identify the test unit run")
+    state = unit_runs.read_run_fields(run, strict=True)
+    if state.get(unit_runs.OWNER_FIELD) != members.unit.id or not source.is_relative_to(run):
+        raise Refusal("the worker reply must be inside the test unit run")
+    matches: list[tuple[str, str]] = []
+    for passed in pass_record.pass_slots(state).values():
+        if passed.get("worker_id") != members.worker_id or passed.get("dispatch_kind") != "assign":
+            continue
+        completion = pass_record.hook_completion(passed)
+        if (not isinstance(completion, pass_record.HookCompletion)
+                or completion.outcome not in ("done", "late DONE")
+                or not completion.reply_file or Path(completion.reply_file).resolve() != source):
+            continue
+        instance = pass_record.string(passed.get("instance_id"))
+        delivery = pass_record.dispatch_delivery(passed)
+        if instance and delivery.completion_id:
+            matches.append((instance, delivery.completion_id))
+    if len(matches) != 1:
+        raise Refusal("the ordinary dispatch has no unique accepted worker reply")
+    (instance, completion_id), = matches
+    text = source.read_text(encoding="utf-8")
+    if not worker_admission.reply_ends_dispatch(text, completion_id):
+        raise Refusal("the worker reply does not match the ordinary dispatch ID")
+    fields = _pilot_result_fields(text.rstrip().rpartition("\n")[0], assignment)
+    result = fields.get("result")
+    if not isinstance(result, str):
+        raise Refusal("the pilot result must contain result text")
+    return PilotWorkerResult(instance, result)
 
 
 def _pilot_assignment_command(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="add_unit.py pilot-assignment", allow_abbrev=False)
+    parser = argparse.ArgumentParser(prog="add_unit.py --pilot-assignment", allow_abbrev=False)
     _ = parser.add_argument("operation", choices=("reserve", "worker-result", "acknowledge"))
-    for option in ("parent", "unit", "worker", "parent-assignment-id", "worker-dispatch-id"):
+    for option in ("parent", "unit", "worker", "parent-assignment-id"):
         _ = parser.add_argument("--" + option, required=True)
     _ = parser.add_argument("--receipt", type=Path, required=True)
+    _ = parser.add_argument("--run", type=Path)
     _ = parser.add_argument("--result-file", type=Path)
     args = parser.parse_args(argv)
     operation = cast(str, args.operation)
@@ -771,31 +795,36 @@ def _pilot_assignment_command(argv: list[str]) -> int:
     source = cast(Path | None, args.result_file)
     try:
         assignment = _pilot_assignment(cast(str, args.parent), cast(str, args.unit), cast(str, args.worker),
-                                       cast(str, args.parent_assignment_id), cast(str, args.worker_dispatch_id))
-        checkout = _pilot_assignment_checkout(assignment, parent_call=operation == "acknowledge")
-        paths = (receipt, receipt.with_suffix(".worker-result.json"), receipt.with_suffix(".parent-ack.json"))
-        if not all(path.resolve().is_relative_to(checkout) for path in paths):
+                                       cast(str, args.parent_assignment_id))
+        members = _pilot_assignment_staff(assignment, parent_call=operation == "acknowledge")
+        worker_result = receipt.with_suffix(".worker-result.json")
+        parent_ack = receipt.with_suffix(".parent-ack.json")
+        if not all(path.resolve().is_relative_to(members.checkout) for path in (receipt, worker_result, parent_ack)):
             raise Refusal("the pilot receipts must be inside the test unit checkout")
+        reserved = assignment._asdict()
         if operation == "reserve":
-            _ = reserve_pilot_assignment(receipt, *assignment)
+            receipt.parent.mkdir(parents=True, exist_ok=True)
+            _save_pilot_evidence(receipt, reserved, "the request does not match the saved pilot assignment")
             return 0
-        if source is None or not source.resolve().is_relative_to(checkout):
-            raise Refusal("--result-file must identify a file inside the test unit checkout")
-        result = cast(object, json.loads(source.read_text(encoding="utf-8")))
-        if not isinstance(result, dict):
-            raise Refusal("the pilot result must be a JSON object")
-        fields = cast(dict[str, object], result)
-        if (fields.get("parent_assignment_id"), fields.get("worker_dispatch_id")) != (
-                assignment.parent_assignment_id, assignment.worker_dispatch_id):
-            raise Refusal("the result does not match the saved pilot assignment")
-        body = fields.get("result")
-        if not isinstance(body, str):
-            raise Refusal("the pilot result must contain result text")
+        _require_pilot_evidence(receipt, reserved, "the result does not match the saved pilot assignment")
+        if source is None:
+            raise Refusal("--result-file is required")
+        source = source.resolve()
         if operation == "worker-result":
-            record_pilot_worker_result(receipt, *assignment, body)
+            run = cast(Path | None, args.run)
+            if run is None:
+                raise Refusal("--run is required for worker-result")
+            result = _pilot_worker_result(run.resolve(), source, members, assignment)
+            accepted = {**reserved, **result._asdict()}
+            _save_pilot_evidence(worker_result, accepted, "the result differs from the accepted worker result")
         else:
-            acknowledgment = consume_pilot_result(receipt, *assignment, body)
-            print(json.dumps({**acknowledgment.assignment._asdict(), "result": acknowledgment.result}, sort_keys=True))
+            if not source.is_relative_to(members.checkout):
+                raise Refusal("--result-file must identify a file inside the test unit checkout")
+            fields = _pilot_result_fields(source.read_text(encoding="utf-8"), assignment)
+            accepted = {**reserved, "worker_dispatch_id": fields.get("worker_dispatch_id"), "result": fields.get("result")}
+            _require_pilot_evidence(worker_result, accepted, "the result does not match the accepted worker dispatch")
+            _save_pilot_evidence(parent_ack, accepted, "the result differs from the saved parent acknowledgment")
+        print(json.dumps(accepted, sort_keys=True))
         return 0
     except (Refusal, OSError, ValueError) as error:
         print(f"add_unit: {error}", file=sys.stderr)
@@ -874,21 +903,60 @@ def installed_pilot_commit(path: Path, intent: member_launch.UnitLaunchIntent,
         raise Refusal(f"{intent.name}: profile publication is pending: {error}") from error
 
 
+def pilot_catalog_connection() -> http.client.HTTPConnection:
+    """Use TLS to contact the Codex catalog without following redirects."""
+    return http.client.HTTPSConnection("chatgpt.com", timeout=10)
+
+
+def read_pilot_account_catalog(account: SelectableCodexAccount) -> list[object]:
+    """Read the account catalog without refreshing credentials or writing a cache."""
+    from scripts.whoami import agent_accounts
+
+    try:
+        version = subprocess.run([agent_accounts.executable("codex"), "--version"], capture_output=True,
+                                 text=True, check=True, timeout=5)
+        found = re.fullmatch(r"codex-cli (\d+\.\d+\.\d+(?:[-+][.\w-]+)?)", version.stdout.strip())
+        if found is None:
+            raise ValueError("the Codex client version is unavailable")
+        path = account.home / "auth.json"
+        saved = path.read_bytes()
+        login = agent_accounts.codex_email_on_disk(account.home)
+        if not login or login.casefold() != account.login.casefold() or path.read_bytes() != saved:
+            raise ValueError("the selected Codex login changed")
+        auth = cast(object, json.loads(saved))
+        tokens = cast(dict[str, object], auth).get("tokens") if isinstance(auth, dict) else None
+        fields = cast(dict[str, object], tokens) if isinstance(tokens, dict) else {}
+        token, account_id = fields.get("access_token"), fields.get("account_id")
+        if not isinstance(token, str) or not token or not isinstance(account_id, str) or not account_id:
+            raise ValueError("the selected Codex login has no catalog credentials")
+        with closing(pilot_catalog_connection()) as connection:
+            connection.request("GET", f"/backend-api/codex/models?client_version={found[1]}", headers={
+                "Authorization": f"Bearer {token}", "ChatGPT-Account-Id": account_id,
+                "originator": "codex_cli_rs", "Accept": "application/json",
+            })
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    raise ValueError(f"the account catalog returned HTTP {response.status}")
+                catalog = cast(object, json.loads(response.read(16 * 1024 * 1024)))
+    except (OSError, subprocess.SubprocessError, http.client.HTTPException, ValueError):
+        # Transport and parse errors can include credentials or response data.
+        raise Refusal(f"{account.label}: cannot verify pilot model and effort for the selected login") from None
+    models = cast(dict[str, object], catalog).get("models") if isinstance(catalog, dict) else None
+    if not isinstance(models, list):
+        raise Refusal(f"{account.label}: the selected login returned no model catalog")
+    return cast(list[object], models)
+
+
 def check_pilot_codex_account(account: SelectableCodexAccount, settings: models_registry.LaunchSettings) -> None:
-    """Apply normal workers admission and read the selected account's model support."""
+    """Apply normal workers admission and check the selected login's model support."""
     from scripts.herdr import worker_panes
-    from scripts.lib import codex_models_cache
     from scripts.whoami import quota_state
 
     if quota_state.no_worker_mode():
         raise Refusal(f"pilot start deferred: {quota_state.NO_WORKER_START}")
     if held := worker_panes.start_hold(lambda: "codex", worker_panes.DestinationWorkerAccount(account.label)):
         raise Refusal(f"pilot start deferred: {held.refusal()}")
-    try:
-        catalog = codex_models_cache.read_models_cache(account.home / "models_cache.json", retry_delays=())
-    except codex_models_cache.ModelsCacheUnreadable as error:
-        raise Refusal(f"{account.label}: cannot verify pilot model and effort: {error}") from error
-    for item in cast(list[object], catalog["models"]):
+    for item in read_pilot_account_catalog(account):
         if not isinstance(item, dict):
             continue
         model = cast(dict[str, object], item)
@@ -2370,7 +2438,7 @@ def _main(argv: list[str]) -> int:
 def main(argv: list[str]) -> int:
     def run() -> int:
         with staff.operation():
-            if argv[:1] == ["pilot-assignment"]:
+            if argv[:1] == ["--pilot-assignment"]:
                 return _pilot_assignment_command(argv[1:])
             return _main(argv)
     return staff.cli_result(run)

@@ -40,15 +40,15 @@ Show the script's output and any refusal.
 
 ### Test pilot results
 
-Use `add_unit.py pilot-assignment` for a test parent, unit, and worker.
+Use `add_unit.py --pilot-assignment` for a test parent, unit, and worker.
 Supply `--parent`, `--unit`, `--worker`, and `--receipt` with each operation.
-Supply `--parent-assignment-id` and `--worker-dispatch-id` with each operation.
-Keep the receipt and result files inside the test unit checkout.
+Supply `--parent-assignment-id` with each operation.
+Keep the receipt and forwarded result inside the test unit checkout.
 
 1. From the unit, run `reserve` before dispatch.
-2. Pass both IDs in the task you dispatch with `assign.sh`.
-3. After worker acceptance, run `worker-result` from the unit with `--result-file`.
-4. From the parent, run `acknowledge` with `--result-file`.
-5. After an interruption, repeat `acknowledge` with the same IDs and result.
-
-The result file contains a JSON object with `parent_assignment_id`, `worker_dispatch_id`, and `result`.
+2. Include the parent assignment ID in the task you dispatch with `assign.sh`.
+3. Request a JSON reply with `parent_assignment_id` and `result` before the worker's final `DONE` line.
+4. After worker acceptance, run `worker-result` with `--run` and the recorded reply as `--result-file`.
+5. Forward the JSON output, which includes the ordinary worker dispatch ID, to the parent.
+6. From the parent, run `acknowledge` with the forwarded JSON as `--result-file`.
+7. After an interruption, repeat `acknowledge` with the same result file.

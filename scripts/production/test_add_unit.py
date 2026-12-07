@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.agents import member_launch
 from scripts.production import add_unit
+from scripts.production.cli_fixture import invoke_cli
 from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch
 from scripts.production import unit_lookup
 from scripts.direct import phase_reservation, recorder_state
@@ -317,10 +318,16 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertFalse(self.unit_tree(name).exists())
         self.assertEqual(staff.by_id(member.id), member)
         self.assertEqual(self.herdr_calls(), [])
-        _ = self.successful("fixture-control", "--standby")
-        self.assert_staff_folder("fixture-control", self.unit_tree("fixture-control"))
-        self.assertFalse(add_unit.unit_intent_path(production, "fixture-control").exists())
-        self.assertEqual(pilot.registry.read_bytes(), before[2])
+        for name in ("fixture-control", "pilot-assignment"):
+            with self.subTest(name=name):
+                self.prepare_herdr_launch(name, "--standby")
+                arguments = [name, "--production", self.production_name, "--standby"]
+                launched = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
+                                      production_state=True)
+                self.assertEqual(launched.returncode, 0, (launched.stdout, launched.stderr))
+                self.assert_staff_folder(name, self.unit_tree(name))
+                self.assertFalse(add_unit.unit_intent_path(production, name).exists())
+                self.assertEqual(pilot.registry.read_bytes(), before[2])
 
     @override
     def setUp(self) -> None:

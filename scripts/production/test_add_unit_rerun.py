@@ -1,6 +1,7 @@
 """A stopped add-unit command finishes on the same row and session."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from dataclasses import replace
 import json
@@ -16,17 +17,19 @@ from scripts.production import add_showrunner, add_unit, showrunners
 from scripts.production import add_showrunner_test_support
 from scripts.accounts import accounts, role_map
 from scripts.agents import member_launch, pane_record
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import herdr, pane_launch, turn_end, worker_panes
+from scripts.direct import pass_record
+from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import unit_lookup
 from scripts.message import sessions
 from scripts.lib import atomic_file, build_folders, main_push_lock
+from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_main_checkout_fixture
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.fake_unit_host import process
 from scripts.production.production_doc import Refusal, read_production
 from scripts.production import staff, unit_config
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, unit_membership
+from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch, write_pilot_account
 from scripts.worktree import worktree_records, worktrees
 
@@ -481,63 +484,8 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertFalse(opening.exists())
         self.assertFalse(intent.exists())
 
-        with self.subTest(problem="interruption before parent acknowledgment"), patch.dict(os.environ, self.env):
-            worker = fixture_member("worker", name=pilot.name + "-worker", parent=owner.id)
-            parent_pid = os.getpid()
-            process(self.env, parent_pid, 1, ["claude"], {}, started="pilot-parent")
-            parent_session = Path(self.env["NOTIFIER_SESSIONS_DIR"]) / f"{parent_pid}.json"
-            _ = parent_session.write_text(json.dumps({"pid": parent_pid, "sessionId": pilot.parent.current_session,
-                                                     "name": pilot.parent.name, "procStart": "pilot-parent",
-                                                     "messagingSocketPath": "", "updatedAt": 0}))
-            assignment_id, dispatch_id = uuid4().hex, uuid4().hex
-            receipt = worktree / "pilot-assignment.json"
-            worker_result = receipt.with_suffix(".worker-result.json")
-            parent_ack = receipt.with_suffix(".parent-ack.json")
-            result_file = worktree / "pilot-result.json"
-            result = "The pilot finished the fixture task.\n"
-
-            def assignment_cli(action: str, caller: staff.StaffRow, assignment: str, dispatch: str) -> CompletedProcess[str]:
-                command = ["pilot-assignment", action, "--receipt", str(receipt), "--parent", pilot.parent.name,
-                           "--unit", owner.name, "--worker", worker.name, "--parent-assignment-id", assignment,
-                           "--worker-dispatch-id", dispatch]
-                if action != "reserve":
-                    _ = result_file.write_text(json.dumps({"parent_assignment_id": assignment,
-                                                           "worker_dispatch_id": dispatch, "result": result}))
-                    command.extend(("--result-file", str(result_file)))
-                environment = {**self.env, "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}
-                environment["CODEX_THREAD_ID" if caller.id == owner.id else "CLAUDE_CODE_SESSION_ID"] = caller.current_session
-                return invoke_cli(add_unit, lambda: add_unit.main(command), command, environment, worktree,
-                                  production_state=True)
-
-            reserved = assignment_cli("reserve", owner, assignment_id, dispatch_id)
-            self.assertEqual(reserved.returncode, 0, reserved.stderr)
-            recorded = assignment_cli("worker-result", owner, assignment_id, dispatch_id)
-            self.assertEqual(recorded.returncode, 0, recorded.stderr)
-            accepted_by_worker = worker_result.read_bytes()
-            saved_assignment = receipt.read_bytes()
-            self.assertFalse(parent_ack.exists())
-
-            for changed_assignment, changed_dispatch in ((uuid4().hex, dispatch_id), (assignment_id, uuid4().hex)):
-                with self.subTest(assignment=changed_assignment, dispatch=changed_dispatch):
-                    refused = assignment_cli("acknowledge", pilot.parent, changed_assignment, changed_dispatch)
-                    self.assertNotEqual(refused.returncode, 0, refused.stdout)
-                    self.assertIn("does not match the saved pilot assignment", refused.stderr)
-                    self.assertFalse(parent_ack.exists())
-                    self.assertEqual(worker_result.read_bytes(), accepted_by_worker)
-                    self.assertEqual(receipt.read_bytes(), saved_assignment)
-
-            accepted = assignment_cli("acknowledge", pilot.parent, assignment_id, dispatch_id)
-            self.assertEqual(accepted.returncode, 0, accepted.stderr)
-            ack_before = parent_ack.read_bytes(), parent_ack.stat().st_mtime_ns
-            retry = assignment_cli("acknowledge", pilot.parent, assignment_id, dispatch_id)
-            self.assertEqual(retry.returncode, 0, retry.stderr)
-            self.assertEqual(retry.stdout, accepted.stdout)
-            acknowledgment = cast(dict[str, object], json.loads(ack_before[0]))
-            self.assertEqual((acknowledgment["parent_assignment_id"], acknowledgment["worker_dispatch_id"],
-                              acknowledgment["result"]), (assignment_id, dispatch_id, result))
-            self.assertEqual((parent_ack.read_bytes(), parent_ack.stat().st_mtime_ns), ack_before)
-            self.assertEqual(worker_result.read_bytes(), accepted_by_worker)
-            self.assertEqual(receipt.read_bytes(), saved_assignment)
+        with self.subTest(problem="interruption before parent acknowledgment"):
+            self.assert_pilot_acknowledgment(pilot.name)
 
         with self.subTest(problem="the unit default changes before publication"):
             name = pilot.name + "-before-publication"
@@ -570,6 +518,83 @@ class AddUnitRerunTests(AddUnitTestCase):
             self.assertEqual(self.staff.staff_file.read_bytes(), before_staff)
             self.assertFalse(self.unit_tree(name).exists())
             self.assertEqual(self.herdr_calls(), before_launches)
+
+    def assert_pilot_acknowledgment(self, pilot_name: str) -> None:
+        with ExitStack() as scope:
+            fixture = set_up_fixture(scope.callback, AssignLauncherFixture())
+            unit = fixture.native.fixture.parent
+            prior_parent = staff.local_snapshot().parent_of(unit)
+            assert prior_parent is not None
+            parent = staff.rename(prior_parent.id, pilot_name + "-parent")
+            unit = staff.rename(unit.id, pilot_name)
+            worker_name = pilot_name + "-worker"
+            worker = fixture.native.opened(worker_name, "review").row
+            worktree, run = fixture.project, fixture.session_dir
+            assignment_id = uuid4().hex
+            receipt = worktree / "pilot-assignment.json"
+            worker_result = receipt.with_suffix(".worker-result.json")
+            parent_ack = receipt.with_suffix(".parent-ack.json")
+            result_file = worktree / "pilot-result.json"
+            result = "The pilot finished the fixture task."
+            fixture.native.agent.final = json.dumps({"parent_assignment_id": assignment_id, "result": result})
+            fixture.write_phase_prompt("7", "Assignment core", f"Return the result for parent assignment {assignment_id}.")
+
+            def assignment_cli(action: str, caller: staff.StaffRow, *flags: str) -> CompletedProcess[str]:
+                command = ["--pilot-assignment", action, "--receipt", str(receipt), "--parent", parent.name,
+                           "--unit", unit.name, "--worker", worker.name, "--parent-assignment-id", assignment_id, *flags]
+                environment = {**os.environ, "CODEX_THREAD_ID": caller.current_session, "CLAUDE_CODE_SESSION_ID": ""}
+                return invoke_cli(add_unit, lambda: add_unit.main(command), command, environment, worktree,
+                                  production_state=True)
+
+            reserved = assignment_cli("reserve", unit)
+            self.assertEqual(reserved.returncode, 0, reserved.stderr)
+            launched = fixture.launch("review", "--to", worker.name)
+            self.assertEqual(launched.returncode, 0, launched.stdout + launched.stderr)
+            self.assertEqual(fixture.native.finish(worker.name), turn_end.TurnOutcome.DONE)
+            [started] = [event for event in fixture.events() if event["event_type"] == "pass_started"]
+            dispatch_id = str(started["pass_instance_id"])
+            [finished] = [event for event in fixture.events() if event["event_type"] == "pass_finished"]
+            self.assertEqual((finished["pass_instance_id"], finished["status"]), (dispatch_id, "completed"))
+            passed = worker_panes.worker_pass(worker, run)
+            self.assertIn(assignment_id, Path(str(passed["prompt_file"])).read_text())
+            completion = pass_record.hook_completion(passed)
+            assert isinstance(completion, pass_record.HookCompletion)
+            reply = Path(completion.reply_file)
+            self.assertIn("DONE " + pass_record.dispatch_delivery(passed).completion_id, reply.read_text())
+            recorded = assignment_cli("worker-result", unit, "--run", str(run), "--result-file", str(reply))
+            self.assertEqual(recorded.returncode, 0, recorded.stderr)
+            envelope = cast(dict[str, object], json.loads(recorded.stdout))
+            self.assertEqual((envelope["parent_assignment_id"], envelope["worker_dispatch_id"], envelope["result"]),
+                             (assignment_id, dispatch_id, result))
+            accepted_by_worker = worker_result.read_bytes()
+            saved_assignment = receipt.read_bytes()
+            self.assertFalse(parent_ack.exists())
+
+            for changed_id, reason in (("parent_assignment_id", "does not match the saved pilot assignment"),
+                                       ("worker_dispatch_id", "does not match the accepted worker dispatch")):
+                with self.subTest(changed_id=changed_id):
+                    _ = result_file.write_text(json.dumps({**envelope, changed_id: uuid4().hex}))
+                    refused = assignment_cli("acknowledge", parent, "--result-file", str(result_file))
+                    self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                    self.assertIn(reason, refused.stderr)
+                    self.assertFalse(parent_ack.exists())
+                    self.assertEqual(worker_result.read_bytes(), accepted_by_worker)
+                    self.assertEqual(receipt.read_bytes(), saved_assignment)
+
+            _ = result_file.write_text(recorded.stdout)
+            accepted = assignment_cli("acknowledge", parent, "--result-file", str(result_file))
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            ack_before = parent_ack.read_bytes(), parent_ack.stat().st_mtime_ns
+            self.assertEqual(json.loads(ack_before[0]), envelope)
+            before_history = fixture.events()
+            retry = assignment_cli("acknowledge", parent, "--result-file", str(result_file))
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(retry.stdout, accepted.stdout)
+            self.assertEqual((parent_ack.read_bytes(), parent_ack.stat().st_mtime_ns), ack_before)
+            self.assertEqual(worker_result.read_bytes(), accepted_by_worker)
+            self.assertEqual(receipt.read_bytes(), saved_assignment)
+            self.assertEqual(fixture.events(), before_history)
+            self.assertEqual(fixture.turn_starts, 1)
 
     def test_live_resumed_session_finishes_its_pending_opening_without_second_start(self) -> None:
         prior = self.root / "prior-session"
