@@ -43,7 +43,7 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
+from scripts.lib import agent_program, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -53,6 +53,7 @@ from scripts.agents import code_mode, member_account, member_launch, pane_record
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.herdr import pane_launch
 from scripts.production import staff
+from scripts.production.development_roles import is_test_role
 from scripts.production.staff import member_machine as member_machine
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.lib.resume_message import (
@@ -211,18 +212,22 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
             raise ValueError("Claude returned the old conversation ID")
         fields: dict[str, object] = {"session": identity, "source": row.current_session,
                                      "home": str(transcript.config_dir), "text": text, "since": since.isoformat()}
-        destination = staff.NativeOwnerStart("claude", remote.local_machine(), since)
-        if isinstance(row.ownership, staff.RecordedOwnership):
+        destination = (staff.NativeOwnerStart("claude", remote.local_machine(), since)
+                       if isinstance(row.ownership, staff.RecordedOwnership) and is_test_role(row.name)
+                       else staff.UNPROVED_NATIVE_START)
+        if isinstance(destination, staff.NativeOwnerStart):
             fields["source_owner"] = row.to_json()
             fields["destination_host"] = destination.host
         if isinstance(source_pane, code_mode.TakeoverSourcePane):
             fields["source_pane"] = asdict(source_pane)
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
-        admitted = staff.update_current_session(row.current_session, identity,
-                                                home=staff.SessionHome(transcript.config_dir.absolute()),
-                                                expected_owner=row if isinstance(row.ownership, staff.RecordedOwnership)
-                                                else None, owner_start=destination)
+        destination_home = staff.SessionHome(transcript.config_dir.absolute())
+        if isinstance(destination, staff.NativeOwnerStart):
+            admitted = staff.update_current_session(row.current_session, identity, home=destination_home,
+                expected_owner=row, owner_start=destination)
+        else:
+            admitted = staff.update_current_session(row.current_session, identity, home=destination_home)
         _ = pane_launch.staff_admitted(admitted)
 
     return herdr.OpeningPrompt(text, herdr.SessionTranscript(home, ""), publish)
@@ -241,7 +246,8 @@ def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOp
         place = herdr.herdr_place_of(pid)
         if not isinstance(place, herdr.HerdrPlace) or place.session != client.session:
             continue
-        if isinstance(pending, RecordedDirectorOpening):
+        test_role = is_test_role(row.name)
+        if test_role and isinstance(pending, RecordedDirectorOpening):
             if (pending.source_owner.id != row.id
                     or staff.worktree_host(pending.destination_host) != staff.worktree_host(remote.local_machine())):
                 raise staff.StaffRefused(f"{row.id}: owner changed")
@@ -249,13 +255,15 @@ def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOp
                 home=staff.SessionHome(pending.home.absolute()), expected_owner=pending.source_owner,
                 owner_start=staff.NativeOwnerStart("claude", pending.destination_host, pending.since),
                 recover_committed=True)
+            if row.current_session != pending.session:
+                _ = pane_launch.staff_admitted(admitted)
         else:
-            if not isinstance(staff.resolve_owner(staff.StaffSnapshot((row,)), row.id), staff.LegacyOwner):
+            if test_role and not isinstance(staff.resolve_owner(staff.StaffSnapshot((row,)), row.id), staff.LegacyOwner):
                 raise staff.StaffRefused(f"{row.id}: owner observation was not supplied")
-            admitted = staff.update_current_session(row.current_session, pending.session,
-                home=staff.SessionHome(pending.home.absolute()))
-        if row.current_session != pending.session:
-            _ = pane_launch.staff_admitted(admitted)
+            if row.current_session != pending.session:
+                admitted = staff.update_current_session(row.current_session, pending.session,
+                    home=staff.SessionHome(pending.home.absolute()))
+                _ = pane_launch.staff_admitted(admitted)
         transcript = herdr.SessionTranscript(pending.home, pending.session)
         cursor = DirectorTakeoverCursor(transcript, pending.since)
         text = script_prompt(pending.text)
@@ -548,45 +556,47 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
             raise ValueError("producer account is unavailable")
         folder = Path(entry["cwd"])
         kind = pane_launch.agent_kind(entry)
-        entry["name"] = request.name
-        machine = remote.local_machine()
-        bound = models_registry.producer_profile_is_bound(request.name, configuration)
-        producer_start: staff.NativeOwnerStart | Literal["probe"] = "probe"
-        if bound:
-            if not entry["pane_id"] or kind != settings.kind or home.path.resolve() != configured_home.resolve():
-                raise ValueError("the live producer differs from the selected pane, backend or account")
-            _verify_producer_admission_profile(client, entry, settings, configured_home, configuration)
-            producer_start = staff.NativeOwnerStart(kind, machine, datetime.fromisoformat(entry["written_at"]))
-        elif entry["pane_id"]:
-            pane_record.write(client.session, entry)
-        clone = isinstance(member, staff.StaffRow) and isinstance(member.clone_of, staff.ProducerClone)
-        row = staff.ensure("producer", name=request.name, runtime_id=native,
-            worktree=staff.PresentWorktree(machine, folder),
-            doc=staff.DOC_UNFILLED if clone else staff.LiveDoc(machine, request.folder),
-            producer_start=producer_start, expected_owner=source_owner, recover_committed=recover_committed)
-        if entry["pane_id"]:
-            expectation = (pane_record.producer_launch_request(row, native, folder, configured_home, settings, configuration)
-                           if bound else pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path))
-            with (pane_launch.producer_launch_request(expectation),
-                  pane_launch.producer_publication_configuration(configuration)):
-                if bound:
-                    pane_record.write(client.session, entry)
-                else:
-                    row = pane_launch.staff_admitted(row)
+        with build_folders.hold_checkout_publication(folder):
+            entry["name"] = request.name
+            machine = remote.local_machine()
+            bound = models_registry.producer_profile_is_bound(request.name, configuration)
+            producer_start: staff.NativeOwnerStart | Literal["probe"] = "probe"
             if bound:
-                publication = pane_record.read_strict(client.session).get(entry["pane_id"])
-                if (publication is None or publication.get("staff_id") != row.id
-                        or not publication.get("producer_binding", False)
-                        or publication.get("profile_revision") != expectation.revision):
-                    raise ValueError("producer adoption needs pane publication; retain its native conversation")
-                if row.home != home:
-                    row = staff.set_home(row.id, home)
-            client.remember_row_tab(str(row.id), entry["pane_id"])
-        else:
-            row = staff.set_home(row.id, home)
-        _producer_admission_path(request.name).unlink(missing_ok=True)
-        label = accounts.claude_config_label(home.path) if kind == "claude" else agent_accounts.codex_home_role_label(home.path)
-        return ClaudeUp(str(row.current_session), entry["pane_id"], label, start_state=ClaudeStartState.ALREADY_RUNNING)
+                if not entry["pane_id"] or kind != settings.kind or home.path.resolve() != configured_home.resolve():
+                    raise ValueError("the live producer differs from the selected pane, backend or account")
+                _verify_producer_admission_profile(client, entry, settings, configured_home, configuration)
+                producer_start = staff.NativeOwnerStart(kind, machine, datetime.fromisoformat(entry["written_at"]))
+            elif entry["pane_id"]:
+                pane_record.write(client.session, entry)
+            clone = (is_test_role(request.name) and isinstance(member, staff.StaffRow)
+                     and isinstance(member.clone_of, staff.ProducerClone))
+            row = staff.ensure("producer", name=request.name, runtime_id=native,
+                worktree=staff.PresentWorktree(machine, folder),
+                doc=staff.DOC_UNFILLED if clone else staff.LiveDoc(machine, request.folder),
+                producer_start=producer_start, expected_owner=source_owner, recover_committed=recover_committed)
+            if entry["pane_id"]:
+                expectation = (pane_record.producer_launch_request(row, native, folder, configured_home, settings, configuration)
+                               if bound else pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path))
+                with pane_launch.producer_launch_request(expectation):
+                    if bound:
+                        with pane_launch.producer_publication_configuration(configuration):
+                            pane_record.write(client.session, entry)
+                    else:
+                        row = pane_launch.staff_admitted(row)
+                if bound:
+                    publication = pane_record.read_strict(client.session).get(entry["pane_id"])
+                    if (publication is None or publication.get("staff_id") != row.id
+                            or not publication.get("producer_binding", False)
+                            or publication.get("profile_revision") != expectation.revision):
+                        raise ValueError("producer adoption needs pane publication; retain its native conversation")
+                    if row.home != home:
+                        row = staff.set_home(row.id, home)
+                client.remember_row_tab(str(row.id), entry["pane_id"])
+            else:
+                row = staff.set_home(row.id, home)
+            _producer_admission_path(request.name).unlink(missing_ok=True)
+            label = accounts.claude_config_label(home.path) if kind == "claude" else agent_accounts.codex_home_role_label(home.path)
+            return ClaudeUp(str(row.current_session), entry["pane_id"], label, start_state=ClaudeStartState.ALREADY_RUNNING)
     except (OSError, ValueError, herdr_types.HerdrFailure) as error:
         raise ValueError(f"session {identity}, pane {pane}: producer adoption is unproved: {error}") from error
 
@@ -616,12 +626,12 @@ def _locked_first_producer_resume(request: ProducerFirstStart, *, to: str, why: 
         if row is None:
             return _first_producer_resume(request, to=to, client=client,
                                           opening=opening, marker=marker, resend_opening=resend_opening)
-        with staff.row_operation(str(row.id)):
-            if not path.exists() and isinstance(opening, herdr.NoOpeningPrompt) and (not isinstance(request, ProducerFamilyChange)
-                                      or row.current_session != request.session):
+        if not path.exists() and isinstance(opening, herdr.NoOpeningPrompt) and (not isinstance(request, ProducerFamilyChange)
+                                  or row.current_session != request.session):
+            with staff.row_operation(str(row.id)):
                 return _resume(str(row.id), to=to, why=why, requester=requester, client=client)
-            return _first_producer_resume(request, to=to, client=client, member=row,
-                                          opening=opening, marker=marker, resend_opening=resend_opening)
+        return _first_producer_resume(request, to=to, client=client, member=row,
+                                      opening=opening, marker=marker, resend_opening=resend_opening)
 
 
 @final
@@ -742,8 +752,11 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                            member: StaffRow | SessionWithoutStaffRow = SESSION_WITHOUT_STAFF_ROW) -> ResumeResult:
     """Retain the pane before launch and admit only its proved native identity."""
     began = monotonic()
+    admission = ExitStack()
     try:
-        clone = isinstance(member, staff.StaffRow) and isinstance(member.clone_of, staff.ProducerClone)
+        test_role = is_test_role(request.name)
+        clone = (test_role and isinstance(member, staff.StaffRow)
+                 and isinstance(member.clone_of, staff.ProducerClone))
         if not clone and not (request.folder / "README.md").is_file():
             if marker is not None:
                 raise ValueError(f"producer README is unavailable. Run {producer_creation.retry(request.name)}.")
@@ -754,8 +767,8 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         configured = (member_launch.configured_launch(member.id, configuration=configuration)
                       if isinstance(member, staff.StaffRow)
                       else member_launch.producer_launch(request.name, configuration=configuration))
-        settings = models_registry.producer_member_settings(
-            request.name, member.id if isinstance(member, staff.StaffRow) else "", configuration=configuration)
+        settings = (models_registry.producer_launch_settings(name=request.name, configuration=configuration) if test_role
+                    else models_registry.producer_launch_settings(configuration=configuration))
         settings = settings._replace(kind=configured.account.tool, model=configured.model, effort=configured.effort)
         kind = settings.kind
         selected = accounts.configured_launch_account(configured)
@@ -763,12 +776,29 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         client = herdr.Herdr(herdr.shared_session()) if isinstance(client, herdr.LaunchClientSource) else client
         path = _producer_admission_path(request.name)
         recovering_admission = path.exists()
-        observed = request.source_owner if isinstance(request, ProducerFamilyChange) else member
-        source_owner = observed if isinstance(observed, staff.StaffRow) and isinstance(
-            observed.ownership, staff.RecordedOwnership) else None
-        if isinstance(request, ProducerFamilyChange) and not recovering_admission:
+        changing_family = isinstance(request, ProducerFamilyChange)
+        observed_owner = request.source_owner if changing_family else member
+        source_owner = observed_owner if (test_role and isinstance(observed_owner, staff.StaffRow)
+                                          and isinstance(observed_owner.ownership, staff.RecordedOwnership)) else None
+        conflicts = [] if changing_family else producer_conflicts(request.name, client)
+        checkouts = [request.folder]
+        if isinstance(member, staff.StaffRow) and isinstance(member.worktree, staff.PresentWorktree):
+            checkouts.append(member.worktree.path)
+        if len(conflicts) == 1:
+            identity, pane = conflicts[0]
+            observed = producer_adoption_launch(identity, pane, client)
+            checkouts.append(Path(observed["cwd"]))
+        _ = admission.enter_context(build_folders.hold_checkout_publication(*checkouts))
+        if isinstance(member, staff.StaffRow):
+            _ = admission.enter_context(staff.row_operation(member.id))
+            current = staff.authority_snapshot().by_id(member.id)
+            if (current is None or current.kind != member.kind or current.name != member.name
+                    or current.worktree != member.worktree or current.current_session != member.current_session):
+                raise ValueError("the producer changed before admission")
+        if changing_family and not recovering_admission:
             _stop_producer_for_family_change(request)
-        conflicts = producer_conflicts(request.name, client)
+        if changing_family:
+            conflicts = producer_conflicts(request.name, client)
         if len(conflicts) > 1:
             raise ValueError("producer sessions conflict: " + "; ".join(
                 f"session {identity}, pane {pane}" for identity, pane in conflicts))
@@ -938,6 +968,8 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                         elapsed_seconds=monotonic() - began, start_state=ClaudeStartState.STARTED)
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         return ResumeFailed(request.name, str(error))
+    finally:
+        admission.close()
 
 
 def _stop_producer_for_family_change(change: ProducerFamilyChange) -> None:
@@ -2575,7 +2607,9 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         configuration = None
         if row is not None and row.kind == "producer":
             configuration = models_registry.launch_snapshot()
-            kind = models_registry.producer_member_settings(row.name, row.id, configuration=configuration).kind
+            settings = (models_registry.producer_launch_settings(name=row.name, configuration=configuration)
+                        if is_test_role(row.name) else models_registry.producer_launch_settings(configuration=configuration))
+            kind = settings.kind
             current_kind = _producer_current_kind(row, entry)
             if isinstance(current_kind, str) and current_kind != kind:
                 request = _producer_start_request(row)
@@ -2660,8 +2694,10 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             print(f"anomaly: {identity}: session home is unknown; select the normal account", file=sys.stderr)
         configured = codex_launch
         if isinstance(configured, member_launch.LaunchWithoutStaff) and row is not None and row.kind != "session":
-            configured = member_launch.configured_launch(row.id, worker_family=kind, configuration=(
-                configuration if configuration is not None else models_registry.FRESH_LAUNCH_CONFIGURATION))
+            if is_test_role(row.name) and configuration is not None:
+                configured = member_launch.configured_launch(row.id, worker_family=kind, configuration=configuration)
+            else:
+                configured = member_launch.configured_launch(row.id, worker_family=kind)
         selected = (accounts.configured_launch_account(configured) if isinstance(configured, member_launch.ConfiguredLaunch)
                     else member_account.resume_account(kind, row if row is not None else SESSION_WITHOUT_STAFF_ROW, to=to or ""))
         implicit = member_account.implicit_claude_resume(
@@ -2682,9 +2718,13 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         expectation = None
         if row is not None and row.kind == "producer":
             assert configuration is not None
-            profile = models_registry.producer_member_settings(row.name, row.id, configuration=configuration)
-            expectation = pane_record.producer_launch_request(
-                row, row.current_session, Path(entry["cwd"]), target_dir, profile, configuration)
+            folder = Path(entry["cwd"])
+            if models_registry.producer_profile_is_bound(row.name, configuration):
+                profile = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
+                expectation = pane_record.producer_launch_request(
+                    row, row.current_session, folder, target_dir, profile, configuration)
+            else:
+                expectation = pane_launch.ProducerLaunchRequest(row.id, row.current_session, kind, folder, target_dir)
             entry["environment"] = expectation.environment(entry["environment"])
         if row is None:
             entry["config_dir"] = str(target_dir)
@@ -4052,7 +4092,7 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
         publication = pane_record.publication_for_session(identity, record=record)
         if owner is not None and owner.kind == "producer":
             configuration = models_registry.launch_snapshot()
-            kind = models_registry.producer_member_settings(owner.name, owner.id, configuration=configuration).kind
+            kind = models_registry.producer_launch_settings(name=owner.name, configuration=configuration).kind
             if models_registry.producer_profile_is_bound(owner.name, configuration):
                 observed = _producer_current_kind(owner, publication.entry if publication is not None else None)
                 if isinstance(observed, str):

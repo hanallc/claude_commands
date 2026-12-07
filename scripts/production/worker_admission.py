@@ -144,15 +144,14 @@ def parent(record: staff.StaffSnapshot, sources: session_staff.MemberSources | N
         if isinstance(owner, staff.StaffRow) and owner.kind in ("unit", "showrunner"):
             return owner
     if unit:
+        found = session_staff.unit_match(session_staff.ObservedUnit(unit), record)
+        if isinstance(found, session_staff.MemberFound):
+            return found.row
         if production:
             sources = sources if sources is not None else session_staff.member_sources()
             found = sources.member(session_staff.UnitMember(production, unit), record)
-        else:
-            found = session_staff.unit_match(session_staff.ObservedUnit(unit), record)
-        if isinstance(found, session_staff.MemberFound):
-            return found.row
-        error = RunOwnerUnavailable if run is not None else ValueError
-        raise error(f"no unit staff row for {production + '/' if production else ''}{unit}")
+            if isinstance(found, session_staff.MemberFound):
+                return found.row
     row = record.owner_of(staff_id) if staff_id else None
     if row is not None and row.kind in ("unit", "showrunner"):
         return row
@@ -162,8 +161,8 @@ def parent(record: staff.StaffSnapshot, sources: session_staff.MemberSources | N
         if isinstance(found, session_staff.MemberFound):
             return found.row
     error = RunOwnerUnavailable if run is not None else ValueError
-    if production:
-        raise error(f"no showrunner staff row for {production}")
+    if unit or production:
+        raise error(f"no unit staff row for {unit}" if unit else f"no showrunner staff row for {production}")
     raise error(f"this run has no owner because {unit_runs.STATE_FILE} names no staff row"
                 if run is not None else "the caller has no staff row and names no unit or production")
 

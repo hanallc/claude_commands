@@ -143,7 +143,10 @@ class CreateProducerTests(unittest.TestCase):
         for kind, profile, account, rollout in cases:
             with self.subTest(profile=profile, rollout=rollout), producer_first_fixture(kind) as world:
                 registry = world.case.root / "configuration/models.conf"
-                _ = write_registry(registry, {"producer_defaults": {"model": profile}}, update=True)
+                other = "codex:gpt-test:high" if kind == "claude" else "claude:opus:high"
+                _ = write_registry(registry, {
+                    "producer_defaults": {"model": profile}, "roles": {"producer.dwight": other},
+                }, update=True)
                 template = world.case.root / "template.md"
                 _ = template.write_text("# {name}\n\n{job}\n")
                 readme = world.folder / "README.md"
@@ -184,6 +187,7 @@ class CreateProducerTests(unittest.TestCase):
                 row = staff.initial_snapshot().by_path("dwight")
                 assert row is not None
                 self.assertIn(f"staff {row.id}, account {account}, tab {world.pane}", output)
+                self.assertNotIn("profile_revision", pane_record.read("agents")[world.pane])
                 self.assertNotIn("producers", models_registry.parse_registry(registry.read_text()))
                 model = profile.split(":")[1]
                 self.assertEqual(world.arguments[-1][world.arguments[-1].index("--model") + 1], model)
@@ -387,7 +391,7 @@ class CreateProducerTests(unittest.TestCase):
                 configuration = models_registry.launch_snapshot()
                 admitted = stop_resume.adopt_named_producer(
                     stop_resume.ProducerFirstStart("dwight", world.folder), world.identity, world.pane, world.case.client,
-                    settings=models_registry.producer_member_settings("dwight", "", configuration=configuration),
+                    settings=models_registry.producer_launch_settings(name="dwight", configuration=configuration),
                     configured_home=world.home, configuration=configuration)
                 self.assertEqual(sent, [])
                 path = producer_creation.record_path("dwight")

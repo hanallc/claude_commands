@@ -242,9 +242,6 @@ __PAGE_FRAME_STYLE__
 .tip dt, .tip dd { white-space: normal; }
 .tip dt { max-width: min(13rem, 51vw); }
 .tip dd { min-width: 0; }
-/* The user, 11-30 (List 875): a tooltip with machine run times keeps each line on one line. */
-#tip > .tip:has(dd.machine-run) { max-width: min(40rem, var(--tip-width, 40rem)); }
-.tip:has(dd.machine-run) :is(dt, dd) { max-width: none; white-space: nowrap; overflow-wrap: normal; }
 #tip[data-running] > .tip:not(.call-tip) {
   grid-template-columns: max-content minmax(min-content, 1fr) max-content; max-width: min(36rem, var(--tip-width, 36rem));
 }
@@ -255,6 +252,11 @@ __PAGE_FRAME_STYLE__
 }
 #tip[data-running] > .tip:not(.call-tip) > dd.title { grid-column: 3; white-space: nowrap; }
 #tip[data-running] > .tip:not(.call-tip) > :is(.caption, .long, .program-memory) { grid-column: 1 / -1; }
+/* nate, 12-06 (List 2472): the run tooltip is narrow and stays inside the window.
+   A long value (Work, Bump, Folder, Testing, Machine 1) wraps onto more lines, and a word never breaks.
+   This replaces List 875 (each machine run on one line) and, here only, the List 1086 width of the longest line. */
+#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) { max-width: min(24rem, var(--tip-width, 24rem)); }
+#tip[data-running] > .tip:not(.call-tip, :has(.program-memory)) > dd:not(.title) { white-space: normal; overflow-wrap: break-word; }
 /* Targets show the Machine column icons, with a gap that leaves room for each badge. */
 .tip dt.target-icons { align-self: center; }
 .tip dd.target-icons { display: flex; justify-content: flex-end; align-items: center; gap: 12px; }

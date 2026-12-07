@@ -13,6 +13,7 @@ from typing import Literal, NewType, TypedDict, cast
 from scripts.accounts import moves, role_map
 from scripts.lib import atomic_file, claude_flags, models_registry
 from scripts.production import staff
+from scripts.production.development_roles import is_test_role
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
 
@@ -346,7 +347,7 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
         if row is None:
             raise LaunchConfigurationRefused("no staff row")
         name = row.name
-        if isinstance(intent, UnitLaunchIntent):
+        if is_test_role(row.name) and isinstance(intent, UnitLaunchIntent):
             if (row.kind != "unit" or row.name != intent.name or row.parent != staff.ReportsTo(staff.StaffId(intent.parent_id))
                     or not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.path.resolve() != intent.checkout):
                 raise LaunchConfigurationRefused("the bound unit launch names another staff owner")
@@ -368,10 +369,13 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                           worker_family: Family | Literal["assigned"] = "assigned") -> models_registry.LaunchSettings:
     """Resolve the current settings for a continuing staff member."""
     if row.kind == "producer":
-        return models_registry.producer_member_settings(row.name, row.id, configuration=configuration)
+        if not is_test_role(row.name):
+            return models_registry.producer_launch_settings(configuration=configuration)
+        return models_registry.producer_launch_settings(name=row.name, staff_id=row.id, configuration=configuration)
     if row.kind in ("unit", "showrunner", "worker"):
-        if any(item.section == "roles" and models_registry.is_named_profile_key(item.key, row.kind)
-               for item in configuration.rows):
+        if is_test_role(row.name) and any(
+                item.section == "roles" and models_registry.is_named_profile_key(item.key, row.kind)
+                for item in configuration.rows):
             if row.kind != "worker" or (isinstance(row.role, staff.KnownWorkerRole)
                                         and not row.role.value.startswith("astra-")):
                 owner = models_registry.resolve_profile_owner(row.kind, row.id, record)
@@ -379,6 +383,10 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                         owner, configuration):
                     return models_registry.resolve_owned_profile(owner, configuration).settings
         if row.kind in ("unit", "showrunner"):
+            if is_test_role(row.name) and any(row_value.section == "roles" and row_value.key == row.kind
+                                              for row_value in configuration.rows):
+                return models_registry.resolve_owned_profile(
+                    models_registry.RoleDefaultOwner(row.kind, ""), configuration).settings
             return _director_settings(row.kind, configuration)
         if isinstance(row.role, staff.KnownWorkerRole):
             return models_registry.worker_launch_settings(row.role.value, worker_family, configuration=configuration)
@@ -421,7 +429,8 @@ def producer_launch(name: str, *,
     try:
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
-        settings = models_registry.producer_member_settings(name, "", configuration=configuration)
+        settings = (models_registry.producer_launch_settings(name=name, configuration=configuration) if is_test_role(name)
+                    else models_registry.producer_launch_settings(configuration=configuration))
         return _launch_settings(settings, role_map.read_role_map(), "producers")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error
@@ -429,8 +438,6 @@ def producer_launch(name: str, *,
 
 def _director_settings(role: DirectorRole, configuration: models_registry.LaunchModelConfiguration
                        ) -> models_registry.LaunchSettings:
-    if any(row.section == "roles" and row.key == role for row in configuration.rows):
-        return models_registry.resolve_owned_profile(models_registry.RoleDefaultOwner(role, ""), configuration).settings
     return models_registry.launch_settings("production", "director" if role == "unit" else "showrunner",
                                            "claude", configuration=configuration)
 

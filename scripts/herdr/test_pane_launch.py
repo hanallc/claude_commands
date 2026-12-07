@@ -163,12 +163,16 @@ class LaunchEnvironmentTests(unittest.TestCase):
                  "wrong identity", "wrong backend", "wrong folder", "unread flags", "ended", "stale process",
                  "stale publication", "repeated publication", "requested account", "wrong requested account", "separate wrong requested account", "compaction after clear", "staff facts removed", "closed prior pane", "foreign prior pane",
                  "bound profile", "wrong model", "wrong effort", "changed owner", "fork", "changed fork source",
-                 "live transfer", "wrong live transfer profile")
+                 "live transfer", "wrong live transfer profile", "live request differs from default")
         for kind in ("claude", "codex"):
             for case in cases:
                 with self.subTest(kind=kind, case=case), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
-                    owner = staff.StaffRow(staff.StaffId("fixed-producer"), "producer", "TEST-owner", staff.STAFF_ROOT,
+                    live_transfer = case in ("live transfer", "wrong live transfer profile")
+                    bound = live_transfer or case in (
+                        "bound profile", "wrong model", "wrong effort", "changed owner", "fork", "changed fork source")
+                    name = "i1716-00e4a339-5-owner" if bound else "TEST-owner"
+                    owner = staff.StaffRow(staff.StaffId("fixed-producer"), "producer", name, staff.STAFF_ROOT,
                         current_session=staff.StaffId("native-producer"), home=staff.SessionHome(root / "account"),
                         worktree=staff.PresentWorktree("fixture", root))
                     other = replace(owner, id=staff.StaffId("other-producer"), name="TEST-other",
@@ -178,7 +182,10 @@ class LaunchEnvironmentTests(unittest.TestCase):
                     member = replace(owner, id=staff.StaffId("unit"), kind="unit", current_session=staff.StaffId("unit-native"))
                     record = staff.StaffSnapshot((owner, other, member))
                     model = "opus" if kind == "claude" else "gpt-test"
-                    registry = write_registry(root / "models.conf", {"producer_defaults": {"model": f"{kind}:{model}:high"}})
+                    default = f"{kind}:{model}:high"
+                    if case == "live request differs from default":
+                        default = "codex:gpt-test:high" if kind == "claude" else "claude:opus:high"
+                    registry = write_registry(root / "models.conf", {"producer_defaults": {"model": default}})
                     source = root / "source.json"
                     destination = root / "destination.json" if case in ("different records", "interrupted records", "interrupted then unit write") else source
                     observation = pane_launch.launch("old", owner.id, str(root), {}, [kind], kind=kind)
@@ -213,12 +220,10 @@ class LaunchEnvironmentTests(unittest.TestCase):
                         "old" if case == "stale process" else "current",
                         {"HERDR_PANE_ID": target, "HERDR_SESSION": destination.stem,
                          "CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR": str(
-                             root / "destination-account" if case in ("requested account", "compaction after clear") else root / "account")})
+                             root / "destination-account" if case in ("requested account", "compaction after clear",
+                                                                     "live request differs from default") else root / "account")})
                     request = pane_launch.ProducerLaunchRequest(owner.id, owner.current_session, kind,
                                                                root, root / "destination-account")
-                    live_transfer = case in ("live transfer", "wrong live transfer profile")
-                    bound = live_transfer or case in (
-                        "bound profile", "wrong model", "wrong effort", "changed owner", "fork", "changed fork source")
                     if bound:
                         request = replace(request, home=root / "account", revision="fixture-registry-revision",
                             settings=models_registry.LaunchSettings(kind, model, "high", ""), live_transfer=live_transfer)
@@ -260,7 +265,8 @@ class LaunchEnvironmentTests(unittest.TestCase):
                           patch.object(herdr.Herdr, "panes", return_value=[] if case == "closed prior pane" else
                                        [{"pane_id": "old"}]),
                           pane_launch.producer_launch_request(request)
-                          if bound or case in ("requested account", "wrong requested account", "compaction after clear") else nullcontext()):
+                          if bound or case in ("requested account", "wrong requested account", "compaction after clear",
+                                               "live request differs from default") else nullcontext()):
                         if case == "separate wrong requested account":
                             environment = {"HERDR_PRODUCER_LAUNCH_REQUEST" + owner.id.encode().hex(): json.dumps({
                                 "member": request.member, "session": request.session, "kind": request.kind,
@@ -274,7 +280,7 @@ class LaunchEnvironmentTests(unittest.TestCase):
                             continue
                         if case in ("wrong identity", "wrong backend", "wrong folder", "unread flags", "ended", "stale process",
                                     "wrong requested account", "wrong model", "wrong effort", "changed owner",
-                                    "changed fork source", "wrong live transfer profile"):
+                                    "changed fork source", "wrong live transfer profile", "live request differs from default"):
                             with self.assertRaises(ValueError):
                                 pane_launch.write(destination, launch, sources=(source, destination))
                             self.assertEqual(pane_launch.read_strict(source), {"old": old, **unrelated})
@@ -387,6 +393,15 @@ class LaunchEnvironmentTests(unittest.TestCase):
             self.assertEqual(pane_record.without_legacy_identity(entry)["environment"], expected)
             self.assertEqual(herdr.child_environment(environment), expected)
         self.assertEqual(remove.call_count, 4)
+
+        member = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "fixture-unit", staff.STAFF_ROOT,
+                                current_session=staff.StaffId("fixture-native"),
+                                ownership=staff.RecordedOwnership(1, "codex", "fixture", fenced=True))
+        for name, assigned in ((member.name, {**expected, "CLAUDE_CODE_SESSION_ID": member.current_session}),
+                               ("i1716-00e4a339-5-unit", {"PATH": "/bin"})):
+            with self.subTest(name=name):
+                labels = session_labels.StaffLabels.for_record(staff.StaffSnapshot((replace(member, name=name),)))
+                self.assertEqual(labels.environment(environment, member.current_session), assigned)
 
 
 if __name__ == "__main__":

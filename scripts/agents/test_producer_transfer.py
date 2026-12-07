@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import io
 import os
+import tempfile
 import unittest
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextvars import Context
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal, cast
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -17,8 +20,9 @@ from scripts.accounts import accounts
 from scripts.agents import pane_record, producer_transfer, remote, restart, shutdown
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import models_registry
+from scripts.lib import build_folders, models_registry
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
+from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 
@@ -118,12 +122,108 @@ def transfer_fixture(kind: Literal["claude", "codex"], settings: str) -> Generat
 
 
 class ProducerTransferTests(unittest.TestCase):
+    def test_transfer_refuses_a_held_checkout_before_stopping_the_producer(self) -> None:
+        with transfer_fixture("claude", "claude:opus:high") as fixture:
+            row = fixture.producer()
+            folder = fixture.world.folder
+            config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+            _ = write_config_fixture(config, f"roots.workspace={folder.parent}\n")
+            before = pane_record.read("agents")
+            with build_folders.hold_checkout_publication(folder):
+                with self.assertRaises(build_folders.PublicationNameHeld):
+                    _ = Context().run(producer_transfer.transfer, "dwight")
+            self.assertEqual(staff.by_id(row.id), row)
+            self.assertEqual(pane_record.read("agents"), before)
+            self.assertEqual(fixture.steps, [])
+
+    def test_transfer_recovers_the_former_names_after_the_staff_reply_is_lost(self) -> None:
+        for managed in (True, False):
+            with (self.subTest(managed=managed), transfer_fixture("claude", "claude:opus:high") as fixture,
+                  ExitStack() as scope):
+                world = fixture.world
+                workspace, build = world.folder.parent, world.case.root / "build"
+                if not managed:
+                    outside = Path(scope.enter_context(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+                    workspace, build = outside / "worktrees", outside / "build"
+                    account_home = world.case.root / "account-home"
+                    account_home.mkdir()
+                    environment = {key: "" for key in (build_folders.GATE_MODULE_TEMP_DIR,
+                                   build_folders.GATE_MODULE_FOLDER_ENV, build_folders.TEST_LIVE_BUILD_ROOT_ENV)}
+                    environment["HOME"] = str(account_home)
+                    for context in (
+                        patch.dict(os.environ, environment),
+                        patch.object(build_folders, "active_test_run_folder", return_value=None),
+                        patch.object(build_folders, "_publication_inherited_run", None),
+                        patch.object(build_folders, "pwd",
+                                     SimpleNamespace(getpwuid=Mock(return_value=SimpleNamespace(pw_dir=str(account_home))))),
+                        patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+                    ):
+                        _ = cast(object, scope.enter_context(context))
+                old = workspace / "former"
+                old.mkdir(parents=True)
+                config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+                _ = write_config_fixture(config, f"roots.workspace={workspace}\n")
+                write_private_build_roots(config, build)
+                producer = fixture.producer()
+                initial = staff.set_worktree(producer.id, staff.PresentWorktree(remote.local_machine(), old),
+                                             expected=producer.worktree)
+                former_names = build_folders.checkout_publication_names(old)
+                self.assertEqual(bool(build_folders.checkout_publication_names(world.folder)), managed)
+                store = cast(Callable[..., None], getattr(staff, "_store"))
+
+                def lose_reply(*args: object, **kwargs: object) -> None:
+                    store(*args, **kwargs)
+                    raise staff.StaffUnreadable("lost staff reply")
+
+                with (patch.object(staff, "_store", side_effect=lose_reply),
+                      self.assertRaisesRegex(staff.StaffUnreadable, "lost staff reply")):
+                    _ = fixture.transfer()
+                moved = staff.authority_snapshot().by_id(initial.id)
+                assert moved is not None
+                self.assertEqual(moved.current_session, world.identity)
+                self.assertIn("remains unresolved", build_folders.publication_removal_use(former_names))
+                if not managed:
+                    state = cast(Callable[[tuple[Path, ...]], Path], getattr(build_folders, "_publication_state"))
+                    invalid = state(()) / "pending" / "unrelated.json"
+                    invalid.parent.mkdir(parents=True)
+                    _ = invalid.write_text("invalid journal", encoding="utf-8")
+                with patch.object(staff, "_store", side_effect=AssertionError("transfer wrote the row again")):
+                    _ = fixture.transfer()
+                self.assertEqual(staff.authority_snapshot().by_id(initial.id), moved)
+                self.assertEqual(build_folders.publication_removal_use(former_names), "")
+                self.assertEqual(fixture.steps.count(f"stop {OLD_SESSION}"), 1)
+
+    def test_transfer_refuses_a_target_link_added_after_an_empty_hold(self) -> None:
+        with transfer_fixture("claude", "claude:opus:high") as fixture:
+            folder = fixture.world.folder
+            config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+            _ = write_config_fixture(config, f"roots.workspace={fixture.world.case.root / 'other-worktrees'}\n")
+            root = fixture.world.case.root / "build"
+            write_private_build_roots(config, root)
+            self.assertEqual(build_folders.build_root(), root)
+            row = fixture.producer()
+            output = root / "project/producer/new"
+            output.mkdir(parents=True)
+            self.assertEqual(build_folders.checkout_publication_names(folder), ())
+
+            def stop(row: staff.StaffRow, client: herdr.Herdr) -> bool:
+                (folder / "target").symlink_to(output, target_is_directory=True)
+                return fixture.stop_row(row, client)
+
+            with (patch.object(restart, "stop_row", side_effect=stop),
+                  self.assertRaisesRegex(ValueError, "outside its outer hold")):
+                _ = fixture.transfer()
+            self.assertEqual(staff.by_id(row.id), row)
+            self.assertEqual(fixture.steps, ["panes", f"stop {OLD_SESSION}", f"close {OLD_PANE}"])
+
     def test_a_producer_moves_to_a_session_of_the_profile_family(self) -> None:
         cases: tuple[tuple[Literal["claude", "codex"], str], ...] = (
             ("claude", "claude:opus:high"), ("codex", "codex:gpt-test:medium"))
         for kind, settings in cases:
             with self.subTest(to=kind), transfer_fixture(kind, settings) as fixture:
                 world = fixture.world
+                other = "codex:gpt-test:high" if kind == "claude" else "claude:opus:high"
+                _ = write_registry(fixture.registry, {"roles": {"producer.dwight": other}}, update=True)
                 if kind == "claude":
                     row = fixture.producer()
                 else:
@@ -140,6 +240,7 @@ class ProducerTransferTests(unittest.TestCase):
                 self.assertFalse(fixture.locked_at_restart)
                 binding = pane_record.read("agents")[world.pane]
                 self.assertEqual((binding.get("staff_id"), binding.get("producer_binding", False)), (row.id, True))
+                self.assertNotIn("profile_revision", binding)
                 resumed = restart.producer_resume(moved, binding)[2]
                 if kind == "claude":
                     self.assertEqual(resumed[resumed.index("--remote-control") + 1], "dwight")

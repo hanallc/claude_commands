@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, cast, final, get_args
 
 from scripts.lib import conf, conf_reads, registry_rows
+from scripts.production.development_roles import is_test_role
 from scripts.lib.registry_rows import parse_registry as parse_registry
 from scripts.lib.registry_rows import registry_path as registry_path
 from scripts.lib.operation_environment import CliConfiguration as CliConfiguration
@@ -747,9 +748,11 @@ def producer_launch_settings(*, name: str = "", staff_id: str = "",
     """Read a named producer's profile or the producer default."""
     if isinstance(configuration, FreshLaunchConfiguration):
         configuration = launch_snapshot()
-    keys = _profile_keys("producer", name, "", staff_id, "", False)
-    if any(row.section == "roles" and row.key in keys for row in configuration.rows):
+    if producer_profile_is_bound(name, configuration):
+        keys = _profile_keys("producer", name, "", staff_id, "", False)
         return _resolve_profile_keys("producer", keys, configuration).settings
+    if any(row.section == "roles" and row.key == "producer" for row in configuration.rows):
+        return _resolve_profile_keys("producer", ("producer",), configuration).settings
     value = next((row.value for row in reversed(configuration.rows)
                   if (row.section, row.key) == PRODUCER_PROFILE_ROW), "")
     context = ".".join(PRODUCER_PROFILE_ROW)
@@ -767,17 +770,11 @@ def producer_launch_settings(*, name: str = "", staff_id: str = "",
 
 
 def producer_profile_is_bound(name: str, configuration: LaunchModelConfiguration) -> bool:
-    """Check whether the producer uses a canonical profile."""
+    """Check whether a test producer uses a canonical profile."""
+    if not is_test_role(name):
+        return False
     keys = _profile_keys("producer", name, "", "", "", False)
     return any(row.section == "roles" and row.key in keys for row in configuration.rows)
-
-
-def producer_member_settings(name: str, staff_id: str, *,
-                             configuration: LaunchModelConfiguration) -> LaunchSettings:
-    """Resolve a producer's profile from the operation's launch snapshot."""
-    if producer_profile_is_bound(name, configuration):
-        return producer_launch_settings(name=name, staff_id=staff_id, configuration=configuration)
-    return producer_launch_settings(configuration=configuration)
 
 
 def launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModelConfiguration:
@@ -1468,6 +1465,8 @@ def main() -> int:
                 _cli_launch_catalog.reset(catalog)
         if arguments.command == "role-store":
             key = registry_rows.parse_role_key(arguments.task)
+            if key.role == "unit" and key.components and not is_test_role(key.components[-1]):
+                raise ValueError(f"{key.encoded()}: named unit profiles require a test role")
             owner = _owner_for_role_key(key)
             base = RegistryEditBase(*_snapshot(os.environ, OPERATION_ENVIRONMENT[0], arguments.registry,
                                                synchronize=True))

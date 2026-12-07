@@ -6,7 +6,6 @@ from base64 import b64decode
 from http.client import HTTPConnection
 import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -439,26 +438,25 @@ class NewItemTests(ServerFixture):
         reader.assert_not_called()
         self.assertEqual(self.server.posts, [])
 
-    def test_new_item_keeps_refusals_with_their_drafts(self) -> None:
-        commands = (("proposal", "bob", "Keep the preview open."), ("proposal", "bob", "Show the current image."))
-        ids: list[str] = []
+    def test_new_item_accepts_a_repeat_after_model_feedback(self) -> None:
+        words = "Keep the preview open."
         refused = review.QuestionReviewFailed("", ("Name the page.",))
         with mock.patch.object(review, "review_question", return_value=refused) as reader:
-            for command in commands:
-                outcome, _, errors = self.run_main(*command)
-                self.assertEqual(outcome, new_item.Outcome.FAILED)
-                match = re.search(r"--draft-id (r6-[0-9a-f]{32})", errors)
-                assert match is not None, errors
-                ids.append(match[1])
-            self.assertNotEqual(ids[0], ids[1])
-            self.assertEqual(self.server.posts, [])
-            edited = "Keep the image preview open."
-            outcome, _, errors = self.run_main("proposal", "bob", edited, "--draft-id", ids[0])
-            self.assertEqual((outcome, errors), (0, ""))
-            self.assertEqual(reader.call_count, 2)
-        posted, = self.server.posts
-        self.assertEqual(posted["words"], edited)
-        self.assertEqual(posted["request_id"], ids[0])
+            for retry in (words, "Keep the image preview open."):
+                with self.subTest(retry=retry):
+                    before = len(self.server.posts)
+                    reader.reset_mock()
+                    outcome, _, errors = self.run_main("proposal", "bob", words)
+                    self.assertEqual(outcome, new_item.Outcome.FAILED)
+                    self.assertIn("Name the page.", errors)
+                    self.assertEqual(len(self.server.posts), before)
+                    outcome, _, errors = self.run_main("proposal", "bob", retry)
+                    self.assertEqual((outcome, errors), (0, ""))
+                    reader.assert_called_once()
+                    self.assertEqual(len(self.server.posts), before + 1)
+                    self.assertEqual(self.server.posts[-1]["words"], retry)
+        first, second = self.server.posts
+        self.assertNotEqual(first["request_id"], second["request_id"])
 
     def test_a_showrunner_with_a_row_files_nate_extra_words_as_written(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
@@ -902,11 +900,9 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual(refused, new_item.Outcome.FAILED)
                     self.assertIn("Name the screenshot.", errors.getvalue())
                     self.assertEqual({item.id for item in the_list.records(keeper.id)}, before)
-                    match = re.search(r"--draft-id (r6-[0-9a-f]{32})", errors.getvalue())
-                    assert match is not None, errors.getvalue()
                     errors = io.StringIO()
                     with redirect_stdout(output), redirect_stderr(errors):
-                        outcome = new_item.main([item_type, bob.name, description, "--draft-id", match[1]])
+                        outcome = new_item.main([item_type, bob.name, description])
                     server.finish_new_item_posts()
                     self.assertEqual(outcome, new_item.Outcome.FILED, errors.getvalue())
                     reader.assert_called_once()

@@ -45,6 +45,7 @@ from scripts.lib import legacy_identity, models_registry
 from scripts.lib.transcripts import open_transcript, transcript_paths, transcript_source
 from scripts.message import sessions
 from scripts.production import staff
+from scripts.production.development_roles import is_test_role
 from scripts.herdr.pane_launch import PaneLaunch as PaneLaunch
 from scripts.herdr.pane_launch import (
     KEPT_NAMES as KEPT_NAMES,
@@ -112,14 +113,13 @@ def producer_launch_request(row: staff.StaffRow, native: staff.StaffId, folder: 
                             fork: pane_launch.ProducerForkReceipt | pane_launch.ProducerOwnerFromStaff =
                             pane_launch.ProducerOwnerFromStaff.CURRENT) -> pane_launch.ProducerLaunchRequest:
     """Bind a producer publication to the staff owner and launch profile."""
+    if not is_test_role(row.name) or (not isinstance(fork, pane_launch.ProducerForkReceipt)
+                                     and not models_registry.producer_profile_is_bound(row.name, configuration)):
+        return pane_launch.ProducerLaunchRequest(row.id, native, settings.kind, folder, home)
     generation = (row.ownership.generation if isinstance(row.ownership, staff.RecordedOwnership)
                   else pane_launch.ProducerOwnerFromStaff.CURRENT)
-    profile = (settings if isinstance(fork, pane_launch.ProducerForkReceipt)
-               or models_registry.producer_profile_is_bound(row.name, configuration)
-               else pane_launch.ProducerOwnerFromStaff.CURRENT)
-    revision = configuration.revision if isinstance(profile, models_registry.LaunchSettings) else ""
-    return pane_launch.ProducerLaunchRequest(row.id, native, settings.kind, folder, home, settings=profile,
-                                             revision=revision, fork=fork, owner_generation=generation)
+    return pane_launch.ProducerLaunchRequest(row.id, native, settings.kind, folder, home, settings=settings,
+                                             revision=configuration.revision, fork=fork, owner_generation=generation)
 
 
 def record_directory() -> Path:

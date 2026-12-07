@@ -20,7 +20,7 @@ import re
 import shlex
 import sys
 import time
-from collections.abc import Mapping, Callable, Generator, Iterable, Sequence
+from collections.abc import Mapping, Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -41,12 +41,14 @@ from scripts.agents.staff_record import (
     Kind as Kind,
     OWNER_MACHINE as OWNER_MACHINE,
     STAFF_KINDS as _KINDS,
+    StaffCompleteness as StaffCompleteness,
     UNIT_TYPES as UNIT_TYPES,
     UnitType as UnitType,
     declares_merge_checkout as declares_merge_checkout,
     retain_local_staff_read as retain_local_staff_read,
 )
 from scripts.lib import git_files, ssh_text
+from scripts.production.development_roles import is_test_role
 
 # The status line imports this module on each refresh. Defer imports for other paths.
 if TYPE_CHECKING:
@@ -674,7 +676,6 @@ NO_DESIGN_WORKER_CLAIM = NoDesignWorkerClaim()
 
 
 type NativeFamily = Literal["claude", "codex"]
-type DocumentJobRole = Literal["designer", "reviewer"]
 
 
 @dataclass(frozen=True)
@@ -738,32 +739,6 @@ class OwnerReceipt:
 
 
 @dataclass(frozen=True)
-class DocumentJobBinding:
-    job_id: str
-    role: DocumentJobRole
-    generation: int
-
-    def to_json(self) -> dict[str, object]:
-        return {"job_id": self.job_id, "role": self.role, "owner_generation": self.generation}
-
-    @classmethod
-    def from_json(cls, value: object) -> DocumentJobBinding:
-        if not isinstance(value, dict):
-            raise StaffUnreadable("invalid document job binding")
-        fields = cast(dict[str, object], value)
-        job_id, role, generation = (fields.get(key) for key in ("job_id", "role", "owner_generation"))
-        if (not isinstance(job_id, str) or not job_id.strip() or not isinstance(role, str)
-                or role not in ("designer", "reviewer") or type(generation) is not int or generation < 1):
-            raise StaffUnreadable("invalid document job binding")
-        return cls(job_id, role, generation)
-
-
-@dataclass(frozen=True)
-class NoDocumentJob:
-    """The worker has no document job binding."""
-
-
-@dataclass(frozen=True)
 class UndatedDeliveryReceipt:
     """An earlier receipt carries no acceptance time."""
 
@@ -803,18 +778,26 @@ class UndatedDeliveryProof:
 
 
 @dataclass(frozen=True)
+class UndatedDeliveryStart:
+    """The attempt has no saved start time."""
+
+
+@dataclass(frozen=True)
 class PendingDelivery:
     token: str
     generation: int
     phase: DeliveryPhase
     proof: DeliveryProof | Literal["unproved"] = "unproved"
     proof_at: datetime | UndatedDeliveryProof = UndatedDeliveryProof()
+    started_at: datetime | UndatedDeliveryStart = field(default_factory=UndatedDeliveryStart, kw_only=True)
 
     def to_json(self) -> dict[str, str | int]:
         fields: dict[str, str | int] = {
             "token": self.token, "owner_generation": self.generation, "phase": self.phase, "proof": self.proof}
         if not isinstance(self.proof_at, UndatedDeliveryProof):
             fields["proof_at"] = self.proof_at.isoformat()
+        if not isinstance(self.started_at, UndatedDeliveryStart):
+            fields["started_at"] = self.started_at.isoformat()
         return fields
 
     def matches(self, other: PendingDelivery) -> bool:
@@ -834,14 +817,22 @@ class PendingDelivery:
                 or (phase == DeliveryPhase.PREPARED and proof != "unproved")):
             raise StaffUnreadable("invalid pending delivery")
         proof_at = fields.get("proof_at")
+        started_at = fields.get("started_at")
+        start: datetime | UndatedDeliveryStart = UndatedDeliveryStart()
+        if started_at is not None:
+            if not isinstance(started_at, str) or phase != DeliveryPhase.STARTED:
+                raise StaffUnreadable("invalid pending delivery start time")
+            start = datetime.fromisoformat(started_at)
+            if start.utcoffset() is None:
+                raise StaffUnreadable("invalid pending delivery start time")
         if proof_at is None:
-            return cls(token, generation, DeliveryPhase(phase), proof)
+            return cls(token, generation, DeliveryPhase(phase), proof, started_at=start)
         if not isinstance(proof_at, str) or proof == "unproved":
             raise StaffUnreadable("invalid pending delivery proof time")
         stamp = datetime.fromisoformat(proof_at)
         if stamp.utcoffset() is None:
             raise StaffUnreadable("invalid pending delivery proof time")
-        return cls(token, generation, DeliveryPhase(phase), proof, stamp)
+        return cls(token, generation, DeliveryPhase(phase), proof, stamp, started_at=start)
 
 
 @dataclass(frozen=True)
@@ -872,7 +863,6 @@ class StaffRow:
     former_names: tuple[str, ...] = field(default=(), kw_only=True)
     ownership: RecordedOwnership | LegacyOwnership = field(default_factory=LegacyOwnership, kw_only=True)
     owner_receipts: tuple[OwnerReceipt, ...] = field(default=(), kw_only=True)
-    job_binding: DocumentJobBinding | NoDocumentJob = field(default_factory=NoDocumentJob, kw_only=True)
     delivery_receipts: Mapping[str, datetime | UndatedDeliveryReceipt] = field(
         default_factory=lambda: dict[str, datetime | UndatedDeliveryReceipt](), kw_only=True, hash=False)
     pending_deliveries: Mapping[str, PendingDelivery] = field(
@@ -946,8 +936,6 @@ class StaffRow:
             value.update(self.ownership.to_json())
         if self.owner_receipts:
             value["owner_receipts"] = [receipt.to_json() for receipt in self.owner_receipts]
-        if isinstance(self.job_binding, DocumentJobBinding):
-            value["job_binding"] = self.job_binding.to_json()
         if self.delivery_receipts:
             value["delivery_ids"] = [
                 delivery_id if isinstance(date, UndatedDeliveryReceipt)
@@ -1014,21 +1002,26 @@ class StaffRow:
         if kind == "session":
             launch_folder = SessionLaunchFolder.from_json(fields.get("launch_folder"))
             known_fields.add("launch_folder")
-        ownership = _read_ownership(fields)
-        if isinstance(ownership, RecordedOwnership):
-            known_fields.update(OWNERSHIP_FIELDS)
-        known_fields.update(("owner_receipts", "job_binding", "delivery_ids", "pending_deliveries"))
-        try:
-            receipts = tuple(OwnerReceipt.from_json(item) for item in cast(list[object], fields.get("owner_receipts", [])))
-            binding = DocumentJobBinding.from_json(fields["job_binding"]) if "job_binding" in fields else NoDocumentJob()
-            deliveries = _read_delivery_receipts(fields.get("delivery_ids", []))
-            pending = fields.get("pending_deliveries", {})
-            if not isinstance(pending, dict):
-                raise StaffUnreadable(f"{staff_id}: invalid pending deliveries")
-            pending_deliveries = {key: PendingDelivery.from_json(attempt)
-                                  for key, attempt in cast(dict[str, object], pending).items()}
-        except (TypeError, ValueError, KeyError) as error:
-            raise StaffUnreadable(f"{staff_id}: invalid owner evidence") from error
+        ownership: RecordedOwnership | LegacyOwnership = LegacyOwnership()
+        receipts: tuple[OwnerReceipt, ...] = ()
+        deliveries: dict[str, datetime | UndatedDeliveryReceipt] = {}
+        pending_deliveries: dict[str, PendingDelivery] = {}
+        if is_test_role(name):
+            ownership = _read_ownership(fields)
+            if isinstance(ownership, RecordedOwnership):
+                known_fields.update(OWNERSHIP_FIELDS)
+            known_fields.update(("owner_receipts", "delivery_ids", "pending_deliveries"))
+            try:
+                raw_receipts = cast(list[object], fields.get("owner_receipts", []))
+                receipts = tuple(OwnerReceipt.from_json(item) for item in raw_receipts)
+                deliveries = _read_delivery_receipts(fields.get("delivery_ids", []))
+                pending = fields.get("pending_deliveries", {})
+                if not isinstance(pending, dict):
+                    raise StaffUnreadable(f"{staff_id}: invalid pending deliveries")
+                pending_deliveries = {key: PendingDelivery.from_json(attempt)
+                                      for key, attempt in cast(dict[str, object], pending).items()}
+            except (TypeError, ValueError, KeyError) as error:
+                raise StaffUnreadable(f"{staff_id}: invalid owner evidence") from error
         return cls(StaffId(staff_id), kind, name,
                    ReportsTo(StaffId(parent)) if isinstance(parent, str) else StaffRoot(), worktree, doc, current_session=StaffId(current),
                    role=parsed_role, home=parsed_home, launch_folder=launch_folder, unit_type=unit_type,
@@ -1038,7 +1031,7 @@ class StaffRow:
                    resume_pending=ResumePending.from_json(fields["resume_pending"])
                    if "resume_pending" in fields else NoPendingResume(),
                    clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log, code_mode=code_mode,
-                   ownership=ownership, owner_receipts=receipts, job_binding=binding, delivery_receipts=deliveries,
+                   ownership=ownership, owner_receipts=receipts, delivery_receipts=deliveries,
                    pending_deliveries=pending_deliveries,
                    former_names=tuple(checked.get("former_names", ())), unknown_fields=_unknown_fields(fields, known_fields))
 
@@ -1096,6 +1089,8 @@ type OwnerResolution = StaffOwner | LegacyOwner | OwnerFenced | OwnerStopped | O
 def _resolve_owner(row: StaffRow | None, reference: str) -> OwnerResolution:
     if row is None or row.awaits_legacy_removal:
         return OwnerUnproved(f"{reference}: no current staff owner")
+    if not is_test_role(row.name):
+        return LegacyOwner(row)
     proof = row.ownership
     if isinstance(proof, LegacyOwnership):
         if any(key in row.unknown_fields for key in OWNERSHIP_FIELDS):
@@ -1117,26 +1112,6 @@ def resolve_owner(record: StaffSnapshot, staff_id: StaffId) -> OwnerResolution:
 def resolve_native_owner(record: StaffSnapshot, native_session: str) -> OwnerResolution:
     """Read ownership only while it names this native session."""
     return _resolve_owner(record.by_current_session(native_session), native_session)
-
-
-@dataclass(frozen=True)
-class ActiveDocumentJob:
-    binding: DocumentJobBinding
-    owner: StaffOwner
-
-
-def resolve_document_job(record: StaffSnapshot, native_session: str) -> ActiveDocumentJob | NoDocumentJob | OwnerUnproved:
-    """Read the job only for its recorded native owner generation."""
-    row = record.by_current_session(native_session)
-    if row is None:
-        return OwnerUnproved(f"{native_session}: no current staff owner")
-    binding = row.job_binding
-    if isinstance(binding, NoDocumentJob):
-        return binding
-    owner = _resolve_owner(row, native_session)
-    if not isinstance(owner, StaffOwner) or owner.generation != binding.generation:
-        return OwnerUnproved(f"{native_session}: document job ownership changed")
-    return ActiveDocumentJob(binding, owner)
 
 
 def unit_command(unit: StaffRow | UnitType) -> str:
@@ -1219,6 +1194,31 @@ class UnresolvedStaffName(Enum):
 NAME_UNAVAILABLE = "Name unavailable"
 
 
+class PublicationOutcome(StrEnum):
+    COMMITTED = "committed"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True)
+class StaffPublication:
+    operation: UUID
+    purpose: str
+
+
+@dataclass(frozen=True)
+class OrdinaryStaffWrite:
+    """The write does not publish a managed location."""
+
+
+ORDINARY_STAFF_WRITE = OrdinaryStaffWrite()
+
+
+@dataclass(frozen=True)
+class StaffPublicationReceipt:
+    purpose: str
+    outcome: PublicationOutcome
+
+
 class StaffDesignFields(TypedDict, total=False):
     design_workers: dict[str, StaffId]
     sealed_design_starts: list[str]
@@ -1231,6 +1231,8 @@ class StaffRecord(StaffDesignFields, total=False):
     inputs: list[str]
     retirement_cleanup: dict[StaffId, object]
     priority_request_proofs: dict[str, PriorityRequestOutcome]
+    completeness: StaffCompleteness
+    publication_receipts: dict[str, list[str]]
 
 
 @dataclass(frozen=True)
@@ -1252,6 +1254,9 @@ class StaffSnapshot:
         default_factory=dict[PriorityRequestKey, PriorityRequestOutcome], kw_only=True, compare=False, repr=False)
     design_workers: Mapping[DesignWorkerClaim, StaffId] = field(default_factory=dict[DesignWorkerClaim, StaffId], kw_only=True)
     sealed_design_starts: frozenset[DesignWorkerClaim] = field(default=frozenset(), kw_only=True)
+    completeness: StaffCompleteness = field(default=StaffCompleteness.COMPLETE, kw_only=True)
+    publication_receipts: Mapping[UUID, StaffPublicationReceipt] = field(
+        default_factory=dict[UUID, StaffPublicationReceipt], kw_only=True)
 
     def __post_init__(self) -> None:
         retired = tuple(row for row in self.rows if row.awaits_legacy_removal)
@@ -1265,12 +1270,27 @@ class StaffSnapshot:
             return tuple(sorted((*self.rows, *self.retired_producers), key=lambda row: row.id))
         return self.rows
 
+    def published_folders(self, machine: str) -> Iterator[Path]:
+        for row in self.rows:
+            for location in (row.worktree, row.launch_folder):
+                if (isinstance(location, (PresentWorktree, SessionLaunchFolder))
+                        and same_worktree_host(location.machine, machine)):
+                    yield location.path
+        for claim in self.retirement_cleanup.values():
+            if isinstance(claim, RetirementCheckoutClaim) and same_worktree_host(claim.machine, machine):
+                yield claim.path
+                if claim.recorded_path != claim.path:
+                    yield claim.recorded_path
+
     def encode(self) -> str:
         fields: StaffRecord = {"rows": [row.to_json() for row in self.all_rows], "schema": self.schema,
                                      "pending_retire": list(self.pending_retire), "inputs": list(self.inputs),
+                                     "completeness": self.completeness,
                                      **_design_worker_fields(self.design_workers, self.sealed_design_starts)}
         if self.retirement_cleanup:
             fields["retirement_cleanup"] = _retirement_receipts_json(self.retirement_cleanup)
+        if self.publication_receipts:
+            fields["publication_receipts"] = _publication_receipts_json(self.publication_receipts)
         return json.dumps(fields, sort_keys=True)
 
     @classmethod
@@ -1645,6 +1665,9 @@ def _row_lock(key: str) -> tuple[Path, str]:
     return _file().parent / "rows" / f"{key}.lock", "STAFF_ROW_FD_" + key
 
 
+_row_in_operation: ContextVar[StaffRow] = ContextVar("_row_in_operation")
+
+
 @contextmanager
 def row_operation(reference: str) -> Generator[None]:
     """Lock one staff row across lifecycle commands and inherited children."""
@@ -1660,7 +1683,11 @@ def row_operation(reference: str) -> Generator[None]:
         yield
         return
     with slot_operation(str(row.id), row.name):
-        yield
+        observation = _row_in_operation.set(row)
+        try:
+            yield
+        finally:
+            _row_in_operation.reset(observation)
 
 
 def _holder_fields() -> dict[str, object]:
@@ -2362,7 +2389,12 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
     if not isinstance(inputs, list) or any(not isinstance(path, str) or not Path(path).is_absolute()
                                          for path in cast(list[object], inputs)):
         raise StaffUnreadable("invalid staff input paths")
-    rows = _rows(fields.get("rows"))
+    raw_rows = fields.get("rows")
+    rows = _rows(raw_rows)
+    completeness = (StaffCompleteness.COMPLETE
+                    if len(cast(list[object], raw_rows)) == len(rows)
+                    and fields.get("completeness", StaffCompleteness.COMPLETE) == StaffCompleteness.COMPLETE
+                    else StaffCompleteness.INCOMPLETE)
     raw_cleanup = fields.get("retirement_cleanup", {})
     if not isinstance(raw_cleanup, dict):
         raise StaffUnreadable("invalid retirement cleanup receipts")
@@ -2392,7 +2424,29 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
                          all("current_session" in item for item in cast(list[dict[str, object]], fields.get("rows", []))),
                          priority_request_proofs=priority_request_proofs,
                          retirement_cleanup=cleanup,
-                         design_workers=_design_workers(fields, rows), sealed_design_starts=starts)
+                         design_workers=_design_workers(fields, rows), sealed_design_starts=starts,
+                         completeness=completeness,
+                         publication_receipts=_decode_publication_receipts(fields.get("publication_receipts", {})))
+
+
+def _decode_publication_receipts(value: object) -> dict[UUID, StaffPublicationReceipt]:
+    if not isinstance(value, dict):
+        raise StaffUnreadable("invalid staff publication receipts")
+    result: dict[UUID, StaffPublicationReceipt] = {}
+    for key, item in cast(dict[str, object], value).items():
+        match item:
+            case [str() as purpose, str() as outcome]:
+                try:
+                    result[UUID(key)] = StaffPublicationReceipt(purpose, PublicationOutcome(outcome))
+                except ValueError as error:
+                    raise StaffUnreadable("invalid staff publication receipt") from error
+            case _:
+                raise StaffUnreadable("invalid staff publication receipt")
+    return result
+
+
+def _publication_receipts_json(receipts: Mapping[UUID, StaffPublicationReceipt]) -> dict[str, list[str]]:
+    return {str(operation): [receipt.purpose, receipt.outcome] for operation, receipt in receipts.items()}
 
 
 def _retirement_receipt(value: object) -> RetirementCleanupReceipt:
@@ -2645,7 +2699,8 @@ def _authority_snapshot_over_ssh() -> StaffSnapshot:
     value = _remote(["show", "--snapshot", "--gzip"])
     if not isinstance(value, dict):
         raise StaffUnreadable("staff snapshot must be an object")
-    return replace(_snapshot_value(cast(dict[str, object], value)), production=True)
+    fields = cast(dict[str, object], value)
+    return replace(_snapshot_value({"completeness": StaffCompleteness.INCOMPLETE, **fields}), production=True)
 
 
 @dataclass(frozen=True)
@@ -2835,6 +2890,8 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     design_workers = _retain_design_workers(previous.design_workers, rows)
     document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
                                    **_design_worker_fields(design_workers, previous.sealed_design_starts)}
+    if retained.get("completeness", StaffCompleteness.COMPLETE) != StaffCompleteness.COMPLETE:
+        document["completeness"] = StaffCompleteness.INCOMPLETE
     if pending:
         document["pending_retire"] = sorted(pending)
     if previous.retirement_cleanup:
@@ -2842,6 +2899,8 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
     if previous.priority_request_proofs:
         document["priority_request_proofs"] = {key.value: outcome
                                                for key, outcome in previous.priority_request_proofs.items()}
+    if previous.publication_receipts:
+        document["publication_receipts"] = _publication_receipts_json(previous.publication_receipts)
     content = json.dumps(document, indent=2, sort_keys=True) + "\n"
     _retain_refusal_sessions(path, previous, rows)
     if before_replace is None:
@@ -2901,6 +2960,28 @@ def worktree_host(name: str) -> str:
     return machine.alias if isinstance(machine, remote.MachineAlias) else host
 
 
+def same_worktree_host(first: str, second: str) -> bool:
+    from scripts.agents import remote
+    from scripts.lib import conf
+
+    first_name = first.split(".", 1)[0].casefold()
+    second_name = second.split(".", 1)[0].casefold()
+    if first_name == second_name:
+        return True
+    private = bool(_file_override()) and _under_test_root(_file())
+    local_owner = (private and sys.platform == "linux"
+                   and {first_name, second_name} == {OWNER_MACHINE, remote.local_machine().casefold()})
+    # A Linux gate guest uses the owner name in private staff records.
+    if local_owner and os.environ.get("GATE_MODULE_TEMP_DIR"):
+        return True
+    try:
+        return worktree_host(first_name) == worktree_host(second_name)
+    except conf.Unusable:
+        if not private:
+            raise
+        return local_owner
+
+
 def _checkout_path(location: PresentWorktree | RemovedWorktree) -> Path:
     from scripts.agents import remote
 
@@ -2946,6 +3027,8 @@ def _staff_transaction(
                         dict[PriorityRequestKey, PriorityRequestOutcome]], _Result],
         *,
         seal_design_start: DesignWorkerClaim | NoDesignWorkerClaim = NO_DESIGN_WORKER_CLAIM,
+        publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE,
+        publication_outcome: PublicationOutcome = PublicationOutcome.COMMITTED,
         before_replace: Callable[[], None] | None = None, report_unchanged: bool = True) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
@@ -2962,7 +3045,16 @@ def _staff_transaction(
             pending = set(original.pending_retire)
             cleanup = dict(original.retirement_cleanup)
             proofs = dict(original.priority_request_proofs)
+            receipts = dict(original.publication_receipts)
+            if isinstance(publication, StaffPublication):
+                receipt = StaffPublicationReceipt(publication.purpose, publication_outcome)
+                prior_publication = receipts.setdefault(publication.operation, receipt)
+                if prior_publication != receipt:
+                    raise StaffRefused(f"{publication.operation}: staff publication was {prior_publication.outcome}")
             result = edit(proposed, pending, cleanup, proofs)
+            if (isinstance(publication, StaffPublication) and publication.operation in original.publication_receipts
+                    and proposed != list(original.all_rows)):
+                raise StaffRefused(f"{publication.operation}: a replay cannot change the staff record")
             _require_unclaimed_worktrees(proposed, original, cleanup)
             _require_unreserved_identities(proposed, cleanup)
             updated = _seal_design_start(original, seal_design_start)
@@ -2979,13 +3071,15 @@ def _staff_transaction(
             proposed.sort(key=lambda row: row.id)
             if (original.schema == 2 and original.current_sessions_recorded and proposed == list(original.all_rows)
                     and pending == set(original.pending_retire) and cleanup == original.retirement_cleanup
-                    and proofs == original.priority_request_proofs and updated is original):
+                    and proofs == original.priority_request_proofs and receipts == original.publication_receipts
+                    and updated is original):
                 # A prior replace may have succeeded before its folder sync failed.
                 atomic_file.sync_folder(path.parent)
                 if report_unchanged:
                     print("unchanged", file=sys.stderr)
             else:
-                _store(proposed, pending, replace(updated, retirement_cleanup=cleanup, priority_request_proofs=proofs),
+                _store(proposed, pending, replace(updated, retirement_cleanup=cleanup, priority_request_proofs=proofs,
+                                                  publication_receipts=receipts),
                        before_replace=before_replace)
             return result
     except worker_lifecycle.OperationDeadlineExpired:
@@ -3006,8 +3100,299 @@ def _record_transaction(
                               report_unchanged=report_unchanged)
 
 
-def _transaction(edit: Callable[[list[StaffRow]], _Result]) -> _Result:
-    return _record_transaction(lambda rows, pending, cleanup: edit(rows))
+def _transaction(edit: Callable[[list[StaffRow]], _Result], *,
+                 publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> _Result:
+    return _staff_transaction(lambda rows, pending, cleanup, proofs: edit(rows), publication=publication)
+
+
+@dataclass(frozen=True)
+class PeerStaffPublication:
+    operation: UUID
+    machine: str
+    locations: tuple[Path, ...]
+    root: Path
+    destination: Path
+
+    def encode(self) -> str:
+        return json.dumps([str(self.operation), self.machine, list(map(str, self.locations)),
+                           str(self.root), str(self.destination)])
+
+    @classmethod
+    def decode(cls, value: str) -> PeerStaffPublication:
+        fields = _decode(value)
+        if isinstance(fields, list):
+            match cast(list[object], fields):
+                case [str() as operation, str() as machine, locations, str() as root, str() as path]:
+                    try:
+                        return cls(UUID(operation), machine, _decode_publication_paths(machine, locations),
+                                   Path(root), Path(path))
+                    except ValueError as error:
+                        raise StaffRefused("invalid peer publication proof") from error
+                case _:
+                    pass
+        raise StaffRefused("invalid peer publication proof")
+
+
+def _decode_publication_paths(machine: str, value: object) -> tuple[Path, ...]:
+    if not isinstance(value, list):
+        raise StaffRefused("invalid staff publication locations")
+    paths: list[Path] = []
+    for item in cast(list[object], value):
+        if not isinstance(item, str):
+            raise StaffRefused("invalid staff publication location")
+        path = Path(item)
+        _location(machine, path)
+        paths.append(path)
+    if not paths:
+        raise StaffRefused("staff publication needs a location")
+    return tuple(paths)
+
+
+_peer_staff_publication: ContextVar[PeerStaffPublication | OrdinaryStaffWrite] = ContextVar(
+    "peer_staff_publication", default=ORDINARY_STAFF_WRITE)
+
+
+class _PublicationName(Protocol):
+    @property
+    def root(self) -> Path: ...
+
+    @property
+    def path(self) -> Path: ...
+
+
+class _PublicationReservation(Protocol):
+    @property
+    def operation(self) -> UUID: ...
+
+    @property
+    def protected_names(self) -> tuple[_PublicationName, ...]: ...
+
+
+class _PublicationFiles(Protocol):
+    def PublicationName(self, root: Path, path: Path, /) -> _PublicationName: ...
+    def publication_names(self, paths: tuple[Path, ...], /) -> tuple[_PublicationName, ...]: ...
+    def checkout_publication_names(self, checkout: Path, /, *,
+                                   verify_assignments: bool = False) -> tuple[_PublicationName, ...]: ...
+    def hold_checkout_publication(self, *checkouts: Path) -> AbstractContextManager[None]: ...
+    def hold_publication_names(self, names: tuple[_PublicationName, ...], /, *,
+                               wait: bool) -> AbstractContextManager[object]: ...
+    def reserve_publication(self, operation: UUID, purpose: str, names: tuple[_PublicationName, ...],
+                            destination: _PublicationName, /, *,
+                            destination_is_managed: bool = True) -> _PublicationReservation: ...
+    def pending_publication(self, purpose: str, names: tuple[_PublicationName, ...], /, *,
+                            operation: UUID | None = None) -> _PublicationReservation | None: ...
+    def settle_publication(self, reservation: _PublicationReservation, /) -> None: ...
+    def publication_proof(self, operation: UUID, purpose: str, destination: _PublicationName,
+                          names: tuple[_PublicationName, ...], /, *,
+                          destination_is_managed: bool = True) -> object: ...
+
+
+def _publication_files() -> _PublicationFiles:
+    return cast(_PublicationFiles, cast(object, import_module("scripts.lib.build_folders")))
+
+
+def _publication_purpose(command: Sequence[str]) -> str:
+    from hashlib import sha256
+
+    return sha256(json.dumps(tuple(command)).encode()).hexdigest()
+
+
+def _destination_name(files: _PublicationFiles, path: Path) -> tuple[_PublicationName, bool]:
+    names = files.publication_names((path,))
+    if names:
+        return next((name for name in names if name.path == path), names[0]), True
+    resolved = path.resolve()
+    return files.PublicationName(resolved.parent, resolved), False
+
+
+def _staff_publication_proof(peer: PeerStaffPublication, purpose: str) -> StaffPublication:
+    from scripts.agents import remote
+
+    if same_worktree_host(remote.local_machine(), peer.machine):
+        try:
+            files = _publication_files()
+            destination = files.PublicationName(peer.root, peer.destination)
+            names = _names_for_paths(files, peer.locations)
+            expected, managed = _destination_name(files, peer.locations[-1])
+            if destination != expected:
+                raise StaffRefused("the staff publication proof does not name the new assignment")
+            _ = files.publication_proof(peer.operation, purpose, destination, names, destination_is_managed=managed)
+        except (OSError, ValueError) as error:
+            raise StaffRefused(str(error)) from error
+    elif _remote(["publication-proof", peer.encode(), purpose], machine=peer.machine) != str(peer.operation):
+        raise StaffRefused("the checkout host did not confirm the staff publication")
+    return StaffPublication(peer.operation, purpose)
+
+
+def _names_for_paths(files: _PublicationFiles, paths: tuple[Path, ...], *,
+                     verify_assignments: bool = True) -> tuple[_PublicationName, ...]:
+    try:
+        return tuple(dict.fromkeys(name for path in paths
+                                   for name in files.checkout_publication_names(
+                                       path, verify_assignments=verify_assignments)))
+    except (OSError, ValueError) as error:
+        raise StaffRefused(str(error)) from error
+
+
+def _recovery_names(
+    *locations: SessionLaunchFolder | PresentWorktree | RemovedWorktree | WorktreeUnfilled,
+) -> tuple[_PublicationName, ...]:
+    from scripts.agents import remote
+
+    local = remote.local_machine()
+    paths = tuple(location.path for location in locations if not isinstance(location, WorktreeUnfilled)
+                  and same_worktree_host(location.machine, local))
+    return _names_for_paths(_publication_files(), paths, verify_assignments=False)
+
+
+def _require_publication_owner() -> None:
+    try:
+        reply = _remote(["--publication", "", "show", "--snapshot", "--gzip"])
+    except StaffUnreadable as error:
+        raise StaffRefused("the staff owner did not confirm publication support") from error
+    if not isinstance(reply, dict) or cast(dict[str, object], reply).get("completeness") != StaffCompleteness.COMPLETE:
+        raise StaffRefused("the staff owner did not confirm a complete publication snapshot")
+
+
+def _require_unmanaged_peer(machine: str, paths: tuple[Path, ...]) -> None:
+    try:
+        reply = _remote(["publication-unmanaged", machine, json.dumps(list(map(str, paths)))], machine=machine)
+    except StaffUnreadable as error:
+        raise StaffRefused(f"staff publication requires a verified reservation on each checkout host: {error}") from error
+    if reply != "unmanaged":
+        raise StaffRefused("the checkout host did not confirm that the locations are unmanaged")
+
+
+class MissingPublicationReceipt(Enum):
+    ABSENT = "no receipt at the staff authority"
+
+
+def _publication_receipt(publication: StaffPublication) -> tuple[StaffSnapshot, StaffPublicationReceipt | MissingPublicationReceipt]:
+    record = authority_snapshot()
+    if record.completeness is StaffCompleteness.INCOMPLETE:
+        raise StaffUnreadable("the staff authority snapshot is incomplete")
+    receipt = record.publication_receipts.get(publication.operation)
+    if receipt is not None and receipt.purpose != publication.purpose:
+        raise StaffRefused("the staff publication refers to a different change")
+    return record, receipt if receipt is not None else MissingPublicationReceipt.ABSENT
+
+
+def _recover_committed_location(purpose: str, pending: _PublicationReservation | None,
+                                recover: Callable[[StaffSnapshot], StaffRow | None],
+                                *, wait: bool, lock_row: StaffId | None = None) -> StaffRow | None:
+    if pending is None:
+        return None
+    files = _publication_files()
+    with (files.hold_publication_names(pending.protected_names, wait=wait),
+          row_operation(lock_row) if lock_row is not None else nullcontext()):
+        current = files.pending_publication(purpose, pending.protected_names, operation=pending.operation)
+        if current is None:
+            return None
+        if current != pending:
+            raise StaffRefused("the saved staff publication changed")
+        record, receipt = _publication_receipt(StaffPublication(pending.operation, purpose))
+        if not isinstance(receipt, StaffPublicationReceipt) or receipt.outcome is not PublicationOutcome.COMMITTED:
+            return None
+        result = recover(record)
+        if result is None:
+            raise StaffUnreadable("the staff authority did not confirm the recovered location")
+        files.settle_publication(pending)
+        return result
+
+
+def _cancel_publication(publication: StaffPublication) -> None:
+    _staff_transaction(lambda rows, pending, cleanup, proofs: None, publication=publication,
+                       publication_outcome=PublicationOutcome.CANCELLED, report_unchanged=False)
+
+
+def _publish_staff_location(command: list[str], destination: PresentWorktree | RemovedWorktree | SessionLaunchFolder,
+                            edit: Callable[[list[StaffRow]], StaffRow], *,
+                            previous: PresentWorktree | RemovedWorktree | WorktreeUnfilled = WORKTREE_UNFILLED,
+                            prepare: Callable[[], object] | None = None,
+                            recover: Callable[[StaffSnapshot], StaffRow | None] | None = None,
+                            lock_row: StaffId | None = None, wait: bool = True,
+                            remote_write: Callable[[list[str]], StaffRow] = _remote_row) -> StaffRow:
+    """Fence a location change before the owner takes the record lock."""
+    from scripts.agents import remote
+
+    def write(publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> StaffRow:
+        with row_operation(lock_row) if lock_row is not None else nullcontext():
+            return _transaction(edit, publication=publication)
+
+    purpose = _publication_purpose(command)
+    peer = _peer_staff_publication.get()
+    paths = (destination.path,) if isinstance(previous, WorktreeUnfilled) else (previous.path, destination.path)
+    if isinstance(peer, PeerStaffPublication):
+        if (not is_owner() or peer.locations != paths
+                or not same_worktree_host(peer.machine, destination.machine)
+                or (not isinstance(previous, WorktreeUnfilled)
+                    and not same_worktree_host(previous.machine, destination.machine))):
+            raise StaffRefused("the staff publication proof does not match the requested locations")
+        return write(_staff_publication_proof(peer, purpose))
+
+    files = _publication_files()
+    local = remote.local_machine()
+    peer_paths: dict[str, tuple[Path, ...]] = {}
+    local_paths: list[Path] = []
+    locations = (destination,) if isinstance(previous, WorktreeUnfilled) else (previous, destination)
+    for location in locations:
+        if same_worktree_host(location.machine, local):
+            local_paths.append(location.path)
+        else:
+            peer_paths[location.machine] = (*peer_paths.get(location.machine, ()), location.path)
+    names = _names_for_paths(files, tuple(local_paths))
+    if peer_paths and names:
+        raise StaffRefused("staff publication requires a verified reservation on each checkout host")
+    for machine, remote_paths in peer_paths.items():
+        _require_unmanaged_peer(machine, remote_paths)
+    if not names:
+        if prepare is not None:
+            _ = prepare()
+        return write() if is_owner() else remote_write(command)
+    if not is_owner():
+        _require_publication_owner()
+    with files.hold_publication_names(names, wait=wait):
+        if names != _names_for_paths(files, paths):
+            raise StaffRefused("the managed output changed during staff publication")
+        destination_name, managed = _destination_name(files, destination.path)
+        operation = uuid4()
+        reservation = files.reserve_publication(operation, purpose, names, destination_name,
+                                                 destination_is_managed=managed)
+        publication = StaffPublication(reservation.operation, purpose)
+        request = PeerStaffPublication(reservation.operation, destination.machine, paths,
+                                       destination_name.root, destination_name.path)
+        if recover is not None and reservation.operation != operation:
+            record, receipt = _publication_receipt(publication)
+            if isinstance(receipt, StaffPublicationReceipt) and receipt.outcome is PublicationOutcome.COMMITTED:
+                result = recover(record)
+                if result is None:
+                    raise StaffUnreadable("the staff authority did not confirm the recovered location")
+                files.settle_publication(reservation)
+                return result
+        _ = _staff_publication_proof(request, purpose)
+        if prepare is not None:
+            _ = prepare()
+        try:
+            result = (write(publication) if is_owner()
+                      else remote_write(["--publication", request.encode(), *command]))
+        except StaffRefused:
+            _, receipt = _publication_receipt(publication)
+            if receipt is MissingPublicationReceipt.ABSENT:
+                if is_owner():
+                    _cancel_publication(publication)
+                else:
+                    _ = _remote(["cancel-publication", request.encode(), purpose])
+                _, receipt = _publication_receipt(publication)
+            if isinstance(receipt, StaffPublicationReceipt) and receipt.outcome is PublicationOutcome.CANCELLED:
+                files.settle_publication(reservation)
+            raise
+        record = authority_snapshot()
+        if (record.completeness is StaffCompleteness.INCOMPLETE or record.by_id(result.id) != result
+                or record.publication_receipts.get(publication.operation)
+                != StaffPublicationReceipt(publication.purpose, PublicationOutcome.COMMITTED)):
+            raise StaffUnreadable("the staff authority did not confirm the new location")
+        files.settle_publication(reservation)
+        return result
 
 
 def _required(rows: list[StaffRow], staff_id: StaffId) -> StaffRow:
@@ -3110,7 +3495,7 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
                 and existing.showrunner_log != showrunner_log):
             raise StaffRefused(f"{existing.id}: existing showrunner_log conflicts with admission")
         owner = existing
-        if runtime_id:
+        if runtime_id and is_test_role(name):
             if (recover_committed and expected_owner is not None
                     and existing.current_session == runtime_id != expected_owner.current_session):
                 committed = _changed_native_session(expected_owner, native_id(runtime_id), owner_start)
@@ -3120,6 +3505,8 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
             owner = _changed_native_session(existing, native_id(runtime_id), owner_start)
             if kind == "producer" and isinstance(owner_start, NativeOwnerStart):
                 owner = _with_owner_receipt(owner, owner_start.family, owner_start.host, owner_start.started_at)
+        elif runtime_id:
+            owner = replace(existing, current_session=native_id(runtime_id))
         admitted = replace(owner,
                            worktree=existing.worktree if isinstance(worktree, WorktreeUnfilled) else worktree,
                            doc=existing.doc if isinstance(doc, DocUnfilled) else doc,
@@ -3155,35 +3542,84 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
     """Admit the identity and its location in the same owner transaction."""
     if kind == "session":
         raise StaffRefused("use create-session to admit a session")
-    if kind == "producer" and runtime_id and producer_start == "probe":
+    test_role = is_test_role(name)
+    test_producer = test_role and kind == "producer"
+    if test_producer and runtime_id and producer_start == "probe":
         producer_start = _producer_start(runtime_id)
-    if not is_owner():
-        arguments = ["ensure", kind, f"--name={name}", f"--runtime-id={runtime_id}"]
-        if unit_type is not None:
-            arguments.extend(("--unit-type", unit_type))
-        if isinstance(parent, ReportsTo):
-            arguments.extend(("--parent", parent.id))
-        if not isinstance(worktree, WorktreeUnfilled):
-            arguments.extend(("--worktree", worktree.machine, str(worktree.path),
-                              "present" if isinstance(worktree, PresentWorktree) else "removed"))
-        if not isinstance(doc, DocUnfilled):
-            arguments.extend(("--doc", doc.machine, str(doc.path), "live" if isinstance(doc, LiveDoc) else "wrapped"))
-        if isinstance(showrunner_log, ShowrunnerLog):
-            arguments.append(f"--showrunner-log={showrunner_log.path.as_posix()}")
-        if kind == "producer":
-            proof = producer_start.encode() if isinstance(producer_start, NativeOwnerStart) else ""
-            arguments.append(f"--producer-start={proof}")
-        if recover_committed:
-            arguments.append("--recover-committed")
-        return _remote_handoff(arguments, expected_owner)
+    start = producer_start if test_producer and isinstance(producer_start, NativeOwnerStart) else UNPROVED_NATIVE_START
+    if not test_role:
+        expected_owner = None
+        recover_committed = False
+    arguments = ["ensure", kind, f"--name={name}", f"--runtime-id={runtime_id}"]
+    if unit_type is not None:
+        arguments.extend(("--unit-type", unit_type))
+    if isinstance(parent, ReportsTo):
+        arguments.extend(("--parent", parent.id))
+    if not isinstance(worktree, WorktreeUnfilled):
+        arguments.extend(("--worktree", worktree.machine, str(worktree.path),
+                          "present" if isinstance(worktree, PresentWorktree) else "removed"))
+    if not isinstance(doc, DocUnfilled):
+        arguments.extend(("--doc", doc.machine, str(doc.path), "live" if isinstance(doc, LiveDoc) else "wrapped"))
+    if isinstance(showrunner_log, ShowrunnerLog):
+        arguments.append(f"--showrunner-log={showrunner_log.path.as_posix()}")
+
+    def remote_write(command: list[str]) -> StaffRow:
+        proof = start.encode() if isinstance(start, NativeOwnerStart) else ""
+        return _remote_handoff([*command, *([f"--producer-start={proof}"] if test_producer else []),
+                                *(["--recover-committed"] if recover_committed and expected_owner is not None else [])],
+                               expected_owner)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         return _ensure_row(rows, kind, name, parent, worktree=worktree, doc=doc, runtime_id=runtime_id,
                            unit_type=unit_type, showrunner_log=showrunner_log, expected_owner=expected_owner,
-                           owner_start=producer_start if isinstance(producer_start, NativeOwnerStart) else UNPROVED_NATIVE_START,
-                           recover_committed=recover_committed)
+                           owner_start=start, recover_committed=recover_committed)
 
-    return _transaction(edit)
+    if not isinstance(worktree, WorktreeUnfilled):
+        return _publish_staff_location(arguments, worktree, edit, remote_write=remote_write)
+    return _transaction(edit) if is_owner() else remote_write(arguments)
+
+
+def _clone_command(name: str, identity: StaffId, folder: SessionLaunchFolder | PresentWorktree,
+                   home: SessionHome, provenance: ProducerClone | NotAClone) -> list[str]:
+    command = (["create-producer-clone", identity, f"--name={name}", "--clone-of", provenance.source]
+               if isinstance(provenance, ProducerClone) else ["create-session", identity, f"--name={name}"])
+    return [*command, "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path)]
+
+
+def _confirmed_clone(record: StaffSnapshot, name: str, identity: StaffId,
+                     folder: SessionLaunchFolder | PresentWorktree, home: SessionHome,
+                     provenance: ProducerClone | NotAClone) -> StaffRow | None:
+    row = record.by_id(identity)
+    if row is None or (row.name, row.current_session, row.home, row.clone_of) != (name, identity, home, provenance):
+        return None
+    if isinstance(folder, SessionLaunchFolder):
+        return row if row.kind == "session" and row.launch_folder == folder else None
+    return row if row.kind == "producer" and row.worktree == folder else None
+
+
+def recover_clone_publication(name: str, identity: StaffId, folder: SessionLaunchFolder | PresentWorktree,
+                              home: SessionHome, provenance: ProducerClone | NotAClone) -> StaffRow | None:
+    """Confirm the saved fork at the staff authority before another admission."""
+    purpose = _publication_purpose(_clone_command(name, identity, folder, home, provenance))
+    names = _recovery_names(folder)
+    files = _publication_files()
+
+    def recover(record: StaffSnapshot) -> StaffRow | None:
+        return _confirmed_clone(record, name, identity, folder, home, provenance)
+
+    if row := _recover_committed_location(purpose, files.pending_publication(purpose, names), recover, wait=True):
+        return row
+    record = authority_snapshot()
+    if record.completeness is StaffCompleteness.INCOMPLETE:
+        raise StaffUnreadable("the staff authority snapshot is incomplete")
+    if row := recover(record):
+        if files.pending_publication(purpose, names) is not None:
+            raise StaffUnreadable("the saved clone publication is unconfirmed")
+        return row
+    if any(identity in (row.id, row.current_session) or row.name.casefold() == name.casefold()
+           for row in record.all_rows):
+        raise StaffRefused(f"{name}: the staff authority row does not match the saved fork")
+    return None
 
 
 def create_session(name: str, identity: str, folder: SessionLaunchFolder, home: SessionHome) -> StaffRow:
@@ -3192,9 +3628,8 @@ def create_session(name: str, identity: str, folder: SessionLaunchFolder, home: 
     if not home.path.is_absolute():
         raise StaffRefused(f"{name}: the session home must be absolute")
     session_id = native_id(identity)
-    if not is_owner():
-        return _remote_row(["create-session", session_id, f"--name={name}", "--machine", folder.machine,
-                            "--path", str(folder.path), "--home", str(home.path)])
+    provenance = NotAClone()
+    command = _clone_command(name, session_id, folder, home, provenance)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         if any(session_id in (row.id, row.current_session) for row in rows):
@@ -3204,24 +3639,27 @@ def create_session(name: str, identity: str, folder: SessionLaunchFolder, home: 
         rows.append(row)
         return row
 
-    return _transaction(edit)
+    def recover(record: StaffSnapshot) -> StaffRow | None:
+        return _confirmed_clone(record, name, session_id, folder, home, provenance)
+
+    return _publish_staff_location(command, folder, edit, recover=recover)
 
 
 def remote_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
                           home: SessionHome) -> StaffRow:
     """Ask the staff owner to admit a producer clone."""
-    started = _producer_start(identity)
-    proof = started.encode() if isinstance(started, NativeOwnerStart) else ""
-    return _remote_row(["create-producer-clone", identity, f"--name={name}", "--clone-of", clone_of.source,
-                        "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path),
-                        f"--producer-start={proof}"])
+    if is_owner():
+        raise StaffRefused("the local owner must verify the producer creation marker")
+    return admit_producer_clone(name, identity, clone_of, folder, home)
 
 
 def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
                          home: SessionHome) -> StaffRow:
     """Admit a producer clone in one staff write."""
     start = _clone_start.get()
-    if start == "probe":
+    if not is_test_role(name):
+        start = UNPROVED_NATIVE_START
+    elif start == "probe":
         start = _producer_start(identity)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
@@ -3237,7 +3675,18 @@ def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, fold
         rows[rows.index(row)] = clone
         return clone
 
-    return _transaction(edit)
+    session_id = native_id(identity)
+    command = _clone_command(name, session_id, folder, home, clone_of)
+
+    def remote_write(arguments: list[str]) -> StaffRow:
+        if isinstance(start, NativeOwnerStart):
+            arguments = [*arguments, f"--producer-start={start.encode()}"]
+        return _remote_row(arguments)
+
+    def recover(record: StaffSnapshot) -> StaffRow | None:
+        return _confirmed_clone(record, name, session_id, folder, home, clone_of)
+
+    return _publish_staff_location(command, folder, edit, recover=recover, remote_write=remote_write)
 
 
 def ensure_worker(identity: StaffId, name: str, parent: StaffId, *,
@@ -3355,6 +3804,9 @@ def _check_owner_version(row: StaffRow, expected: StaffRow) -> None:
 
 
 def _check_handoff_owner(row: StaffRow, expected: StaffRow | None) -> None:
+    if (expected is None and isinstance(row.ownership, LegacyOwnership)
+            and not any(key in row.unknown_fields for key in OWNERSHIP_FIELDS)):
+        return
     current = _resolve_owner(row, row.id)
     if isinstance(current, OwnerUnproved):
         raise StaffRefused(current.reason)
@@ -3390,7 +3842,11 @@ def require_current_owner(owner: StaffOwner) -> None:
 def delivery_recorded(staff_id: StaffId, delivery_id: str) -> bool:
     """Check a delivery ID before trying any owner of the same staff member."""
     row = authority_snapshot().by_id(staff_id)
-    return row is not None and delivery_id in row.delivery_receipts
+    if row is None:
+        return False
+    receipt = row.delivery_receipts.get(delivery_id)
+    return (receipt is not None and not isinstance(receipt, UndatedDeliveryReceipt)
+            and receipt >= _delivery_cutoff(datetime.now(timezone.utc)))
 
 
 def _remote_owner_write(action: str, row: StaffRow, fields: dict[str, object]) -> object:
@@ -3442,6 +3898,12 @@ def reserve_delivery(owner: StaffOwner, delivery_id: str) -> DeliveryReservation
 
     def edit(rows: list[StaffRow]) -> DeliveryReservation | DeliveryPending | DeliveryRecorded:
         row = _required(rows, owner.staff_id)
+        if not is_test_role(row.name):
+            raise StaffRefused(f"{row.id}: no active owner proof")
+        position = rows.index(row)
+        if row.delivery_receipts or row.pending_deliveries:
+            row = _retain_deliveries(row, datetime.now(timezone.utc))
+            rows[position] = row
         if delivery_id in row.delivery_receipts:
             return DeliveryRecorded()
         previous = row.pending_deliveries.get(delivery_id)
@@ -3449,7 +3911,7 @@ def reserve_delivery(owner: StaffOwner, delivery_id: str) -> DeliveryReservation
             return DeliveryPending(DeliveryReservation(row.id, delivery_id, previous))
         _check_current_owner(row, owner)
         attempt = PendingDelivery(uuid4().hex, owner.generation, DeliveryPhase.PREPARED)
-        rows[rows.index(row)] = replace(row, pending_deliveries={**row.pending_deliveries, delivery_id: attempt})
+        rows[position] = replace(row, pending_deliveries={**row.pending_deliveries, delivery_id: attempt})
         return DeliveryReservation(row.id, delivery_id, attempt)
 
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
@@ -3468,7 +3930,7 @@ def start_delivery(reservation: DeliveryReservation) -> bool:
         if (attempt is None or attempt.phase != DeliveryPhase.PREPARED or attempt != reservation.attempt
                 or not isinstance(owner, StaffOwner) or owner.generation != attempt.generation):
             return False
-        started = replace(attempt, phase=DeliveryPhase.STARTED)
+        started = replace(attempt, phase=DeliveryPhase.STARTED, started_at=datetime.now(timezone.utc))
         rows[rows.index(row)] = replace(row, pending_deliveries={**row.pending_deliveries, delivery_id: started})
         return True
 
@@ -3499,19 +3961,28 @@ def mark_delivery_proof(reservation: DeliveryReservation, proof: DeliveryProof) 
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
 
 
-def _accept_delivery(row: StaffRow, delivery_id: str, proof_at: datetime | UndatedDeliveryProof) -> StaffRow:
+def _delivery_cutoff(now: datetime) -> datetime:
     from scripts.lib import conf
 
     days = conf.read("staff").number("delivery_receipt_days")
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(days=days)
+    return now - timedelta(days=days)
+
+
+def _retain_deliveries(row: StaffRow, now: datetime) -> StaffRow:
+    cutoff = _delivery_cutoff(now)
     receipts = {
-        key: now if isinstance(date, UndatedDeliveryReceipt) else date
+        key: date
         for key, date in row.delivery_receipts.items()
-        if isinstance(date, UndatedDeliveryReceipt) or date >= cutoff
+        if not isinstance(date, UndatedDeliveryReceipt) and date >= cutoff
     }
-    receipts[delivery_id] = now if isinstance(proof_at, UndatedDeliveryProof) else proof_at
-    return replace(row, delivery_receipts=receipts)
+    pending = dict(row.pending_deliveries)
+    for key, attempt in row.pending_deliveries.items():
+        if attempt.phase == DeliveryPhase.STARTED and attempt.proof == "unproved":
+            if isinstance(attempt.started_at, UndatedDeliveryStart):
+                pending[key] = replace(attempt, started_at=now)
+            elif attempt.started_at < cutoff:
+                del pending[key]
+    return replace(row, delivery_receipts=receipts, pending_deliveries=pending)
 
 
 def _settle_delivery(reservation: DeliveryReservation, *, accepted: bool) -> bool:
@@ -3531,8 +4002,13 @@ def _settle_delivery(reservation: DeliveryReservation, *, accepted: bool) -> boo
             return False
         pending = dict(row.pending_deliveries)
         del pending[delivery_id]
-        updated = _accept_delivery(row, delivery_id, attempt.proof_at) if accepted else row
-        rows[rows.index(row)] = replace(updated, pending_deliveries=pending)
+        updated = replace(row, pending_deliveries=pending)
+        if accepted:
+            now = datetime.now(timezone.utc)
+            receipt = now if isinstance(attempt.proof_at, UndatedDeliveryProof) else attempt.proof_at
+            updated = _retain_deliveries(replace(updated, delivery_receipts={**row.delivery_receipts,
+                                                                          delivery_id: receipt}), now)
+        rows[rows.index(row)] = updated
         return True
 
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
@@ -3548,30 +4024,9 @@ def release_delivery(reservation: DeliveryReservation) -> bool:
     return _settle_delivery(reservation, accepted=False)
 
 
-def record_delivery(owner: StaffOwner, delivery_id: str) -> bool:
-    """Record confirmed acceptance even if a handoff has changed the route."""
-    if not is_owner():
-        return _remote_owner_write("delivery", owner.row, {"delivery_id": delivery_id}) is True
-
-    def edit(rows: list[StaffRow]) -> bool:
-        row = _required(rows, owner.staff_id)
-        if delivery_id in row.delivery_receipts or delivery_id in row.pending_deliveries:
-            return False
-        accepted = owner.row.ownership
-        current = row.ownership
-        if (accepted != RecordedOwnership(owner.generation, owner.family, owner.host)
-                or not isinstance(current, RecordedOwnership) or current.generation < owner.generation
-                or (current.generation == owner.generation
-                    and (row.current_session, current.family, current.host)
-                    != (owner.native_session, owner.family, owner.host))):
-            raise StaffRefused(f"{row.id}: delivery acceptance has no matching owner generation")
-        rows[rows.index(row)] = _accept_delivery(row, delivery_id, datetime.now(timezone.utc))
-        return True
-
-    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
-
-
 def _with_owner_receipt(row: StaffRow, family: NativeFamily, host: str, started_at: datetime) -> StaffRow:
+    if not is_test_role(row.name):
+        return row
     receipt = OwnerReceipt(row.id, row.current_session, family, host, started_at)
     if receipt in row.owner_receipts:
         return row
@@ -3582,10 +4037,10 @@ def _producer_start(session: str, *,
                     process: SessionProcessGeneration | None = None) -> NativeOwnerStart | UnprovedNativeStart:
     """Read the family and time from a local native launch or its caller."""
     from scripts.agents import remote
-    from scripts.herdr import pane_launch
+    from scripts.herdr import launch_records
 
     try:
-        launch = pane_launch.newest_publication(pane_launch.record_directory(), (session,))
+        launch = launch_records.newest_publication(launch_records.record_directory(), (session,))
         if (launch is not None and launch.entry.get("session_id") == session and (process is None
                 or (launch.entry.get("pid"), launch.entry.get("proc_start")) == (process.pid, process.start))):
             kind = launch.entry.get("kind")
@@ -3619,6 +4074,8 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
 def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFamily, host: str, *,
                   started_at: datetime) -> StaffRow:
     """Publish the proved native owner only if the expected version still holds."""
+    if not is_test_role(expected.name):
+        return expected
     _ = native_id(native_session)
     if not host or host != host.strip() or started_at.utcoffset() is None:
         raise StaffRefused(f"{expected.id}: incomplete native owner proof")
@@ -3628,6 +4085,8 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, expected.id)
+        if not is_test_role(row.name):
+            return row
         _check_owner_version(row, expected)
         current = _resolve_owner(row, row.id)
         if isinstance(current, OwnerUnproved):
@@ -3655,53 +4114,6 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
 
 
-def fence_owner(owner: StaffOwner | OwnerStopped) -> StaffRow:
-    """Fence the expected owner before a transfer."""
-    from scripts.agents import remote
-
-    if isinstance(owner, OwnerStopped):
-        owner = owner.owner
-    if worktree_host(owner.host) != worktree_host(remote.local_machine()):
-        raise StaffRefused(f"{owner.staff_id}: fence the owner on {owner.host}")
-    if not is_owner():
-        return StaffRow.from_json(_remote_owner_write("fence", owner.row, {}))
-    return _write_owner_fence(owner)
-
-
-def _write_owner_fence(owner: StaffOwner) -> StaffRow:
-    def edit(rows: list[StaffRow]) -> StaffRow:
-        row = _required(rows, owner.staff_id)
-        if isinstance(owner.row.exited, Exited) and isinstance(_resolve_owner(row, row.id), OwnerStopped):
-            _check_owner_version(row, owner.row)
-        else:
-            _check_current_owner(row, owner)
-        assert isinstance(row.ownership, RecordedOwnership)
-        changed = replace(row, ownership=replace(row.ownership, fenced=True))
-        rows[rows.index(row)] = changed
-        return changed
-
-    return _transaction(edit)
-
-
-def bind_document_job(owner: StaffOwner, job_id: str, role: DocumentJobRole) -> ActiveDocumentJob:
-    """Save a document job under the worker's proved owner generation."""
-    binding = DocumentJobBinding.from_json({"job_id": job_id, "role": role, "owner_generation": owner.generation})
-    if not is_owner():
-        row = StaffRow.from_json(_remote_owner_write("bind", owner.row, binding.to_json()))
-    else:
-        def edit(rows: list[StaffRow]) -> StaffRow:
-            current = _required(rows, owner.staff_id)
-            _check_current_owner(current, owner)
-            if current.kind != "worker":
-                raise StaffRefused(f"{current.id}: a document job requires a worker")
-            changed = replace(current, job_binding=binding)
-            rows[rows.index(current)] = changed
-            return changed
-
-        row = _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
-    return ActiveDocumentJob(binding, replace(owner, row=row))
-
-
 def update_current_session(old_session: StaffId, new_session: StaffId, *,
                            home: SessionHome | HomeUnknown = _KEEP_SESSION_HOME,
                            expected_owner: StaffRow | None = None,
@@ -3716,7 +4128,8 @@ def update_current_session(old_session: StaffId, new_session: StaffId, *,
         return _remote_handoff(["update-current-session", old_session, new_session,
                                 *([f"--producer-start={proof}"] if proof else []),
                                 *(["--home", str(home.path)] if isinstance(home, SessionHome) else []),
-                                *(["--recover-committed"] if recover_committed else [])], expected_owner)
+                                *(["--recover-committed"] if recover_committed and expected_owner is not None else [])],
+                               expected_owner)
     def edit(rows: list[StaffRow]) -> StaffRow:
         old = (_row_by_id(rows, expected_owner.id) if expected_owner is not None else
                next((row for row in rows if row.current_session == old_session), None))
@@ -3751,39 +4164,122 @@ def update_current_session(old_session: StaffId, new_session: StaffId, *,
         return _transaction(edit)
 
 
+def _transfer_producer_command(identity: StaffId, session: StaffId, home: SessionHome,
+                               folder: PresentWorktree) -> list[str]:
+    return ["transfer-producer", identity, session, "--home", str(home.path),
+            "--machine", folder.machine, "--path", str(folder.path)]
+
+
+def _pending_transfer(files: _PublicationFiles, row: StaffRow | None, session: StaffId,
+                      home: SessionHome, folder: PresentWorktree, purpose: str) -> _PublicationReservation | None:
+    names = _recovery_names(row.worktree if row is not None else WORKTREE_UNFILLED, folder)
+    if names or row is None or (row.current_session, row.home, row.worktree) != (session, home, folder):
+        return files.pending_publication(purpose, names)
+    record = authority_snapshot()
+    if record.completeness is StaffCompleteness.INCOMPLETE:
+        raise StaffUnreadable("the staff authority snapshot is incomplete")
+    matches = [pending for operation, receipt in record.publication_receipts.items()
+               if receipt.purpose == purpose and receipt.outcome is PublicationOutcome.COMMITTED
+               and (pending := files.pending_publication(purpose, names, operation=operation)) is not None]
+    if len(matches) > 1:
+        raise StaffRefused("several staff publication journals match this transfer")
+    return matches[0] if matches else None
+
+
+@contextmanager
+def hold_producer_transfer(row: StaffRow, session: StaffId, home: SessionHome,
+                           folder: PresentWorktree) -> Generator[None]:
+    """Hold the transfer names before the caller takes the producer row lock."""
+    files = _publication_files()
+    purpose = _publication_purpose(_transfer_producer_command(row.id, session, home, folder))
+    pending = _pending_transfer(files, row, session, home, folder, purpose)
+    if pending is not None:
+        with files.hold_publication_names(pending.protected_names, wait=False):
+            if not is_owner():
+                _require_publication_owner()
+            yield
+        return
+    paths = ((row.worktree.path, folder.path) if isinstance(row.worktree, (PresentWorktree, RemovedWorktree))
+             else (folder.path,))
+    with files.hold_checkout_publication(*paths):
+        if not is_owner() and _recovery_names(row.worktree, folder):
+            _require_publication_owner()
+        yield
+
+
 def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, folder: PresentWorktree, *,
                       producer_start: NativeOwnerStart | UnprovedNativeStart | Literal["probe"] = "probe",
                       expected_owner: StaffRow | None = None) -> StaffRow:
     """Give a producer row to a proved conversation: its session, account home and launch folder."""
     _ = native_id(session)
-    if producer_start == "probe":
-        producer_start = _producer_start(session)
-    if not is_owner():
-        proof = producer_start.encode() if isinstance(producer_start, NativeOwnerStart) else ""
-        return _remote_handoff(["transfer-producer", identity, session, "--home", str(home.path),
-                                "--machine", folder.machine, "--path", str(folder.path), f"--producer-start={proof}"],
-                               expected_owner)
+    current = initial_snapshot().by_member_reference(identity)
+    previous = current.worktree if current is not None else WORKTREE_UNFILLED
+    command = _transfer_producer_command(identity, session, home, folder)
+    if not is_owner() and producer_start == "probe":
+        observed = expected_owner if expected_owner is not None else _row_in_operation.get(None)
+        if observed is not None and observed.id == identity and is_test_role(observed.name):
+            producer_start = _producer_start(session)
+
+    def remote_write(arguments: list[str]) -> StaffRow:
+        test_role = current is not None and is_test_role(current.name)
+        if test_role and isinstance(producer_start, NativeOwnerStart):
+            arguments = [*arguments, f"--producer-start={producer_start.encode()}"]
+        return _remote_handoff(arguments, expected_owner if test_role else None)
+
+    def recover(record: StaffSnapshot) -> StaffRow | None:
+        row = record.by_id(identity)
+        if (row is not None and row.kind == "producer" and not row.awaits_legacy_removal
+                and (row.current_session, row.home, row.worktree) == (session, home, folder)):
+            if is_test_role(row.name):
+                committed = expected_owner
+                if committed is not None:
+                    start = _producer_start(session) if producer_start == "probe" else producer_start
+                    committed = _changed_native_session(committed, session, start)
+                _check_handoff_owner(row, committed)
+            return row
+        return None
+
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
         if row.kind != "producer" or row.awaits_legacy_removal:
             raise StaffRefused("transfer-producer requires an active producer")
-        _check_handoff_owner(row, expected_owner)
+        test_role = is_test_role(row.name)
+        if test_role:
+            _check_handoff_owner(row, expected_owner)
         if any(session in (other.id, other.current_session) for other in rows if other.id != row.id):
             raise StaffRefused(f"{session}: runtime identity already belongs to another member")
-        if (isinstance(row.ownership, RecordedOwnership)
-                and worktree_host(row.ownership.host) != worktree_host(folder.machine)
-                and (not isinstance(producer_start, NativeOwnerStart)
-                     or worktree_host(producer_start.host) != worktree_host(folder.machine))):
-            raise StaffRefused(f"{row.id}: the new owner has no native proof on {folder.machine}")
-        changed = replace(_changed_native_session(row, session, producer_start), home=home,
+        if row.worktree != previous:
+            raise StaffRefused(f"{identity}: the producer's location changed during transfer")
+        start = UNPROVED_NATIVE_START
+        if test_role:
+            start = _producer_start(session) if producer_start == "probe" else producer_start
+            if (isinstance(row.ownership, RecordedOwnership)
+                    and worktree_host(row.ownership.host) != worktree_host(folder.machine)
+                    and (not isinstance(start, NativeOwnerStart)
+                         or worktree_host(start.host) != worktree_host(folder.machine))):
+                raise StaffRefused(f"{row.id}: the new owner has no native proof on {folder.machine}")
+        owner = _changed_native_session(row, session, start) if test_role else row
+        changed = replace(owner, current_session=session, home=home,
                           worktree=_keep_location_fields(folder, row.worktree))
-        if (isinstance(row.ownership, LegacyOwnership) and isinstance(producer_start, NativeOwnerStart)
-                and row.current_session != session):
-            changed = _with_owner_receipt(changed, producer_start.family, producer_start.host, producer_start.started_at)
+        if isinstance(row.ownership, LegacyOwnership) and isinstance(start, NativeOwnerStart):
+            has_receipt = row.current_session == session and any(
+                (receipt.native_session, receipt.family, receipt.host) == (session, start.family, start.host)
+                for receipt in row.owner_receipts)
+            if not has_receipt:
+                changed = _with_owner_receipt(changed, start.family, start.host, start.started_at)
         rows[rows.index(row)] = changed
         return changed
-    with row_operation(identity):
-        return _transaction(edit)
+    try:
+        if not isinstance(_peer_staff_publication.get(), PeerStaffPublication):
+            purpose = _publication_purpose(command)
+            pending = _pending_transfer(_publication_files(), current, session, home, folder, purpose)
+            result = _recover_committed_location(purpose, pending, recover, wait=False, lock_row=identity)
+            if result is not None:
+                return result
+        return _publish_staff_location(command, folder, edit, previous=previous, lock_row=identity, wait=False,
+                                       remote_write=remote_write)
+    except BlockingIOError as error:
+        raise StaffRefused(str(error)) from error
 
 
 @dataclass(frozen=True)
@@ -3802,20 +4298,27 @@ class UnitRole:
     unit_type: UnitType = "direct"
 
 
-def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole) -> StaffRow:
+def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *,
+                    previous: PresentWorktree | WorktreeUnfilled = WORKTREE_UNFILLED,
+                    prepare: Callable[[], object] | None = None) -> StaffRow:
     """Change a director's role and preserve its identity and workers."""
     validate_unit_name_for_write(destination.name)
     promoting = isinstance(destination, ShowrunnerRole)
     location = destination.doc if isinstance(destination, ShowrunnerRole) else destination.worktree
-    if not is_owner():
-        arguments = ["promote-unit" if promoting else "demote-showrunner", identity,
-                            "--name", destination.name, "--parent", destination.parent,
-                            "--machine", location.machine, "--path", str(location.path)]
-        if isinstance(destination, UnitRole):
-            arguments.extend(("--unit-type", destination.unit_type))
-        elif isinstance(destination.log, ShowrunnerLog):
-            arguments.append(f"--showrunner-log={destination.log.path.as_posix()}")
-        return _remote_row(arguments)
+    arguments = ["promote-unit" if promoting else "demote-showrunner", identity,
+                 "--name", destination.name, "--parent", destination.parent,
+                 "--machine", location.machine, "--path", str(location.path)]
+    if isinstance(destination, UnitRole):
+        arguments.extend(("--unit-type", destination.unit_type))
+    elif isinstance(destination.log, ShowrunnerLog):
+        arguments.append(f"--showrunner-log={destination.log.path.as_posix()}")
+    current = initial_snapshot().by_id(identity)
+    if isinstance(previous, WorktreeUnfilled) and current is not None and isinstance(current.worktree, PresentWorktree):
+        previous = current.worktree
+    peer = _peer_staff_publication.get()
+    if promoting and isinstance(previous, WorktreeUnfilled) and isinstance(peer, PeerStaffPublication):
+        previous = PresentWorktree(peer.machine, peer.locations[-1])
+
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
         kind: Kind = "showrunner" if promoting else "unit"
@@ -3833,6 +4336,8 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole) -
             if row != changed:
                 raise StaffRefused(f"{identity}: director destination conflicts")
             return row
+        if promoting and isinstance(previous, PresentWorktree) and row.worktree != previous:
+            raise StaffRefused(f"{identity}: worktree changed before the role change")
         if row.kind != source:
             raise StaffRefused(f"{identity}: role change requires a {source}")
         if not promoting or destination.name != row.name:
@@ -3845,13 +4350,18 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole) -
                        if child.parent == ReportsTo(identity) and child.kind in {"unit", "showrunner"}
                        else child for child in rows]
         return changed
-    return _transaction(edit)
+    if isinstance(destination, UnitRole):
+        return _publish_staff_location(arguments, destination.worktree, edit, previous=previous, prepare=prepare)
+    if isinstance(previous, PresentWorktree):
+        return _publish_staff_location(arguments, previous, edit)
+    return _transaction(edit) if is_owner() else _remote_row(arguments)
 
 
 def promote_unit(identity: StaffId, *, name: str, parent: StaffId, doc: LiveDoc,
-                 showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED) -> StaffRow:
+                 showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED,
+                 previous: PresentWorktree | WorktreeUnfilled = WORKTREE_UNFILLED) -> StaffRow:
     """Promote the same session through the shared director writer."""
-    return change_director(identity, ShowrunnerRole(name, parent, doc, showrunner_log))
+    return change_director(identity, ShowrunnerRole(name, parent, doc, showrunner_log), previous=previous)
 
 
 def publish_native_ids(expected: StaffSnapshot, identities: Mapping[StaffId, StaffId],
@@ -3875,6 +4385,9 @@ def publish_native_ids(expected: StaffSnapshot, identities: Mapping[StaffId, Sta
             if existing is not None and existing != row:
                 raise StaffRefused(f"{row.id}: migration destination conflicts")
             if existing is None:
+                if (isinstance(row.worktree, (PresentWorktree, RemovedWorktree))
+                        or isinstance(row.launch_folder, SessionLaunchFolder)):
+                    raise StaffRefused(f"{row.id}: migration cannot add a protected location")
                 changed.append(row)
         rows[:] = changed
         retired = {identities.get(identity, identity) for identity in pending}
@@ -3913,6 +4426,9 @@ def rename(staff_id: StaffId, new_name: str, *,
                 require_available_name(new_name, others)
             renamed = replace(row, name=new_name, former_names=former_names, showrunner_log=showrunner_log
                               if isinstance(showrunner_log, ShowrunnerLog) else row.showrunner_log)
+            if is_test_role(row.name) and not is_test_role(new_name):
+                renamed = replace(renamed, ownership=LegacyOwnership(), owner_receipts=(),
+                                  delivery_receipts={}, pending_deliveries={})
             rows[rows.index(row)] = renamed
             return renamed
 
@@ -4140,25 +4656,27 @@ def _record_session_start(identity: StaffId, session: StaffId, started_at: datet
 
 def record_start(proof: ProvedSessionStart) -> None:
     """Record a proved producer start or clear an exit that precedes the start."""
-    from scripts.agents import remote
     from scripts.message import session_records as sessions
 
     with slot_operation(proof.staff_id, str(proof.staff_id)):
         process = proof.process_generation
         if process.start and sessions.process_start(process.pid) == process.start:
             started_at = _session_started_at(process.start)
+            if proof.producer_family == "unproved":
+                _record_session_start(proof.staff_id, proof.native_id, started_at)
+                return
+
+            from scripts.agents import remote
+
             row = local_snapshot().by_id(proof.staff_id)
             producer_start = UNPROVED_NATIVE_START
-            if row is not None and row.kind == "producer":
-                if proof.producer_family == "unproved":
-                    producer_start = _producer_start(proof.native_id)
-                else:
-                    producer_start = _producer_start(proof.native_id, process=process)
-                    if isinstance(producer_start, UnprovedNativeStart) or producer_start.family != proof.producer_family:
-                        # Use whole seconds for repeat hooks from this process.
-                        date = started_at.replace(microsecond=0)
-                        producer_start = NativeOwnerStart(proof.producer_family, remote.local_machine(), date)
-                if (isinstance(row.exited, Active) and isinstance(producer_start, NativeOwnerStart)
+            if row is not None and row.kind == "producer" and is_test_role(row.name):
+                producer_start = _producer_start(proof.native_id, process=process)
+                if isinstance(producer_start, UnprovedNativeStart) or producer_start.family != proof.producer_family:
+                    # Use whole seconds for repeat hooks from this process.
+                    date = started_at.replace(microsecond=0)
+                    producer_start = NativeOwnerStart(proof.producer_family, remote.local_machine(), date)
+                if (isinstance(row.exited, Active)
                         and OwnerReceipt(row.id, proof.native_id, producer_start.family,
                                          producer_start.host, producer_start.started_at) in row.owner_receipts):
                     return
@@ -4235,16 +4753,15 @@ def _write_finish_resume(identity: StaffId, key: str, *, restore_pause: bool) ->
 def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
                  expected: PresentWorktree | RemovedWorktree | WorktreeUnfilled) -> StaffRow:
     """Set one unit's worktree through the existing owner transaction."""
-    if not is_owner():
-        previous = (["--expected-state", "unfilled"] if isinstance(expected, WorktreeUnfilled) else
-                    ["--expected-state", "present" if isinstance(expected, PresentWorktree) else "removed",
-                     "--expected-machine", expected.machine, "--expected-path", str(expected.path)])
-        branch = (["--branch", worktree.branch.value]
-                  if isinstance(worktree, RemovedWorktree) and isinstance(worktree.branch, ParkedBranch) else [])
-        if isinstance(expected, RemovedWorktree) and isinstance(expected.branch, ParkedBranch):
-            previous.extend(("--expected-branch", expected.branch.value))
-        return _remote_row(["set-worktree", unit, "--machine", worktree.machine, "--path", str(worktree.path),
-                            "--state", "present" if isinstance(worktree, PresentWorktree) else "removed", *branch, *previous])
+    previous = (["--expected-state", "unfilled"] if isinstance(expected, WorktreeUnfilled) else
+                ["--expected-state", "present" if isinstance(expected, PresentWorktree) else "removed",
+                 "--expected-machine", expected.machine, "--expected-path", str(expected.path)])
+    branch = (["--branch", worktree.branch.value]
+              if isinstance(worktree, RemovedWorktree) and isinstance(worktree.branch, ParkedBranch) else [])
+    if isinstance(expected, RemovedWorktree) and isinstance(expected.branch, ParkedBranch):
+        previous.extend(("--expected-branch", expected.branch.value))
+    command = ["set-worktree", unit, "--machine", worktree.machine, "--path", str(worktree.path),
+               "--state", "present" if isinstance(worktree, PresentWorktree) else "removed", *branch, *previous]
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, unit)
@@ -4258,7 +4775,7 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
         rows[rows.index(row)] = changed
         return changed
 
-    return _transaction(edit)
+    return _publish_staff_location(command, worktree, edit, previous=expected)
 
 
 def set_code_mode(identity: StaffId) -> StaffRow:
@@ -4751,7 +5268,7 @@ class RetiredUnitAlreadyAbsent:
 RetiredUnitRemoval = RetiredUnitRemoved | RetiredUnitAlreadyAbsent | RetiredUnitRemovalRefused
 
 
-def _read_retired_unit_removal(identity: StaffId, response: object) -> RetiredUnitRemoval:
+def read_retired_unit_removal(identity: StaffId, response: object) -> RetiredUnitRemoval:
     if not isinstance(response, dict):
         raise RetiredUnitRemovalUnconfirmed()
     fields = cast(dict[str, object], response)
@@ -4801,7 +5318,7 @@ def _remove_retired_unit(expected: StaffRow, origin: RetiredUnitOrigin) -> Retir
             "row": expected.to_json(), "machine": origin.machine, "checkout": str(origin.checkout),
             "tip": origin.tip if isinstance(origin.tip, str) else None,
         }))
-        return _read_retired_unit_removal(expected.id, reply)
+        return read_retired_unit_removal(expected.id, reply)
 
     with operation(), slot_operation(expected.id, expected.name), ExitStack() as locks:
         record = authority_snapshot()
@@ -4923,18 +5440,26 @@ def _lock_deferred_units(record: StaffSnapshot, ids: Sequence[StaffId]) -> Gener
     """Take the unit locks before the staff record lock."""
     from scripts.agents import remote
 
+    candidates = tuple(row for identity in sorted(set(ids))
+                       if (row := record.by_id(identity)) is not None and row.kind == "unit"
+                       and worktree_machine(row) == remote.local_machine()
+                       and not any(child.reports_to(identity) for child in record.rows))
+    checkouts = tuple(row.worktree.path for row in candidates if not isinstance(row.worktree, WorktreeUnfilled))
     with ExitStack() as locks:
+        try:
+            _ = locks.enter_context(_publication_files().hold_checkout_publication(*checkouts))
+        except (OSError, ValueError) as error:
+            print(f"staff: keeping pending units: {error}", file=sys.stderr)
+            yield {}
+            return
         locked: dict[StaffId, StaffRow] = {}
-        for identity in sorted(set(ids)):
-            row = record.by_id(identity)
-            if (row is not None and row.kind == "unit" and worktree_machine(row) == remote.local_machine()
-                    and not any(child.reports_to(identity) for child in record.rows)):
-                try:
-                    _ = locks.enter_context(slot_operation(identity, row.name))
-                except (OSError, StaffRefused) as error:
-                    print(f"staff: keeping {identity}: {error}", file=sys.stderr)
-                else:
-                    locked[identity] = row
+        for row in candidates:
+            try:
+                _ = locks.enter_context(slot_operation(row.id, row.name))
+            except (OSError, StaffRefused) as error:
+                print(f"staff: keeping {row.id}: {error}", file=sys.stderr)
+            else:
+                locked[row.id] = row
         yield locked
 
 
@@ -5147,6 +5672,9 @@ class _MoveCommand(Protocol):
 
 
 class _Arguments:
+    publication: str = ""
+    publication_request: str = ""
+    publication_purpose: str = ""
     expected_row: str = ""
     expected_workers: str = ""
     cleanup_action: str = ""
@@ -5209,7 +5737,13 @@ def _parser() -> argparse.ArgumentParser:
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
+    _ = parser.add_argument("--publication", default="", help=argparse.SUPPRESS)
     verbs = parser.add_subparsers(dest="verb", required=True)
+    for command in ("publication-proof", "cancel-publication", "publication-unmanaged"):
+        action = verbs.add_parser(command, help=argparse.SUPPRESS)
+        _ = action.add_argument("publication_request")
+        _ = action.add_argument("publication_purpose")
+        _ = action.add_argument("--json", action="store_true")
     seal_design_start = verbs.add_parser("seal-design-start", help=argparse.SUPPRESS)
     _ = seal_design_start.add_argument("target")
     _ = seal_design_start.add_argument("--json", action="store_true")
@@ -5234,8 +5768,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = hold.add_argument("--hold-write", choices=tuple(HoldWrite), help=argparse.SUPPRESS)
     _ = hold.add_argument("--json", action="store_true")
     owner_write = verbs.add_parser("owner-write", help=argparse.SUPPRESS)
-    _ = owner_write.add_argument("value", choices=("publish", "fence", "bind", "delivery",
-                                                   "reserve-delivery", "start-delivery", "prove-delivery",
+    _ = owner_write.add_argument("value", choices=("publish", "reserve-delivery", "start-delivery", "prove-delivery",
                                                    "confirm-delivery", "release-delivery"))
     _ = owner_write.add_argument("--json", action="store_true")
     start = verbs.add_parser("record-start", help=argparse.SUPPRESS)
@@ -5469,7 +6002,7 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         # The clone admission reads the creation marker, so its code sits above staff.
         admit_clone = cast(Callable[[str, str, ProducerClone, PresentWorktree, SessionHome], StaffRow],
                            import_module("scripts.agents.producer_creation").admit_clone)
-        proof = _clone_start.set(_producer_start_argument(arguments.producer_start))
+        proof = _clone_start.set(_producer_start_argument(arguments.producer_start or ""))
         try:
             return admit_clone(arguments.name, arguments.target, ProducerClone(StaffId(arguments.clone_of)),
                                PresentWorktree(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)))
@@ -5502,7 +6035,7 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return transfer_producer(StaffId(arguments.target), native_id(arguments.new_id),
                                  SessionHome(Path(arguments.home).absolute()),
                                  PresentWorktree(arguments.machine, Path(arguments.path)),
-                                 producer_start=_producer_start_argument(arguments.producer_start),
+                                 producer_start=_producer_start_argument(arguments.producer_start or ""),
                                  expected_owner=StaffRow.from_json(_decode(seed_text))
                                  if arguments.expected_owner_stdin else None)
     if arguments.verb == "set-worktree":
@@ -5608,27 +6141,44 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
             raise StaffRefused("incomplete native owner proof")
         return publish_owner(expected, native_id(session), family, host, started_at=datetime.fromisoformat(started_at))
     owner = _resolve_owner(expected, expected.id)
-    if action == "fence" and isinstance(owner, (StaffOwner, OwnerStopped)):
-        return _write_owner_fence(owner.owner if isinstance(owner, OwnerStopped) else owner)
     if not isinstance(owner, StaffOwner):
         raise StaffRefused(f"{expected.id}: no active owner proof")
-    if action == "bind":
-        binding = DocumentJobBinding.from_json(fields)
-        return bind_document_job(owner, binding.job_id, binding.role).owner.row
-    if action == "reserve-delivery":
-        result = reserve_delivery(owner, cast(str, fields["delivery_id"]))
-        if isinstance(result, DeliveryPending):
-            return result.reservation.to_json()
-        if isinstance(result, DeliveryRecorded):
-            return "recorded"
-        return result.to_json()
-    return record_delivery(owner, cast(str, fields["delivery_id"]))
+    result = reserve_delivery(owner, cast(str, fields["delivery_id"]))
+    if isinstance(result, DeliveryPending):
+        return result.reservation.to_json()
+    if isinstance(result, DeliveryRecorded):
+        return "recorded"
+    return result.to_json()
 
 
 def _main(arguments: _Arguments) -> int:
     if arguments.verb == "owner-write":
         changed = _owner_write(arguments.value, _decode(sys.stdin.read()))
         print(json.dumps(changed.to_json() if isinstance(changed, StaffRow) else changed, sort_keys=True))
+        return 0
+    if arguments.verb == "publication-unmanaged":
+        from scripts.agents import remote
+
+        machine = arguments.publication_request
+        if not same_worktree_host(remote.local_machine(), machine):
+            raise StaffRefused("the staff publication check was sent to the wrong host")
+        paths = _decode_publication_paths(machine, _decode(arguments.publication_purpose))
+        if _names_for_paths(_publication_files(), paths):
+            raise StaffRefused("staff publication requires a verified reservation on each checkout host")
+        print(json.dumps("unmanaged"))
+        return 0
+    if arguments.verb in ("publication-proof", "cancel-publication"):
+        from scripts.agents import remote
+
+        request = PeerStaffPublication.decode(arguments.publication_request)
+        if arguments.verb == "publication-proof" and not same_worktree_host(remote.local_machine(), request.machine):
+            raise StaffRefused("the staff publication proof was sent to the wrong host")
+        if arguments.verb == "cancel-publication" and not is_owner():
+            raise StaffRefused("the staff owner must cancel a publication")
+        publication = _staff_publication_proof(request, arguments.publication_purpose)
+        if arguments.verb == "cancel-publication":
+            _cancel_publication(publication)
+        print(json.dumps(str(publication.operation)))
         return 0
     if arguments.verb == "retirement-cleanup":
         if not is_owner():
@@ -5768,8 +6318,13 @@ def _main(arguments: _Arguments) -> int:
     use_operation = is_owner() and not arguments.row_write and arguments.verb not in (
         "set-worker-role", "set-home", "set-run", "clear-run", "transfer-producer", "remove-retired-unit",
         "set-hold", "begin-resume", "finish-resume", "record-start")
-    with operation() if use_operation else nullcontext():
-        result = _mutate(arguments, seed_text)
+    peer = PeerStaffPublication.decode(arguments.publication) if arguments.publication else ORDINARY_STAFF_WRITE
+    token = _peer_staff_publication.set(peer)
+    try:
+        with operation() if use_operation else nullcontext():
+            result = _mutate(arguments, seed_text)
+    finally:
+        _peer_staff_publication.reset(token)
     if isinstance(result, (RetiredUnitRemoved, RetiredUnitAlreadyAbsent, RetiredUnitRemovalRefused)):
         if arguments.json:
             print(json.dumps(result.to_json()))

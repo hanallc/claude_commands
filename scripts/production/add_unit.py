@@ -10,7 +10,7 @@ except FileNotFoundError:
 import argparse
 import json
 from collections.abc import Callable, Mapping
-from contextlib import chdir
+from contextlib import ExitStack, chdir, nullcontext
 import os
 import shlex
 import subprocess
@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast, override
 from uuid import uuid4
 
-from scripts.production import production_log, staff, unit_lookup, staff_sources, unit_config, session_staff
+from scripts.production import development_roles, production_log, staff, unit_lookup, staff_sources, unit_config, session_staff
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import herdr
@@ -319,7 +319,9 @@ def launch_request(args: argparse.Namespace, *,
         raise Refusal(str(error)) from error
     if name in ("main", "ci"):
         raise Refusal(f"unit name {name!r} is reserved")
-    if profile_snapshot is not None:
+    if not development_roles.is_test_role(name):
+        allow_namesakes = False
+    elif profile_snapshot is not None:
         allow_namesakes = (bool(cast(str, args.profile))
                            or has_unit_launch_profile(production, name, record, profile_snapshot)
                            or unit_intent_path(production, name).exists())
@@ -582,6 +584,8 @@ def launch_intent_path(request: UnitLaunchConfiguration) -> Path:
 
 def has_unit_launch_profile(production: Production, unit: str, record: staff.StaffSnapshot,
                             snapshot: models_registry.RegistryEditBase) -> bool:
+    if not development_roles.is_test_role(unit):
+        return False
     name = registry_rows.encode_component(unit)
     parent = registry_rows.encode_component(production.name)
     bare = f"unit.{name}"
@@ -649,7 +653,7 @@ def save_director_intent(request: RequestedUnitLaunch, snapshot: models_registry
                 intent = replace(intent, enrollment_revision=previous.enrollment_revision)
     accounts.validate_unit_launch_account(intent)
     if isinstance(previous, member_launch.UnitLaunchIntent) and previous != intent:
-        raise Refusal(f"{request.unit_id}: the saved unit launch binding changed")
+        raise Refusal(f"{request.unit_id}: the saved unit launch binding changed; use --drop-launch-intent to clear it")
     saved = member_launch.save_unit_launch_intent(launch_intent_path(request), intent)
     match prepared.edit:
         case models_registry.ConditionalUnitRekey() as rekey:
@@ -916,7 +920,7 @@ def ensure_worktree(request: UnitLaunch) -> None:
             worktree, production.checkout, build_folders.NewWorktreeBranch(request.branch, production.merge_branch),
             layout, owner=request.identity.unit, merge_branch=production.merge_branch,
             allow_existing=True, record_adoption=True)
-    except worktree_records.Refused as error:
+    except (worktree_records.Refused, worktrees.UnknownRepoWord) as error:
         raise Refusal(str(error)) from error
     if isinstance(request.plan, PlanGiven):
         destination = worktree / request.plan.path
@@ -1149,24 +1153,18 @@ def launch_session(
                      if isinstance(director.configuration, models_registry.FreshLaunchConfiguration)
                      else director.configuration)
     environment = configuration.environment(environment)
-    pending = opening_record(request.production, request.unit_id)
-    launched_at = datetime.now(UTC)
+    launched_at = None
     if isinstance(intent, member_launch.UnitLaunchIntent):
+        launched_at = datetime.now(UTC)
         verify_unit_profile(request, intent)
         environment[member_launch.UNIT_LAUNCH_INTENT_ENV] = str(launch_intent_path(request))
 
-    pending.parent.mkdir(parents=True, exist_ok=True)
     if isinstance(selected, accounts.CodexWorkersAccount):
-        assert isinstance(intent, member_launch.UnitLaunchIntent)
+        assert isinstance(intent, member_launch.UnitLaunchIntent) and launched_at is not None
+        pending = opening_record(request.production, request.unit_id)
+        pending.parent.mkdir(parents=True, exist_ok=True)
         return launch_codex_unit(request, intent, prompt, environment, pending, launched_at)
 
-    def published(transcript: herdr.SessionTranscript) -> None:
-        fields = {
-            "session_id": transcript.session_id, "unit_type": request.unit_type,
-            "prompt": prompt, "launched_at": launched_at.isoformat(),
-        }
-        write_text_atomic(pending, json.dumps(fields) + "\n")
-        publish_unit_director(request, transcript, request.unit_type, launched_at, intent)
     if target:
         if target != selected.label:
             raise Refusal("resume target must match the selected group account")
@@ -1202,6 +1200,18 @@ def launch_session(
         arguments.extend(["--remote-control", session_name])
     arguments.extend(["-n", session_name, "--settings", '{"disableAgentView": true}'])
     timeout_ms = int(request.timeout * 1000)
+    pending = opening_record(request.production, request.unit_id)
+    pending.parent.mkdir(parents=True, exist_ok=True)
+
+    def published(transcript: herdr.SessionTranscript) -> None:
+        at = launched_at or datetime.now(UTC)
+        fields = {
+            "session_id": transcript.session_id, "unit_type": request.unit_type,
+            "prompt": prompt, "launched_at": at.isoformat(),
+        }
+        write_text_atomic(pending, json.dumps(fields) + "\n")
+        publish_unit_director(request, transcript, request.unit_type, at, intent)
+
     host = herdr.shared_session()
     _ = herdr.start_server(host, timeout_ms)
     production = request.production
@@ -1636,6 +1646,54 @@ def admit_unit(request: UnitLaunch, *,
     return UnitMembershipPublished(row) if row is not None else UnitAdmissionPending()
 
 
+def admission_names(request: UnitLaunchConfiguration, record: staff.StaffSnapshot, *, preflight: bool = False,
+                    ) -> tuple[build_folders.PublicationName, ...]:
+    try:
+        word = build_folders.repo_word(request.production.checkout)
+    except (OSError, ValueError):
+        if not preflight:
+            raise
+        return build_folders.checkout_publication_names(request.worktree)
+    output = worktrees.unit_checkout_output(request.worktree, word, request.unit_id)
+    if not preflight:
+        try:
+            repo = worktrees.main_checkout(request.production.checkout)
+            worktrees.check_output_repository(repo, output, root=build_folders.build_root())
+        except worktrees.UnknownRepoWord as error:
+            raise Refusal(str(error)) from error
+    member = checked_unit_member(request.production, request.unit_id, record,
+                                 identity=(session_staff.LiveSession(request.session.session_id)
+                                           if isinstance(request.session, ResumedSession) else session_staff.NO_SESSION),
+                                 allow_namesakes=request.allow_namesakes)
+    old = (build_folders.checkout_publication_names(member.row.worktree.path)
+           if isinstance(member, staff_sources.MemberFound)
+           and isinstance(member.row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)) else ())
+    return tuple(dict.fromkeys((*old, *worktrees.checkout_publication_names(request.worktree, output))))
+
+
+def confirm_admission(request: UnitLaunch, reservation: build_folders.PublicationReservation) -> None:
+    record = staff.authority_snapshot()
+    if record.completeness is staff.StaffCompleteness.INCOMPLETE:
+        raise staff.StaffUnreadable("the staff authority snapshot is incomplete")
+    member = checked_unit_member(request.production, request.unit_id, record, allow_namesakes=request.allow_namesakes)
+    if (isinstance(member, staff_sources.MemberFound)
+            and member.row.worktree == staff.PresentWorktree(remote.local_machine(), request.worktree.resolve())):
+        build_folders.settle_publication(reservation)
+
+
+def reserve_admission(request: UnitLaunch, record: staff.StaffSnapshot,
+                      scope: ExitStack) -> build_folders.PublicationReservation | None:
+    names = admission_names(request, record)
+    _ = scope.enter_context(build_folders.hold_publication_names(names))
+    destination = next((name for name in names if name.path == request.worktree), None)
+    if destination is None:
+        return None
+    purpose = f"admit unit {request.production.checkout}/{request.unit_id} at {request.worktree}"
+    reservation = build_folders.reserve_publication(uuid4(), purpose, names, destination)
+    _ = scope.enter_context(build_folders.resume_publication(reservation))
+    return reservation
+
+
 def publish_unit(ready: ReadyToLaunch, *,
                  record: staff.StaffSnapshot | None = None) -> UnitAdmissionPending | UnitMembershipPublished:
     """Admit the actual worktree before committing its stub plan."""
@@ -1749,6 +1807,8 @@ def _main(argv: list[str]) -> int:
     _ = conversation.add_argument("--attach", help="safely stop a running session and resume it as this unit")
     _ = parser.add_argument("--account", default="")
     _ = parser.add_argument("--profile", default="", metavar="FAMILY:MODEL:EFFORT")
+    _ = parser.add_argument("--drop-launch-intent", action="store_true",
+                            help="clear a failed test unit launch intent and exit")
     _ = parser.add_argument("--source-fallback", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--model", default="")
     _ = parser.add_argument("--autocompact", default="", help="auto or 100k-1M; kept for every relaunch of --resume; a listed unit only records it")
@@ -1757,22 +1817,45 @@ def _main(argv: list[str]) -> int:
     _ = parser.add_argument("--code-mode", action="store_true",
                             help="start in Code Mode, with no remote control; restarts leave the unit alone")
     args = parser.parse_args(argv)
-    staff.validate_unit_name_for_write(cast(str, args.name))
+    unit = cast(str, args.name)
+    staff.validate_unit_name_for_write(unit)
     try:
         from scripts.accounts import moves
 
-        snapshot = unit_profile_snapshot()
+        test_role = development_roles.is_test_role(unit)
         candidate = cast(str, args.profile)
-        request = launch_request(args, profile_snapshot=snapshot)
+        drop_intent = cast(bool, args.drop_launch_intent)
+        if not test_role and (candidate or drop_intent):
+            option = "--drop-launch-intent" if drop_intent else "--profile"
+            raise Refusal(f"{option} requires a test unit name")
+        claim = sha256(unit.encode()).hexdigest() if test_role else ""
+        if drop_intent:
+            try:
+                _ = unit_names.name(unit)
+            except unit_names.BadName as error:
+                raise Refusal(str(error)) from error
+            with staff.slot_operation(claim, unit):
+                production = read_production(cast(str, args.production), record=staff.initial_snapshot())
+                unit_intent_path(production, unit).unlink(missing_ok=True)
+            print(f"{unit}: launch intent cleared")
+            return 0
+        initial = staff.initial_snapshot()
+        snapshot = unit_profile_snapshot() if test_role else None
+        request = (launch_request(args, record=initial, profile_snapshot=snapshot) if test_role else
+                   launch_request(args, record=initial))
         named_launch = request.allow_namesakes
         session = request.session
-        claim = sha256(request.unit_id.encode()).hexdigest()
-        with (staff.session_operation(session.session_id, native_key=moves.native_row_key(session.session_id))
-              if isinstance(session, ResumedSession) else staff.slot_operation(claim, request.unit_id)
-              if named_launch else staff.row_operation(request.unit_id)) as locked:
+        names = admission_names(request, initial, preflight=True)
+        with (build_folders.hold_publication_names(names, wait=True), ExitStack() as publication_scope,
+              (staff.slot_operation(claim, unit) if named_launch and isinstance(session, ResumedSession)
+               else nullcontext()),
+              (staff.session_operation(session.session_id, native_key=moves.native_row_key(session.session_id))
+               if isinstance(session, ResumedSession) else staff.slot_operation(claim, request.unit_id)
+               if named_launch else staff.row_operation(request.unit_id)) as locked):
             identity_record = (locked if isinstance(locked, staff.StaffSnapshot) else
                                staff.authority_snapshot() if named_launch else staff.initial_snapshot())
-            request = launch_request(args, record=identity_record, allow_namesakes=named_launch)
+            request = (launch_request(args, record=identity_record, allow_namesakes=True) if named_launch else
+                       launch_request(args, record=identity_record))
             explicit_autocompact = cast(str, args.autocompact)
             if (explicit_autocompact and isinstance(request.session, ResumedSession)
                     and isinstance(request.session.handoff, ResumeStoppedSession)
@@ -1788,9 +1871,9 @@ def _main(argv: list[str]) -> int:
                             if named_launch else member_launch.NO_UNIT_LAUNCH_INTENT)
             intent_id = prior_intent.intent_id if isinstance(prior_intent, member_launch.UnitLaunchIntent) else uuid4().hex
             preparation = (prepare_unit_profile(request, identity_record, snapshot, intent_id, candidate)
-                           if named_launch else None)
+                           if named_launch and snapshot is not None else None)
             director = None
-            if preparation is not None:
+            if preparation is not None and snapshot is not None:
                 settings = preparation.profile.settings
                 director = DirectorAgent(settings.model, Effort(settings.effort),
                                          models_registry.LaunchModelConfiguration(*snapshot))
@@ -1835,10 +1918,11 @@ def _main(argv: list[str]) -> int:
             outcome = herdr.PromptNotSubmitted("restore reused a session without submit proof")
             ready = preflight(request, unit_account, record=identity_record, director=attach_director or director)
             intent = (save_director_intent(request, snapshot, preparation, intent_id, unit_account, prior_intent, login)
-                      if preparation is not None else member_launch.NO_UNIT_LAUNCH_INTENT)
+                      if preparation is not None and snapshot is not None else member_launch.NO_UNIT_LAUNCH_INTENT)
             request = ready.launch
             if isinstance(unit_account, accounts.CodexWorkersAccount):
                 assert isinstance(intent, member_launch.UnitLaunchIntent)
+                reservation = reserve_admission(request, identity_record, publication_scope)
                 _ = publish_unit(ready, record=identity_record)
                 recovered_codex = recover_codex_unit(request, intent)
                 outcome = (launch_session(request, ready.director, prompt_for(request), unit_account, intent=intent)
@@ -1847,6 +1931,8 @@ def _main(argv: list[str]) -> int:
                     raise Refusal(f"{request.unit_id}: {outcome.publication_error or outcome.reason}")
                 if outcome.publication_error is not None:
                     raise Refusal(f"{request.unit_id}: {outcome.publication_error}")
+                if reservation is not None:
+                    confirm_admission(request, reservation)
                 record(request)
                 launch_intent_path(request).unlink(missing_ok=True)
                 print(f"{request.unit_id} started: {attach_hint(request)}")
@@ -1879,6 +1965,7 @@ def _main(argv: list[str]) -> int:
                 if isinstance(ready.plan_transition, BriefToPlanTransition):
                     raise Refusal(f"unit {request.identity.unit} runs its brief in session {labeled_session.unit.place.session}; "
                                   + f"end that session, then run {retry}")
+            reservation = reserve_admission(request, identity_record, publication_scope)
             _ = publish_unit(ready, record=identity_record)
             if isinstance(stopped_tab, LabeledSessionFound):
                 place = stopped_tab.unit.place
@@ -1912,17 +1999,21 @@ def _main(argv: list[str]) -> int:
                     raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: opening prompt not submitted: {outcome.reason}")
                 raise RuntimeError(f"{request.identity.unit}: opening prompt not submitted: {outcome.reason}"
                                    + close_unsent_session(request, outcome))
+            if reservation is not None:
+                confirm_admission(request, reservation)
             if isinstance(handoff, StoppedSessionHandoff):
                 assert isinstance(unit_account, accounts.NamedAccount)
                 pid = finish_attach(handoff, unit_account, outcome, request.timeout)
                 record(request)
-                launch_intent_path(request).unlink(missing_ok=True)
+                if isinstance(intent, member_launch.UnitLaunchIntent):
+                    launch_intent_path(request).unlink(missing_ok=True)
                 print(f"attached {handoff.session_id} as {request.identity.unit}: one process, pid {pid}")
                 return 0
             if isinstance(intent, member_launch.NoUnitLaunchIntent) and isinstance(request.code_mode, staff.NoCodeMode):
                 _ = wait_for_remote_control(request)
             record(request)
-            launch_intent_path(request).unlink(missing_ok=True)
+            if isinstance(intent, member_launch.UnitLaunchIntent):
+                launch_intent_path(request).unlink(missing_ok=True)
             print(f"{request.identity.unit} started: {attach_hint(request)}")
             return 0
     except herdr.AgentNotReady as error:

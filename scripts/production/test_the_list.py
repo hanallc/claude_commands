@@ -2721,25 +2721,31 @@ the_list.fire_scheduled(timedelta(minutes=2))
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual((saved.latest_status, saved.next_step), (revised[1], revised[3]))
 
-    def test_automatic_list_add_refusals_use_distinct_draft_ids(self) -> None:
+    def test_list_add_accepts_a_repeat_after_model_feedback(self) -> None:
         command = ("add", "--item-type", "Task", "--source", "nate", "--owner", RUNNER.id)
-        ids: list[str] = []
         refused = review.QuestionReviewFailed("", ("Name the panel.",))
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
               patch.object(review, "review_question", return_value=refused) as reader):
-            for title in ("Keep the icons visible", "Show the current image"):
-                code, _, errors = self.command(*command, "--title", title)
-                self.assertEqual(code, 1)
-                match = re.search(r"--draft-id ([0-9a-f]{32})", errors)
-                assert match is not None, errors
-                ids.append(match[1])
-            self.assertNotEqual(ids[0], ids[1])
-            self.assertEqual(the_list.records(MORTY.id), [])
-            title = "Keep the settings icons visible"
-            code, output, errors = self.command(*command, "--title", title, "--draft-id", ids[0])
-            self.assertEqual((code, errors), (0, ""))
-            self.assertEqual(reader.call_count, 2)
-        self.assertEqual(the_list.load(MORTY.id, output.strip()).title, title)
+            for title, step in (("Keep the icons visible", "Open the panel."),
+                                ("Keep the settings icons visible", ""),
+                                ("Show the current image", "Open the image.")):
+                with self.subTest(title=title):
+                    before = the_list.records(MORTY.id)
+                    reader.reset_mock()
+                    first = (*command, "--title", "Keep the icons visible", "--next-step", "Open the panel.")
+                    code, _, errors = self.command(*first)
+                    self.assertEqual(code, 1)
+                    self.assertIn("title: Revise the list field draft. Name the panel.", errors)
+                    self.assertIn("next_step: Revise the list field draft. Name the panel.", errors)
+                    self.assertEqual(the_list.records(MORTY.id), before)
+                    retry = (*command, "--title", title)
+                    if step:
+                        retry += ("--next-step", step)
+                    code, output, errors = self.command(*retry)
+                    self.assertEqual((code, errors), (0, ""))
+                    self.assertEqual(reader.call_count, 2)
+                    saved = the_list.load(MORTY.id, output.strip())
+                    self.assertEqual((saved.title, saved.next_step), (title, step))
 
     def test_cli_add_and_update_check_title_length_before_saving(self) -> None:
         title = "Review the source ".ljust(200, "x")

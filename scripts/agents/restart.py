@@ -34,6 +34,7 @@ from scripts.herdr import herdr
 from scripts.herdr import herdr_types
 from scripts.message import sessions, codex_daemon, session_records
 from scripts.production import staff, session_staff, worker_admission
+from scripts.production.development_roles import is_test_role
 from scripts.accounts import accounts, moves
 from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
@@ -963,7 +964,7 @@ def _saved_launch(entry: pane_record.PaneLaunch, identity: str, name: str, *,
 def producer_first_arguments(name: str) -> tuple[Literal["claude", "codex"], list[str]]:
     """Select the configured producer settings and compact window without a resume identity."""
     configuration = models_registry.launch_snapshot()
-    settings = models_registry.producer_member_settings(name, "", configuration=configuration)
+    settings = models_registry.producer_launch_settings(name=name, configuration=configuration)
     return settings.kind, producer_arguments(name, settings, configuration)
 
 
@@ -988,7 +989,7 @@ def producer_launch(row: staff.StaffRow, *, configuration: models_registry.Launc
                     ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     """Resume the producer's current conversation with its configured settings."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    settings = models_registry.producer_member_settings(row.name, row.id, configuration=configuration)
+    settings = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
     if settings.kind == "codex":
         command = member_launch.codex_command(operation="resume", identity=row.current_session, settings=settings)
         return settings.kind, command.environment, command.arguments
@@ -1005,7 +1006,7 @@ def producer_resume(row: staff.StaffRow, entry: pane_record.PaneLaunch, *,
                     ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]:
     """Keep saved launch options with the producer's current model settings; a Claude producer runs with Remote Control."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
-    settings = models_registry.producer_member_settings(row.name, row.id, configuration=configuration)
+    settings = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
     if settings.kind == "claude":
         entry = entry.copy()
         entry["remote_control"] = True
@@ -1311,11 +1312,14 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             if isinstance(reading, code_mode.TranscriptUnavailable):
                 raise OSError(" ".join(reading.reason.splitlines()))
             switch = reading
+        test_role = is_test_role(row.name)
         if row.kind == "producer":
-            configuration = models_registry.launch_snapshot() if configuration is None else configuration
+            if test_role and configuration is None:
+                configuration = models_registry.launch_snapshot()
             kind, environment, arguments = (producer_resume(row, original, configuration=configuration)
                 if original is not None else producer_launch(row, configuration=configuration))
-            environment = configuration.environment(environment)
+            if test_role and configuration is not None:
+                environment = configuration.environment(environment)
         elif isinstance(pending, code_mode.PendingDirectorOpening) and original is None:
             kind = "claude"
             environment = code_mode.launch_environment(row.code_mode, {})
@@ -1334,9 +1338,12 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             _place_conversation(row, Path(folder))
         mode = (row.code_mode if isinstance(switch, code_mode.CodeModeSwitch) or isinstance(pending, code_mode.PendingDirectorOpening)
                 else staff.CodeMode() if environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode())
-        configured = (member_launch.LaunchWithoutStaff() if row.kind == "session"
-                      else member_launch.configured_launch(row.id, configuration=configuration
-                          if configuration is not None else models_registry.FRESH_LAUNCH_CONFIGURATION))
+        if row.kind == "session":
+            configured = member_launch.LaunchWithoutStaff()
+        elif test_role and configuration is not None:
+            configured = member_launch.configured_launch(row.id, configuration=configuration)
+        else:
+            configured = member_launch.configured_launch(row.id)
         if isinstance(configured, member_launch.ConfiguredLaunch):
             selected = accounts.configured_launch_account(configured)
         else:
@@ -1351,7 +1358,9 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             environment = named_account_environment(selected.dir)
             environment.update(configuration_environment)
         else:
-            environment = member_launch.codex_command(codex_home=selected.home, environment=configuration_environment).environment
+            environment = member_launch.codex_command(codex_home=selected.home).environment
+            if test_role:
+                environment.update(configuration_environment)
         if projected is not None:
             environment = {**names.environment(projected), **environment}
         remove = herdr.NO_ENVIRONMENT_REMOVALS
@@ -1390,11 +1399,13 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             opening = opening.for_backend(kind)
         expectation = None
         if row.kind == "producer":
-            assert configuration is not None
-            profile = models_registry.producer_member_settings(row.name, row.id, configuration=configuration)
-            expectation = pane_record.producer_launch_request(
-                row, row.current_session, Path(folder), selected_home, profile, configuration)
-            environment = expectation.environment(environment)
+            if configuration is not None and models_registry.producer_profile_is_bound(row.name, configuration):
+                profile = models_registry.producer_launch_settings(name=row.name, configuration=configuration)
+                expectation = pane_record.producer_launch_request(
+                    row, row.current_session, Path(folder), selected_home, profile, configuration)
+                environment = expectation.environment(environment)
+            else:
+                expectation = pane_launch.ProducerLaunchRequest(row.id, row.current_session, kind, Path(folder), selected_home)
         prepared = herdr.prepare_session_environment(str(row.current_session), str(folder), environment, remove)
         if isinstance(prepared, nix_env.Refused):
             raise OSError(str(prepared))

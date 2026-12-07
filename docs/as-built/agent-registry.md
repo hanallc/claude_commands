@@ -302,6 +302,9 @@ An executable invocation runs `assign_gate.py` before dispatch.
 `assign.sh` is the worker launch entry point.
 `assign.py` submits assignments through native worker panes.
 Live displays read staff membership and pane evidence.
+Only test roles use the recorded owner for delivery to a fixed staff ID.
+The fixed staff ID resolves to the current native address and owner generation.
+Live roles keep their native session routes.
 The [worker design](long-lived-workers.md) describes admission, staff identity, family changes, retries, and messages.
 The plain `codex exec` worker fallback is absent.
 

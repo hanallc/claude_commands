@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import tempfile
 import sys
 from typing import cast, override
 from unittest import mock
@@ -51,6 +52,24 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
     def completion(self) -> Path:
         common = self.git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
         return Path(common) / "post-push-completed"
+
+    def test_exact_hook_checkout_keeps_its_prefix_until_cleanup(self) -> None:
+        from scripts.buildlog.store import host_name
+        from scripts.lib.build_copies_test_support import write_private_build_roots
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        config = config_environment(self.root / "config")
+        write_private_build_roots(Path(config["CONF_DIR"]) / "build_folders.conf", self.root, host_name())
+        managed = self.root / "build"
+        managed.mkdir(parents=True, exist_ok=True)
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        with (mock.patch.dict(os.environ, config),
+              mock.patch.object(tempfile, "gettempdir", return_value=str(managed))):
+            with land_main.exact_hook_checkout(self.repo, commit) as exact:
+                require_prefix_before_legacy(exact)
+                self.assertEqual(self.git("-C", str(exact), "rev-parse", "HEAD").stdout.strip(), commit)
+            self.assertFalse(exact.exists())
+
 
     def test_fetches_the_symbolic_remote_head_without_updating_local_refs(self) -> None:
         writer = self.root / "writer"
@@ -291,7 +310,7 @@ with Path({str(log)!r}).open("a") as out:
                 for command in ([*prefix, "ls-remote", "--symref", "--", "origin", "HEAD", "refs/heads/main"],
                                 [*prefix, "push", "origin", f"{commit}:refs/heads/main"]):
                     commands.assert_any_call(command, capture_output=True, text=True, check=False,
-                                             timeout=None, env=expected_environment)
+                                             timeout=None, env=expected_environment, pass_fds=mock.ANY)
                 self.assertEqual(sum("ls-remote" in cast(list[str], call.args[0])
                                      for call in commands.call_args_list), 1)
                 self.assertEqual(os.environ["GIT_CONFIG_PARAMETERS"], inherited)

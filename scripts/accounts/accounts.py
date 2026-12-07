@@ -8183,10 +8183,14 @@ class CodexRoleProcesses(dict[str | int, CodexRoleProcess]):
     """Keep the proved processes and the PIDs with incomplete evidence."""
 
     unreadable: set[int]
+    duplicates: set[str]
+    complete: bool
 
     def __init__(self) -> None:
         super().__init__()
         self.unreadable = set()
+        self.duplicates = set()
+        self.complete = True
 
 
 def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
@@ -8206,8 +8210,11 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
         and isinstance(agent["agent_session"], herdr.ReportedAgentSession)
     }
     observed = CodexRoleProcesses()
-    processes = process_table.snapshot()
-    duplicate_sessions: set[str] = set()
+    try:
+        processes = process_table.snapshot()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        observed.complete = False
+        return observed
     for process in processes.values():
         command = Path(process.command).name
         codex_candidate = command == "codex" or herdr.is_codex_process(process.arguments.split())
@@ -8231,12 +8238,8 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
                 observed.unreadable.remove(process.pid)
                 identity = native.current_identity
                 current = CodexRoleProcess(process.pid, activities.get(identity, "idle"), native.started)
-                previous = observed.get(identity)
-                if previous is None and identity not in duplicate_sessions:
-                    observed[identity] = current
-                elif previous != current:
-                    duplicate_sessions.add(identity)
-                    _ = observed.pop(identity, None)
+                if observed.setdefault(identity, current) != current:
+                    observed.duplicates.add(identity)
                 continue
         except herdr.CodexPaneStarting:
             pass
@@ -8254,8 +8257,6 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
                 continue
         if isinstance(started, process_start.Started):
             observed[process.pid] = CodexRoleProcess(process.pid, "idle", started.start)
-    if duplicate_sessions:
-        raise ValueError("several Codex processes claim the same session: " + ", ".join(sorted(duplicate_sessions)))
     return observed
 
 
@@ -8351,7 +8352,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                             model_reader: SessionModelReader, include_session_starts: bool = False) -> LocalRoleSessions:
     from scripts.message import sessions
     from scripts.herdr import pane_launch
-    from scripts.production import session_staff, staff
+    from scripts.production import development_roles, session_staff, staff
 
     checked_at = datetime.now(timezone.utc)
     inputs = {sessions.sessions_dir(), pane_launch.record_directory()}
@@ -8383,7 +8384,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     machine = _session_counts_machine()
 
     def local_member(member: staff.StaffRow) -> bool:
-        if member.kind in ("unit", "showrunner") and isinstance(member.ownership, staff.RecordedOwnership):
+        if (member.kind in ("unit", "showrunner") and development_roles.is_test_role(member.name)
+                and isinstance(member.ownership, staff.RecordedOwnership)):
             host = member.ownership.host
             return host == machine or staff.worktree_host(host) == staff.worktree_host(machine)
         owner = (membership.parent_of(member) or member) if member.kind == "worker" else member
@@ -8417,32 +8419,25 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     settings_by_pid = {pid: _session_config_dir(pid) for pid in dict.fromkeys(session["pid"] for session in running)}
     live = {session["sessionId"]: session for session in running}
     directors = (*staff.active(membership, "unit"), *staff.active(membership, "showrunner"))
+    test_directors = {member.id for member in directors if development_roles.is_test_role(member.name)}
     codex_producers = [member for member in staff.active(membership, "producer")
         if local_member(member) and isinstance(settings := producer_settings(), models_registry.LaunchSettings)
         and settings.kind == "codex"]
 
     @cache
-    def read_codex_processes() -> tuple[dict[str | int, CodexRoleProcess], bool]:
-        try:
-            processes = _local_codex_processes()
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"accounts: Codex reach is unknown: {error}", file=sys.stderr)
-            return {}, True
-        if isinstance(processes, CodexRoleProcesses) and processes.unreadable:
-            pids = ", ".join(map(str, sorted(processes.unreadable)))
-            print(f"accounts: Codex reach is unknown: process evidence is unavailable for {pids}", file=sys.stderr)
-            return processes, True
-        return processes, False
+    def read_codex_processes() -> dict[str | int, CodexRoleProcess]:
+        return _local_codex_processes()
 
     codex_processes: dict[str | int, CodexRoleProcess] = {}
-    codex_scan_unknown = False
     codex_directors = include_workers and any(
-        isinstance(member.ownership, staff.RecordedOwnership) and member.ownership.family == "codex"
+        member.id in test_directors and isinstance(member.ownership, staff.RecordedOwnership)
+        and member.ownership.family == "codex"
         and local_member(member) for member in directors)
     if include_session_starts or codex_producers or codex_directors:
-        codex_processes, codex_scan_unknown = read_codex_processes()
+        codex_processes = read_codex_processes()
     changed_directors: set[staff.StaffId] = set()
-    recorded_directors = [director for director in directors if isinstance(director.ownership, staff.RecordedOwnership)]
+    recorded_directors = [director for director in directors if director.id in test_directors
+                          and isinstance(director.ownership, staff.RecordedOwnership)]
     if recorded_directors:
         try:
             current_staff = staff.local_snapshot()
@@ -8474,7 +8469,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             if include_session_starts:
                 record_start(directory, _session_started_at(session["pid"], session.get("procStart", "")))
         owner = membership.by_current_session(identity)
-        if owner is not None and owner.kind in ("unit", "showrunner"):
+        if owner is not None and owner.id in test_directors:
             if owner.id in changed_directors:
                 continue
             binding = staff.resolve_native_owner(membership, identity)
@@ -8527,7 +8522,6 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 claude_workers[identity] = directory
             else:
                 record_claude_model(directory, identity)
-    # Resolve both native scans before counting a director as stopped.
     for member in (*directors, *(row for row in staff.active(membership, "producer")
                      if isinstance(settings := producer_settings(), models_registry.LaunchSettings)
                      and settings.kind == "claude")):
@@ -8536,7 +8530,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         stopped_group: ClaudeGroup = ("units" if member.kind == "unit" else
                              "producers" if member.kind == "producer" else "showrunners")
         identity = member.current_session
-        if member.kind in ("unit", "showrunner"):
+        if member.id in test_directors:
             binding = staff.resolve_owner(membership, member.id)
             if isinstance(binding, (staff.OwnerUnproved, staff.OwnerFenced)):
                 if identity not in live:
@@ -8548,6 +8542,9 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             if identity in live and not codex_owner:
                 if isinstance(recorded, staff.LegacyOwner) and process is not None:
                     session_lines.append(f"session {identity} ({member.name}): unknown: both native families claim it")
+                continue
+            if isinstance(codex_processes, CodexRoleProcesses) and identity in codex_processes.duplicates:
+                session_lines.append(f"session {identity} ({member.name}): unknown: several Codex processes claim it")
                 continue
             if (process is not None and not isinstance(binding, staff.OwnerStopped)
                     and (codex_owner or isinstance(recorded, staff.LegacyOwner))):
@@ -8563,8 +8560,10 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 record_name(home, identity, member.name)
                 record_worker_model(home, identity, "codex", pid=process.pid)
                 continue
-            if codex_scan_unknown and not isinstance(binding, staff.OwnerStopped) and (
-                    codex_owner or isinstance(recorded, staff.LegacyOwner)):
+            if (isinstance(codex_processes, CodexRoleProcesses)
+                    and (not codex_processes.complete or codex_processes.unreadable)
+                    and not isinstance(binding, staff.OwnerStopped)
+                    and (codex_owner or isinstance(recorded, staff.LegacyOwner))):
                 session_lines.append(f"session {identity} ({member.name}): unknown: Codex reach is unavailable")
                 continue
             if codex_owner:
@@ -8620,7 +8619,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         if include_workers and member.id not in observed_workers and member.current_session not in observed_workers
         and isinstance(membership.backends.get(member.id), staff.CodexBackend) and local_member(member)]
     if include_session_starts or unobserved_workers or codex_producers:
-        codex_processes, _ = read_codex_processes()
+        codex_processes = read_codex_processes()
         if include_session_starts:
             for (directory, _), start in _codex_loaded_starts.read().items():
                 record_start(directory, start)

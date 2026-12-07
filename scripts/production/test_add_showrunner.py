@@ -714,7 +714,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
     def test_new_showrunner_launches_on_picked_default_account_and_attaches_it(self) -> None:
         registry = write_registry(self.root / "director-models.conf", {
             "production.claude": {"showrunner": "opus:high"},
-            "roles": {"showrunner.i1716-00e4a339-5-other": "codex:gpt-test:medium"},
+            "roles": {"showrunner.kid": "codex:gpt-test:medium"},
         })
         self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")

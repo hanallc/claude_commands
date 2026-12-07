@@ -19,6 +19,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextvars import Context
 from dataclasses import replace
 from functools import cached_property
 from enum import Enum
@@ -50,6 +51,7 @@ from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.git_test_support import fixture_git_environment as shared_fixture_git_environment
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import write_registry
 from scripts.lib.unit_runs_test_support import bind_private_run_roots
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, session_records, sessions, session_send
@@ -301,6 +303,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_set_model_reports_usage_for_invalid_options(self) -> None:
         for arguments, diagnostic in (
+            (["units"], "the following arguments are required: MODEL"),
             (["units", "sol", "--member"], "argument --member: expected one argument"),
             (["units", "sol", "--member", "i1716-00e4a339-5-unit", "--remove-override"],
              "--remove-override needs --member and accepts no model, effort or account"),
@@ -609,6 +612,21 @@ def session(session_id: str, name: str, pid: int) -> SessionRecord:
     return SessionRecord(pid=pid, sessionId=session_id, name=name, messagingSocketPath="/nonexistent.sock",
                          updatedAt=0, tmux="", formerNames=[])
 
+class NamedModelCommandTests(StaffTestCase):
+    def test_a_live_staff_role_refuses_a_named_model_edit(self) -> None:
+        name = "fixture-i1716-model-5-producer"
+        row = fixture_member("producer", name=name, runtime_id=fixture_runtime_id(name))
+        registry = write_registry(self.root / "models.conf", {"producer_defaults": {"model": "claude:opus:high"}})
+        before = registry.read_bytes()
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}):
+            for selector, flags in ((name, []), (str(row.id), ["--dry-run"])):
+                with self.subTest(selector=selector), redirect_stderr(io.StringIO()) as errors:
+                    status = shutdown.main(["set-model", "producers", "opus", "high", "--member", selector, *flags])
+                    self.assertEqual(status, 2)
+                    self.assertIn("--member requires a test role", errors.getvalue())
+                    self.assertEqual(registry.read_bytes(), before)
+
+
 @final
 class MoveTests(unittest.TestCase):
     def test_session_delegates_once_with_the_reason_and_preserves_the_result(self) -> None:
@@ -731,6 +749,17 @@ class RetireUnitTests(ShutdownRepositoryFixture):
     @cached_property
     def pane_world(self) -> PaneWorld:
         return PaneWorld()
+
+    def test_retirement_retains_the_checkout_and_row_when_publication_is_held(self) -> None:
+        before = self.staff.staff_file.read_bytes()
+        with mock.patch.object(build_folders, "hold_checkout_publication",
+                               side_effect=BlockingIOError("publication name is held")) as hold:
+            code, output = self.retire()
+        hold.assert_called_once_with(self.worktree)
+        self.assertEqual(code, 0, output)
+        self.assertIn("publication name is held", output)
+        self.assertTrue(self.worktree.is_dir())
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
 
     def test_showrunner_retirement_names_the_directors_that_block_it(self) -> None:
         unit = staff.by_id(self.unit_staff_id)
@@ -2490,6 +2519,9 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
         self.restore_repository()
+        from scripts.production.staff_test_support import private_publication_peer
+
+        _ = self.enterContext(private_publication_peer(self.root))
         config = shutdown_fixture_configuration(self.root)
         _ = self.limits()
         environment = retirement_copies_environment(self.root)
@@ -6073,7 +6105,10 @@ class UnitRenameTests(UnitRenameFixture):
     def test_idle_rename_moves_the_worktree_and_existing_output(self) -> None:
         self.assert_managed_unit_rename(hold_numbered_copy=False)
 
-    def assert_managed_unit_rename(self, *, hold_numbered_copy: bool) -> None:
+    def test_rename_keeps_the_row_and_checkout_when_the_destination_prefix_is_held(self) -> None:
+        self.assert_managed_unit_rename(hold_numbered_copy=False, hold_destination=True)
+
+    def assert_managed_unit_rename(self, *, hold_numbered_copy: bool, hold_destination: bool = False) -> None:
         row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
         source_root, build_root = self.home / "worktrees", self.root / "build"
         self.write(Path(self.env["CONF_DIR"]) / "build_folders.conf",
@@ -6117,6 +6152,26 @@ class UnitRenameTests(UnitRenameFixture):
         row = staff.set_worktree(row.id, staff.PresentWorktree("natedev", source), expected=row.worktree)
         destination = source_root / "origin/gamma/director"
         new_output = build_root / "origin/gamma"
+        if hold_destination:
+            before = staff.by_id(row.id)
+            journal = unit_move.rename_move_path(row.id)
+            notice = shutdown.rename_notice_path(row.id)
+            with mock.patch.dict(os.environ, self.env, clear=True):
+                names = build_folders.publication_names((destination.parent,))
+                with build_folders.hold_publication_names(names), RenameDisplays(row).installed():
+                    blocked = Context().run(self.invoke, ["rename", "alpha", "gamma"])
+            self.assertNotEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
+            self.assertIn("publication name is held", blocked.stderr)
+            self.assertEqual(staff.by_id(row.id), before)
+            self.assertFalse(journal.exists())
+            self.assertFalse(notice.exists())
+            self.assertTrue(source.is_dir())
+            self.assertFalse(destination.exists())
+            self.assertEqual((source / "target").readlink(), output / "director")
+            self.assertEqual((other / "target").readlink(), output / "review")
+            self.assertEqual(internal.readlink(), source)
+            self.assertEqual(alias.readlink(), internal)
+            return
         finish_rename = unit_move.finish_rename
 
         def finish_with_lock(current: staff.StaffRow, pending: unit_move.PendingRename) -> bool:

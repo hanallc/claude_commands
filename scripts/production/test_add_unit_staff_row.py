@@ -6,6 +6,8 @@ import os
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
+from typing import override
 from unittest.mock import patch
 
 from scripts.agents import pane_record
@@ -13,10 +15,12 @@ from scripts.herdr import herdr
 from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file, unit_membership, fixture_runtime_id
 from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, fixture_claude_pane_launch
+from scripts.production.cli_fixture import invoke_cli
 from scripts.production import add_unit
 from scripts.production.production_doc import read_production
-from scripts.lib import models_registry
+from scripts.lib import build_folders, models_registry
 from scripts.lib.test_models_registry import write_registry
+from scripts.lint.memory_test_support import write_main_checkout_fixture
 
 
 def setUpModule() -> None:
@@ -24,6 +28,11 @@ def setUpModule() -> None:
 
 
 class AddUnitStaffRowTests(AddUnitTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
+
     def test_unit_name_is_refused_before_create_resume_or_attach(self) -> None:
         identity = fixture_runtime_id("unit-to-resume")
         repository = self.repository_state()
@@ -60,7 +69,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
         ) for command in self.herdr_calls()))
 
     def test_namesake_admission_retains_the_intent_when_an_override_changes_under_its_claim(self) -> None:
-        cases = (("bare", False, False), ("qualified", True, False), ("enrolled", True, True))
+        cases = (("bare", False, False), ("qualified", True, False), ("enrolled", True, True), ("drop", False, False))
         for suffix, already_qualified, rerun in cases:
             with self.subTest(case=suffix):
                 self.check_namesake_launch(suffix, already_qualified, rerun)
@@ -70,6 +79,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
         parent = f"i1716-00e4a339-5-east-{suffix}"
         first_checkout = self.root / f"{suffix}-trunk"
         self.seed.copy_to(first_checkout, self.root / f"{suffix}-origin.git")
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), build_folders.repo_word(first_checkout), first_checkout)
         relative_doc = self.doc.relative_to(self.checkout)
         _ = self.staff.record_production(parent, first_checkout / relative_doc,
                                          log=self.log.relative_to(self.checkout))
@@ -130,6 +140,15 @@ class AddUnitStaffRowTests(AddUnitTestCase):
                 self.assertEqual([row for row in staff.snapshot().find(kind="unit") if row.name == name], [original])
                 pending = list(parent_dir.glob(f"*/{name}.json"))
                 self.assertEqual([path.name for path in pending], [name + ".json"])
+                if suffix == "drop":
+                    arguments = ["--production", self.production_name, name, "--drop-launch-intent"]
+                    changed = registry.read_bytes()
+                    result = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
+                                        production_state=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(pending[0].exists())
+                    self.assertEqual(registry.read_bytes(), changed)
+                    self.assertEqual(self.herdr_calls(), calls)
             request_launch = add_unit.launch_request
 
             def fixture_request(args: argparse.Namespace, *, record: staff.StaffSnapshot | None = None,

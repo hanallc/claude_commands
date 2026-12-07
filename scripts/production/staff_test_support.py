@@ -38,7 +38,7 @@ from scripts.accounts import worker_names
 from scripts.production import staff
 from scripts.herdr import pane_launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.agents import member_launch, pane_record, remote
+from scripts.agents import member_launch, pane_record, remote, staff_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
@@ -92,6 +92,105 @@ UNFILLED_WORKTREE = staff.WorktreeUnfilled()
 UNFILLED_DOC = staff.DocUnfilled()
 CLAUDE_BACKEND = staff.ClaudeBackend()
 DEFAULT_SHOWRUNNER_LOG = Path("production.log")
+
+
+# These excerpts come from origin/main at 81e02e3ef661bc56228e0a62a426d8b276105ba2.
+_PREVIOUS_MAIN_GUARD = '''GUARD_ENROLLMENT_FIELDS = frozenset(("schema", "rows"))
+
+
+GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "priority_request_proofs",
+                                   "design_workers", "sealed_design_starts"))
+
+
+def guard_member(fields: dict[str, object], session: str) -> MatchingShowrunner | GuardMembership:
+    if fields.keys() - GUARD_ENROLLMENT_FIELDS - GUARD_UNRELATED_FIELDS:
+        return GuardMembership.NEEDS_AUTHORITY
+    rows = fields.get("rows")
+    if not isinstance(rows, list):
+        return GuardMembership.NEEDS_AUTHORITY
+
+    def classify(value: object) -> MatchingShowrunner | GuardMembership | OtherMatchingMember:
+        try:
+            fields = staff_row_fields(value)
+        except ValueError:
+            return GuardMembership.NEEDS_AUTHORITY
+        row = cast(dict[str, object], value)
+        if fields.get("current_session", fields["id"]) != session:
+            return GuardMembership.UNENROLLED
+        return MatchingShowrunner(row) if fields["kind"] == "showrunner" else OtherMatchingMember.MATCH
+
+    relevant = filter(lambda member: member is not GuardMembership.UNENROLLED,
+                      map(classify, cast(list[object], rows)))
+    first = next(relevant, GuardMembership.UNENROLLED)
+    if first is GuardMembership.NEEDS_AUTHORITY or next(relevant, None) is not None:
+        return GuardMembership.NEEDS_AUTHORITY
+    return GuardMembership.UNENROLLED if first is OtherMatchingMember.MATCH else first
+'''
+
+_PREVIOUS_MAIN_WRITER = r'''def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot, *,
+           before_replace: Callable[[], None] | None = None) -> None:
+    from scripts.lib import atomic_file
+
+    retained = cast(dict[str, object], _decode(_file().read_text(encoding="utf-8"))) if _file().exists() else {}
+    unknown = [row for row in cast(list[dict[str, object]], retained.get("rows", [])) if row["kind"] not in _KINDS]
+    _validate(rows, unknown)
+    # Keep the design link when a staff transaction removes the worker row.
+    design_workers = _retain_design_workers(previous.design_workers, rows)
+    document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
+                                   **_design_worker_fields(design_workers, previous.sealed_design_starts)}
+    if pending:
+        document["pending_retire"] = sorted(pending)
+    if previous.retirement_cleanup:
+        document["retirement_cleanup"] = _retirement_receipts_json(previous.retirement_cleanup)
+    if previous.priority_request_proofs:
+        document["priority_request_proofs"] = {key.value: outcome
+                                               for key, outcome in previous.priority_request_proofs.items()}
+    content = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    if before_replace is None:
+        atomic_file.write_text_atomic(_file(), content)
+    else:
+        atomic_file.write_text_atomic(_file(), content, before_replace=before_replace)
+    _copy_to_mac()
+'''
+
+_PREVIOUS_MAIN_SHOW_PARSER = '''def _parser() -> argparse.ArgumentParser:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    verbs = parser.add_subparsers(dest="verb", required=True)
+    show = verbs.add_parser("show", help="show the production staff")
+    _ = show.add_argument("--kind", choices=_KINDS)
+    _ = show.add_argument("--live", action="store_true", help="show live member identities")
+    _ = show.add_argument("--under", help="parent staff id or path")
+    _ = show.add_argument("--snapshot", action="store_true", help=argparse.SUPPRESS)
+    _ = show.add_argument("--gzip", action="store_true", help=argparse.SUPPRESS)
+    _ = show.add_argument("--json", action="store_true")
+    return parser
+'''
+
+
+def previous_main_guard_member(fields: dict[str, object], session: str) -> object:
+    namespace = vars(staff_record).copy()
+    exec(compile(_PREVIOUS_MAIN_GUARD, "<previous main guard>", "exec"), namespace)
+    classify = cast(Callable[[dict[str, object], str], object], namespace["guard_member"])
+    return classify(fields, session)
+
+
+def previous_main_staff_store(path: Path, rows: list[staff.StaffRow], snapshot: staff.StaffSnapshot) -> None:
+    namespace = {**vars(staff), "_file": lambda: path, "_copy_to_mac": lambda: None}
+    exec(compile(_PREVIOUS_MAIN_WRITER, "<previous main staff writer>", "exec"), namespace)
+    store = cast(Callable[[list[staff.StaffRow], set[staff.StaffId], staff.StaffSnapshot], None], namespace["_store"])
+    store(rows, set(snapshot.pending_retire), snapshot)
+
+
+def previous_main_show(arguments: list[str]) -> int:
+    import argparse
+
+    namespace = vars(staff).copy()
+    exec(compile(_PREVIOUS_MAIN_SHOW_PARSER, "<previous main show parser>", "exec"), namespace)
+    build_parser = cast(Callable[[], argparse.ArgumentParser], namespace["_parser"])
+    _ = build_parser().parse_args(arguments)
+    return 0
 
 
 def write_staff_launch_accounts(home: Path, *, claude: str = "claude2", codex: str = "codex1") -> None:
@@ -470,6 +569,26 @@ class ClaudeBackendFixture:
 
 
 @contextmanager
+def private_publication_peer(root: Path) -> Generator[None]:
+    """Answer peer checks when a fixture uses a different SSH transport."""
+    from scripts.production.fake_ssh import publication_reply
+
+    send = cast(Callable[..., object], getattr(staff, "_remote"))
+
+    def route(arguments: list[str], *, input_text: str | None = None, machine: str = staff.OWNER_MACHINE) -> object:
+        if arguments[0] != "publication-unmanaged":
+            options = {} if input_text is None else {"input_text": input_text}
+            return send(arguments, machine=machine, **options)
+        reply = publication_reply([*arguments, "--json"], machine, root)
+        if reply.status:
+            raise staff.StaffRefused(reply.stderr.strip().removeprefix("StaffRefused: "))
+        return cast(object, json.loads(reply.stdout))
+
+    with mock.patch.object(staff, "_remote", side_effect=route):
+        yield
+
+
+@contextmanager
 def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[None]:
     """Use private staff and registry paths in this process and its fixture children."""
     environment["STAFF_FILE"] = str(path)
@@ -495,6 +614,12 @@ def isolated_staff_file(path: Path, environment: dict[str, str]) -> Generator[No
         configuration = Path(configured) / "staff.conf"
         if not configuration.exists():
             _ = write_config_fixture(configuration, "producer_workspace=producers\n")
+            build_settings = configuration.with_name("build_folders.conf")
+            if not build_settings.exists():
+                from scripts.lint.memory_test_support import write_private_build_roots
+
+                _ = write_config_fixture(build_settings)
+                write_private_build_roots(build_settings, configuration.parent / "build")
         environment["CONF_DIR"] = configured
         _ = contexts.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
             "STAFF_FILE": str(path),

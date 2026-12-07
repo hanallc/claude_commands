@@ -18,7 +18,7 @@ from scripts.aws_target import cloud_gate, ledger, run_cost
 from scripts.buildlog import record, store
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED
 from scripts.build_queue.progress_profile import profile_key
-from scripts.lib import build_folders, file_lock
+from scripts.lib import build_folders, conf_fixture, file_lock
 from scripts.lib.testing_folders import test_run_folder
 from scripts.production import migrate_gate_words as migration
 
@@ -274,6 +274,65 @@ class MigrateGateWordsTests(unittest.TestCase):
         locks.assert_any_call(mock.ANY, fcntl.LOCK_SH)
         self.assertIn("Admission progress profiles: rewrote 1 records", output)
 
+    def test_fixture_migration_rechecks_the_destination_with_both_names_held(self) -> None:
+        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        gate = case.root / "fixtures"
+        source = gate / "g-retained" / "mg-fixture" / migration.OLD_FIXTURE_FOLDER
+        target = source.with_name("gate-tests")
+        _ = case.save(source / "result", "keep")
+        hold = build_folders.hold_publication_names
+
+        from collections.abc import Collection, Generator
+        from contextlib import contextmanager
+
+        @contextmanager
+        def occupy_destination(names: Collection[build_folders.PublicationName], *,
+                               extend: bool) -> Generator[build_folders.PublicationHold]:
+            with hold(names, extend=extend) as acquired:
+                self.assertEqual(set(names), {build_folders.PublicationName(gate, path) for path in (source, target)})
+                target.mkdir()
+                yield acquired
+
+        with (mock.patch.object(build_folders, "configured_" + "gate_root", return_value=case.root / "host-root"),
+              mock.patch.object(build_folders, "hold_publication_names", occupy_destination),
+              self.assertRaisesRegex(ValueError, "Move the retained fixtures")):
+            _ = migration.migrate_gate_folders(case.root, (gate,), dry_run=False)
+        self.assertEqual((source / "result").read_text(), "keep")
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_nested_gate_parent_uses_the_registered_host_gate_root(self) -> None:
+        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        gate = case.root / "host-gate"
+        nested = gate / "nested"
+        source = nested / "g-retained" / "mg-fixture" / migration.OLD_FIXTURE_FOLDER
+        _ = case.save(source / "result", "keep")
+        names = (build_folders.PublicationName(gate, nested),)
+        with (mock.patch.dict(os.environ, {"HOME": str(case.root / "home")}),
+              conf_fixture.host_account_home(case.root / "home"),
+              mock.patch.object(build_folders, "configured_gate_root", return_value=gate)):
+            with build_folders.host_publications(), build_folders.hold_publication_names(names, borrow=False):
+                pass
+            self.assertEqual(migration.migrate_gate_folders(case.root, (nested,), dry_run=False), 1)
+        self.assertFalse(source.exists())
+        self.assertEqual((source.with_name("gate-tests") / "result").read_text(), "keep")
+
+    def test_explicit_fixture_parent_does_not_register_a_host_root(self) -> None:
+        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        outer = case.root / "fixtures"
+        host = outer / "configured-gate"
+        source = outer / "g-kept" / "mg-one" / migration.OLD_FIXTURE_FOLDER
+        _ = case.save(source / "result", "keep")
+        (host / "suite").mkdir(parents=True)
+        names = (build_folders.PublicationName(host, host / "suite"),)
+        with (mock.patch.dict(os.environ, {"HOME": str(case.root / "home")}),
+              conf_fixture.host_account_home(case.root / "home"),
+              mock.patch.object(build_folders, "configured_" + "gate_root", return_value=host),
+              build_folders.independent_publications()):
+            with build_folders.host_publications(), build_folders.hold_publication_names(names):
+                pass
+            self.assertEqual(migration.migrate_gate_folders(case.root, (outer,), dry_run=False), 1)
+        self.assertEqual((source.with_name("gate-tests") / "result").read_text(), "keep")
+
     def test_live_scan_finds_gate_test_runs_under_each_temporary_root(self) -> None:
         case = StateCopy(self.enterContext(test_run_folder()).resolve())
         system_tmp = case.root / "system-tmp"
@@ -288,10 +347,11 @@ class MigrateGateWordsTests(unittest.TestCase):
             return system_tmp if value == "/tmp" else Path(value)
 
         with (mock.patch.object(migration, "LIVE_ROOT", case.root),
+              conf_fixture.host_account_home(case.root / "home"),
               mock.patch.object(migration, "Path", new=fixture_path),
               mock.patch.object(build_folders, "configured_" + "gate_root", return_value=configured),
               mock.patch.object(build_folders, "build_root", return_value=case.root / "build"),
-              mock.patch.dict(os.environ, environment, clear=True)):
+              mock.patch.dict(os.environ, {**environment, "HOME": str(case.root / "home")}, clear=True)):
             self.assertEqual(migration.migrate_gate_folders(case.root, (), dry_run=False), len(suites))
         for suite in suites:
             self.assertFalse((suite / migration.OLD_FIXTURE_FOLDER).exists())

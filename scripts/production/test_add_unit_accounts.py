@@ -20,12 +20,14 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.agents import inventory, member_launch, pane_record
 from scripts.accounts import accounts, role_map, worker_names
 from scripts.herdr import herdr, pane_launch
+from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.message import sessions
 from scripts.whoami.account_test_support import write_codex_auth
 
 
 from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone
 from scripts.production import staff
+from scripts.production.cli_fixture import invoke_cli
 from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 
@@ -42,6 +44,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def setUp(self) -> None:
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PROC": "/proc"})))
         super().setUp()
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
 
     def test_account_fixture_refuses_an_unexpected_pid_probe(self) -> None:
         self.assertEqual(os.environ["HERDR_PROC"], str(self.root / "proc"))
@@ -183,12 +186,18 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(arguments[arguments.index("--autocompact") + 1], "250k")
 
     def test_explicit_unit_account_move_passes_prepared_account_variables(self) -> None:
+        _ = write_registry(self.agent_config, {
+            "production.claude": {"director": "sonnet:high"},
+            "roles": {"unit.alpha": "codex:gpt-test:medium"},
+        })
         directory = self.prepare_unit_account("claude3")
         prior = self.root / "prior-session"
         prior.mkdir()
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md",
-            "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), "--account", "claude3")
+        with patch.object(add_unit, "unit_profile_snapshot", side_effect=AssertionError("live move read a test profile")):
+            _ = self.successful("alpha", "--plan", "docs/plans/given.md",
+                "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), "--account", "claude3")
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
+        self.assert_director_flags("sonnet", "high")
 
     def test_manual_unit_resume_uses_changed_director_configuration(self) -> None:
         self.write_agent_config(director="sonnet:high")
@@ -371,9 +380,24 @@ class AddUnitAccountsTests(AddUnitTestCase):
 
     def test_unit_accepts_explicit_account_matching_configured_units(self) -> None:
         """F004: matching --account selects no alternative account."""
+        _ = write_registry(self.agent_config, {
+            "production.claude": {"director": "sonnet:high"},
+            "roles": {"unit.alpha": "codex:gpt-test:medium"},
+        })
         directory = self.prepare_unit_account("claude1")
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--account", "claude1")
+        flags = ["alpha", "--plan", "docs/plans/given.md", "--account", "claude1"]
+        arguments = ["--production", self.production_name, *flags, "--profile", "codex:gpt-test:medium"]
+        before = self.agent_config.read_bytes()
+        with patch.object(add_unit, "unit_profile_snapshot", side_effect=AssertionError("live launch read a test profile")):
+            refused = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
+                                 production_state=True)
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn("--profile requires a test unit name", refused.stderr)
+            self.assertEqual(self.herdr_calls(), [])
+            self.assertEqual(self.agent_config.read_bytes(), before)
+            _ = self.successful(*flags)
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(directory))
+        self.assert_director_flags("sonnet", "high")
 
     def test_units_and_showrunners_may_share_the_launch_account(self) -> None:
         """F004: sharing one account is valid configuration."""

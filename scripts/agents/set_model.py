@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import math
 import os
 import re
 import subprocess
@@ -15,7 +14,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
 from scripts.accounts import accounts, role_map
 from scripts.agents import remote, worker_lifecycle
@@ -24,6 +23,7 @@ from scripts.lib import codex_models_cache, conf, models_registry, operation_dea
 from scripts.lib.transcripts import open_transcript
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup, worker_admission
+from scripts.production.development_roles import is_test_role
 from scripts.production.session_pane import HerdrFailure
 
 COMMAND = "set-model"
@@ -249,7 +249,8 @@ def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
     if process.current_identity != identity:
         raise HerdrFailure(f"{pane}: the conversation changed", "wrong_target")
     if settings.kind == "claude":
-        model = _claude_account_model(settings.model, _process_home(process.environment, "CLAUDE_CONFIG_DIR", "claude"))
+        home = _process_home(process.environment, "CLAUDE_CONFIG_DIR", "claude")
+        model = _claude_account_model(settings.model, home, herdr.PROGRAM_TIMEOUT_SECONDS)
         wanted = session_footer.claude_model_key(model)
         visible = (_claude_pane_profile(client, pane, terminal, identity),)
     else:
@@ -422,13 +423,11 @@ def _claude_selection(pane: unit_lookup.LabeledSession, owner: unit_lookup.LiveC
     except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError) as error:
         operation_deadline.check()
         raise ValueError("the selected pane's Claude account is unresolved") from error
-    return target._replace(model=_claude_account_model(target.model, Path(config_dir)))
+    return target._replace(model=_claude_account_model(target.model, Path(config_dir), operation_deadline.remaining()))
 
 
-def _claude_account_model(model: str, home: Path) -> str:
+def _claude_account_model(model: str, home: Path, timeout: float) -> str:
     environment = {**os.environ, models_registry.OPERATION_ENVIRONMENT[0]: "", "CLAUDE_CONFIG_DIR": str(home)}
-    remaining = operation_deadline.remaining()
-    timeout = remaining if math.isfinite(remaining) else herdr.PROGRAM_TIMEOUT_SECONDS
     selected = models_registry.claude_model(model, environment, timeout=timeout)
     operation_deadline.check()
     if not TOKEN.fullmatch(selected) or not re.fullmatch(session_footer.CLAUDE_MODEL, selected):
@@ -638,6 +637,8 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
 
 def _has_named_profile(row: staff.StaffRow, record: staff.StaffSnapshot,
                        configuration: models_registry.RegistryEditBase) -> bool:
+    if not is_test_role(row.name):
+        return False
     if row.kind == "worker" and (not isinstance(row.role, staff.KnownWorkerRole) or row.role.value in DESIGN_TASKS):
         return False
     owner = models_registry.resolve_profile_owner(row.kind, row.id, record)
@@ -674,9 +675,9 @@ class ModelPreview(TypedDict):
     revision: str
     request_id: str
     preview_id: str
-    member: str
-    owner: str
-    remove_override: bool
+    member: NotRequired[str]
+    owner: NotRequired[str]
+    remove_override: NotRequired[bool]
 
 
 def _profile_values(settings: models_registry.LaunchSettings) -> PreviewProfile:
@@ -700,17 +701,20 @@ def preview_move(request: ModelRequest, role: Role, owner: models_registry.Profi
                                                         claude_worker=role.kind == "worker").label
         except accounts.AccountsError as error:
             reason = str(error)
-    enrolled = owner if isinstance(owner, models_registry.EnrolledProfileOwner) else None
-    member_name = owner.name if isinstance(owner, (models_registry.AdHocProfileOwner,
-                                                   models_registry.EnrolledProfileOwner)) else ""
     preview = ModelPreview(
-        role=request.role, member=member_name, owner=enrolled.staff_id if enrolled else "", key=key, source=source,
+        role=request.role, key=key, source=source,
         account=account, requested_account=request.account, account_verified=bool(account), eligible=ad_hoc or bool(account),
         reason=reason, actual_profile=_profile_values(actual.settings), profile=_profile_values(desired),
-        revision=configuration.revision, request_id=request.request_id, preview_id="", remove_override=request.remove_override)
-    token = json.dumps(
-        [preview, request.model, request.effort, enrolled.enrollment_revision if enrolled else "", account_revision],
-        sort_keys=True, separators=(",", ":"))
+        revision=configuration.revision, request_id=request.request_id, preview_id="")
+    fields: list[object] = [preview, request.model, request.effort]
+    if isinstance(owner, (models_registry.AdHocProfileOwner, models_registry.EnrolledProfileOwner)):
+        enrolled = isinstance(owner, models_registry.EnrolledProfileOwner)
+        preview["member"] = owner.name
+        preview["owner"] = owner.staff_id if enrolled else ""
+        preview["remove_override"] = request.remove_override
+        fields.append(owner.enrollment_revision if enrolled else "")
+    fields.append(account_revision)
+    token = json.dumps(fields, sort_keys=True, separators=(",", ":"))
     preview["preview_id"] = sha256(token.encode()).hexdigest()
     return preview
 
@@ -760,7 +764,7 @@ def _apply_named_edit(edit: models_registry.ConditionalProfileEdit, profile_role
         return 0
     row = record.by_id(staff.StaffId(owner.staff_id))
     if row is not None:
-        if not edit.result.settings.effort and not preview["remove_override"]:
+        if not edit.result.settings.effort and not preview.get("remove_override", False):
             print(f"{row.name}: the profile uses native effort on the next start.", file=sys.stderr)
             return 0
         results = _update_sessions([row], edit.result.settings, _checks(conf.read("set_model")))
@@ -796,6 +800,8 @@ def run(role_name: str, model: str, effort: str, *, member: str = "", account: s
     profile_role = "impl" if scope == "worker" and not member else scope
     record = staff.initial_snapshot() if member and not ad_hoc_role else staff.StaffSnapshot(())
     owner = models_registry.resolve_profile_owner(profile_role, member, record)
+    if isinstance(owner, models_registry.EnrolledProfileOwner) and not is_test_role(owner.name):
+        raise ValueError(f"{owner.name}: --member requires a test role")
     actual = models_registry.resolve_owned_profile(owner, configuration)
     request = ModelRequest(scope, model, effort, account, request_id, remove_override)
     edit = None

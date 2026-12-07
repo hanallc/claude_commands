@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from scripts.production import add_unit, completion_receipt, session_staff, staff
+from scripts.production import add_unit, completion_receipt, development_roles, session_staff, staff
 from scripts.herdr import herdr_types
 from scripts.lib import models_registry, registry_rows
 from scripts.agents.remote import local_machine
@@ -278,7 +278,10 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
 
 def showrunner_profile(name: str, owner: staff.StaffRow | None, record: staff.StaffSnapshot,
                        configuration: models_registry.LaunchModelConfiguration) -> models_registry.ResolvedProfile | None:
-    key = f"showrunner.{registry_rows.encode_component(owner.name if owner is not None else name)}"
+    profile_name = owner.name if owner is not None else name
+    if not development_roles.is_test_role(profile_name):
+        return None
+    key = f"showrunner.{registry_rows.encode_component(profile_name)}"
     if not any(row.section == "roles" and row.key == key for row in configuration.rows):
         return None
     if owner is not None:
@@ -498,6 +501,8 @@ def _main(argv: list[str]) -> int:
         print(f"add_showrunner: the session is not ready:\n{error.screen}", file=sys.stderr)
         return SESSION_NOT_READY
     except (Refusal, OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure) as error:
+        if profile is None and isinstance(error, (Refusal, ValueError)):
+            raise
         said = cast(object, error.stderr) if isinstance(error, subprocess.CalledProcessError) else None
         detail = said.strip() if isinstance(said, str) and said.strip() else str(error)
         print(f"add_showrunner: the session did not start: {detail}", file=sys.stderr)

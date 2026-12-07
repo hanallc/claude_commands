@@ -1,6 +1,6 @@
 ---
 description: Set or preview a role's model profile.
-argument-hint: 'ROLE [MODEL [EFFORT]] [--member MEMBER] [--remove-override] [--dry-run]'
+argument-hint: 'ROLE [MODEL [EFFORT]] [--member MEMBER] [--remove-override] [--account ACCOUNT] [--request-id ID] [--preview-id ID] [--dry-run]'
 ---
 
 Run `agents set-model $ARGUMENTS`. Relay its output.
@@ -11,7 +11,8 @@ Use a model name from `models.conf`.
 `astra-reviewer` saves the review default and updates live review sessions.
 The command reports each session that it cannot update.
 
-Use `--member NAME` to set one profile. Use a staff ID or `SHOWRUNNER/UNIT` to select a namesake unit.
+Use `--member NAME` for a test role or a named design or review profile.
+Select a namesake test unit by staff ID or `SHOWRUNNER/UNIT`.
 Use `agents set-model units --member STAFF_ID --remove-override` to remove an override and show the inherited profile.
 
 Add `--dry-run` to preview a change without saving it.

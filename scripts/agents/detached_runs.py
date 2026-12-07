@@ -2792,12 +2792,14 @@ def _verify_command_pin(command: list[str]) -> verify_script_pin.VerifyScriptPin
 
 
 def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
-                       ready_fd: int = -1) -> subprocess.Popen[bytes]:
+                       ready_fd: int = -1, pin: verify_script_pin.VerifyScriptPin | None = None) -> subprocess.Popen[bytes]:
     script = Path(__file__).resolve()
     environment = dict(os.environ)
     _ = environment.pop(PIN_READY_FD, None)
     if ready_fd >= 0:
         environment[PIN_READY_FD] = str(ready_fd)
+    if pin is not None:
+        environment.update(pin.environment())
     return subprocess.Popen([str(script.parents[1] / "lib/py"), str(script), "supervise", str(record)],
                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                             start_new_session=True, cwd=cwd, env=environment,
@@ -2808,12 +2810,13 @@ class PinnedSupervisorStartFailed(RuntimeError):
     """The launcher did not confirm that it owns the script copy."""
 
 
-def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str) -> subprocess.Popen[bytes]:
+def _launch_pinned_supervisor(record: Path, log: IO[bytes], cwd: str,
+                              pin: verify_script_pin.VerifyScriptPin) -> subprocess.Popen[bytes]:
     """Wait for the supervisor to accept the script copy before Verify exits."""
     read_fd, write_fd = os.pipe()
     try:
         try:
-            supervisor = _launch_supervisor(record, log, cwd, ready_fd=write_fd)
+            supervisor = _launch_supervisor(record, log, cwd, ready_fd=write_fd, pin=pin)
         finally:
             os.close(write_fd)
         readable, _, _ = select.select([read_fd], [], [], DETACHED_RUN_START_GRACE_SECS)
@@ -2958,7 +2961,7 @@ def command_start(args: argparse.Namespace) -> int:
             with log_path.open("ab") as log:
                 if isinstance(pin, verify_script_pin.VerifyScriptPin):
                     try:
-                        supervisor = _launch_pinned_supervisor(record_path, log, cwd)
+                        supervisor = _launch_pinned_supervisor(record_path, log, cwd, pin)
                     except (OSError, PinnedSupervisorStartFailed) as error:
                         record_path.unlink(missing_ok=True)
                         print(f"detached_runs: {error}; see {log_path}", file=sys.stderr)
@@ -4448,8 +4451,7 @@ def command_supervise(args: argparse.Namespace) -> int:
                 for number in CANCELLATION_SIGNALS:
                     previous = signal.signal(number, _cancel_supervisor)
                     _ = cleanup.callback(signal.signal, number, previous)
-                # This rename and the attached cleanup compete for the same file.
-                _ = pin.attached_owner.rename(pin.detached_marker)
+                pin.take_detached_ownership()
                 _ = cleanup.callback(_remove_supervisor_pin, pin)
                 _ = ready.write(b"1")
         else:

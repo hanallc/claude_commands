@@ -22,7 +22,7 @@ else
 fi
 
 die() { print -u2 -r -- "notifier.sh: $*"; exit 2 }
-usage() { die 'usage: notifier.sh new <instance> --every <min> (--run <cmd> | --to <target> (--command <text> | --prompt scheduled)) [--from <sender>] [--check <cmd>] [--hold] [--aligned] [--timeout <s>]; start|resume|stop|pause|unpause|status|fire|restart|remove|health <instance>; interval <instance> <min>; align <instance> on|off; status|tick' }
+usage() { die 'usage: notifier.sh new <instance> --every <min> (--run <cmd> | --to <target> (--command <text> | --prompt scheduled)) [--test-role <owner-name>] [--from <sender>] [--check <cmd>] [--hold] [--aligned] [--timeout <s>]; start|resume|stop|pause|unpause|status|fire|restart|remove|health <instance>; interval <instance> <min>; align <instance> on|off; status|tick' }
 
 [[ $NOW == <0-> ]] || die "invalid clock: $NOW"
 
@@ -56,6 +56,7 @@ write_conf() {
     print -r -- "EVERY=${conf[EVERY]}"
     [[ -n ${conf[COMMAND]:-} ]] && print -r -- "COMMAND=${conf[COMMAND]}"
     [[ -n ${conf[PROMPT]:-} ]] && print -r -- "PROMPT=${conf[PROMPT]}"
+    [[ -n ${conf[TEST_ROLE]:-} ]] && print -r -- "TEST_ROLE=${conf[TEST_ROLE]}"
     [[ -n ${conf[RUN]:-} ]] && print -r -- "RUN=${conf[RUN]}"
     [[ ${conf[PROMPT]:-} != scheduled ]] && print -r -- "FROM=${conf[FROM]}"
     print -r -- "CHECK=${conf[CHECK]:-}"
@@ -128,12 +129,12 @@ log_error() { print -r -- "$fired | $1" >> "$STATE_DIR/notifier.log" }
 cmd_new() {
   (( $# >= 2 )) || usage
   local name=$1 dir lock_fd target='' every='' command='' prompt='' run='' sender='' check='' hold=0 align=0 timeout=120
-  local command_given=0 prompt_given=0 run_given=0 state_created=0
+  local command_given=0 prompt_given=0 run_given=0 state_created=0 test_role=''
   shift
   valid_name "$name"
   while (( $# )); do
     case $1 in
-      --to|--every|--command|--prompt|--run|--from|--check|--timeout)
+      --to|--every|--command|--prompt|--run|--from|--check|--timeout|--test-role)
         (( $# >= 2 )) || usage
         case $1 in
           --to) target=$2 ;;
@@ -144,6 +145,7 @@ cmd_new() {
           --from) sender=$2 ;;
           --check) check=$2 ;;
           --timeout) timeout=$2 ;;
+          --test-role) test_role=$2 ;;
         esac
         shift 2 ;;
       --hold) hold=1; shift ;;
@@ -161,6 +163,7 @@ cmd_new() {
   fi
   (( command_given )) && [[ -z $command ]] && usage
   (( prompt_given )) && [[ $prompt != scheduled ]] && usage
+  [[ -z $test_role || ( $prompt == scheduled && $test_role == i1716-* ) ]] || usage
   [[ $timeout == <1-> ]] || die "timeout must be whole seconds above 0: $timeout"
   [[ -n $sender ]] || sender=$name
   dir=$(instance_dir "$name")
@@ -171,6 +174,7 @@ cmd_new() {
   conf=(TARGET "$target" EVERY "$every" FROM "$sender" CHECK "$check" HOLD "$hold" ALIGN "$align" TIMEOUT "$timeout")
   (( command_given )) && conf[COMMAND]=$command
   (( prompt_given )) && conf[PROMPT]=$prompt
+  [[ -n $test_role ]] && conf[TEST_ROLE]=$test_role
   (( run_given )) && conf[RUN]=$run
   if [[ ! -e $dir/state ]]; then
     state=(ENABLED 1 NEXT_DUE 0 LAST_SENT 0 LAST_RESTART 0 LAST_TARGET '')
@@ -302,10 +306,10 @@ instance_tick() {
     fi
   fi
 
-  if [[ ${conf[PROMPT]:-} == scheduled ]]; then
-    scheduled_route=$("$PY" "$SEND" scheduled-target "${conf[TARGET]}" 2>&1)
+  if [[ ${conf[PROMPT]:-} == scheduled && ${conf[TEST_ROLE]:-} == i1716-* ]]; then
+    scheduled_route=$("$PY" "$SEND" scheduled-target "${conf[TARGET]}")
     if (( $? != 0 )); then
-      log_skip "scheduled staff lookup failed: ${(j: :)${(f)scheduled_route}}"
+      log_skip 'scheduled staff lookup failed'
       return 0
     fi
   fi
@@ -629,11 +633,6 @@ cmd_tick() {
   done
   if [[ -z ${NOTIFIER_STATE_DIR:-} ]]; then
     launch_job "unit-run-end-recovery" "$PY" "${SCRIPT:h:h}/direct/progress_history.py" recover-run-ends
-    local -a document_notices=("${XDG_STATE_HOME:-$HOME/.local/state}"/message/document-jobs/*.json(N))
-    if (( ${#document_notices} )); then
-      launch_job "document-job-notices" /usr/bin/env "XDG_STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}" \
-        "$PY" "${SCRIPT:h:h}/herdr/turn_end.py" retry-document-notices
-    fi
   fi
   # After the unlock, so a slow check never holds the scheduled messages back.
   local repeat_state=${NOTIFIER_REPEAT_STATE:-}

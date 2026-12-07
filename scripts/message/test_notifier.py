@@ -12,6 +12,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import cast, override
@@ -19,7 +20,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 from uuid import uuid4
 
-from scripts.agents import remote
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 from scripts.production.production_doc import read_production
 from scripts.production.update_registration import scheduled_prompt
@@ -231,20 +232,29 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         state.mkdir()
         _ = cast(object, self.enterContext(mock.patch.dict(
             os.environ, {"XDG_STATE_HOME": str(state), "NOTICE_MACHINE": "natedev"})))
-        _ = self.successful("new", name, "--to", f"session:{row.id}", "--every", "2", "--prompt", "scheduled")
+        _ = self.successful("new", name, "--to", f"session:{row.id}", "--every", "2", "--prompt", "scheduled",
+                            "--test-role", name)
         (self.sessions_dir / "live.json").unlink()
         started = datetime.fromtimestamp(NOW, ZoneInfo("UTC"))
         row = staff.publish_owner(row, row.current_session, "codex", "natedev", started_at=started)
-        owner = staff.resolve_owner(staff.snapshot(), row.id)
-        assert isinstance(owner, staff.StaffOwner)
-        _ = self.successful("tick", now=MINUTE + 120, send_rc=3)
+        notifier, calls = self.record_fire_processes()
+        with (mock.patch(__name__ + ".SCRIPT", notifier), mock.patch.dict(os.environ, {"SHOWN_ZONE": "UTC"})):
+            _ = self.successful("fire", name, now=MINUTE + 120, send_rc=3)
+        self.assertEqual(calls.read_text().splitlines(), [
+            "send.py scheduled-target", "update_registration.py delivery", "send.py --to",
+        ])
+        self.assertTrue(self.send_args.exists(), (self.state_dir / name / "fire.log").read_text())
         first = self.send_args.read_text().splitlines()
         self.assertEqual(first[first.index("--to") + 1], f"staff:{row.id}")
         self.assertIn(f"--production {name}", "\n".join(first))
         receipt = first[first.index("--delivery-id") + 1]
         self.assertTrue(staff.delivery_recorded(row.id, receipt))
-        with mock.patch.object(remote, "local_machine", return_value="natedev"):
-            fenced = staff.fence_owner(owner)
+        record = staff.snapshot()
+        current = record.by_id(row.id)
+        assert current is not None and isinstance(current.ownership, staff.RecordedOwnership)
+        fenced = replace(current, ownership=replace(current.ownership, fenced=True))
+        write_text_atomic(self.root / "staff.json", replace(
+            record, rows=tuple(fenced if member.id == row.id else member for member in record.rows)).encode())
         successor = staff.publish_owner(fenced, staff.native_id(fixture_runtime_id(f"{prefix}-successor")),
                                         "codex", "mac", started_at=started)
         with mock.patch.dict(os.environ, {"NOTICE_MACHINE": "mac"}):
@@ -539,34 +549,48 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         self.assertEqual(self.state()["NEXT_DUE"], str(MINUTE + 240))
         self.assertRegex(self.lines()[-1], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d .+ / \d\d:\d\d:\d\d UTC \| exit 0 \| to session:sid-1 uds:.+ \| fake send result$")
 
-    def test_scheduled_prompt_fire_ignores_schedule_and_hold(self) -> None:
+    def record_fire_processes(self) -> tuple[Path, Path]:
+        scripts = self.root / "fixture-checkout/scripts"
+        (scripts / "message").mkdir(parents=True)
+        (scripts / "lib").mkdir()
+        notifier = scripts / "message/notifier.sh"
+        _ = notifier.write_text(SCRIPT.read_text())
+        calls = self.root / "fire-processes"
+        python = scripts / "lib/py"
+        source = SCRIPT.parents[1]
+        _ = python.write_text(
+            "#!/bin/sh\n"
+            + 'printf "%s %s\\n" "${1##*/}" "${2-}" >> ' + shlex.quote(str(calls)) + "\n"
+            + f'script=${{1#{shlex.quote(str(scripts))}/}}\nshift\n'
+            + f'exec {shlex.quote(str(source / "lib/py"))} {shlex.quote(str(source))}/"$script" "$@"\n'
+        )
+        python.chmod(0o755)
+        sender = self.root / "recorded-send"
+        _ = sender.write_text(
+            "#!/bin/sh\n"
+            + f'printf "send.py %s\\n" "$1" >> {shlex.quote(str(calls))}\n'
+            + f'exec {shlex.quote(str(self.fake_send))} "$@"\n'
+        )
+        sender.chmod(0o755)
+        _ = self.enterContext(mock.patch.object(self, "fake_send", sender))
+        return notifier, calls
+
+    def test_legacy_scheduled_prompt_fire_ignores_schedule_and_hold_without_owner_lookup(self) -> None:
         owner = self.scheduled_owner()[0]
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root / "home")})))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "HOME": str(self.root / "home"), "SHOWN_ZONE": "UTC",
+        })))
         _ = self.successful("new", "example", "--to", "session:" + owner.id, "--every", "2",
                             "--prompt", "scheduled", "--hold")
         configuration = self.state_dir / "example" / "conf"
         with configuration.open("a") as output:
             _ = output.write("FROM=showrunner-timer-old-name\n")
         before = configuration.read_bytes()
-        scripts = self.root / "scripts"
-        (scripts / "message").mkdir(parents=True)
-        (scripts / "lib").mkdir()
-        notifier = scripts / "message/notifier.sh"
-        _ = notifier.write_text(SCRIPT.read_text())
-        calls = self.root / "delivery.calls"
-        python = scripts / "lib/py"
-        source = SCRIPT.parents[1]
-        _ = python.write_text(
-            "#!/bin/sh\n"
-            + 'case "$1" in */production/update_registration.py) '
-            + f'printf "%s\\n" "$2" >> {shlex.quote(str(calls))} ;; esac\n'
-            + f'script=${{1#{shlex.quote(str(scripts))}/}}\nshift\n'
-            + f'exec {shlex.quote(str(source / "lib/py"))} {shlex.quote(str(source))}/"$script" "$@"\n'
-        )
-        python.chmod(0o755)
+        notifier, calls = self.record_fire_processes()
+        fire_processes = ["sessions.py member-socket", "update_registration.py delivery", "send.py --to"]
         with mock.patch(__name__ + ".SCRIPT", notifier):
             _ = self.successful("fire", "example")
-        self.assertEqual(calls.read_text().splitlines(), ["delivery"])
+        self.assertEqual(calls.read_text().splitlines(), fire_processes)
         arguments = self.send_args.read_text().splitlines()
         self.assertIn("--text", arguments)
         self.assertEqual(arguments[arguments.index("--from") + 1], "showrunner-timer-" + owner.name)
@@ -576,7 +600,7 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         self.assertEqual(self.state()["NEXT_DUE"], str(MINUTE + 120))
         with mock.patch(__name__ + ".SCRIPT", notifier):
             _ = self.successful("fire", "example", now=NOW + 1)
-        self.assertEqual(calls.read_text().splitlines(), ["delivery", "delivery"])
+        self.assertEqual(calls.read_text().splitlines(), fire_processes * 2)
         self.assertEqual(len([line for line in self.lines() if " | exit 0 | " in line]), 2)
         self.assertEqual(configuration.read_bytes(), before)
 
@@ -792,6 +816,7 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         for args in (("new", "bad/name", "--to", "x", "--every", "1", "--command", "x"),
                      ("new", "x", "--to", "x", "--every", "0", "--command", "x")):
             self.assertEqual(self.run_cli(*args).returncode, 2)
+        self.assertIn("[--test-role <owner-name>]", self.run_cli().stderr)
         _ = self.successful("remove", "example")
         _ = self.successful("remove", "example")
         self.assertEqual(self.run_cli("status", "example").returncode, 1)

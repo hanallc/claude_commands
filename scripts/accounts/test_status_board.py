@@ -216,7 +216,8 @@ class StatusBoardTests(unittest.TestCase):
             identity = staff.StaffId(str(uuid4()))
             return staff.StaffRow(identity, kind, name, parent, current_session=identity)
 
-        unit = replace(make_member("unit", "fixture-unit"), worktree=workspace)
+        unit = replace(make_member("unit", "fixture-unit"), worktree=workspace,
+                       ownership=staff.RecordedOwnership(2, "claude", workspace.machine, fenced=True))
         parent = staff.ReportsTo(unit.id)
         claude_roles = (unit, make_member("showrunner", "fixture-showrunner"),
                         make_member("producer", "fixture-claude-producer"), make_member("worker", "fixture-claude-worker", parent))

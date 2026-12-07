@@ -1,7 +1,8 @@
 """Fixture checks for the agents clone command."""
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, nullcontext, redirect_stderr
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr
 from functools import cached_property
 import io
 import json
@@ -12,8 +13,9 @@ from unittest.mock import ANY, Mock, call, patch
 
 from scripts.agents import member_account, pane_record, restart, shutdown, shutdown_record, stop_resume
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import conf, copy_record, models_registry, scratch, session_folder
+from scripts.lib import build_folders, conf, copy_record, models_registry, scratch, session_folder
 from scripts.lib.test_models_registry import write_registry
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import codex_daemon, roster, send, sessions
 from scripts.message.codex_test_support import write_codex_account
 from scripts.message.review_hold import SessionMessageKind
@@ -57,6 +59,7 @@ class CloneCommandTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
             "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config"),
             copy_record.ROOT_ENV: str(self.root / "scratch"),
@@ -137,7 +140,10 @@ class CloneCommandTests(StaffTestCase):
     def clone_producer(self, *, profile: str = "claude:opus:high", sonnet_model: str = "sonnet"
                        ) -> tuple[staff.StaffRow, staff.StaffRow]:
         registry = self.root / "models.conf"
-        _ = write_registry(registry, {"producer_defaults": {"model": profile}, "claude.families": {"sonnet": sonnet_model}})
+        _ = write_registry(registry, {"producer_defaults": {"model": profile},
+                                      "claude.families": {"sonnet": sonnet_model},
+                                      "roles": {"producer.morty": "codex:gpt-test:high",
+                                                "producer.morty-copy": "codex:gpt-test:high"}})
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
             "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1",
         })))
@@ -210,6 +216,8 @@ class CloneCommandTests(StaffTestCase):
                     name = f"morty-copy-{index}"
                     identity = f"019b3a40-4250-7000-8000-00000000021{index}"
                     _ = write_registry(registry, {"producer_defaults": {"model": profile},
+                                                  "roles": {"producer.morty": "claude:opus:high",
+                                                            f"producer.{name}": "claude:opus:high"},
                                                   "producer_defaults.options": {"codex_service_tier": tier or None}})
                     self.source("codex", self.clone_scratch / ".codex4", ["codex"], identity=producer.current_session,
                                 fork_identity=identity, fork_options=("--model", "old-model", "-c",
@@ -233,7 +241,55 @@ class CloneCommandTests(StaffTestCase):
                         expected.extend(("-c", f'service_tier="{tier}"'))
                     self.assertEqual(resume_arguments, ["resume", identity, *expected, *saved_options])
                     self.assertEqual(restart.producer_launch(clone), ("codex", {}, ["resume", identity, *expected]))
+                    self.assertEqual(restart.producer_resume(clone, saved.entry),
+                                     ("codex", {}, ["resume", identity, *expected, *saved_options]))
                     self.assertEqual(fork_settings, expected)
+
+    def test_only_a_test_role_checks_the_owner_before_fork(self) -> None:
+        hold = build_folders.hold_checkout_publication
+        for index, prefix in enumerate(("fixture-i1716-owner-5", "i1716-owner-5"), start=1):
+            with self.subTest(prefix=prefix):
+                source_name, clone_name = f"{prefix}-source", f"{prefix}-clone"
+                identity, moved, fork = (f"019b3a40-4250-7000-8000-0000000003{index}{suffix}" for suffix in "123")
+                owner = staff.ensure("producer", name=source_name, runtime_id=identity,
+                                     worktree=staff.PresentWorktree("natedev", self.folder))
+                registry = write_registry(self.root / "models.conf", {
+                    "producer_defaults": {"model": "claude:opus:high"},
+                    "roles": {f"producer.{source_name}": "claude:opus:high"},
+                })
+                self.source("claude", self.clone_scratch / ".claude4", ["claude"], identity=identity, fork_identity=fork)
+                cast(Mock, self.client.tab_sessions).return_value = [herdr.TabSession(PANE, source_name, "workspace", identity)]
+                native = cast(Mock, self.native)
+                native.side_effect = None
+                native.return_value = fork
+                launch = cast(Mock, self.launch)
+                launch.reset_mock()
+                changed = False
+
+                @contextmanager
+                def change_owner(*folders: Path) -> Generator[None]:
+                    nonlocal changed
+                    if not changed:
+                        changed = True
+                        _ = staff.update_current_session(owner.current_session, staff.native_id(moved))
+                    with hold(*folders):
+                        yield
+
+                with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+                      patch.object(build_folders, "hold_checkout_publication", side_effect=change_owner),
+                      redirect_stderr(io.StringIO()) as errors):
+                    result = shutdown.main(["clone", source_name, clone_name])
+                if prefix.startswith("fixture-"):
+                    self.assertEqual(result, 0, errors.getvalue())
+                    launch.assert_called_once()
+                    clone = staff.initial_snapshot().by_current_session(fork)
+                    assert clone is not None
+                    self.assertEqual(clone.clone_of, staff.ProducerClone(owner.id))
+                else:
+                    self.assertEqual(result, 2)
+                    self.assertIn("producer owner changed before the fork", errors.getvalue())
+                    launch.assert_not_called()
+                    self.assertIsNone(staff.initial_snapshot().by_current_session(fork))
 
     def test_named_producer_fork_keeps_the_source_profile_and_the_clone_uses_its_own_row(self) -> None:
         cases: tuple[tuple[Literal["claude", "codex"], str, str, str, str, tuple[str, ...]], ...] = (
@@ -543,6 +599,17 @@ class CloneCommandTests(StaffTestCase):
         assert call is not None
         self.assertEqual(cast(list[str], call.args[4])[:3], ["--resume", THIRD, "--fork-session"])
 
+    def test_clone_refuses_a_held_checkout_before_launch_or_admission(self) -> None:
+        self.source("claude", self.clone_scratch / ".claude4", ["claude"], footer="Opus 4.8 high")
+        with (patch.object(build_folders, "hold_checkout_publication",
+                           side_effect=BlockingIOError("publication name is held")) as hold,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertNotEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
+        hold.assert_called_once_with(self.folder)
+        self.assertIn("publication name is held", errors.getvalue())
+        cast(Mock, self.launch).assert_not_called()
+        self.assertEqual(staff.initial_snapshot().rows, (self.owner,))
+
     def test_clone_refuses_an_existing_staff_name_before_launch(self) -> None:
         self.assertEqual(shutdown.main(["clone", SOURCE, "ALPHA"]), 2)
         cast(Mock, self.launch).assert_not_called()
@@ -686,20 +753,51 @@ class CloneCommandTests(StaffTestCase):
         self.assertEqual(staff.initial_snapshot().rows, (self.owner,))
         cast(Mock, self.client.close_terminal_pane).assert_called_once_with(FORK_PANE, "fixture-terminal")
 
-    def test_clone_keeps_the_launch_if_staff_commits_before_its_reply_fails(self) -> None:
-        self.source("claude", self.clone_scratch / ".claude", ["claude"], footer="Opus 4.8 high")
-        create = staff.create_session
+    def test_clone_recovers_a_managed_fork_after_the_staff_reply_is_lost(self) -> None:
+        self.assert_clone_recovers_after_lost_reply(managed=True)
 
-        def lose_reply(name: str, identity: str, folder: staff.SessionLaunchFolder, home: staff.SessionHome) -> staff.StaffRow:
-            _ = create(name, identity, folder, home)
+    def test_clone_recovers_an_unmanaged_fork_after_the_staff_reply_is_lost(self) -> None:
+        self.assert_clone_recovers_after_lost_reply(managed=False)
+
+    def test_clone_recovers_after_another_pane_write_converts_the_fork_record(self) -> None:
+        self.assert_clone_recovers_after_lost_reply(managed=True, convert_pane=True)
+
+    def assert_clone_recovers_after_lost_reply(self, *, managed: bool, convert_pane: bool = False) -> None:
+        config = self.root / "clone-config"
+        environment = config_environment(config)
+        workspace = self.folder.parent if managed else self.root / "unrelated-worktrees"
+        _ = write_config_fixture(config / "build_folders.conf", f"roots.workspace={workspace}\n")
+        self.source("claude", self.clone_scratch / ".claude", ["claude"], footer="Opus 4.8 high")
+        store = cast(Callable[..., None], getattr(staff, "_store"))
+
+        def lose_reply(*args: object, **kwargs: object) -> None:
+            store(*args, **kwargs)
             raise staff.StaffUnreadable("lost staff reply")
 
         diagnostic = io.StringIO()
-        with patch.object(staff, "create_session", side_effect=lose_reply), redirect_stderr(diagnostic):
-            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
-        self.assertIn("staff admission is unconfirmed", diagnostic.getvalue())
-        self.assertIsNotNone(staff.initial_snapshot().by_current_session(FORK))
+        with patch.dict(os.environ, environment):
+            with patch.object(staff, "_store", side_effect=lose_reply), redirect_stderr(diagnostic):
+                self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
+            self.assertIn("staff admission is unconfirmed", diagnostic.getvalue())
+            row = staff.initial_snapshot().by_current_session(FORK)
+            assert row is not None
+            if convert_pane:
+                server = self.client.session
+                self.assertEqual(pane_record.read_strict(server)[FORK_PANE].get("session_id"), FORK)
+                pane_record.write(server, pane_record.launch("w1:p3", THIRD, str(self.folder), {}, ["claude"], kind="claude"))
+                self.assertEqual(pane_record.read_strict(server)[FORK_PANE].get("staff_id"), row.id)
+            names = build_folders.checkout_publication_names(self.folder)
+            if managed:
+                self.assertIn("remains unresolved", build_folders.publication_removal_use(names))
+            else:
+                self.assertEqual(names, ())
+            with (patch.object(staff, "create_session", side_effect=AssertionError("retry tried to create the row")),
+                  redirect_stderr(retry_errors := io.StringIO())):
+                self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0, retry_errors.getvalue())
+            self.assertEqual(staff.initial_snapshot().by_current_session(FORK), row)
+            self.assertEqual(build_folders.publication_removal_use(names), "")
         self.assertIsNotNone(pane_record.publication_for_session(FORK))
+        cast(Mock, self.launch).assert_called_once()
         cast(Mock, self.client.close_terminal_pane).assert_not_called()
 
     def test_create_session_validates_name_and_identity_on_the_staff_owner(self) -> None:
