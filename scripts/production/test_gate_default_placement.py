@@ -1220,7 +1220,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
             registry_environment = scaler_registry(repo)
             _ = write_config_fixture(repo / "build_targets.conf", "enabled.natedev=off\n")
             _ = write_config_fixture(repo / "mac_linux.conf", "ssh.hops=fixture-mac fixture-guest\nguest.user=fixture\n")
-            backup = placed('mac-linux')
+            followup = placed('claude-aws')
             test = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, '')
             for types_only, nightly in ((True, False), (False, False), (False, True), (True, True)):
                 tests = (test,) if nightly and not types_only else ()
@@ -1231,19 +1231,20 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.dict(os.environ, registry_environment),
                       mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
                       mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
-                      mock.patch.object(cloud_gate, 'route',
-                                        return_value=gate.GateRun(tests, 1, 0, selection_certified=True)) as aws,
+                      mock.patch.object(cloud_gate, 'route', side_effect=(
+                          gate.GateRun(tests, 1, 0, selection_certified=True),
+                          gate.GateRun((type_check,), 1, 0))) as aws,
                       mock.patch.object(first_step, 'admitted_run',
-                                        return_value=nullcontext(inherited_admission(backup))) as admit,
-                      mock.patch.object(gate, 'current_gate_placement', return_value=backup),
+                                        return_value=nullcontext(inherited_admission(followup))) as admit,
+                      mock.patch.object(gate, 'current_gate_placement', return_value=followup),
                       mock.patch.object(gate, 'guest_has_type_tools', return_value=True),
-                      mock.patch.object(mac_linux, 'route', return_value=gate.GateRun((type_check,), 1, 0)) as guest,
+                      mock.patch.object(mac_linux, 'route') as guest,
                       mock.patch.object(gate, 'run_suites',
                                         return_value=gate.GateRun((), 1, 0, selection_certified=True)) as local):
                     result = gate.run_gate_suites(repo, ('scripts',), full=True, types_only=types_only,
                                                   nightly_types=nightly, target=gate.placement_target(placed('aws')),
                                                   daily_limit=daily_limit)
-                self.assertEqual(aws.call_args.kwargs['type_dirs'], ('scripts',) if types_only or nightly else ())
+                self.assertEqual(aws.call_args_list[0].kwargs['type_dirs'], ('scripts',) if types_only or nightly else ())
                 if nightly:
                     local.assert_not_called()
                     admit.assert_called_once()
@@ -1252,12 +1253,14 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     self.assertEqual(command_daily_limit(command), daily_limit)
                     self.assertEqual(admit.call_args.args[1], repo)
                     candidates = cast(placement.GateTargets, admit.call_args.kwargs['targets'])
-                    self.assertIn('mac-linux', candidates.names)
+                    self.assertEqual(candidates.names, ('claude-aws',))
                     self.assertIn(('natedev', 'off'), candidates.exclusions)
                     self.assertFalse(admit.call_args.kwargs['inherit_placement'])
-                    guest.assert_called_once()
-                    self.assertEqual(guest.call_args.kwargs['selected'], gate.TreeSelection((), 'tree'))
-                    self.assertEqual(guest.call_args.kwargs['type_dirs'], ('scripts',))
+                    guest.assert_not_called()
+                    self.assertEqual(aws.call_count, 2)
+                    self.assertEqual(aws.call_args.kwargs['assignment'], followup.assignment)
+                    self.assertEqual(aws.call_args.kwargs['selected'], gate.TreeSelection((), 'tree'))
+                    self.assertEqual(aws.call_args.kwargs['type_dirs'], ('scripts',))
                     self.assertEqual(result.jobs, (*tests, type_check))
                     self.assertEqual(result.passed, not types_only)
                 else:
