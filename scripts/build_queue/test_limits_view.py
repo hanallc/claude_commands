@@ -485,6 +485,23 @@ class BuildLimitsTests(unittest.TestCase):
                     metric = next(metric for metric in shown.aws.shared if metric.label == "cloud")
                     self.assertEqual((metric.limit, metric.qualifier), (count, qualifier))
 
+    def test_mac_lanes_are_editable_down_to_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+            _ = write_config_fixture(Path(directory) / "build_targets.conf",
+                "enabled.mac=on\n# whole: 0..1\nlanes.mac.bevy_brp=1\n# whole: 0..1\nlanes.mac.hana=0\n"
+                + "enabled.mac-linux=on\n# whole: 0..1\nlanes.mac-linux.claude_commands=1\n")
+            settings = limits_view.lane_settings(conf.read("build_targets"))
+            _ = write_config_fixture(Path(directory) / "build_targets.conf",
+                "enabled.mac=on\n# whole: 0..1\nlanes.mac.bevy_brp=1\n"
+                + "enabled.mac-linux=off\n# whole: 0..1\nlanes.mac-linux.claude_commands=1\n")
+            guest_off = limits_view.lane_settings(conf.read("build_targets"))
+        self.assertEqual(settings["mac"]["bevy_brp"], limits_view.LaneSetting("lanes.mac.bevy_brp", "1", "0", "1"))
+        self.assertEqual(settings["mac"]["hana"], limits_view.LaneSetting("lanes.mac.hana", "0", "0", "1"))
+        self.assertEqual(settings["mac_linux"]["claude_commands"],
+                         limits_view.LaneSetting("lanes.mac-linux.claude_commands", "1", "0", "1"))
+        self.assertEqual(guest_off["mac_linux"], {})
+        self.assertIn("bevy_brp", guest_off["mac"])
+
     def test_aws_parent_closures_override_configured_and_saved_values(self) -> None:
         with (tempfile.TemporaryDirectory() as directory,
               mock.patch.dict(os.environ, {"CONF_DIR": directory, "BUILD_TARGETS_STATE_DIR": directory})):

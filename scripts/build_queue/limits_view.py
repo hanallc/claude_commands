@@ -136,6 +136,8 @@ PAGE_WORDS = {key: text for key, text in WORDS.items() if isinstance(key, str) a
 WAIT_WORDS = {key: text for key, text in WORDS.items() if isinstance(text, WaitWords)}
 
 LANE_SETTINGS_DOCUMENT = "build_targets"
+# Each page column with one lane per repository, and its target in build_targets.conf.
+REPOSITORY_LANE_TARGETS = {"natedev": "natedev", "mac": "mac", "mac_linux": "mac-linux"}
 HANA_GPU_TESTS = "hana GPU tests"
 CLOUD_GATE_REPOSITORY = records.CLOUD_GATE_REPOSITORY
 
@@ -157,17 +159,19 @@ def editable_lane_count(value: str) -> str:
 
 def lane_settings(config: conf.ConfigRead) -> dict[str, dict[str, LaneSetting]]:
     """Map each editable cell to one existing setting and its bounds."""
-    settings: dict[str, dict[str, LaneSetting]] = {"natedev": {}, "aws": {}}
+    settings: dict[str, dict[str, LaneSetting]] = {machine: {} for machine in (*REPOSITORY_LANE_TARGETS, "aws")}
     entries = config.settings
     if not isinstance(entries, dict):
         return settings
-    local_keys = [(match[1], key) for key in entries
-                  if (match := re.fullmatch(r"lanes\.natedev\.([a-z0-9][a-z0-9_-]*)", key))]
-    cells = {
-        "natedev": [*local_keys, (HANA_GPU_TESTS, "lanes.natedev.hana.gpu_tests")],
-        "aws": [(CLOUD_GATE_REPOSITORY, "lanes.claude-aws.claude_commands"),
-                (HANA_GPU_TESTS, "lanes.hana-gpu.hana.gpu_tests")],
-    }
+    # A Mac target that is off keeps its lanes at 0, so the page cannot change them.
+    cells: dict[str, list[tuple[str, str]]] = {
+        machine: [(match[1], key) for key in entries
+                  if (match := re.fullmatch(rf"lanes\.{re.escape(target)}\.([a-z0-9][a-z0-9_-]*)", key))]
+        if machine == "natedev" or target_config.target_enabled(config, target) else []
+        for machine, target in REPOSITORY_LANE_TARGETS.items()}
+    cells["natedev"].append((HANA_GPU_TESTS, "lanes.natedev.hana.gpu_tests"))
+    cells["aws"] = [(CLOUD_GATE_REPOSITORY, "lanes.claude-aws.claude_commands"),
+                    (HANA_GPU_TESTS, "lanes.hana-gpu.hana.gpu_tests")]
     for machine, rows in cells.items():
         for name, key in rows:
             entry = entries.get(key)
