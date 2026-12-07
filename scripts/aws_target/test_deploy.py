@@ -4900,6 +4900,7 @@ sys.exit(7)
         values: dict[str, object] = {
             'GateVpcs': [f'arn:{partition}:ec2:{region}:{account}:vpc/vpc-{"f" * 17}' for region in regions],
             'GateRegionImages': [f'arn:{partition}:ec2:{region}::image/ami-{"f" * 17}' for region in regions[1:]],
+            'GateImageReadRegions': parameters['GateImageReadRegions'].split(','),
             'GateInstanceTypes': machines.listed('cpu', gates), 'GateGpuInstanceTypes': machines.listed('gpu', gates),
             'GateGpuBucketArns': parameters['GateGpuBucketArns'].split(','),
             'GateGpuInputArns': parameters['GateGpuInputArns'].split(','),
@@ -4926,6 +4927,26 @@ sys.exit(7)
                 document = render(ledger.mapping(ledger.mapping(home[name])['Properties'])['PolicyDocument'])
                 # AWS counts a managed policy document without white space, to at most 6144 characters.
                 self.assertLessEqual(len(json.dumps(document, separators=(',', ':'))), 6144)
+
+    def test_gate_scaler_image_reads_use_only_the_configured_candidate_regions(self) -> None:
+        gates = conf.read(self.root / 'cloud_gate.conf')
+        regions = list(dict.fromkeys(gates.words('spot_candidate_regions')))
+        settings = aws_config.read_deployment_settings(self.settings)
+        parameters = deploy.gate_parameters(settings, gates, 'aws', '1' * 12, 'd' * 32, [], [])
+        refs = {'GateImageReadRegions': parameters['GateImageReadRegions'].split(',')}
+        template = ledger.mapping(cast(object, json.loads(deploy.TEMPLATE.read_text())))
+        resources = ledger.mapping(template['Resources'])
+        properties = ledger.mapping(ledger.mapping(resources['GateScalerPolicy'])['Properties'])
+        statements = ledger.rows(ledger.mapping(properties['PolicyDocument']), 'Statement')
+        actions = ['ec2:DescribeImages', 'ec2:DescribeSnapshots']
+        statement, = (row for row in statements if 'Fn::If' not in row and any(
+            fnmatchcase(action, pattern) for action in actions
+            for pattern in cast(list[str], row['Action'])))
+        grant = ledger.mapping(plan_run.resolve_template(statement, refs, {}))
+        self.assertEqual(grant, {'Effect': 'Allow', 'Action': actions, 'Resource': '*',
+                                 'Condition': {'StringEquals': {'aws:RequestedRegion': regions}}})
+        condition = ledger.mapping(ledger.mapping(grant['Condition'])['StringEquals'])
+        self.assertNotIn('ap-southeast-2', cast(list[str], condition['aws:RequestedRegion']))
 
     def test_regional_image_uses_matching_name_without_copy(self) -> None:
         subject = self.deployment()
@@ -5213,6 +5234,7 @@ sys.exit(7)
 
     def test_gate_deployment_preserves_rust_parameters_and_records_scoped_resources(self) -> None:
         subject, commands = self.gate_fixture()
+        text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-east-2 eu-west-1')
         before = ledger.CostLedger(self.state).read_snapshot().inventories[-1].resources
         self.assertTrue(subject.gate_up(approve_resources=True))
         arguments = next(args for args in commands if 'create-change-set' in args)
@@ -5221,6 +5243,7 @@ sys.exit(7)
         for key in ('VpcId', 'NotificationEmail'):
             self.assertEqual(by_name[key], {'ParameterKey': key, 'UsePreviousValue': True})
         self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,m7a.4xlarge')
+        self.assertEqual(by_name['GateImageReadRegions']['ParameterValue'], 'us-east-2,eu-west-1')
         self.assertEqual(by_name['GateRootGiB']['ParameterValue'], '40')
         self.assertEqual(by_name['GateSpotMaxPrice']['ParameterValue'], '0.80')
         saved = remote.read_record(self.state / 'gate-deployment.json')
@@ -5698,6 +5721,18 @@ sys.exit(7)
                     self.assertIn('deploy.py down --approve-destroy, then deploy.py up --approve-resources', str(failure.exception))
                     self.assertEqual(len(self.commands('execute-change-set')), before)
                     self.assertFalse((self.root / 'update-change-set.json').exists())
+
+    def test_account_update_supplies_the_new_image_read_parameter_for_deployed_gates(self) -> None:
+        subject = self.update_fixture()
+        (self.state / 'gate-deployment.json').touch()
+        text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-east-2 eu-west-1')
+        _ = subject.apply(approve_resources=True)
+        arguments = cast(list[str], self.commands('create-change-set')[-1]['args'])
+        values = cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))
+        parameters = {row['ParameterKey']: row for row in ledger.rows({'rows': values}, 'rows')}
+        self.assertEqual(parameters['EnableGates'], {'ParameterKey': 'EnableGates', 'UsePreviousValue': True})
+        self.assertEqual(parameters['GateImageReadRegions'], {
+            'ParameterKey': 'GateImageReadRegions', 'ParameterValue': 'us-east-2,eu-west-1'})
 
     def test_update_refuses_removal_for_each_protected_type(self) -> None:
         subject = self.update_fixture()

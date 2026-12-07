@@ -684,6 +684,7 @@ class PlanSetupTests(CostFixture):
 GATE_HOME = 'us-east-2'
 GATE_REGION = 'us-west-2'
 GATE_LAST = 'eu-north-1'
+GATE_IMAGE_READ_REGIONS = (GATE_HOME, 'eu-west-1')
 GATE_USER = OWNER.iam('user/fixture-scaler')
 GATE_USER_ID = 'fixture-immutable-user'
 GATE_BUCKET = f'cloud-claude-gate-{DEPLOYMENT}'
@@ -750,6 +751,7 @@ class GatePlanTests(CostFixture):
     def write_gate_configuration(self) -> None:
         _ = conf.path('cloud_gate').write_text(f'''\
 regions={' '.join(self.regions)}
+spot_candidate_regions={' '.join(GATE_IMAGE_READ_REGIONS)}
 machines=m7a.8xlarge cpu 32
 packages=git python3
 credential_file={self.credentials_path}
@@ -888,7 +890,9 @@ shared_usd_per_month=1
                     self.assertEqual(by_name['DeploymentId'], {'ParameterKey': 'DeploymentId', 'UsePreviousValue': True})
                     self.assertEqual(by_name['BudgetName'], {'ParameterKey': 'BudgetName', 'UsePreviousValue': True})
                     self.assertEqual(by_name['EnableGates']['ParameterValue'], 'true')
+                    self.assertEqual(by_name['GateImageReadRegions']['ParameterValue'], ','.join(GATE_IMAGE_READ_REGIONS))
                 else:
+                    self.assertNotIn('GateImageReadRegions', by_name)
                     self.assertEqual(by_name['DeploymentId']['ParameterValue'], DEPLOYMENT)
                     self.assertEqual(by_name['GateImage']['ParameterValue'], 'ami-' + region)
                     self.assertEqual(by_name['VpcId']['ParameterValue'], 'vpc-' + region)
@@ -951,6 +955,11 @@ shared_usd_per_month=1
         gate, gpu = cast(list[str], request['PolicyInputList'])
         self.assertNotIn('Fn::', gate + gpu)
         self.assertIn('iam:PassRole', gate)
+        statements = ledger.rows(ledger.mapping(cast(object, json.loads(gate))), 'Statement')
+        actions = ['ec2:DescribeImages', 'ec2:DescribeSnapshots']
+        image_reads, = (row for row in statements if row['Action'] == actions)
+        self.assertEqual(image_reads, {'Effect': 'Allow', 'Action': actions, 'Resource': '*',
+                                      'Condition': {'StringEquals': {'aws:RequestedRegion': list(GATE_IMAGE_READ_REGIONS)}}})
         self.assertIn('ec2:DescribeInstanceTypeOfferings', gpu)
         self.assertIn(OWNER.iam('instance-profile/' + GATE_BUCKET), gate)
         self.assertIn('arn:aws:ec2:us-east-2::image/ami-home', gate)

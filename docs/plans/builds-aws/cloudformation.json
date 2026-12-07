@@ -57,6 +57,10 @@
       "Type": "CommaDelimitedList",
       "Default": ""
     },
+    "GateImageReadRegions": {
+      "Type": "CommaDelimitedList",
+      "Default": ""
+    },
     "GateGpuBucketArns": {
       "Type": "CommaDelimitedList",
       "Default": "arn:aws:s3:::cloud-claude-gate-unconfigured-"
@@ -926,6 +930,21 @@
                 "ec2:DescribeInstances"
               ],
               "Resource": "*"
+            },
+            {
+              "Effect": "Allow",
+              "Action": [
+                "ec2:DescribeImages",
+                "ec2:DescribeSnapshots"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "StringEquals": {
+                  "aws:RequestedRegion": {
+                    "Ref": "GateImageReadRegions"
+                  }
+                }
+              }
             },
             {
               "Effect": "Allow",
