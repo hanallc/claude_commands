@@ -5034,7 +5034,7 @@ def print_retirement(local: CheckedLocalTip, origin: OriginBranchAbsent | Origin
         print("absent")
 
 class _FinishedWorktrees(Protocol):
-    def main(self, arguments: list[str]) -> int: ...
+    def make_refusal(self, repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot) -> str: ...
 
     def finish_command(self, path: Path) -> int: ...
 
@@ -5243,9 +5243,12 @@ def main() -> int:
             case "retire":
                 retire(cast(str, arguments.unit))
             case "make":
-                # One make path: the idle-worktree refusal runs before each new worktree.
-                return _finished_worktrees().main([cast(str, arguments.repo), cast(str, arguments.unit),
-                                                   cast(str, arguments.short_name)])
+                repo, unit, short_name = cast(str, arguments.repo), cast(str, arguments.unit), cast(str, arguments.short_name)
+                snapshot = staff_record()
+                if refusal := _finished_worktrees().make_refusal(repo, unit, short_name, snapshot):
+                    print(refusal, file=sys.stderr)
+                    return 1
+                print(make(repo, unit, short_name, snapshot))
             case "finish":
                 return _finished_worktrees().finish_command(cast(Path, arguments.path))
             case "move":

@@ -2576,7 +2576,12 @@ for path in paths:
             occupied = self.command(new, [*make, "retry"])
             self.assertEqual(occupied.returncode, 1, occupied.stdout + occupied.stderr)
             self.assertIn("editable repository destination is occupied", occupied.stderr)
-            made = self.command(new, [*make, "another"])
+            # The landed retry tree is idle: make names it until it is gone.
+            idle = self.command(new, [*make, "another"])
+            self.assertEqual(idle.returncode, 1, idle.stdout + idle.stderr)
+            self.assertIn(f"worktrees.py finish {new}", idle.stderr)
+            _ = self.git(main, "worktree", "remove", str(new))
+            made = self.command(main, [*make, "another"])
             self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
             self.assertTrue((destinations / "another/target").is_symlink())
 
@@ -6216,8 +6221,16 @@ raise SystemExit(2)
                                           layout, owner="demo", merge_branch="integration")
         _ = (layout.output / "artifact").write_text("build output")
         _ = self.on_main(tree, branch)
+        build, read_guard = self.root / "build", removal_guard.read
 
-        result = self.finish_worktree(tree)
+        def fixture_guard(*, names: removal_guard.KnownNames | None = None, allow_missing_root: bool = False,
+                          **_fixed: object) -> removal_guard.RemovalGuard:
+            # The fixture build root replaces /build and the mount table.
+            return read_guard(build_top=build, names=names, allow_missing_root=allow_missing_root,
+                              mount_reader=lambda: (Path("/"), build))
+
+        with patch.object(removal_guard, "read", fixture_guard):
+            result = self.finish_worktree(tree)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(os.path.lexists(layout.output))

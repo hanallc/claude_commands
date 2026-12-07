@@ -402,7 +402,7 @@ Other scan failures let worktree creation proceed.
 It skips the main checkout, staff home worktrees, other units' checkouts, and checkouts with unreadable ownership records.
 A retry for a registered checkout can proceed.
 The refusal prints `worktrees.py finish <path>` for each finished path.
-`worktrees.py make` takes the same path. [Worktrees](worktrees.md) describes finish.
+`worktrees.py make` runs the same check. [Worktrees](worktrees.md) describes finish.
 Record its result before you remove the worktree.
 
 `config/copies.conf` permits both original-worktree helpers.

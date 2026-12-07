@@ -432,11 +432,24 @@ def main(arguments: list[str]) -> int:
             subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1
-    print(f"{unit} has an idle worktree. Finish it before you make a new one:", file=sys.stderr)
-    for path in finished:
-        print(f"~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish {shlex.quote(str(path))}",
-              file=sys.stderr)
+    print(idle_refusal(unit, finished), file=sys.stderr)
     return 1
+
+
+def idle_refusal(unit: str, finished: tuple[Path, ...]) -> str:
+    """Name each idle worktree of the unit with its finish command."""
+    return "\n".join((f"{unit} has an idle worktree. Finish it before you make a new one:",
+                      *(f"~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish {shlex.quote(str(path))}"
+                        for path in finished)))
+
+
+def make_refusal(repo: str, unit: str, short_name: str, snapshot: staff.StaffSnapshot) -> str:
+    """The refusal of `worktrees.py make` while the unit has an idle worktree, or nothing."""
+    source = build_folders.verified_main_checkouts().get(repo)
+    if source is None:
+        return ""
+    finished = finished_worktrees(source, build_folders.worktree_path(repo, unit, short_name).resolve(), unit, snapshot)
+    return idle_refusal(unit, finished) if finished else ""
 
 
 if __name__ == "__main__":
