@@ -8,15 +8,56 @@ import unittest
 from unittest import mock
 import json
 import shutil
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import cast
+
+from scripts.accounts import refusals
 from scripts.lib import conf
+from scripts.production import staff
+from scripts.production.staff_test_support import fixture_member
 from scripts.whoami import agent_accounts
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert, quota_state
 
 setUpModule = support.setUpModule
+
+
+class ManualQuotaAcceptanceTests(support.CodexZeroEpisodeFixture):
+    def test_receipt_from_previous_account_keeps_wait_on_first_delivery_and_retry(self) -> None:
+        name = support.manual_role_name("unit")
+        runner = fixture_member("showrunner", name=support.manual_role_name("runner"))
+        unit = fixture_member("unit", name=name, parent=runner.id)
+        codex2 = self.root / ".codex"
+        codex3 = self.root / ".codex3"
+        self.assertEqual(agent_accounts.codex_home_role_label(codex2), "codex2")
+        self.assertEqual(agent_accounts.codex_home_role_label(codex3), "codex3")
+        snapshot = staff.authority_snapshot()
+        accepted = replace(unit, home=staff.SessionHome(codex2), delivery_receipts={f"{name}-assignment": self.now})
+        rows = tuple(accepted if row.id == unit.id else row for row in snapshot.rows)
+        _ = (self.root / "staff.json").write_text(replace(snapshot, rows=rows).encode())
+        moved = staff.set_home(unit.id, staff.SessionHome(codex3))
+        self.assertEqual(moved, replace(accepted, home=staff.SessionHome(codex3)))
+
+        self.select_units("claude3")
+        _ = self.note(1, "off")
+        self.phone.return_value = quota_alert.PushFailed("fixture phone offline")
+        reset = quota_alert.reset_display(refusals.KnownReset(self.now + timedelta(days=2)))
+        title = f"codex1 is empty; workers wait for Codex capacity until {reset}"
+
+        with support.manual_quota_role(name), mock.patch("socket.gethostname", return_value="mac"):
+            log = self.alert()
+            push, = self.zero_pushes()
+            self.assertEqual(push.id, "quota.codex_workers_stay")
+            self.assertEqual(push.title, title)
+            self.assertIn(f"quota zero codex1: {title}", log)
+            retry = support.run_quota_entry(self, "mac", "timer")
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn(f"quota zero codex1: {title}", retry.stdout)
+        self.assertIn(f"phone quota.codex_workers_stay: {title}", retry.stdout)
+        self.assertIn("quota phone codex1 -> user: sent", retry.stdout)
 
 
 class QuotaAlertTests(support.SeededQuotaReminderFixture):
