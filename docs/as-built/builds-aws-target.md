@@ -1802,7 +1802,7 @@ The plan identity policy grants both read actions in `ReadSetupInputs`.
 It terminates boxes before it deletes their regional stacks.
 Then it deletes copied images, the Ohio CPU gate image, and their snapshots.
 `remove-images` switches the home gates to the official image and deletes the Ohio CPU image and snapshot.
-It keeps regional stacks and copied images.
+It keeps regional stacks and copied images. The next approved `up` removes those CPU copies unless it selects replacements.
 Copied image records permit cleanup after an interrupted deployment.
 
 ### Deploy the CPU gate image
@@ -1821,10 +1821,12 @@ scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resour
 ```
 
 `gate-image` registers one AMI in Ohio and saves its identity in `cpu-gate-image.json`.
+It records the Ohio snapshot cost in the fixed inventory at registration.
 Approved `up` reads the source snapshot's full stored bytes and the current Standard snapshot rate for each configured region.
 It prints the monthly cost of one full copy in each region before it requests a copy.
 It stops if a copy costs more than USD 0.50 per month or the required size or price is unavailable.
-It adds the estimated snapshot costs to the fixed inventory before it checks the account spending guard.
+It checks the account spending guard before each copy request.
+It records each regional snapshot cost when AWS confirms the copy request.
 This estimate covers Standard snapshot storage.
 The source snapshot size comes from `FullSnapshotSizeInBytes`.
 The AWS Price List provides each regional rate.

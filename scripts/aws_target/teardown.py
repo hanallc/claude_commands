@@ -595,6 +595,7 @@ class AllSavedImages:
 @dataclass(frozen=True)
 class SupersededCpuImages:
     keep: frozenset[tuple[str, str]]
+    preserve_home: bool = False
 
 
 @dataclass(frozen=True)
@@ -616,7 +617,8 @@ def remove_regional_images(api: AwsCli, directory: Path,
         if isinstance(scope, HomeCpuImages) and (row.get('cpu_gate') is not True or region != api.region):
             continue
         if isinstance(scope, SupersededCpuImages) and (
-                row.get('cpu_gate') is not True or (region, str(row.get('image', ''))) in scope.keep):
+                row.get('cpu_gate') is not True or (region, str(row.get('image', ''))) in scope.keep
+                or scope.preserve_home and region == api.region):
             continue
         changed = remove_saved_image(api.in_region(region), image_path, images, identity, scope) or changed
     return changed
@@ -713,9 +715,9 @@ def cpu_snapshot_cost_name(region: str, release: str) -> str:
     return f'cpu-gate-snapshot:{region}:{release}'
 
 
-def record_cpu_snapshot_costs(directory: Path, at: int, planned: Mapping[str, Decimal], *,
-                              legacy_image_removed: bool = False) -> None:
-    """Keep the cost of each recorded or planned CPU snapshot in the fixed inventory."""
+def record_cpu_snapshot_costs(directory: Path, clock: Callable[[], float], confirmed: Mapping[str, Decimal], *,
+                              pause: Callable[[float], None] = time.sleep, legacy_image_removed: bool = False) -> None:
+    """Keep the cost of each confirmed CPU snapshot in the fixed inventory."""
     path = directory / 'regional-images.json'
     saved = remote.read_record(path) if path.exists() else {}
     retained = {cpu_snapshot_cost_name(ledger.text(row, 'region'), ledger.text(row, 'release'))
@@ -728,9 +730,13 @@ def record_cpu_snapshot_costs(directory: Path, at: int, planned: Mapping[str, De
     resources = {item.name: item.usd_per_month for item in previous.resources
                  if (not item.name.startswith('cpu-gate-snapshot:') or item.name in retained)
                  and not (legacy_image_removed and item.name == 'gate-image')}
-    resources.update(planned)
+    resources.update(confirmed)
     if resources != {item.name: item.usd_per_month for item in previous.resources}:
-        book.record_inventory(ledger.ResourceInventory(at,
+        now = clock()
+        if previous.at == int(now):
+            # The ledger allows one inventory per second.
+            pause(previous.at + 1 - now)
+        book.record_inventory(ledger.ResourceInventory(int(clock()),
             tuple(ledger.PricedResource(name, price) for name, price in resources.items()),
             'gate image removed' if legacy_image_removed else 'gate deployment',
             builder_removed=previous.builder_removed))
@@ -758,14 +764,14 @@ def remove_gate_images(api: AwsCli, directory: Path, clock: Callable[[], float])
     try:
         original = _gate_image_folder_identity(folder)
     except FileNotFoundError:
-        record_cpu_snapshot_costs(directory, int(clock()), {})
+        record_cpu_snapshot_costs(directory, clock, {})
         return False
     except (OSError, RuntimeError, ValueError) as error:
         print(f'kept for a manual removal list: {folder} (teardown, {error})')
         return GateImageRemovalRefused(str(error))
     from scripts.aws_target.gate_box import GATE_IMAGE_OWNER_TAG
     _ = box.cleanup_images(api, {}, GATE_IMAGE_OWNER_TAG)
-    record_cpu_snapshot_costs(directory, int(clock()), {}, legacy_image_removed=True)
+    record_cpu_snapshot_costs(directory, clock, {}, legacy_image_removed=True)
     try:
         if _gate_image_folder_identity(folder) != original:
             raise ValueError('the gate-image directory changed during teardown')

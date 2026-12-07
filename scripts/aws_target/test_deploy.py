@@ -12,6 +12,7 @@ from functools import lru_cache
 from hashlib import sha256
 from io import StringIO
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -3102,6 +3103,14 @@ sys.exit(7)
         }))
         return result, name, tools
 
+    @staticmethod
+    def cpu_snapshot_quote(region: str, rate: str) -> dict[str, object]:
+        quote = {'unit': 'GB-Mo', 'beginRange': '0', 'endRange': 'Inf', 'pricePerUnit': {'USD': rate}}
+        return {'PriceList': [json.dumps({
+            'product': {'attributes': {'regionCode': region, 'usagetype': 'FIX-EBS:SnapshotUsage'}},
+            'terms': {'OnDemand': {'fixture': {'priceDimensions': {'fixture': quote}}}},
+        })]}
+
     def test_gate_up_prices_replacement_images_before_copy_and_removes_old_images_after_publication(self) -> None:
         west = 'us-west-2'
         east = 'us-east-2'
@@ -3127,19 +3136,29 @@ sys.exit(7)
         assert base is not None
         book = ledger.CostLedger(self.state)
         planned = {teardown.cpu_snapshot_cost_name(region, old_release): Decimal('0.40') for region in (east, west)}
-        teardown.record_cpu_snapshot_costs(self.state, self.now, planned)
+        teardown.record_cpu_snapshot_costs(self.state, subject.clock, planned)
         self.set_clock(self.now + 1)
+
+        def advance(seconds: float) -> None:
+            self.set_clock(self.now + math.ceil(seconds))
+
+        subject.pause = advance
         calls: list[tuple[str, str]] = []
         attempts: dict[str, str] = {}
-        deleted: set[str] = set()
+        deleted: list[str] = []
         policy: set[str] = {'ami-old-east', 'ami-old-west'}
         pending_policy: set[str] = set()
+        home_cost = teardown.cpu_snapshot_cost_name(east, name)
+        west_cost = teardown.cpu_snapshot_cost_name(west, name)
         rate = '0.051'
         registered = False
         copied = False
         stop_publish = True
         stop_narrow = False
         first_copy: list[tuple[str, str]] = []
+
+        def costs() -> dict[str, Decimal]:
+            return {row.name: row.usd_per_month for row in book.read_snapshot().inventories[-1].resources}
 
         def save_deployment(path: Path, record: dict[str, object]) -> None:
             if path == manifest and stop_publish and any(row.get('cpu_image') for row in ledger.rows(record, 'regions')):
@@ -3164,6 +3183,11 @@ sys.exit(7)
                                                       'Ebs': {'SnapshotId': 'snap-cpu-east', 'VolumeSize': 20}}]}]
                 elif region == west and 'ami-failed' in args:
                     rows = [{'ImageId': 'ami-failed', 'State': 'failed'}]
+                elif region == west and 'ami-missing' in args:
+                    return subprocess.CompletedProcess(args, 1, '',
+                        'An error occurred (InvalidAMIID.NotFound) when calling the DescribeImages operation: fixture gone')
+                elif any('tag:' in arg for arg in args):
+                    rows = []
                 elif '--image-ids' not in args:
                     if 'Name=name,Values=' + name in args:
                         rows = [{'ImageId': 'ami-cpu-west', 'BlockDeviceMappings': [
@@ -3174,9 +3198,12 @@ sys.exit(7)
                     rows = [{'Name': 'nixos-official', 'OwnerId': 'official-owner'}]
                 reply = {'Images': rows}
             elif operation == 'describe-snapshots':
+                if any('tag:' in arg for arg in args) and region == east:
+                    return subprocess.CompletedProcess(args, 0, '{"Snapshots":[]}', '')
                 if region == west:
-                    self.assertIn('Name=tag:CpuGateCopyToken,Values=' + next(iter(attempts)), args)
-                    return subprocess.CompletedProcess(args, 0, '{"Snapshots":[{"SnapshotId":"snap-failed"}]}', '')
+                    token = next(arg.split('Values=', 1)[1] for arg in args if 'CpuGateCopyToken' in arg)
+                    rows = [{'SnapshotId': 'snap-failed'}] if attempts[token] == 'ami-failed' else []
+                    return subprocess.CompletedProcess(args, 0, json.dumps({'Snapshots': rows}), '')
                 if '--snapshot-ids' in args:
                     self.assertEqual(args[args.index('--snapshot-ids') + 1], 'snap-cpu-east')
                 else:
@@ -3191,12 +3218,7 @@ sys.exit(7)
                 reply = {'ImageId': 'ami-cpu-east'}
             elif operation == 'get-products':
                 priced_region = next(arg.rsplit('=', 1)[1] for arg in args if 'Field=regionCode' in arg)
-                quote = {'unit': 'GB-Mo', 'beginRange': '0', 'endRange': 'Inf', 'pricePerUnit': {
-                    'USD': rate if priced_region == west else '0.043'}}
-                reply = {'PriceList': [json.dumps({
-                    'product': {'attributes': {'regionCode': priced_region, 'usagetype': 'FIX-EBS:SnapshotUsage'}},
-                    'terms': {'OnDemand': {'fixture': {'priceDimensions': {'fixture': quote}}}},
-                })]}
+                reply = self.cpu_snapshot_quote(priced_region, rate if priced_region == west else '0.043')
             elif operation == 'describe-vpcs':
                 reply = {'Vpcs': [{'VpcId': 'vpc-west'}]}
             elif operation == 'copy-image':
@@ -3206,18 +3228,27 @@ sys.exit(7)
                 token = args[args.index('--client-token') + 1]
                 if not attempts:
                     first_copy.extend(calls)
-                    amounts = {row.name: row.usd_per_month for row in book.read_snapshot().inventories[-1].resources}
-                    self.assertEqual(amounts[teardown.cpu_snapshot_cost_name(east, name)], Decimal('0.43'))
-                    self.assertEqual(amounts[teardown.cpu_snapshot_cost_name(west, name)], Decimal('0.50'))
+                    amounts = costs()
+                    self.assertEqual(amounts[home_cost], Decimal('0.43'))
+                    self.assertNotIn(west_cost, amounts)
                     self.assertTrue(planned.keys() <= amounts.keys())
                     attempts[token] = 'ami-failed'
                     return subprocess.CompletedProcess(args, 1, '', 'fixture lost the first copy reply')
-                reply = {'ImageId': attempts.setdefault(token, 'ami-cpu-west')}
+                reply = {'ImageId': attempts.setdefault(token, 'ami-missing' if len(attempts) == 1 else 'ami-cpu-west')}
             elif operation == 'wait' and 'ami-failed' in args:
+                self.assertEqual(costs()[west_cost], Decimal('0.50'))
                 return subprocess.CompletedProcess(args, 1, '', 'fixture copy failed')
+            elif operation == 'wait' and 'ami-missing' in args:
+                return subprocess.CompletedProcess(args, 1, '', 'fixture copy disappeared')
             elif operation == 'wait' and 'ami-cpu-west' in args:
                 copied = True
                 reply = {}
+            elif region == east and operation == 'get-template':
+                reply = {'TemplateBody': json.loads(deploy.TEMPLATE.read_bytes())}
+            elif region == east and operation == 'describe-stacks':
+                reply = {'Stacks': [{'Parameters': [{'ParameterKey': 'GateRegionImages', 'ParameterValue': ','.join(
+                    f'arn:aws:ec2:{east if resource.endswith("-east") else west}::image/{resource}'
+                    for resource in sorted(policy))}]}]}
             elif region == east and operation == 'create-change-set':
                 parameters = ledger.rows({'rows': json.loads(args[args.index('--parameters') + 1])}, 'rows')
                 arns = next(ledger.text(row, 'ParameterValue') for row in parameters if row['ParameterKey'] == 'GateRegionImages')
@@ -3241,11 +3272,14 @@ sys.exit(7)
                 prefix = 'ami' if operation == 'deregister-image' else 'snap'
                 resource = args[args.index(target) + 1]
                 self.assertNotIn(resource, deleted)
-                deleted.add(resource)
-                if resource != f'{prefix}-failed':
+                deleted.append(resource)
+                if resource.startswith(f'{prefix}-old-'):
                     self.assertEqual([row['cpu_image'] for row in ledger.rows(remote.read_record(manifest), 'regions')],
                                      ['ami-cpu-east', 'ami-cpu-west'])
                     self.assertEqual(resource, f'{prefix}-old-{"east" if region == east else "west"}')
+                if resource in ('ami-cpu-west', 'snap-cpu-west'):
+                    self.assertNotIn('ami-cpu-west', policy)
+                    self.assertNotIn('cpu_image', ledger.rows(remote.read_record(manifest), 'regions')[1])
                 reply = {}
             else:
                 return base.execute(args, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
@@ -3255,6 +3289,7 @@ sys.exit(7)
         with (mock.patch.object(subject, '_api', return_value=api),
               mock.patch.object(cloud_gate, 'save', side_effect=save_deployment)):
             self.assertTrue(subject.cpu_gate_image(result, approve_resources=True))
+            self.assertEqual(costs()[home_cost], Decimal('0.43'))
             with redirect_stdout(StringIO()) as refused, self.assertRaisesRegex(deploy.DeploymentRefused, '0.50 USD'):
                 _ = subject.gate_up(approve_resources=True)
             self.assertIn('10,737,418,240 stored bytes', refused.getvalue())
@@ -3263,18 +3298,25 @@ sys.exit(7)
             self.assertEqual(remote.read_record(manifest), old)
             rate = '0.05'
             limit = conf.read(self.settings).text('monthly_limit_usd')
-            text_setting(self.settings, 'monthly_limit_usd', '0.01')
-            with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'monthly_limit'):
-                _ = subject.gate_up(approve_resources=True)
-            self.assertNotIn(('copy-image', west), calls)
-            text_setting(self.settings, 'monthly_limit_usd', limit)
-            for interruption in ('lost the first copy reply', 'copy failed', 'stops before publishing the CPU images'):
+            with self.subTest(interruption='guard refuses the first copy'):
+                before_guard = book.read_snapshot().inventories
+                text_setting(self.settings, 'monthly_limit_usd', '0.01')
+                with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'monthly_limit'):
+                    _ = subject.gate_up(approve_resources=True)
+                self.assertNotIn(('copy-image', west), calls)
+                self.assertNotIn(west_cost, costs())
+                self.assertEqual(book.read_snapshot().inventories, before_guard)
+                text_setting(self.settings, 'monthly_limit_usd', limit)
+            for interruption in ('lost the first copy reply', 'copy failed', 'copy disappeared',
+                                 'stops before publishing the CPU images'):
                 with (self.subTest(interruption=interruption), redirect_stdout(StringIO()),
                       self.assertRaisesRegex((OSError, aws_target.AwsUnavailable), interruption)):
                     _ = subject.gate_up(approve_resources=True)
                 self.assertEqual(remote.read_record(manifest), old)
-            self.assertEqual(len(attempts), 2)
-            self.assertEqual(calls.count(('copy-image', west)), 3)
+                if interruption == 'lost the first copy reply':
+                    self.assertNotIn(west_cost, costs())
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual(calls.count(('copy-image', west)), 4)
             self.assertTrue({'ami-old-east', 'ami-old-west', 'ami-cpu-east', 'ami-cpu-west'} <= policy)
             stop_publish = False
             stop_narrow = True
@@ -3298,10 +3340,25 @@ sys.exit(7)
         self.assertEqual([row['image'] for row in ledger.rows(remote.read_record(manifest), 'regions')],
                          [settings.ami_id, 'ami-official-west'])
         self.assertEqual(set(remote.read_record(images)), {f'{east}:ami-cpu-east', f'{west}:ami-cpu-east', f'{west}:ami-fixture'})
-        for region in (east, west):
-            self.assertLess(calls.index(('deregister-image', region)), calls.index(('delete-snapshot', region)))
-        self.assertEqual(deleted, {'ami-failed', 'snap-failed', 'ami-old-east', 'snap-old-east', 'ami-old-west', 'snap-old-west'})
-        self.assertFalse(planned.keys() & {row.name for row in book.read_snapshot().inventories[-1].resources})
+        for suffix in ('east', 'west'):
+            self.assertLess(deleted.index(f'ami-old-{suffix}'), deleted.index(f'snap-old-{suffix}'))
+        self.assertEqual(set(deleted), {'ami-failed', 'snap-failed', 'ami-old-east', 'snap-old-east', 'ami-old-west', 'snap-old-west'})
+        self.assertFalse(planned.keys() & costs().keys())
+        with (self.subTest(action='remove-images then up'), mock.patch.object(subject, '_api', return_value=api),
+              redirect_stdout(StringIO())):
+            self.set_clock(self.now + 1)
+            self.assertTrue(subject.remove_images(approve_destroy=True))
+            self.assertIn('ami-cpu-west', policy)
+            self.assertEqual(ledger.rows(remote.read_record(manifest), 'regions')[1]['cpu_image'], 'ami-cpu-west')
+            self.assertEqual(costs()[west_cost], Decimal('0.50'))
+            self.set_clock(self.now + 1)
+            self.assertTrue(subject.gate_up(approve_resources=True))
+            self.assertEqual(policy, {'ami-official-west'})
+            self.assertEqual([row['image'] for row in ledger.rows(remote.read_record(manifest), 'regions')],
+                             [settings.ami_id, 'ami-official-west'])
+            self.assertEqual(set(remote.read_record(images)), {f'{west}:ami-fixture'})
+            self.assertTrue({'ami-cpu-east', 'snap-cpu-east', 'ami-cpu-west', 'snap-cpu-west'} <= set(deleted))
+            self.assertNotIn(west_cost, costs())
 
     def test_cpu_gate_image_recovers_or_removes_an_interrupted_upload_and_registration(self) -> None:
         subject, commands = self.gate_fixture()
@@ -3338,9 +3395,16 @@ sys.exit(7)
             elif operation == 'describe-images':
                 reply = {'Images': [image] if image else []}
             elif operation == 'describe-snapshots':
-                self.assertIn('Name=description,Values=' + name, args)
-                reply = {'Snapshots': [{'SnapshotId': snapshot, 'State': state}
-                                       for snapshot, state in snapshots.items()]}
+                if '--snapshot-ids' in args:
+                    snapshot = args[args.index('--snapshot-ids') + 1]
+                    reply = {'Snapshots': [{'SnapshotId': snapshot, 'State': snapshots[snapshot],
+                                            'FullSnapshotSizeInBytes': 2**30, 'StorageTier': 'standard'}]}
+                else:
+                    self.assertIn('Name=description,Values=' + name, args)
+                    reply = {'Snapshots': [{'SnapshotId': snapshot, 'State': state}
+                                           for snapshot, state in snapshots.items()]}
+            elif operation == 'get-products':
+                reply = self.cpu_snapshot_quote(settings.region, '0.043')
             elif operation == 'wait' and 'snapshot-completed' in args:
                 snapshot = args[args.index('--snapshot-ids') + 1]
                 self.assertIn(snapshot, submitted)

@@ -106,8 +106,7 @@ def snapshot_monthly_rate(api: AwsCli, region: str) -> Decimal:
     return rates[0]
 
 
-def check_cpu_gate_copy_cost(api: AwsCli, snapshot: str, regions: Sequence[str]) -> dict[str, Decimal]:
-    """Check every region before deployment copies an image."""
+def cpu_gate_snapshot_bytes(api: AwsCli, snapshot: str) -> int:
     rows = ledger.rows(api.call('describe-snapshots', '--snapshot-ids', snapshot), 'Snapshots')
     if (len(rows) != 1 or rows[0].get('SnapshotId') != snapshot or rows[0].get('State') != 'completed'
             or rows[0].get('StorageTier') != 'standard'):
@@ -115,6 +114,12 @@ def check_cpu_gate_copy_cost(api: AwsCli, snapshot: str, regions: Sequence[str])
     stored_bytes = ledger.nonnegative_integer(rows[0], 'FullSnapshotSizeInBytes', unit=' bytes')
     if stored_bytes == 0:
         raise DeploymentRefused('AWS reported an empty CPU gate snapshot')
+    return stored_bytes
+
+
+def check_cpu_gate_copy_cost(api: AwsCli, snapshot: str, regions: Sequence[str]) -> dict[str, Decimal]:
+    """Check every region before deployment copies an image."""
+    stored_bytes = cpu_gate_snapshot_bytes(api, snapshot)
     gib = Decimal(stored_bytes) / 2**30
     print(f'CPU gate snapshot {snapshot}: {stored_bytes:,} stored bytes ({gib:.3f} GiB)', flush=True)
     prices: dict[str, Decimal] = {}
@@ -1789,11 +1794,14 @@ class Deployment:
                 teardown.deregister_saved_image(api, ledger.text(images[0], 'ImageId'))
                 images = ()
             if images:
-                image = ledger.text(images[0], 'ImageId')
                 snapshot = cpu_gate_snapshot(images[0], settings.root_device_name)
             else:
                 _ = self._guard()
                 snapshot = self._cpu_gate_upload(api, built, name, ledger.text(tools, 'revision'), timeout)
+            monthly = Decimal(cpu_gate_snapshot_bytes(api, snapshot)) / 2**30 * snapshot_monthly_rate(api, settings.region)
+            if images:
+                image = ledger.text(images[0], 'ImageId')
+            else:
                 image = ledger.text(api.call('register-image', '--name', name, '--description', description,
                     '--architecture', 'x86_64', '--virtualization-type', 'hvm', '--ena-support',
                     '--boot-mode', built.boot_mode, '--imds-support', 'v2.0',
@@ -1801,6 +1809,7 @@ class Deployment:
                     f'DeviceName={settings.root_device_name},Ebs={{SnapshotId={snapshot},VolumeType=gp3,DeleteOnTermination=true}}'),
                     'ImageId')
             self._record_cpu_gate_image(settings.region, image, image, name, (snapshot,))
+            self._record_cpu_snapshot_cost(settings.region, name, monthly)
             _ = api.call('wait', 'image-available', '--image-ids', image, timeout_s=timeout)
             _ = self._cpu_gate_source(api, settings, account, image, name, tools)
             write_text_atomic(self.directory / CPU_GATE_IMAGE_STATE,
@@ -1883,6 +1892,11 @@ class Deployment:
             _ = saved.pop(f'{region}:upload:{release}', None)
         saved[identity] = row
         write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
+
+    def _record_cpu_snapshot_cost(self, region: str, release: str, monthly: Decimal) -> None:
+        teardown.record_cpu_snapshot_costs(self.directory, self.clock, {
+            teardown.cpu_snapshot_cost_name(region, release): monthly,
+        }, pause=self.pause)
 
     @staticmethod
     def _refuse_hana_stack_instance(api: AwsCli, stack: str) -> None:
@@ -2800,7 +2814,8 @@ class Deployment:
                 _ = self._discard_change_set(api, stack_id, name)
 
     def regional_image(self, api: AwsCli, settings: DeploymentSettings, region: str,
-                       *, home_image: dict[str, object] | None = None) -> str:
+                       *, home_image: dict[str, object] | None = None,
+                       cpu_snapshot_monthly: Decimal | None = None) -> str:
         """Find the matching release or retain a copied image for recovery."""
         target = api.in_region(region)
         source = home_image
@@ -2817,6 +2832,8 @@ class Deployment:
             image = ledger.text(images[0], 'ImageId')
             if cpu_gate and not isinstance(self.mode, plan_run.PlanRun):
                 self._record_cpu_gate_image(region, settings.ami_id, image, name, teardown.image_snapshots(images[:1]))
+                if cpu_snapshot_monthly is not None:
+                    self._record_cpu_snapshot_cost(region, name, cpu_snapshot_monthly)
             return image
         path = self.directory / 'regional-images.json'
         saved = remote.read_record(path) if path.exists() else {}
@@ -2832,17 +2849,27 @@ class Deployment:
         row: dict[str, object] = ledger.mapping(saved.get(identity, {'region': region}))
         if cpu_gate and 'image' in row:
             if not row.get('copy_failed'):
-                matches = ledger.rows(target.call('describe-images', '--image-ids', ledger.text(row, 'image')), 'Images')
-                if matches and matches[0].get('State') in ('failed', 'error', 'invalid', 'deregistered'):
-                    row['copy_failed'] = True
+                try:
+                    matches = ledger.rows(target.call('describe-images', '--image-ids', ledger.text(row, 'image')), 'Images')
+                except AwsUnavailable as error:
+                    if aws_error_code(error, operation='DescribeImages') != 'InvalidAMIID.NotFound':
+                        raise
+                    row.update(copy_failed=True, deregistered=True)
+                else:
+                    if matches and matches[0].get('State') in ('failed', 'error', 'invalid', 'deregistered'):
+                        row['copy_failed'] = True
+                if row.get('copy_failed'):
                     write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
             if row.get('copy_failed'):
                 _ = teardown.remove_saved_image(target, path, saved, identity, teardown.AllSavedImages())
+                teardown.record_cpu_snapshot_costs(self.directory, self.clock, {}, pause=self.pause)
                 row = {'region': region}
         if 'image' not in row:
             tag: tuple[str, ...] = ()
             token = sha256(identity.encode()).hexdigest()
             if cpu_gate:
+                if cpu_snapshot_monthly is None:
+                    raise DeploymentRefused('The CPU gate snapshot price is missing')
                 _ = self._guard()
                 token = str(row.setdefault('copy_token', uuid4().hex))
                 row.update(cpu_gate=True, release=name)
@@ -2857,6 +2884,8 @@ class Deployment:
             saved[identity] = row
             write_text_atomic(path, json.dumps(saved, sort_keys=True) + '\n')
         image = ledger.text(row, 'image')
+        if cpu_gate and cpu_snapshot_monthly is not None:
+            self._record_cpu_snapshot_cost(region, name, cpu_snapshot_monthly)
         _ = target.call('wait', 'image-available', '--image-ids', image,
                        timeout_s=conf.read(self.settings_path).whole('stack_wait_timeout_s'))
         return image
@@ -2876,6 +2905,7 @@ class Deployment:
         image = ledger.text(registered, 'image')
         source = self._cpu_gate_source(api, settings, account, image, ledger.text(registered, 'name'), tools)
         snapshot = cpu_gate_snapshot(source, settings.root_device_name)
+        monthly: dict[str, Decimal] = {}
         if not isinstance(self.mode, plan_run.PlanRun):
             root_gib = ledger.nonnegative_integer(ledger.mapping(ledger.rows(source, 'BlockDeviceMappings')[0]['Ebs']),
                                                   'VolumeSize')
@@ -2884,13 +2914,11 @@ class Deployment:
             monthly = check_cpu_gate_copy_cost(api, snapshot, regions)
             name = ledger.text(source, 'Name')
             self._record_cpu_gate_image(settings.region, image, image, name, (snapshot,))
-            teardown.record_cpu_snapshot_costs(self.directory, int(self.clock()), {
-                'gate-shared': money(str(values.number('shared_usd_per_month'))),
-                **{teardown.cpu_snapshot_cost_name(region, name): price for region, price in monthly.items()},
-            })
+            self._record_cpu_snapshot_cost(settings.region, name, monthly[settings.region])
         cpu_settings = replace(settings, ami_id=image)
         return {settings.region: image, **{
-            region: self.regional_image(api, cpu_settings, region, home_image=source) for region in regions[1:]}}
+            region: self.regional_image(api, cpu_settings, region, home_image=source,
+                                        cpu_snapshot_monthly=monthly.get(region)) for region in regions[1:]}}
 
     def regional_network(self, api: AwsCli, settings: DeploymentSettings, region: str,
                          *, home_image: dict[str, object] | None = None) -> RegionalNetwork:
@@ -3447,11 +3475,12 @@ class Deployment:
                                                service='cloudformation'), 'Stacks')[0]
                     with step('up', 'removing superseded image permissions', self.settings_path):
                         self._gate_change(api, stack_id, template, gate_update_values(stack, parameters, known))
-            if cpu_images:
-                if teardown.remove_regional_images(api, self.directory,
-                        teardown.SupersededCpuImages(frozenset(cpu_images.items()))):
+            if cpu_images or not (self.directory / CPU_GATE_IMAGE_STATE).exists():
+                removal = teardown.SupersededCpuImages(frozenset(cpu_images.items()), preserve_home=not cpu_images)
+                if teardown.remove_regional_images(api, self.directory, removal):
                     print('CPU gate images: removed the old images and snapshots', flush=True)
-                teardown.record_cpu_snapshot_costs(self.directory, int(self.clock()), {})
+                shared_cost = {'gate-shared': money(str(values.number('shared_usd_per_month')))} if cpu_images else {}
+                teardown.record_cpu_snapshot_costs(self.directory, self.clock, shared_cost, pause=self.pause)
             print('cloud-gate: deployed')
             self._fill_prices()
             scaler_arn = f"arn:{partition}:iam::{account}:user/{outputs['ScalerUserName']}"
