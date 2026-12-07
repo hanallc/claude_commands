@@ -1790,7 +1790,7 @@ AWS failures still print the AWS error code and allow the next region's request.
 It uses `spot_quota_request_vcpus` from `cloud_gate.conf`.
 The configured request is 136 Standard Spot vCPUs per gate region.
 `lanes.claude-aws.claude_commands=8` in `build_targets.conf` limits concurrent cloud gates.
-`slots=9` in `cloud_gate.conf` limits the module count for one paired trial.
+`trial_module_limit=9` in `cloud_gate.conf` limits the module count for one paired trial.
 The same command requests G and VT Spot quota (`L-3819A6DF`) in each gate region from `regions`.
 A region in `spot_candidate_regions` only has no gate stack and gets no quota request.
 The GPU quota request uses `gpu_spot_quota_request_vcpus=32` for one GPU box up to 8xlarge.

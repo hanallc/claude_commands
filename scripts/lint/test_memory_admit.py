@@ -7080,7 +7080,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "build_admission.conf"
             _ = write_config_fixture(config.with_name("build_targets.conf"))
-            for key in ("estimate_refresh_seconds", "slot_gap_seconds", "program_first_peak_gib.cargo",
+            for key in ("estimate_refresh_seconds", "next_step_gap_seconds", "program_first_peak_gib.cargo",
                         "peak_history_share_percent", "progress_profile_sweep_seconds"):
                 invalid_values = (None, "invalid", "70") if key == "peak_history_share_percent" else (None, "invalid")
                 for bad in invalid_values:
@@ -7098,8 +7098,8 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
                         assert isinstance(repaired, gate.UsableAdmissionConfiguration)
                         if key == "estimate_refresh_seconds":
                             self.assertEqual(repaired.config.policy.timing.estimate_refresh_seconds, 7)
-                        elif key == "slot_gap_seconds":
-                            self.assertEqual(repaired.config.policy.timing.slot_gap_seconds, 7)
+                        elif key == "next_step_gap_seconds":
+                            self.assertEqual(repaired.config.policy.timing.next_step_gap_seconds, 7)
                         elif key == "peak_history_share_percent":
                             self.assertEqual(repaired.peak_history_share_percent, 7)
                         elif key == "progress_profile_sweep_seconds":
@@ -7118,7 +7118,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
 
     def test_invalid_policy_values_name_the_default_and_the_bad_input(self) -> None:
         baseline = admission_records.read_memory_config()
-        keys = ("slot_gap_seconds", "estimate_refresh_seconds", "recovery_start_seconds",
+        keys = ("next_step_gap_seconds", "estimate_refresh_seconds", "recovery_start_seconds",
                 "full_pressure_limit", "some_pressure_limit")
         for key in keys:
             for raw in (None, "abc", "-5", "nan", "inf", "0"):
@@ -7136,14 +7136,14 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
             self.assertIn(key, errors.getvalue())
 
     def test_one_config_read_supplies_slot_timing_pressure_and_service_intervals(self) -> None:
-        self.write_config(estimate_refresh_seconds="321", slot_gap_seconds="12",
+        self.write_config(estimate_refresh_seconds="321", next_step_gap_seconds="12",
                           recovery_start_seconds="7", full_pressure_limit="9", running_pass_seconds="3")
         registry = conf.read("build_targets")
         with patch.object(conf, "read", wraps=conf.read) as reader:
             config = admission_records.read_memory_config(registry=registry)
         reader.assert_called_once_with("build_admission")
         self.assertEqual(config.policy.timing.estimate_refresh_seconds, 321)
-        self.assertEqual(config.policy.timing.slot_gap_seconds, 12)
+        self.assertEqual(config.policy.timing.next_step_gap_seconds, 12)
         self.assertEqual(config.policy.timing.recovery_start_seconds, 7)
         self.assertEqual(config.policy.pressure.full_avg10_limit, 9)
         self.assertEqual(config.running_pass_seconds, 3)

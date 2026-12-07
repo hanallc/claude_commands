@@ -6462,7 +6462,7 @@ const refresh = createPageRefresh(tick);
         from scripts.mac_test import eligibility
 
         with PlacementFixture() as fixture:
-            fixture.configure(slot_gap_seconds=60)
+            fixture.configure(next_step_gap_seconds=60)
             _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=0\n")
             _ = fixture.run_pass()
             fixture.clock.advance(1)
@@ -6493,7 +6493,7 @@ const refresh = createPageRefresh(tick);
         from scripts.mac_test import eligibility
 
         with PlacementFixture() as fixture:
-            fixture.configure(slot_gap_seconds=60)
+            fixture.configure(next_step_gap_seconds=60)
             _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=1\n")
             _ = fixture.run_pass()
             _ = only_admitted(fixture.server.handle_request(fixture.request(step="test-affected")))

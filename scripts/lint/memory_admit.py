@@ -1982,7 +1982,7 @@ def ended_step_slot(row: Reservation, ended_at: float,
                                            since, row["pid"])
         lifetime = records.PlannedHold(ended_at, plan)
     elif isinstance(timing, AdmissionPolicy):
-        lifetime = records.TimedHold(ended_at + timing.timing.slot_gap_seconds)
+        lifetime = records.TimedHold(ended_at + timing.timing.next_step_gap_seconds)
     else:
         return NoEndedStepSlot()
     identity = reservation_identity(row)

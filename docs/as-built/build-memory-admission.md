@@ -692,7 +692,7 @@ New starts have five seconds of spacing through `recovery_start_seconds`.
 
 An ended step with another planned step retains its slot until the next grant.
 The service restores a planned slot when a restart completes a saved release.
-A request with no plan retains its slot for `slot_gap_seconds`, currently ten seconds.
+A request with no plan retains its slot for `next_step_gap_seconds`, currently ten seconds.
 A continuation reuses that slot without start spacing, even under pressure.
 A larger continuation requests only the extra memory before waiting runs.
 That extra requires sufficient room and clear readable pressure.
@@ -3058,7 +3058,7 @@ If one hold is insufficient, the queue tests holds from largest to smallest unti
 After `EndStepPlanRequest`, the service saves the end of the plan until the caller exits.
 Steps that receive a grant after the plan ends leave no hold.
 The Stage column shows the next step and the count, such as `step 2 of 4`.
-With no plan, the slot lasts for `slot_gap_seconds`, currently 10 seconds.
+With no plan, the slot lasts for `next_step_gap_seconds`, currently 10 seconds.
 A timed hold records its expiry. A planned hold records the end time of the previous step.
 The codec keeps the old `expires_at` field and uses the saved plan to identify the lifetime.
 The slot keeps the caller name from the reservation, including when a continuation claims the slot.
