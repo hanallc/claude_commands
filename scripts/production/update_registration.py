@@ -1668,8 +1668,28 @@ def file_studio_refusal_end(record: QuestionRecord, members: staff.StaffSnapshot
 
 
 def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
-    """Finish filing an open refusal in Studio."""
-    if record.status == "open" and "permission_refusals" in record.item and refusal_studio_item(record) is None:
+    """File an open refusal or finish a saved Studio close."""
+    from scripts.production import list_exchange, the_list
+
+    if "permission_refusals" not in record.item:
+        return
+    if record.status == "open":
+        if refusal_studio_item(record) is None:
+            _file_list_exchange(record, members, required=True)
+        return
+    if record.item.get("closed_by") != the_list.PAGE_SOURCE:
+        return
+    linked = refusal_studio_item(record, require_receipt=False)
+    if linked is None:
+        return
+    destination, item = linked
+    key = staff_question_source_key(record)
+    episode = staff_question_exchange_id(record.item)
+    prompt = next((exchange for exchange in item.filed_exchanges
+                   if exchange.source_key == key and exchange.exchange_id == episode
+                   and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE), None)
+    if prompt is not None and (prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                               or not the_list.confirmed_exchanges(key, destination, (prompt,))):
         _file_list_exchange(record, members, required=True)
 
 

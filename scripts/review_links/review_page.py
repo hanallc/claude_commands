@@ -2231,7 +2231,8 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
             body += ('<section class="response-answer"><h3>Answer from '
                      +names.html(item.owner, owner)+'</h3>'+timestamp+change_browser.answer_html(response.answer)+'</section>')
     elif isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
-        body = question_body(source.record.item, filed_followups, targets=inputs.item_targets, location=link_location)
+        question_location = link_location if studio_card else item_links.ItemLinkLocation.REVIEW_DIALOG
+        body = question_body(source.record.item, filed_followups, targets=inputs.item_targets, location=question_location)
         if isinstance(source, review_items.UnownedQuestionSource):
             body += '<p>No showrunner owns this question.</p>'
     elif isinstance(source, review_items.ChangeSource):
