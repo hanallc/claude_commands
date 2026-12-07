@@ -6823,6 +6823,18 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn('<div>Not recorded</div></details>', cleared)
         self.assertNotIn('<dt>Evidence</dt>', unchanged)
 
+    def test_late_mark_shows_after_the_owner_and_producer_orders(self) -> None:
+        """List 2495: nate's approved Late mark shows 20 minutes after his question, until it has an answer."""
+        item = self.add("Answer the question")
+        question = question_record.Question("Q1", NOW.isoformat(), "Why did the run stop?")
+        item = replace(item, questions=(question,))
+        late = '<span class="list-state state-blocked" data-question-late>Late</span>'
+        for minutes, shown in ((19, False), (20, True)):
+            with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=minutes)):
+                self.assertEqual(late in list_page.item_state_badges(item), shown, minutes)
+                answered = replace(question, answer=question_record.Answer("It ran out of disk.", NOW.isoformat()))
+                self.assertNotIn(late, list_page.item_state_badges(replace(item, questions=(answered,))))
+
     def test_answer_state_names_the_newest_answer_and_its_time(self) -> None:
         """List 2495 (List 2397): the status gives who gave the newest answer and when."""
         item = self.add("Show the newest answer")

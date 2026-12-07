@@ -885,8 +885,11 @@ def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None, *,
                       show_saved_answer: bool = True, location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY) -> str:
     """Show the marks and omit the state pill for a Blocked or Paused item."""
     hides_state = state_pill_hidden(item)
+    # List 2495: nate approved the Late mark (image 53eec4561609).
+    late = ('<span class="list-state state-blocked" data-question-late>Late</span>'
+            if location is ItemBadgeLocation.SUMMARY and the_list.question_late(item, the_list.now()) else '')
     if pill is not None and not hides_state:
-        return f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(pill.label)}</span>'
+        return f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(pill.label)}</span>' + late
     primary = primary_mark(item.state, item.marks)
     pills: list[str] = []
     if primary is not None:
@@ -898,7 +901,7 @@ def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None, *,
             continue
         answer = ' data-new-answer' if location is ItemBadgeLocation.SUMMARY and mark is the_list.ItemMark.NEW_ANSWER else ''
         pills.append(f'<span class="list-state {MARK_TONES[mark]}" data-item-mark{answer}>{mark.value}</span>')
-    return "".join(pills)
+    return "".join(pills) + late
 
 
 def state_note_html(item: the_list.ListItem) -> str:
@@ -3287,7 +3290,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
                      if prose_targets or inline_targets else '')
     sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
-    version_data = (item, mark, visibility, parked, sequence,
+    # The Late mark turns on with time alone, so the card version carries it.
+    version_data = (item, mark, visibility, parked, sequence, the_list.question_late(item, the_list.now()),
                     linked_review_versions, replies.read_data(), change_versions,
                     linked_picture_version(pictures, entry, today, names, progress.next_step), prose_version)
     # A new signing key needs fresh forms even when the item stays the same.
@@ -5524,6 +5528,7 @@ overflow-wrap:anywhere}
 .list-state-note.state-blocked{color:light-dark(#b42323,#ff7070)}
 .list-state-note.state-needs-me{color:light-dark(#835600,#edc46d)}
 .list-state.state-blocked{color:light-dark(#b42323,#ff7070);background:light-dark(#fde8e8,rgb(255 112 112/.13))}
+.list-state[data-question-late]{margin-left:4px}
 .list-state.state-paused{color:light-dark(#5b3fb0,#b49cff);background:light-dark(#efeafd,rgb(180 156 255/.13))}
 .list-state.state-answered{color:light-dark(#6a45c2,#af90ed);background:light-dark(#f1ecfd,rgb(175 144 237/.15))}
 .list-state.state-delivered{color:light-dark(#1d7a3c,#6fd08c);background:light-dark(#e5f6ea,rgb(111 208 140/.13))}

@@ -6670,6 +6670,15 @@ def _question_reminder_due(asked: datetime, moment: datetime) -> tuple[QuestionR
                  if moment >= due)
 
 
+def question_late(item: ListItem, moment: datetime) -> bool:
+    """List 2495: a question of nate is Late when the owner and the producer both had their order."""
+    if item.state is ItemState.CLOSED:
+        return False
+    return any(question.answer is None
+               and QuestionReminder.PRODUCER in _question_reminder_due(datetime.fromisoformat(question.asked_at), moment)
+               for question in item.questions)
+
+
 def _question_reminder_target(item: ListItem, question: question_record.Question, reminder: QuestionReminder,
                               keeper: staff.StaffId) -> staff.StaffId:
     if reminder is QuestionReminder.PRODUCER:
