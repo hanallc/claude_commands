@@ -589,6 +589,28 @@ class AccountRefreshServiceTests(AwsSettingsFixture):
     def test_service_starts_the_first_tick_at_once(self) -> None:
         self.assertEqual(self.tick_times(enabled=True)[0], 0)
 
+    def test_service_uses_saved_values_from_legacy_refresh_keys(self) -> None:
+        self.configure('account_refresh_interval_seconds=17\naccount_refresh_timeout_seconds=29')
+        settings = self.settings.read_text().replace('account_refresh_interval_seconds=', 'refresh_interval_s=')
+        settings = settings.replace('account_refresh_timeout_seconds=', 'refresh_timeout_s=')
+        current_keys = ('\n# whole: 1..\naccount_refresh_interval_seconds=31\n'
+                        + '# whole: 1..\naccount_refresh_timeout_seconds=43\n')
+        self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=off')
+        for current, interval, timeout in (('', 17, 29), (current_keys, 31, 43)):
+            with self.subTest(current_keys=bool(current)):
+                _ = self.settings.write_text(settings + current)
+                run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+                pause = mock.Mock()
+                keep_running = iter((True, False))
+                with conf.diagnostics(report=False) as warnings:
+                    self.assertEqual(aws_target.serve(self.settings, self.state, run=run, pause=pause,
+                        keep_running=keep_running.__next__, code_version=lambda: 'fixture'), 0)
+                self.assertEqual(warnings, [])
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.kwargs['timeout'], timeout)
+                self.assertEqual(pause.call_args_list, [mock.call(1)] * interval)
+                self.assertEqual(self.settings.read_text(), settings + current)
+
     def test_service_ends_the_pause_when_aws_turns_on(self) -> None:
         for second in (1, 4):
             with self.subTest(second=second):
