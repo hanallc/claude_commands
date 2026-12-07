@@ -22,7 +22,7 @@ import time
 from typing import Final, Literal, NotRequired, TypedDict, cast, get_args
 
 from scripts.buildlog.store import CLOUD_GATE_SOURCE
-from scripts.lib import conf
+from scripts.lib import cancellation, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
@@ -718,7 +718,40 @@ def write_gate_run(run: GateRun, executions: Sequence[Execution]) -> None:
             write_gate_folder_event(end, report_failure=False)
 
 
-def write_pass_invalidations(modules: Iterable[tuple[str, str]]) -> None:
+def module_failed_after(tree: str, since: datetime) -> bool:
+    """Check the Buildlog for a test module failure on this tree after the pass."""
+    from scripts.buildlog import index, store
+
+    # An imported gate can start in the month before it ends.
+    first_month = (since.astimezone(UTC).replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    tree_bytes = json.dumps(tree).encode()
+    for path in store.root().glob("*/????-??.jsonl"):
+        cancellation.check()
+        if path.stem < first_month:
+            continue
+        for row in store.streamed_rows(path, lambda line: tree_bytes in line):
+            if row.get("tree") != tree or row.get("dirty"):
+                continue
+            match row.get("kind"):
+                case "module_pass_invalidation":
+                    stamp = row.get("at")
+                    failed = bool(index.entries(row, "modules"))
+                case "gate_run":
+                    stamp = row.get("ended_at")
+                    failed = any(
+                        (module.get("suite"), module.get("module")) != TYPE_CHECK_JOB
+                        and type(module.get("status")) is int and module["status"] != 0
+                        and not module.get("restart") and not module.get("stop_reason")
+                        for module in index.entries(row, "modules")
+                    )
+                case _:
+                    continue
+            if failed and isinstance(stamp, str) and datetime.fromisoformat(stamp) > since:
+                return True
+    return False
+
+
+def write_pass_invalidations(modules: Iterable[tuple[str, str]], *, tree: str = "", at: float | None = None) -> None:
     """Record failed or incomplete modules that have no timing record."""
     failures = sorted(set(modules))
     if not failures:
@@ -730,6 +763,7 @@ def write_pass_invalidations(modules: Iterable[tuple[str, str]]) -> None:
         host = store.host_name()
         store.append_line(store.host_file(host, epoch), {
             "kind": "module_pass_invalidation", "v": record.RECORD_VERSION, "id": record.new_id(host, epoch),
+            "tree": tree, "at": datetime.fromtimestamp(epoch if at is None else at, UTC).isoformat(),
             "modules": [{"suite": suite, "module": module} for suite, module in failures],
         })
     except Exception as error:

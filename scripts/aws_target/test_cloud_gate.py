@@ -3595,13 +3595,17 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         cloud_gate.save(self.folder / 'launch.json', {})
         request: dict[str, object] = {'modules': modules, 'commit': 'commit', 'tree': 'tree'}
         cloud_gate.save(self.folder / 'request.json', request)
-        invalidated: list[tuple[str, str]] = []
-        with (mock.patch.object(gate_record, 'write_pass_invalidations', side_effect=invalidated.extend),
+        invalidated: list[tuple[tuple[str, str], str, float]] = []
+
+        def record_invalidations(modules: Iterable[tuple[str, str]], *, tree: str, at: float) -> None:
+            invalidated.extend((module, tree, at) for module in modules)
+
+        with (mock.patch.object(gate_record, 'write_pass_invalidations', side_effect=record_invalidations),
               mock.patch.object(cloud_gate, 'spot_pass_source', return_value=request)):
             lost = cloud_gate.lost_box(self.root, self.folder, aws_ended=True, head='commit', tree='tree')
         self.assertEqual((lost['commit'], lost['tree']), ('commit', 'tree'))
         self.assertEqual(lost['kept'], [{'module': 'scripts/fixture/test_a.py', 'seconds': 1.5}])
-        self.assertEqual(invalidated, [('fixture', 'test_b.py')])
+        self.assertEqual(invalidated, [(('fixture', 'test_b.py'), 'tree', (self.folder / 'gate.log').stat().st_mtime)])
 
     def test_a_request_keeps_lost_passes_but_never_drops_every_module(self) -> None:
         box: dict[str, object] = {'attempt': 'lost', 'kept': [{'module': 'scripts/a/test_a.py', 'seconds': 1.5}]}

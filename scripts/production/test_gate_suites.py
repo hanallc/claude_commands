@@ -1420,6 +1420,55 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
         self.assertEqual(run.test_module_paths(), ("scripts/hooks/test_first.py",))
 
     @gate_suites("hooks", "notify")
+    def test_whole_tree_reuse_rejects_a_later_named_module_failure(self) -> None:
+        first = self.run_gate("--tests-only")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+
+        red = self.state / "red-hooks"
+        self.write(red, "red")
+        named = self.run_gate("--tests-only", "--module", "hooks/test_first.py")
+        self.assertEqual(named.returncode, 1, named.stdout + named.stderr)
+
+        self.clear_gate_events()
+        next_gate = self.run_gate("--tests-only")
+        self.assertEqual(next_gate.returncode, 1, next_gate.stdout + next_gate.stderr)
+        self.assertIn("hooks: RED", next_gate.stdout)
+
+        red.unlink()
+        recovered = self.run_gate("--tests-only")
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertNotIn("tests reused from", recovered.stdout)
+        self.clear_gate_events()
+        reused = self.run_gate("--tests-only")
+        self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
+        self.assertIn("tests reused from", reused.stdout)
+        self.assertEqual(self.module_events(), [])
+
+    @gate_suites("hooks")
+    def test_whole_tree_reuse_checks_the_tree_of_a_later_gate_failure(self) -> None:
+        first = self.run_gate("--tests-only")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        original = self.git(self.checkout, "rev-parse", "HEAD")
+
+        red = self.state / "red-hooks"
+        self.write(red, "red")
+        self.write(self.checkout / "other.txt", "another tree\n")
+        _ = self.commit(self.checkout, "Change the test tree")
+        other_tree = self.run_gate("--tests-only", "--full")
+        self.assertEqual(other_tree.returncode, 1, other_tree.stdout + other_tree.stderr)
+
+        _ = self.git(self.checkout, "reset", "--hard", original)
+        reused = self.run_gate("--tests-only")
+        self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
+        self.assertIn("tests reused from", reused.stdout)
+        same_tree = self.run_gate("--tests-only", "--full")
+        self.assertEqual(same_tree.returncode, 1, same_tree.stdout + same_tree.stderr)
+
+        next_gate = self.run_gate("--tests-only")
+        self.assertEqual(next_gate.returncode, 1, next_gate.stdout + next_gate.stderr)
+        self.assertIn("hooks: RED", next_gate.stdout)
+
+    @gate_suites("hooks", "notify")
     def test_full_gate_runs_the_changed_module_and_reuses_the_other_pass(self) -> None:
         for runner in affected_modules.MODULE_RUNNER_FILES:
             path = self.checkout / runner
