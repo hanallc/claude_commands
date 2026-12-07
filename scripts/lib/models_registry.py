@@ -18,7 +18,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
-from enum import IntEnum, StrEnum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, cast, final, get_args
 
@@ -785,9 +785,8 @@ CompactRole = Literal["producer", "showrunner", "unit", "worker"]
 COMPACT_ROLES = cast(tuple[CompactRole, ...], get_args(CompactRole))
 
 
-class AutomaticWindow(IntEnum):
-    # The Accounts JSON reply encodes this member as zero.
-    AUTO = 0
+class AutomaticWindow(Enum):
+    AUTO = autocompact.AUTO
 
 
 CompactWindow = int | AutomaticWindow

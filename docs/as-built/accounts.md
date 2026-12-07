@@ -276,7 +276,7 @@ Save validates the complete section before it writes.
 The reply and the page cache use the window from the saved registry.
 A refresh uses one registry snapshot for the role windows and model aliases.
 If the registry read fails, the page shows the error and keeps the last good windows, including confirmed saves.
-A tab uses its previous window for a role only when the failed refresh supplies no window for that role.
+A failed refresh keeps the server's last confirmed context, including automatic context.
 The change takes effect at the next session start.
 The unit session's recorded window takes precedence over its role setting.
 An explicit move saves a group selection.

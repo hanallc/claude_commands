@@ -2585,7 +2585,6 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
 SCRIPT = page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + "(() => {\n" + (
     f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
     + f"const contextDefaultTrigger={CONTEXT_DEFAULT_TRIGGER};\n"
-    + f"const contextDefaultReceipt={json.dumps(models_registry.AutomaticWindow.AUTO)};\n"
     + f"const contextAuto={json.dumps(autocompact.AUTO)}, contextDefaultTip={json.dumps(CONTEXT_DEFAULT_TIP)};\n"
 ) + r"""
 let view = document.querySelector('[data-accounts]');
@@ -2626,7 +2625,7 @@ async function saveContext(editor,button,tokens){
    headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
   const result=await response.json();
   if(!response.ok || result.state!=='saved' || !Number.isInteger(result.window)) throw new Error(result.reason || fallback);
-  const automatic=result.window===contextDefaultReceipt;
+  const automatic=result.window===0;
   const value=automatic ? contextDefaultTrigger : result.window-contextReserve;
   saved.dataset.contextValue=automatic ? '' : String(result.window);
   saved.textContent=`${contextShown(value)}k`;
@@ -3064,7 +3063,7 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   if(page.querySelector('[data-page-facts][data-read-error]')){
    for(const cell of view.querySelectorAll('[data-context-cell]')){
     const received=fresh.querySelector(`[data-context-cell="${cell.dataset.contextCell}"]`);
-    if(received && !received.querySelector('[data-context-value]')?.dataset.contextValue){
+    if(received && !received.querySelector('[data-context-value]')){
      received.replaceWith(cell.cloneNode(true));
     }
    }

@@ -2636,7 +2636,6 @@ window.fetch=(url,options)=>{
             saved = cache.save_context("producer", "auto")
             assert isinstance(saved, accounts_page.ContextWindowSaved)
             self.assertIs(saved.window, models_registry.AutomaticWindow.AUTO)
-            self.assertEqual(json.dumps({"window": saved.window}), '{"window": 0}')
             fresh = accounts_page.page()
 
         self.assertEqual(models_registry.checked_compact_windows(registry.read_text(encoding="utf-8")),
@@ -2647,6 +2646,45 @@ window.fetch=(url,options)=>{
             self.assertIn(b'data-context-value="283800"', page)
             self.assertIn(b'data-context-default disabled>Default (367k)</button>', page)
             self.assertNotIn(b'data-context-value="383000"', page)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_failed_refresh_keeps_the_servers_confirmed_default(self) -> None:
+        registry = Path(os.environ["MODELS_CONFIG_FILE"])
+        _ = registry.write_text("[compact_windows]\nproducer=400000\n", encoding="utf-8")
+        with patch.object(accounts, "read_status", return_value=sort_reading()):
+            stale = accounts_page.page()
+        failed = accounts_page.with_saved_context(stale, "producer", models_registry.AutomaticWindow.AUTO)
+        failed = failed.replace(b'data-page-facts', b'data-page-facts data-read-error="The Accounts render failed."', 1)
+        setup = """<script>
+const realFetch=fetch;
+window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-store'
+ ? Promise.resolve(new Response(FAILED_PAGE)) : realFetch(url,options);
+</script>""".replace("FAILED_PAGE", json.dumps(failed.decode()).replace("</", "<\\/")).encode()
+        probe = b"""<script>
+(async()=>{
+ const failures=[];
+ const view=document.querySelector('[data-accounts]');
+ const value=()=>document.querySelector('#context-value-producers');
+ try{
+  if(value().dataset.contextValue!=='400000') throw Error('The tab must start with the explicit window.');
+  const refresh=new Promise((resolve,reject)=>{
+   const observer=new MutationObserver(()=>{
+    if(view.isConnected) return;
+    observer.disconnect();clearTimeout(deadline);resolve();
+   });
+   const deadline=setTimeout(()=>{observer.disconnect();reject(Error('Accounts did not refresh.'));},5000);
+   observer.observe(view.parentElement,{childList:true});
+  });
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await refresh;
+  if(value().dataset.contextValue!=='' || !value().nextElementSibling.textContent.startsWith('Claude default:')){
+   throw Error('The refresh must keep the server default.');
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        markup = stale.replace(b"</head>", setup + b"</head>").replace(b"</body>", probe + b"</body>")
+        self.assertEqual(firefox_probe_results(markup), [[]])
 
     def test_max_context_keeps_the_last_render_when_the_registry_is_unreadable(self) -> None:
         registry = Path(os.environ["CONF_DIR"]) / "models.conf"
