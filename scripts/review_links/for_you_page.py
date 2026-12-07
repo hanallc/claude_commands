@@ -52,11 +52,8 @@ def _item_targets(rows: tuple[for_you.ForYouRow, ...],
 
 def question_link(row: for_you.ForYouRow) -> str:
     if not row.question_href and row.key.startswith("question/"):
-        reason = " ".join(row.studio_filing_error.split())
         status = "Studio has not added this question yet."
-        if reason:
-            if not reason.endswith((".", "!", "?")):
-                reason += "."
+        if reason := row.studio_filing_error:
             status = "Studio could not add this question. " + reason
         return f'<p role="status">{html.escape(status)} The next refusal scan tries again.</p>'
     address = urlsplit(row.question_href)

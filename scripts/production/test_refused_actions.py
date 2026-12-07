@@ -21,7 +21,7 @@ from unittest.mock import patch
 from scripts.lib import file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import rca
-from scripts.production import investigation, refused_actions, staff, stall_watch, the_list, update_registration
+from scripts.production import investigation, record_store, refused_actions, staff, stall_watch, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import answer_sources, review_events, review_items
 
@@ -300,7 +300,7 @@ class RefusedActionTests(RefusedActionFixture):
     def test_file_reports_a_list_read_failure(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
-              patch.object(the_list, "scan_list_records", side_effect=OSError("Cannot read the List.")),
+              patch.object(the_list, "scan_list_records", side_effect=the_list.IncompleteListScan("Cannot read the List.")),
               redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
             self.assertEqual(refused_actions.main(self.file_words("move")), 1)
         self.assertIn("Cannot read the List.", errors.getvalue())
@@ -308,7 +308,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertIn(self.identity("move"), self.pending())
         saved, = self.questions()
         expected = saved.item.copy()
-        self.assertEqual(expected.pop("studio_filing_error"), "Cannot read the List.")
+        self.assertEqual(expected.pop("studio_filing_error"), "The List file could not be read.")
 
         self.file("move")
         self.file("move")
@@ -337,7 +337,7 @@ class RefusedActionTests(RefusedActionFixture):
                 saved, = [record for record in questions
                           if record.item.get("permission_refusals") == [self.identity(repair)]]
                 expected = saved.item.copy()
-                self.assertEqual(expected.pop("studio_filing_error"), "Cannot save the exchange receipt.")
+                self.assertEqual(expected.pop("studio_filing_error"), "The List item could not be saved.")
                 key = review_items.question_record_key(saved)
                 route = the_list.exchange_reservation(key)
                 assert isinstance(route, the_list.ExchangeDestination)
@@ -378,6 +378,64 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(new.item.get("permission_refusals"), [self.identity("new")])
         self.assertNotIn("review_id", new.item)
         self.assertIsNotNone(update_registration.refusal_studio_item(new))
+
+    def test_retry_refuses_an_unreadable_question_for_the_requested_refusal(self) -> None:
+        self.call("move", "mv old archive", NOW - MINUTE)
+        self.file("move")
+        question, = self.questions()
+        archive = question.path.parent / "archive"
+        archive.mkdir()
+        missing = archive / "missing.md"
+        archived = archive / question.path.name
+        question.path.unlink()
+        archived.symlink_to(missing)
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(answer_sources, "file_saved_question") as file,
+              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        self.assertIn(f"cannot read a refusal question at {archived}", errors.getvalue())
+        self.assertIn("The saved question for this refusal could not be read.", errors.getvalue())
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(list(question.path.parent.glob("*.md")), [])
+        self.assertEqual(list(archive.iterdir()), [archived])
+        self.assertEqual(archived.readlink(), missing)
+        file.assert_not_called()
+
+    def test_retry_refuses_an_unreadable_question_with_an_old_name(self) -> None:
+        self.call("move", "mv old archive", NOW - MINUTE)
+        self.file("move")
+        question, = self.questions()
+        old = question.path.with_name(f"question-{UNIT.id}-refusal-aabbccddeeff4455aa11223344556677.md")
+        missing = old.with_name("missing.md")
+        question.path.unlink()
+        old.symlink_to(missing)
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        self.assertIn("An older question could not be read. It may already cover this refusal.", errors.getvalue())
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(list(question.path.parent.glob("*.md")), [old])
+
+    def test_studio_withdrawal_records_history_for_an_unnumbered_question(self) -> None:
+        self.call("move", "mv old archive", NOW - MINUTE)
+        with (patch.object(record_store.LockedRecordNumbers, "next_id", side_effect=OSError("The number is unavailable.")),
+              redirect_stderr(io.StringIO())):
+            self.file("move")
+            question, = self.questions()
+            self.assertNotIn("review_id", question.item)
+            now = datetime.fromtimestamp(NOW, timezone.utc)
+            withdrawal = update_registration.ListQuestionWithdrawal(
+                investigation.ListDestination(PRODUCER.id, 1), PRODUCER.id, "List", "The request is obsolete.",
+                now, update_registration.WithdrawalListState.CHECK_LOG)
+            with update_registration.wrap_question_locks(question.owner):
+                saved = update_registration.save_list_question_withdrawal(question, withdrawal)
+        self.assertEqual(saved.status, "closed")
+        self.assertNotIn("review_id", saved.item)
+        self.assertEqual(self.questions(), [saved])
+        history = update_registration.outstanding_path_for_owner(question.owner).with_suffix(".history.jsonl")
+        entry = cast(dict[str, object], json.loads(history.read_text(encoding="utf-8")))
+        self.assertEqual(entry, {"time": now.isoformat(), "withdrawn": now.isoformat(),
+                                 "text": question.item["text"], "question": question.item.get("question")})
 
     def test_scan_files_an_old_open_question_once(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)

@@ -107,7 +107,7 @@ class ForYouRow:
     item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT
     requester_chain: tuple[ActionRequesterName, ...] = ()
     question_href: str = ""
-    studio_filing_error: str = ""
+    studio_filing_error: update_registration.StudioFilingReason | None = None
 
     @property
     def is_question_card(self) -> bool:
@@ -465,7 +465,10 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             continue
         key = update_registration.staff_question_source_key(question)
         href = ""
-        reason = question.item.get("studio_filing_error", "")
+        reason = None
+        if stored := question.item.get("studio_filing_error", ""):
+            reason = (update_registration.StudioFilingReason(stored) if stored in update_registration.StudioFilingReason
+                      else update_registration.StudioFilingReason.SAVE_ITEM)
         try:
             saved = update_registration.refusal_studio_item(question, sources=sources)
             if saved is not None:
@@ -473,7 +476,7 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                 href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
                     destination.keeper, destination.number, only_item=True)
         except (OSError, ValueError) as error:
-            reason = reason or str(error)
+            reason = update_registration.studio_filing_reason(error, reading=True)
             unavailable.append(UnavailableSource("Studio", "The question link could not be read."))
         rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
                               names.get(question.asker, question.asker), question.item.get("question", ""),

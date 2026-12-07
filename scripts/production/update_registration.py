@@ -30,7 +30,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast, overload
-from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 if __name__ == "__main__":
@@ -1438,14 +1437,13 @@ def _publish_question(record: QuestionRecord, *, record_history: Callable[[], No
                     raise
                 if refusal:
                     print(f"refused-actions: cannot assign a question number: {error}", file=sys.stderr)
-                _write_question_text(record, _question_text(record), numbers, closed=closed)
-                return ""
-        numbered = replace(record, item={**record.item, "review_id": identity})
-        text = _question_text(numbered)
+        saved = replace(record, item={**record.item, "review_id": identity}) if identity else record
+        text = _question_text(saved)
         if record_history is not None:
             record_history()
-        _write_question_text(numbered, text, numbers, closed=closed)
-        record.item["review_id"] = identity
+        _write_question_text(saved, text, numbers, closed=closed)
+        if identity:
+            record.item["review_id"] = identity
         return identity
 
 
@@ -1601,16 +1599,34 @@ def _covers_refusal(record: QuestionRecord, asker: staff.StaffId, identity: str 
             and (identity is None or identity in ids or identity.removeprefix(f"{asker}/") in ids))
 
 
+def _refusal_filename(asker: staff.StaffId, identity: str) -> str:
+    """Give each refusal a stable name."""
+    digest = hashlib.sha256(identity.removeprefix(f"{asker}/").encode()).hexdigest()
+    # The digit at offset 12 separates these names from the old UUID4 names.
+    return f"question-{asker}-refusal-{digest[:12]}8{digest[12:31]}.md"
+
+
 def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionRecord | None:
+    filename = _refusal_filename(asker, identity)
+    unknown = False
     for owner, paths in _refusal_paths_by_owner(asker):
         for path in paths:
             try:
                 record = _read_refusal_question(path, owner)
             except (OSError, ValueError, RegistrationFailure) as error:
                 print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)
+                if path.name == filename:
+                    raise OSError("The saved question for this refusal could not be read.") from None
+                # Old names do not identify all the refusals in the file.
+                if not re.fullmatch(r"question-.+-refusal-[a-f0-9]{12}8[a-f0-9]{19}\.md", path.name):
+                    unknown = True
                 continue
             if _covers_refusal(record, asker, identity):
                 return record
+            if path.name == filename:
+                raise OSError("The saved question has a different refusal ID.")
+    if unknown:
+        raise OSError("An older question could not be read. It may already cover this refusal.")
     return None
 
 
@@ -1638,15 +1654,37 @@ def refusal_studio_item(record: QuestionRecord, *, sources: list[Path] | None = 
     return destination, item
 
 
+class StudioFilingReason(StrEnum):
+    READ_LIST = "The List file could not be read."
+    LIST_LOCKED = "The List file is locked by another writer."
+    SAVE_ITEM = "The List item could not be saved."
+
+
+def studio_filing_reason(error: Exception, *, reading: bool = False) -> StudioFilingReason:
+    """Get a plain reason from the type and cause of the failure."""
+    from scripts.production import the_list
+
+    cause: BaseException | None = error
+    while cause is not None:
+        if isinstance(cause, BlockingIOError):
+            return StudioFilingReason.LIST_LOCKED
+        reading |= isinstance(cause, (the_list.IncompleteListScan, the_list.SavedReadFailed))
+        cause = cause.__cause__
+    return StudioFilingReason.READ_LIST if reading else StudioFilingReason.SAVE_ITEM
+
+
 def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
     """Finish filing an open refusal in Studio."""
     if record.status != "open" or "permission_refusals" not in record.item:
         return
+    reading = True
     try:
-        if refusal_studio_item(record) is None:
+        saved = refusal_studio_item(record)
+        reading = False
+        if saved is None:
             _file_list_exchange(record, members, required=True)
     except (OSError, ValueError, RegistrationFailure) as error:
-        _save_refusal_studio_error(record, str(error))
+        _save_refusal_studio_error(record, studio_filing_reason(error, reading=reading))
         raise
     if "studio_filing_error" in record.item:
         _save_refusal_studio_error(record, "")
@@ -1694,7 +1732,7 @@ def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: da
                        draft.reason, "", "Why the unit ran the command", "", draft.why,
                        "", "Answers", "",
                        *(f"- **{answer}**. {effect}" for answer, effect in draft.answers)))
-    path = record_store.default_question_folder(owner.id) / f"question-{asker.id}-refusal-{uuid4().hex}.md"
+    path = record_store.default_question_folder(owner.id) / _refusal_filename(asker.id, draft.identity)
     item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=title, asked_by=asker.id,
                            permission_refusals=[draft.identity], question=body)
     record = QuestionRecord(path, owner.id, asker.id, item, "open")
@@ -1748,7 +1786,7 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime,
                 outcome = RefusalQuestionClose.CLOSED
         for closed, just_closed in closed_records:
             _finish_refusal_studio_close(closed, required=just_closed)
-    # A filename identifies the asker. Only its contents identify the refusal.
+    # An old filename can identify the asker without identifying each refusal.
     if open_question_failed or (unreadable and (identity is None or outcome is RefusalQuestionClose.ABSENT)):
         raise OSError("Cannot confirm that the requested refusal questions are closed.")
     return outcome
@@ -2991,7 +3029,8 @@ def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staf
 
 
 def is_refusal_question_file(filename: str) -> bool:
-    return re.fullmatch(r"question-[A-Za-z0-9][A-Za-z0-9_.-]*-refusal-[a-f0-9]{64}\.md", filename) is not None
+    return re.fullmatch(r"question-[A-Za-z0-9][A-Za-z0-9_.-]*-refusal-(?:[a-f0-9]{32}|[a-f0-9]{64})\.md",
+                        filename) is not None
 
 
 @contextmanager
