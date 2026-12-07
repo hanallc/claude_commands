@@ -1744,7 +1744,7 @@ def remote_step_source(source: Path, tree_id: str, caller: Path, trust: SshSourc
     """Keep a registered copy of the admitted tree while the SSH runner uses it."""
     from scripts.lib import scratch
 
-    with (_git_source_use(source),
+    with (recorder_source_publication(source), _git_source_use(source),
           build_folders.tool_folder("copies-ssh-source", copy_record.root()) as checkout):
         _ = prepare_requested_source(checkout, source, StagedSource(tree_id), NO_MERGE)
         if os.path.lexists(checkout / copy_record.RECORD):

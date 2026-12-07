@@ -1524,7 +1524,7 @@ class StandingTests(unittest.TestCase):
         published: list[Path] = []
 
         def check_maker(path: Path, **options: object) -> AbstractContextManager[tuple[int, ...]]:
-            if path.parent == snapshot_root or path.parent == self.gates:
+            if path.parent in (snapshot_root, self.gates, build_folders.build_root()):
                 require_prefix_before_legacy(path)
                 held[path] = build_folders.held_publication_descriptors()
             return maker(path, publish_lease=options.get("publish_lease", False) is True)
