@@ -1033,6 +1033,57 @@ class SetModelTests(unittest.TestCase):
         profile = models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
         self.assertEqual((profile.key, profile.settings.model, profile.settings.effort), (key, "fable", "high"))
 
+    def test_i1716_rollback_resumes_the_saved_source_when_its_account_refuses(self) -> None:
+        fixture = test_stop_resume.StopResumeTests()
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=fixture.root / "moves.jsonl"))
+        _ = set_up_fixture(self.addCleanup, fixture)
+        machine = remote.local_machine()
+        member = fixture_member("producer", name="i1716-gomez-8-source-account-refused",
+                                worktree=staff.PresentWorktree(machine, fixture.root))
+        source_home = staff.SessionHome(fixture.root / ".claude3")
+        member = staff.set_home(member.id, source_home)
+        member = staff.publish_owner(member, member.current_session, "claude", machine,
+                                     started_at=datetime.now(timezone.utc))
+        key = f"producer.{member.name}"
+        profiles = REGISTRY.replace("sol=gpt-6.1-sol", "sol=gpt-6.2-sol") + conf_fixture.APPROVED_MODEL_PROFILES
+        _ = write_registry(self.registry, {"roles": {key: "claude:fable:high"}},
+                           base_text=profiles)
+        scope = set_model.ProfileMoveScope("producers", member.name)
+        target = set_model.ProfileMoveTarget("sol", "high", "codex1")
+        request = member.name + "-request"
+        fixture.select_launch_account("workers", "codex1")
+        resumes: list[tuple[staff.SessionHome, tuple[str, ...]]] = []
+
+        def check_account(family: staff.NativeFamily, label: str) -> accounts.AccountSelection:
+            if (family, label) != ("codex", "codex1"):
+                raise accounts.AccountsError(f"Fixture account {label} is ineligible.")
+            return accounts.CodexWorkersAccount(label, fixture.root / ".codex1")
+
+        def start(launch: restart.ProfileSwitchLaunch, pane: str, client: herdr.Herdr, *,
+                  started_at: datetime) -> restart.ProvedSwitchDestination:
+            self.assertIs(client, fixture.client)
+            if launch.settings.kind == "codex":
+                raise restart.ProfileDestinationNotStarted("Fixture destination did not start.")
+            resumes.append((launch.home, launch.arguments[:2]))
+            proof = staff.NativeOwnerStart(launch.settings.kind, machine, started_at)
+            return restart.ProvedSwitchDestination(member.current_session, pane, proof)
+
+        with (patch.object(accounts, "check_profile_switch_account", side_effect=check_account),
+              patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(member.current_session, 123)),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(restart, "profile_switch_pane", side_effect=["w1:p6", "w1:p2"]),
+              patch.object(restart, "start_profile_destination", new=start),
+              patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc)))):
+            preview = accounts.preview_move(scope, target, request)
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+
+        self.assertEqual((result.exit_code, result.report.get("status")), (1, "rolled back"), result.report)
+        self.assertEqual(resumes, [(source_home, ("--resume", member.current_session))])
+        owner = staff.resolve_owner(staff.authority_snapshot(), member.id)
+        assert isinstance(owner, staff.StaffOwner), owner
+        self.assertEqual((owner.native_session, owner.family, owner.generation), (member.current_session, "claude", 2))
+        self.assertEqual(registry_rows.values(self.registry.read_text())[("roles", key)], "claude:fable:high")
+
     def test_f007_update_live_codex_directors_and_showrunners(self) -> None:
         roles: tuple[tuple[str, staff.Kind, str], ...] = (
             ("directors", "unit", "director"), ("showrunners", "showrunner", "showrunner"))

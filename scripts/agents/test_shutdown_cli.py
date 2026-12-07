@@ -343,6 +343,59 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             with self.subTest(kind=kind):
                 self.check_combined_director_submission(kind)
 
+    def test_i1716_named_model_command_resumes_its_open_switch_without_a_request_id(self) -> None:
+        from scripts.accounts import moves
+        from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
+        from scripts.lib.fixture_test_support import set_up_fixture
+
+        fixture = set_up_fixture(self.addCleanup, test_stop_resume.StopResumeTests())
+        machine = remote.local_machine()
+        name = "i1716-gomez-8-cli-open-switch"
+        member = fixture_member("producer", name=name, worktree=staff.PresentWorktree(machine, fixture.root))
+        member = staff.set_home(member.id, staff.SessionHome(fixture.root / ".claude3"))
+        member = staff.publish_owner(member, member.current_session, "claude", machine,
+                                     started_at=datetime.now(timezone.utc))
+        registry = models_registry.registry_path()
+        _ = write_registry(registry, {"roles": {f"producer.{name}": "claude:opus:high"}},
+                           base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
+        fixture.select_launch_account("workers", "codex1")
+        destination = staff.native_id(fixture_runtime_id(name + "-destination"))
+        account = accounts.CodexWorkersAccount("codex1", fixture.root / ".codex1")
+        pane = "w1:p6"
+        proof = staff.NativeOwnerStart("codex", machine, datetime.now(timezone.utc))
+        arguments = ["set-model", "producers", "gpt-test", "high", "--member", name]
+
+        with (mock.patch.object(accounts, "check_profile_switch_account", return_value=account),
+              mock.patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(member.current_session, 123)) as stop,
+              mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              mock.patch.object(restart, "profile_switch_pane", return_value=pane) as reserve,
+              mock.patch.object(restart, "start_profile_destination", side_effect=[
+                  OSError("Fixture could not reach the destination pane."),
+                  restart.ProvedSwitchDestination(destination, pane, proof),
+              ]),
+              mock.patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(proof.started_at))):
+            code, output, errors = self.invoke(arguments)
+            self.assertEqual(code, 1, errors or output)
+            pending = cast(set_model.ModelPreview, json.loads(output))
+            self.assertEqual(pending.get("status"), "pending")
+            self.assertIn("Fixture could not reach the destination pane.", pending["reason"])
+            claim = moves.read_member_move_claims(member.id).admitted
+            assert isinstance(claim, moves.MemberMoveClaim), claim
+            self.assertEqual(pending.get("operation_id"), claim.request.operation)
+
+            code, output, errors = self.invoke(arguments)
+            self.assertEqual(code, 0, errors or output)
+
+        confirmed = cast(set_model.ModelPreview, json.loads(output))
+        self.assertEqual((confirmed.get("status"), confirmed.get("operation_id"), confirmed["request_id"]),
+                         ("confirmed", claim.request.operation, pending["request_id"]))
+        stop.assert_called_once_with(member.current_session, "claude")
+        reserve.assert_called_once()
+        self.assertIs(moves.read_member_move_claims(member.id).admitted, moves.NoAdmittedMemberMove.NONE)
+        owner = staff.resolve_owner(staff.authority_snapshot(), member.id)
+        assert isinstance(owner, staff.StaffOwner), owner
+        self.assertEqual((owner.native_session, owner.family, owner.generation), (destination, "codex", 2))
+
     def test_account_only_cli_binds_source_and_replays_the_same_move(self) -> None:
         from scripts.agents.test_set_model import FakeHerdr, FakePane, SetModelTests
         from scripts.lib.fixture_test_support import set_up_fixture
