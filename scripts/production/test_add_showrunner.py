@@ -27,7 +27,7 @@ from scripts.accounts import accounts
 from scripts.agents import worker_lifecycle
 from scripts.production import add_showrunner
 from scripts.production.production_doc import ProductionDocument, read_new_production, read_production
-from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production import showrunners
 from scripts.whoami import usage_store
 from scripts.whoami.account_test_support import stored_room
@@ -115,13 +115,6 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertEqual(staff.by_id(owner.id), owner)
 
     def test_new_showrunner_and_missing_parent_are_admitted_with_their_live_docs(self) -> None:
-        proof = Path(self.env["SHOWRUNNER_STATE_DIR"]) / GUARD_READY_FILE
-        saved = proof.read_bytes()
-        proof.unlink()
-        with self.subTest(guard_proof=False):
-            self.refused(self.run_command("kid"), GUARD_READY_FILE)
-            self.assertIsNone(staff.by_path("kid"))
-        _ = proof.write_bytes(saved)
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
         result = self.run_command("kid")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -157,10 +150,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
     def invoke(self, arguments: list[str], *, cwd: Path | None = None,
                subprocess_cli: bool = False) -> subprocess.CompletedProcess[str]:
         if subprocess_cli:
-            bootstrap = ("import sys\nfrom pathlib import Path\nfrom scripts.production import production_doc\n"
-                         + "production_doc.GUARD_REPOSITORY = Path(sys.argv.pop(1))\n" + LINUX_LAUNCHER_CLI)
-            return subprocess.run([sys.executable, "-c", bootstrap, str(self.root / "kid-checkout"),
-                                   str(SCRIPT), *arguments],
+            return subprocess.run([sys.executable, "-c", LINUX_LAUNCHER_CLI, str(SCRIPT), *arguments],
                                   env=self.env, capture_output=True, text=True, check=False, cwd=cwd,
                                   timeout=TEST_HANG_GUARD_SECS)
         return super().invoke(arguments, cwd=cwd)

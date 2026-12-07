@@ -4279,6 +4279,42 @@ addEventListener('DOMContentLoaded', async () => {
         assert isinstance(record.submission, new_item_dialog.ReviewSubmission)
         self.assertEqual(record.submission.notice, new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW)
 
+    def test_long_legacy_list_title_still_recovers_the_filing(self) -> None:
+        case = self.review_fixture()
+        owner = fixture_member("producer", name="item-producer")
+        keeper = self.map_list_recipient(owner.id)
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=201\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        title = "Find the cause ".ljust(201, "x")
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, owner.id),
+                          page="list", request_id="r2-" + uuid4().hex, words=title)
+        migrated = replace(request, request_id="r6-" + request.request_id[3:])
+
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              capture_sender("send_message") as send):
+            first = self.new_item_http(self.new_item_body(request), finished=True)
+            self.assertEqual(first.status, 200, first.body)
+            saved = cast(dict[str, object], json.loads(first.body))
+            row, = the_list.records(keeper.id)
+            _ = the_list.save_title(keeper.id, row.id, uuid4().hex, row.title, title)
+            _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+            for attempt, expected_status in ((request, 200), (migrated, 409)):
+                with self.subTest(draft=attempt.request_id):
+                    retry = self.new_item_http(self.new_item_body(attempt), finished=True)
+                    self.assertEqual(retry.status, expected_status, retry.body)
+                    fields = cast(dict[str, object], json.loads(retry.body))
+                    self.assertEqual({key: fields[key] for key in ("id", "key", "list_number")},
+                                     {key: saved[key] for key in ("id", "key", "list_number")})
+                    if expected_status == 409:
+                        self.assertEqual(fields["code"], "already_filed")
+        send.assert_called_once()
+        self.assertEqual([record.id for record in investigation.records(owner.id)], [saved["id"]])
+        current, = the_list.records(keeper.id)
+        self.assertEqual((current.number, current.title), (saved["list_number"], title))
+
     def test_restored_list_draft_on_producer_route_recovers_the_legacy_filing(self) -> None:
         case = self.review_fixture()
         producer = fixture_member("producer", name="item-producer")
@@ -5796,7 +5832,7 @@ addEventListener('DOMContentLoaded', async () => {
         images = tuple(new_item_dialog.PastedImage("image/png", base64.b64encode(byte * size).decode())
                        for byte, size in ((b"A", per_image), (b"B", per_image), (b"C", total - 2 * per_image)))
         request = replace(request, images=images, evidence=data, page_state=state,
-                          words="😀" * (settings.whole("new_item.max_words_chars") // 2))
+                          words="Preserve the image budget\n" + "😀" * (settings.whole("new_item.max_words_chars") // 2))
         payload = self.new_item_body(request)
         former_limit = total * 4 // 3 + 256 * 1024
         self.assertGreater(len(payload), former_limit)
@@ -12099,7 +12135,8 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(the_list.main(["answer", item.id, "--question", f"Q{index}",
                                                     "--text", "Use the wide layout."]), 0)
 
-    def test_studio_followup_keeps_two_replies_unread_under_answering(self) -> None:
+    def test_studio_followup_reads_two_replies_and_shows_only_under_answering(self) -> None:
+        # nate, List 2424/2425: a follow-up on an answer reads it, so the item leaves Answered.
         keeper = self.configure_list_keeper()
         owner = fixture_member("producer", name="layout-owner")
         item = self.working_studio_question(keeper.id, owner.id)
@@ -12117,20 +12154,19 @@ addEventListener('DOMContentLoaded', async () => {
             followup = the_list.PageRequest(uuid4().hex, "question", "What fits on a phone?")
             change_page.deliver(the_list.ask_question(keeper.id, item.id, followup, status), status)
         pending = the_list.load(keeper.id, item.id)
-        self.assertEqual(the_list.unread_answer_ids(pending), {"Q1", "Q2"})
+        self.assertEqual(the_list.unread_answer_ids(pending), frozenset())
+        self.assertNotIn(the_list.ItemMark.NEW_ANSWER, pending.marks)
+        self.assertIs(pending.unread_since, the_list.NoTimestamp.UNSET)
+        self.assertTrue(the_list.has_open_followup(pending))
         self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
-        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
+        self.assertEqual(self.list_filter_markup("?show=answered")[0], [])
         visible, chips = self.list_filter_markup("?show=answering")
         self.assertEqual(visible, [str(item.number)])
         self.assertEqual(chips["show", "answering"], ("true", "1"))
         detail = self.studio_detail(keeper.id, pending)
-        replies = detail.body.split(b"data-unread-replies>", 1)[1].split(b"</div>", 1)[0]
-        self.assertIn(b"Use 800 pixels.", replies)
-        self.assertIn(b"Use 16 pixels.", replies)
-        self.assertIn(b'value="read">Mark read</button>', detail.body)
-        read = the_list.mark_read(keeper.id, item.id, source=the_list.PAGE_SOURCE)
-        self.assertEqual(the_list.unread_answer_ids(read), frozenset())
-        self.assertTrue(the_list.has_open_followup(read))
+        self.assertIn(b"Use 800 pixels.", detail.body)
+        self.assertIn(b"Use 16 pixels.", detail.body)
+        self.assertNotIn(b'value="read">Mark read</button>', detail.body)
 
     def test_studio_asks_two_followups_on_the_same_answered_item(self) -> None:
         keeper = self.configure_list_keeper()
@@ -12184,7 +12220,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(saved_item.id, item.id)
         detail = list_page.action_state(keeper.id, saved_item, status=server_status, include_detail=True).get("detail_html", "")
         positions = [detail.index(words, detail.index('data-question="Q1"'))
-                     for exchange in zip(questions, answers, strict=True) for words in exchange]
+                     for exchange in zip(questions[:2], answers[:2], strict=True) for words in exchange]
+        self.assertLess(detail.index(answers[2]), detail.index('data-question="Q1"'))
         self.assertEqual(positions, sorted(positions))
         for words in (*questions, *answers):
             self.assertEqual(detail.count(words), 1)
@@ -15154,6 +15191,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                             source="nate", changes={})
         newer = the_list.add(morty.id, "New priority", owner=the_list.UnassignedOwner.NATE,
                              source="nate", changes={})
+        item = the_list.mark_read(morty.id, item.id, source="nate")
         named = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             fields = self.studio_clear_form(morty.id, item) | {"words": "Leave these words in the form."}
@@ -16310,46 +16348,139 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertNotIn("send_failure", cast(dict[str, object], json.loads(current.body)))
                 self.assertEqual(self.held_http("GET", endpoint)[2]["send_failure"], f"Delivery failed: {reason}")
 
-    def test_list_not_fixed_with_empty_or_blank_words_sends_only_the_notice(self) -> None:
+    def test_list_works_closes_bugs_and_sends_words_to_the_owner(self) -> None:
         keeper = self.configure_list_keeper()
         producer = fixture_member("producer", name="dwight")
         owner = fixture_member("showrunner", name="sdlc")
-        for words in ("", "\x85\x1c\t\u2028\u3000"):
-            with self.subTest(words=words):
-                native = investigation.file(owner.id, "Fix the menu", "The menu omits a choice.",
-                                            waiting_why="sdlc checks the menu.")
-                report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native),
-                                             native.question)
-                destination = the_list.file_report(keeper.id, report, native.title, owner=owner.id, producer=producer.id,
-                                              unit="", source="nate", state=the_list.ItemState.WORKING)
-                number = destination.number
-                repaired = the_list.update(keeper.id, f"L{number}", {
-                    "state": the_list.ItemState.DELIVERED, "next_step": "Open the menu."
-                }, source="dwight")
+        members = staff.StaffSnapshot((keeper, producer, owner))
+        words = "The menu shows the choice again."
+        states = the_list.ItemState
+        for state, assigned_owner, recipient in (
+            (states.WORKING, owner.id, owner.id),
+            (states.DELIVERED, owner.id, owner.id),
+            (states.WORKING, the_list.UnassignedOwner.NOT_RECORDED, producer.id),
+        ):
+            with (self.subTest(state=state, owner=assigned_owner),
+                  patch.object(staff, "snapshot", return_value=members),
+                  patch.object(staff, "authority_snapshot", return_value=members),
+                  patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+                  capture_sender("send_to_staff") as send):
+                item = the_list.add(keeper.id, f"Fix the {state} menu", owner=assigned_owner, source="nate",
+                                    changes={"item_type": the_list.ItemType.BUG, "state": state,
+                                             "producer": producer.id})
                 request, token = list_page.signed_item_request(
-                    list_page.ListRecord(keeper.id, repaired), list_page.form_secret(self.root))
-                fields = urlencode({"keeper": keeper.id, "id": repaired.id, "request": request, "token": token,
+                    list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
+                fields = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                                    "action": "works", "words": words, "until": ""})
+                code, reply = self.post(list_page.PAGE_PATH, fields, headers={send_hold.REPLAY_HEADER: "1"})
+                self.assertEqual(code, 200, reply)
+                self.assertIs(the_list.load(keeper.id, item.id).state, the_list.ItemState.CLOSED)
+                send.wait_until_called(timeout=5)
+                self.assertTrue(any(call.args[0] == recipient and words in call.args[2]
+                                    for call in send.call_args_list), send.call_args_list)
+                if isinstance(assigned_owner, the_list.UnassignedOwner):
+                    send.assert_called_once()
+
+    def test_list_refuses_both_verdicts_on_a_closed_bug(self) -> None:
+        keeper = self.configure_list_keeper()
+        owner = fixture_member("showrunner", name="sdlc")
+        item = the_list.add(keeper.id, "Fix the closed menu", owner=owner.id, source="nate",
+                            changes={"item_type": the_list.ItemType.BUG, "state": the_list.ItemState.DELIVERED})
+        closed = the_list.close(keeper.id, item.id, "The menu works.", source="nate")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(change_page, "send_to_staff") as send):
+            for signed in (item, closed):
+                for action in ("works", "not works"):
+                    with self.subTest(action=action, signed_state=signed.state):
+                        request, token = list_page.signed_item_request(
+                            list_page.ListRecord(keeper.id, signed), list_page.form_secret(self.root))
+                        fields = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                                            "action": action, "words": "Check this choice.", "until": ""})
+                        code, reply = self.post(list_page.PAGE_PATH, fields, headers={send_hold.REPLAY_HEADER: "1"})
+                        self.assertEqual(code, 400, reply)
+                        self.assertEqual(the_list.load(keeper.id, item.id), closed)
+                        send.assert_not_called()
+
+    def test_list_not_fixed_sends_words_or_the_notice(self) -> None:
+        keeper = self.configure_list_keeper()
+        producer = fixture_member("producer", name="dwight")
+        owner = fixture_member("showrunner", name="sdlc")
+        states = the_list.ItemState
+        members = staff.StaffSnapshot((keeper, producer, owner))
+        words_about_menu = "The choice is still missing."
+        for state, assigned_owner, words, expected_words in (
+            (states.DELIVERED, owner.id, "", ""),
+            (states.DELIVERED, owner.id, "\x85\x1c\t\u2028\u3000", ""),
+            (states.WORKING, owner.id, words_about_menu, words_about_menu),
+            (states.WORKING, the_list.UnassignedOwner.NOT_RECORDED,
+             words_about_menu, words_about_menu),
+            (states.QUEUED, owner.id, words_about_menu, words_about_menu),
+        ):
+            with (self.subTest(state=state, owner=assigned_owner, words=words),
+                  patch.object(staff, "snapshot", return_value=members),
+                  patch.object(staff, "authority_snapshot", return_value=members),
+                  patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
+                expected_queue: list[tuple[str, int]] = []
+                if state is states.DELIVERED:
+                    native = investigation.file(owner.id, "Fix the menu", "The menu omits a choice.",
+                                                waiting_why="sdlc checks the menu.")
+                    report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native),
+                                                 native.question)
+                    destination = the_list.file_report(
+                        keeper.id, report, native.title, owner=owner.id, producer=producer.id,
+                        unit="", source="nate", state=states.WORKING)
+                    item = the_list.update(keeper.id, f"L{destination.number}", {
+                        "state": states.DELIVERED, "next_step": "Open the menu."
+                    }, source="dwight")
+                else:
+                    item = the_list.add(keeper.id, "Fix the menu", owner=assigned_owner, source="nate",
+                                        changes={"item_type": the_list.ItemType.BUG, "state": states.WORKING,
+                                                 "producer": producer.id})
+                    if state is states.QUEUED:
+                        first = the_list.add(keeper.id, "Check the toolbar", owner=owner.id,
+                                             source="nate", changes={})
+                        item = the_list.queue_item(keeper.id, item.id, top=False, source="nate")
+                        _ = the_list.queue_item(keeper.id, first.id, top=True, source="nate")
+                        expected_queue = [(first.id, 1), (item.id, 2)]
+                if isinstance(assigned_owner, the_list.UnassignedOwner):
+                    detail = self.studio_detail(keeper.id, item)
+                    self.assertRegex(detail.body, rb'<button[^>]*data-send-receiver="dwight"[^>]*>Not fixed</button>')
+                request, token = list_page.signed_item_request(
+                    list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
+                fields = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
                                     "action": "not works", "words": words, "until": ""})
-                with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-                      patch.object(change_page, "send_to_staff", return_value=None) as send):
+                with patch.object(change_page, "send_to_staff", return_value=None) as send:
                     code, body = self.post(studio_page.PAGE_PATH, fields)
-                    self.assertEqual(code, 200)
+                    self.assertEqual(code, 200, body)
                     result = cast(dict[str, object], json.loads(body))
                     receipt = {"request": request, "state": "delivered"}
                     self.assertEqual(result.get("not_fixed_receipt"), receipt)
                     self.assertFalse(result["delivery_pending"])
-                    self.assertIn("<p>Not fixed</p>", cast(str, result.get("detail_html", "")))
+                    self.assertIn(f"<p>{expected_words or 'Not fixed'}</p>", cast(str, result.get("detail_html", "")))
                     code, repeated = self.post(studio_page.PAGE_PATH, fields)
                     self.assertEqual(code, 200)
                     self.assertEqual(json.loads(repeated)["not_fixed_receipt"], receipt)
-                    notice = f"Studio: Not fixed for item {number}"
-                    self.assertCountEqual([(sent.args[0], sent.args[2]) for sent in send.call_args_list],
-                                          [(producer.id, notice), (owner.id, notice)])
+                    recipients = [producer.id]
+                    if not isinstance(assigned_owner, the_list.UnassignedOwner):
+                        recipients.append(assigned_owner)
+                    self.assertCountEqual([sent.args[0] for sent in send.call_args_list], recipients)
+                    for sent in send.call_args_list:
+                        message = cast(str, sent.args[2])
+                        if expected_words:
+                            self.assertIn(expected_words, message)
+                        else:
+                            self.assertEqual(message, f"Studio: Not fixed for item {item.number}")
 
-                saved = the_list.load(keeper.id, repaired.id)
-                self.assertEqual((saved.state, saved.next_step), (the_list.ItemState.WORKING, ""))
+                saved = the_list.load(keeper.id, item.id)
+                self.assertIs(saved.state, states.WORKING if state is states.DELIVERED else state)
+                if expected_queue:
+                    rows = the_list.owner_queue(owner.id, the_list.records(keeper.id), members)
+                    self.assertEqual([(row.item.id, row.place) for row in rows if row.part is states.QUEUED],
+                                     expected_queue)
+                if state is states.DELIVERED:
+                    self.assertEqual(saved.next_step, "")
                 feedback = the_list.feedback_requests(saved)[request]
-                self.assertEqual((feedback.words, feedback.state), ("", "sent"))
+                self.assertEqual((feedback.words, feedback.state), (expected_words, "sent"))
 
     def test_list_not_fixed_accepts_blank_words(self) -> None:
         keeper = self.configure_list_keeper()
@@ -17231,7 +17362,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertTrue(saved.log[-1].source.startswith(the_list.PAGE_SOURCE + " tag removal "))
             remove.assert_called_once_with(morty.id, item.id, tag, source=saved.log[-1].source)
             self.assertEqual(saved.tags, ())
-            self.assertEqual([entry.what for entry in saved.log[-2:]],
+            self.assertEqual([entry.what for entry in saved.log if isinstance(entry.what, the_list.TagsChanged)][-2:],
                              [the_list.TagsChanged((tag,)), the_list.TagsChanged(())])
             code, response = self.post(studio_page.PAGE_PATH, removal)
             unchanged = cast(dict[str, object], json.loads(response))

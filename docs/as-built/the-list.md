@@ -25,6 +25,15 @@ The CLI checks that the encoded Studio form can hold the saved Description and a
 The update logs the producer's name or Morty's `--source`.
 Only nate can change a Description that he saved in Studio.
 Before the first save, Description shows the report words or the words that filed the item.
+The model can refuse each CLI List field once. The next save of that field can use revised text.
+The List keeps its character limits and fixed text checks.
+The `/new_item` and automatic List `add` commands return a draft ID with model feedback. Pass it with `--draft-id` to file an edit.
+Change `add` uses `--request-id` to identify the draft across edits.
+The model sees the first line as a title once. The saved item keeps nate's words.
+The shared Console text check allows one model refusal per draft. Use the feedback to edit the draft.
+The fixed text rules and length limits apply on each call. A successful save clears the refusal.
+Review answers use the saved item and exchange as the draft identity.
+Image captions, change text, nightly candidates, and For You decision text also use the shared check.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
@@ -150,6 +159,18 @@ An unparked item appears under **Answers** until the user selects **Mark read** 
 Reading a linked change answer keeps the item state and saves no next-step notice.
 When a save fails with a refusal, the linked item dialog refreshes in place and keeps the draft.
 After a title conflict, the next save uses the current title as its starting value.
+A title states the work to do. A Bug title states the fix.
+An Enhancement title states the new ability. Put results and details in the status.
+The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
+New item checks the first line with words before it creates a Review record.
+A List item from Review uses at most 120 characters from that line.
+A Scheduled item uses the instruction as its title.
+
+| Type | Bad title | Good title |
+| --- | --- | --- |
+| Bug | Bug: more than one start route exists for a Codex worker | Bug: allow only one start route for a Codex worker |
+| Enhancement | Enhancement: the List shows only open items | Enhancement: add a filter for closed List items |
+
 A Question that waits for nate offers **Mark read** when either source has an unread answer.
 The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.

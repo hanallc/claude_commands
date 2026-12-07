@@ -39,7 +39,6 @@ from scripts.production.production_doc import Production, Refusal, production_fi
 from scripts.production.production_admission import (
     canonical_document_path, capture_rollout_inventory, complete_document_rebind, prepare_document_rebind,
     record_verified_move, require_admission, require_document_receipt,
-    require_guard_ready as require_guard_ready,
     require_new_document as require_new_document,
 )
 from scripts.production.checkpoint_gate import Stop, report
