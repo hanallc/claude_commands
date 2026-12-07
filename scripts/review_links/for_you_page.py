@@ -6,6 +6,7 @@ import html
 import time
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
 
 from scripts.for_you.action import SERVICE_REQUESTER_KEYS, ActionListItem
 from scripts.lib import conf
@@ -42,8 +43,9 @@ def _item_targets(rows: tuple[for_you.ForYouRow, ...],
     identities = frozenset(f"L{row.item.number}" for row in rows if isinstance(row.item, ActionListItem))
     if not identities:
         return item_links.NO_ITEM_TARGETS
-    items = the_list.display_list_records(include_closed=True, only_items=identities)
-    return item_links.item_link_targets(items, members)
+    aliases: dict[Path, list[staff.StaffId]] = {}
+    items = the_list.display_list_records(include_closed=True, only_items=identities, aliases=aliases)
+    return item_links.item_link_targets(items, members, folder_aliases=aliases)
 
 
 def card(row: for_you.ForYouRow, *,

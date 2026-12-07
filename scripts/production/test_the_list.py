@@ -209,6 +209,17 @@ class TheListTests(unittest.TestCase):
         return the_list.add(MORTY.id, title, owner=RUNNER.id, source="nate", number=number,
                             changes=changes if changes is not None else {})
 
+    def test_display_reads_only_the_selected_items(self) -> None:
+        first = self.add("First item")
+        second = self.add("Second item")
+        selected = frozenset({second.id})
+        self.assertEqual(the_list.records(MORTY.id), [first, second])
+        self.assertEqual(the_list.records(MORTY.id, only_items=selected), [second])
+        self.assertEqual(the_list.records(MORTY.id, only_items=frozenset()), [])
+        rows = the_list.display_list_records(include_closed=True, only_items=selected)
+        self.assertEqual([row.item for row in rows], [second])
+        self.assertEqual(the_list.display_list_records(include_closed=True, only_items=frozenset()), [])
+
     def old_record(self, title: str = "Deliver the page", *,
                    changes: the_list.ItemChanges | None = None) -> the_list.ListItem:
         """Item 753: only a record from before the type field has no type, in its fields or in its log."""

@@ -1011,15 +1011,19 @@ LIST_ITEM_DIALOG = (
 
 LIST_ITEM_DIALOG_SCRIPT = r'''
 const bugDialog=document.getElementById('review-bug-dialog'),bugFrame=bugDialog.querySelector('iframe');
-let bugLink;
+let bugOrigin;
 bindConsoleDialog(bugDialog,()=>bugDialog.close());
 bugDialog.addEventListener('close',()=>{
  bugFrame.removeAttribute('src');
- const key=bugLink?.closest('[data-list-item-focus]')?.dataset.listItemFocus;
- const card=key && document.querySelector('[data-list-item-focus="'+CSS.escape(key)+'"]');
- const target=bugLink?.isConnected ? bugLink : card?.querySelector('[data-review-item-link]') ?? card;
+ const {link,key}=bugOrigin ?? {};
+ let target=link;
+ if(key && !link.isConnected){
+  const card=document.querySelector('[data-list-item-focus="'+CSS.escape(key)+'"]');
+  const selector='a[data-review-item-link][href="'+CSS.escape(link.getAttribute('href'))+'"]';
+  target=card?.querySelector(selector) ?? card;
+ }
  target?.focus({preventScroll:true});
- bugLink=null;
+ bugOrigin=null;
 });
 bugFrame.addEventListener('load',()=>bugFrame.contentDocument?.addEventListener('keydown',event=>{
  if(event.key==='Escape' && !event.defaultPrevented && !event.isComposing &&
@@ -1030,7 +1034,7 @@ document.addEventListener('click',event=>{
  if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey ||
   event.shiftKey || event.altKey) return;
  event.preventDefault();
- bugLink=link;
+ bugOrigin={link,key:link.closest('[data-list-item-focus]')?.dataset.listItemFocus};
  bugFrame.src=link.href;
  bugDialog.showModal();
 });

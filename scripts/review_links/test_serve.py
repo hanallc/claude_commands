@@ -14244,6 +14244,32 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
         fragment = page_frame.list_item_fragment(target.keeper, target.number, only_item=True)
         self.assertIn(fragment.replace("&", "&amp;").encode(), for_you_page.render())
 
+    def test_main_list_alias_wins_over_the_same_number_in_a_legacy_folder(self) -> None:
+        _ = change_page.console_folder(self.root)
+        main = self.configure_list_keeper()
+        item = the_list.add(main.id, "Main List item", owner=the_list.UnassignedOwner.NATE, source="nate",
+                            number=2403, changes={})
+        alias = staff.StaffId("000-list-alias")
+        alias_folder = the_list.folder(alias)
+        alias_folder.parent.mkdir(parents=True)
+        alias_folder.symlink_to(the_list.folder(main.id), target_is_directory=True)
+        legacy_folder = the_list.folder(staff.StaffId("legacy-list"))
+        legacy_folder.mkdir(parents=True)
+        filename = f"{item.id}.md"
+        saved = (alias_folder / filename).read_text()
+        _ = (legacy_folder / filename).write_text(saved.replace(item.title, "Legacy List item"))
+        scanned = the_list.display_list_records(include_closed=True)
+        self.assertEqual([row.keeper for row in scanned], [alias, "legacy-list"])
+        _ = ActionStore().add(title="Confirm the requester layout", machine="natedev", command="yes",
+                              cwd="/fixture/admin-console", requested_by=main.id, reason="Check the link.",
+                              waits="For you card update", concerns="Review", dedupe_key="requester-layout",
+                              item=ActionListItem(2403))
+        target = review_page.build_snapshot(self.root).item_targets.get(item.number)
+        assert target is not None, "The main List item must have a link."
+        self.assertEqual((target.keeper, target.title), (alias, item.title))
+        fragment = page_frame.list_item_fragment(alias, item.number, only_item=True)
+        self.assertIn(fragment.replace("&", "&amp;").encode(), for_you_page.render())
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_for_you_page_shows_requester_roles_and_opens_the_item(self) -> None:
         _ = change_page.console_folder(self.root)
@@ -14402,6 +14428,62 @@ const until=async(test,message)=>{
 })().then(()=>done('Opened item 2403 and restored focus.'),error=>done(String(error)));
 """}))
             self.assertEqual(answer["value"], "Opened item 2403 and restored focus.")
+
+            for keep_link in (True, False):
+                opened = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
+                    "args": [], "script": """
+const done=arguments[0], dialog=document.getElementById('review-bug-dialog');
+const link=document.querySelector('.review-panel.for-you [data-review-item-link]');
+link.setAttribute('data-focus-test-origin','');
+link.focus();
+link.click();
+const end=performance.now()+5000;
+function check(){
+ if(dialog.open && dialog.querySelector('iframe').contentDocument?.querySelector(
+  '[data-number="2403"] .list-toggle[aria-expanded="true"]')) done(true);
+ else if(performance.now()>=end) done(false);
+ else requestAnimationFrame(check);
+}
+check();
+"""}))
+                self.assertIs(opened["value"], True)
+                if not keep_link:
+                    (the_list.folder(producer.id) / "L2403.md").unlink()
+                _ = store.add(title="Confirm the requester layout", machine="natedev", command="yes",
+                              cwd="/fixture/admin-console", requested_by=unit.id,
+                              reason="The action with the link changed." if keep_link else "The List item is gone.",
+                              waits="For you card update", concerns="Review", dedupe_key="requester-layout",
+                              item=ActionListItem(2403))
+                self.server.review_cache.invalidate()
+                self.server.review_cache.synchronize()
+                refreshed = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
+                    "args": [keys[0], keep_link], "script": """
+const [key,keepLink,done]=arguments;
+const until=async(test,message)=>{
+ const end=performance.now()+5000;
+ while(!test()){
+  if(performance.now()>=end) throw new Error(message);
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+ }
+};
+(async()=>{
+ const findRow=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+ const findLink=()=>findRow()?.querySelector('.review-panel.for-you [data-review-item-link]');
+ const origin=document.querySelector('[data-focus-test-origin]');
+ const dialog=document.getElementById('review-bug-dialog'),frame=dialog.querySelector('iframe');
+ if(!origin || !dialog.open) throw new Error('The item dialog must open before refresh.');
+ document.dispatchEvent(new Event('visibilitychange'));
+ const reason=keepLink ? 'The action with the link changed.' : 'The List item is gone.';
+ await until(()=>findRow()?.querySelector('.review-panel.for-you')?.textContent.includes(reason),
+             'The Review card did not refresh.');
+ if(!dialog.open || origin.isConnected || Boolean(findLink())!==keepLink)
+  throw new Error('The card must refresh behind the open dialog.');
+ frame.contentDocument.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
+ await until(()=>!dialog.open && document.activeElement===(keepLink ? findLink() : findRow()),
+             'Escape did not restore focus to the refreshed card.');
+})().then(()=>done('Focus restored after refresh.'),error=>done(String(error)));
+"""}))
+                self.assertEqual(refreshed["value"], "Focus restored after refresh.")
 
     def test_for_you_badge_keeps_open_actions_when_one_record_is_bad(self) -> None:
         store = ActionStore()
