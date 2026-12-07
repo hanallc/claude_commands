@@ -1087,7 +1087,8 @@ The result also records `result_summary`, `log_collection`, and `log_put` start 
 Each pair uses the suffixes `_started_at` and `_finished_at`.
 The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
 The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
-If this write fails, the controller logs the error and completes the gate with the downloaded result.
+If this write fails, the controller completes the gate with the downloaded result.
+The controller reports the write error when stderr is available.
 The receipt time bounds the PUT completion time from above and includes polling and download time.
 A result omits timestamps for steps it did not measure.
 The controller accepts absent timestamps, including summary timestamps from an older candidate.

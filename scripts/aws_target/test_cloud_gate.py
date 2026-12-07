@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
 from hashlib import sha256
-from io import StringIO
+from io import StringIO, TextIOWrapper
 import base64
 import errno
 import faulthandler
@@ -2400,10 +2400,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(self.fake.terminated)
 
     def test_box_end_uses_result_receipt_only_with_a_valid_final_result(self) -> None:
-        for result_state in ('valid', 'absent', 'invalid', 'receipt write failed'):
+        for result_state in ('valid', 'absent', 'invalid', 'receipt write failed', 'receipt warning failed'):
             with self.subTest(result_state=result_state):
-                receipt_write_failed = result_state == 'receipt write failed'
-                valid_result = result_state in ('valid', 'receipt write failed')
+                stderr_closed = result_state == 'receipt warning failed'
+                receipt_write_failed = result_state == 'receipt write failed' or stderr_closed
+                valid_result = result_state == 'valid' or receipt_write_failed
                 attempt = 'end-' + result_state
                 folder = self.root / attempt
                 folder.mkdir()
@@ -2435,15 +2436,21 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 with redirect_stderr(StringIO()) as errors, ExitStack() as fault:
                     if receipt_write_failed:
                         _ = fault.enter_context(mock.patch.object(cloud_gate, 'write_text_atomic', side_effect=write))
+                    if stderr_closed:
+                        reader, writer = os.pipe()
+                        os.close(reader)
+                        pipe = fault.enter_context(TextIOWrapper(os.fdopen(writer, 'wb', buffering=0), write_through=True))
+                        _ = fault.enter_context(redirect_stderr(pipe))
                     outcome = worker.execute(folder, request, self.deployment)
                 self.assertEqual(outcome['status'], 'complete' if valid_result else 'fallback')
                 reservation = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
                 self.assertEqual(reservation.state, ledger.GateTerminated(
                     received_at if valid_result else received_at + 16, 'i-fixture'))
                 self.assertTrue(self.fake.terminated)
-                if receipt_write_failed:
+                if result_state == 'receipt write failed':
                     self.assertIn('Cannot save the cloud gate result receipt.', errors.getvalue())
                     self.assertIn('fixture receipt write', errors.getvalue())
+                if receipt_write_failed:
                     self.assertEqual(cloud_gate.outcome_result(folder, outcome), self.fake.result)
                     self.assertEqual((folder / 'gate.log').read_text(), self.fake.log)
                     self.assertEqual(self.book.launches()[-1]['result'], 'finished')

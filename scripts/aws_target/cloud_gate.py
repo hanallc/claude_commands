@@ -1818,25 +1818,25 @@ class GateWorker:
                                 return {'status': RetryableCloudFailure.BOX.value, 'reason': str(error)}
                             if not self.download(bucket, log_key, folder / 'gate.log'):
                                 raise ValueError('The final log is absent')
-                            if request.get('task') == 'paired' and any(
-                                    sample['instance_type'] != arguments['InstanceType'] for sample in ledger.rows(result, 'runs')):
-                                raise ValueError('The sample instance type differs from the launch')
-                            if request.get('task') == 'paired':
+                            paired = request.get('task') == 'paired'
+                            if paired:
+                                if any(sample['instance_type'] != arguments['InstanceType']
+                                       for sample in ledger.rows(result, 'runs')):
+                                    raise ValueError('The sample instance type differs from the launch')
                                 # Validation names the box in each sample; the outcome reads this file.
                                 save(folder / RESULT_FILE, result)
-                            elif 'result_put_started_at' in result:
-                                timed_result = {**result, 'result_received_at': received_at}
-                                try:
-                                    save(folder / RESULT_FILE, timed_result)
-                                except OSError as error:
-                                    detail = ' '.join(str(error).split())
-                                    print(f'Cannot save the cloud gate result receipt. {detail}', file=sys.stderr, flush=True)
-                                else:
-                                    result = timed_result
+                            row = result
                             result_seen_at = int(received_at)
+                            if not paired and 'result_put_started_at' in result:
+                                try:
+                                    save(folder / RESULT_FILE, {**result, 'result_received_at': received_at})
+                                except OSError as error:
+                                    with suppress(OSError):
+                                        detail = ' '.join(str(error).split())
+                                        print(f'Cannot save the cloud gate result receipt. {detail}',
+                                              file=sys.stderr, flush=True)
                             self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', 'finished',
                                                gate_s=float(str(result['gate_s'])))
-                            row = result
                             self.publish_log(folder)
                             break
                         if result_key not in etags and log_changed and self.download(bucket, log_key, folder / 'gate.log'):
