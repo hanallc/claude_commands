@@ -1,4 +1,5 @@
 """Test AWS CLI error codes and the prices that the AWS page shows."""
+import ast
 from collections.abc import Sequence
 from contextlib import redirect_stderr
 from dataclasses import replace
@@ -9,7 +10,9 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 from typing import cast, override
 import unittest
 from unittest import mock
@@ -17,11 +20,95 @@ from unittest import mock
 from scripts.alerts import switch
 from scripts.aws_target import aws_target, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
+from scripts.aws_target.config import AwsOff
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
 from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production.fixture_conf_keys import python_key_reads
+
+class ConfigNumberReaderTests(unittest.TestCase):
+    def test_literal_numeric_readers_match_the_config_notes(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        paths = subprocess.check_output(
+            ['git', 'ls-files', '-z', 'config/', 'scripts/'], cwd=root, text=True, timeout=TEST_HANG_GUARD_SECS)
+        tracked = [Path(name) for name in paths.split('\0') if name]
+        reader_notes = {'number': '# range:', 'whole': '# whole:'}
+        notes: dict[str, dict[str, str]] = {}
+        for path in tracked:
+            if path.parent == Path('config') and path.suffix == '.conf':
+                for key, setting in conf.settings((root / path).read_text(encoding='utf-8')).items():
+                    note = setting.limit.partition(':')[0] + ':'
+                    if note in reader_notes.values():
+                        notes.setdefault(key, {})[path.name] = note
+
+        # These readers get the config through a helper or a parameter.
+        shared_keys = {
+            ('scripts/build_queue/admission_service.py', 'free_floor_gib'): 'mac_test.conf',
+            ('scripts/hana_instances/hana_instances.py', 'stop_grace_seconds'): 'hana_instances.conf',
+            ('scripts/lib/nix_env.py', 'command_timeout_seconds'): 'nix_env.conf',
+            ('scripts/lint/sweep.py', 'free_floor_gib'): 'mac_test.conf',
+            ('scripts/mac_test/eligibility.py', 'free_floor_gib'): 'mac_test.conf',
+            ('scripts/mac_test/offload.py', 'free_floor_gib'): 'mac_test.conf',
+        }
+        problems: list[str] = []
+        for path in tracked:
+            if (path.parts[0] != 'scripts' or path.suffix not in {'.py', ''}
+                    or path.name.startswith('test_') or path.name.endswith(('_test_support.py', '_fixture.py'))
+                    or {'fixtures', 'tests', 'testdata', 'test_data'}.intersection(path.parts)
+                    or not (root / path).is_file()):
+                continue
+            content = (root / path).read_bytes()
+            if not path.suffix and not re.match(rb'#![^\n]*\bpython[\d.]*\b', content):
+                continue
+            if not re.search(rb'\.\s*(?:number|whole)\b', content):
+                continue
+            resolved: dict[tuple[int, str], str] | None = None
+            for node in ast.walk(ast.parse(content, filename=str(path))):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                expected = reader_notes.get(node.func.attr)
+                if expected is None:
+                    continue
+                key = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == 'key'), None)
+                if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or key.value not in notes:
+                    continue
+                definitions = notes[key.value]
+                if len(set(definitions.values())) > 1:
+                    if resolved is None:
+                        reads = python_key_reads(str(path), content, set(notes))
+                        resolved = {(read.line, read.setting.key): read.setting.conf_name for read in reads.resolved}
+                    file = resolved.get((key.lineno, key.value), shared_keys.get((str(path), key.value)))
+                    if file is None:
+                        problems.append(f'{path}:{node.lineno}: identify the config file for {key.value}')
+                        continue
+                    definitions = {file: definitions[file]} if file in definitions else {}
+                for file, note in definitions.items():
+                    if note != expected:
+                        problems.append(f'{path}:{node.lineno}: {node.func.attr}({key.value!r}) expects {expected} '
+                                        + f'config/{file} uses {note}')
+        self.assertEqual(problems, [], '\n'.join(problems))
+
+
+class AwsServeTests(unittest.TestCase):
+    def test_serve_runs_one_tick_with_repository_settings(self) -> None:
+        settings = Path(__file__).resolve().parents[2] / 'config' / 'aws_target.conf'
+        values = conf.settings(settings.read_text(encoding='utf-8'))
+        directory = Path('fixture-state')
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        pause = mock.Mock()
+        keep_running = iter((True, False))
+
+        with mock.patch.object(aws_target, 'aws_switch', return_value=AwsOff()):
+            self.assertEqual(aws_target.serve(settings, directory, run=run, pause=pause,
+                keep_running=keep_running.__next__, code_version=lambda: 'fixture-version'), 0)
+
+        run.assert_called_once_with([sys.executable, str(settings.parents[1] / 'scripts/aws_target/aws_target.py'),
+            'tick', '--settings', str(settings), '--directory', str(directory)],
+            timeout=int(values['account_refresh_timeout_seconds'].value), check=False, text=True)
+        self.assertEqual(pause.call_args_list, [mock.call(1)] * int(values['account_refresh_interval_seconds'].value))
 
 
 class AwsErrorCodeTests(unittest.TestCase):
