@@ -220,8 +220,11 @@ class HistoryTests(StaffTestCase):
         destination_config = self.root / "destination-config"
         source_host, destination_host = "source-fixture", "destination-fixture"
         platform = "darwin" if sys.platform == "darwin" else "linux"
-        for config, state, first, second in ((source_config, source_state, source_host, destination_host),
-                                             (destination_config, destination_state, destination_host, source_host)):
+        line_chars = 128
+        for config, state, first, second, page_bytes in (
+            (source_config, source_state, source_host, destination_host, 4096),
+            (destination_config, destination_state, destination_host, source_host, 1024),
+        ):
             config.mkdir()
             _ = (config / "machines.conf").write_text(
                 f"aliases={first} {second}\n{first}.platform={platform}\n{first}.hosts={first}\n"
@@ -229,7 +232,8 @@ class HistoryTests(StaffTestCase):
             _ = (config / "transcript_retention.conf").write_text(
                 f"test_history_root={state / 'transcript-history'}\n"
                 + "# whole: 1..\ncompress_after_days=14\n# whole: 1..\ndelete_after_days=60\n"
-                + "# whole: 1..\nsample_files=20\n# whole: 1..\nsample_bytes=1048576\n")
+                + "# whole: 1..\nsample_files=20\n# whole: 1..\nsample_bytes=1048576\n"
+                + f"# whole: 1..\nhistory_page_bytes={page_bytes}\n# whole: 1..\nnative_line_chars={line_chars}\n")
         (source_home / ".claude").mkdir(parents=True)
         (source_home / ".claude/scripts").symlink_to(Path(catch_up.__file__).resolve().parents[1], target_is_directory=True)
         ssh = self.root / "history-ssh" / "ssh"
@@ -254,8 +258,9 @@ os.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])
         content = _jsonl({"type": "assistant", "message": {"content": "History on the source host. " * 50}})
         _ = source.write_bytes(content)
         origin = transcripts.HistoryStore(source_state / "transcript-history", local_host=source_host)
-        head = origin.index(transcripts.TranscriptSource(source_host, "claude", native_id, source),
-                            state=transcripts.TranscriptState.SEALED)
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(source_config)}):
+            head = origin.index(transcripts.TranscriptSource(source_host, "claude", native_id, source),
+                                state=transcripts.TranscriptState.SEALED)
         head_text = f"{head.host}:{head.digest}"
         env = {"CONF_DIR": str(destination_config), "XDG_STATE_HOME": str(self.root / "destination-xdg"),
                "PATH": f"{ssh.parent}{os.pathsep}{os.environ['PATH']}"}
@@ -271,7 +276,9 @@ os.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])
         packet = cast(dict[str, str], json.loads(output.getvalue()))
         entry = cast(_PageEntry, json.loads(Path(packet["inventory"]).read_bytes()))
         self.assertEqual(Path(entry["raw_path"]).read_bytes(), content)
-        self.assertIn("History on the source host.", Path(entry["path"]).read_text())
+        page_text = Path(entry["path"]).read_text()
+        self.assertIn("History on the source host.", page_text)
+        self.assertLessEqual(max(map(len, page_text.splitlines())), line_chars)
         source.unlink()
         with mock.patch.dict(os.environ, env):
             _ = transcript_retention.run(dry_run=False)
@@ -293,7 +300,8 @@ os.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])
             old = root / f"{claude_id}.jsonl"
             new = root / f"{codex_id}.jsonl"
             first = b'{"type":"assistant","message":{"content":[{"type":"tool_use","input":{"text":"old"}}]}}\n'
-            attachment = ("界" * transcripts.PAGE_BYTES).encode("utf-8")
+            limits = transcripts.history_page_limits()
+            attachment = ("界" * limits.page_bytes).encode("utf-8")
             middle = b'{"type":"future","attachment":{"reference":"artifact.png","data":"' + attachment + b'"}}\n'
             last = b'{"type":"compacted","payload":{"encrypted_content":"opaque"}}\n'
             saved_result = root / claude_id / "tool-results" / "toolu_saved.txt"
@@ -365,7 +373,7 @@ os.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])
                 offset, size = entry["offset"], entry["size"]
                 self.assertEqual(Path(entry["raw_path"]).read_bytes(), content[offset:offset + size])
                 self.assertIn(page.path, page.path.parent.glob(f"*{page.path.suffix}"))
-                self.assertLessEqual(max(map(len, page.path.read_text().splitlines())), transcripts.NATIVE_LINE_CHARS)
+                self.assertLessEqual(max(map(len, page.path.read_text().splitlines())), limits.native_line_chars)
             warm = destination.stage(head, member, transfer=transfer)
             self.assertEqual(warm, staged)
             self.assertEqual(requests[-1], ())

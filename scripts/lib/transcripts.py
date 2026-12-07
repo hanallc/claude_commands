@@ -19,13 +19,6 @@ import tempfile
 import time
 from typing import BinaryIO, Literal, Self, TypedDict, cast, final
 
-from scripts.lib import conf, file_lock
-from scripts.lib.atomic_file import sync_folder, write_bytes_atomic
-
-
-PAGE_BYTES = 64 * 1024
-NATIVE_LINE_CHARS = 1000
-
 
 class ContentBlock(TypedDict, total=False):
     type: str
@@ -376,8 +369,7 @@ class TranscriptExtent:
     digest: str
 
     def __post_init__(self) -> None:
-        if (self.offset < 0 or not 0 < self.size <= PAGE_BYTES
-                or not re.fullmatch(r"[0-9a-f]{64}", self.digest)):
+        if self.offset < 0 or self.size <= 0 or not re.fullmatch(r"[0-9a-f]{64}", self.digest):
             raise ValueError("invalid transcript extent")
 
     def matches(self, data: bytes) -> bool:
@@ -549,6 +541,19 @@ def _digest(data: bytes) -> str:
     return sha256(data).hexdigest()
 
 
+@dataclass(frozen=True)
+class HistoryPageLimits:
+    page_bytes: int
+    native_line_chars: int
+
+
+def history_page_limits() -> HistoryPageLimits:
+    from scripts.lib import conf
+
+    settings = conf.read_or_repository("transcript_retention")
+    return HistoryPageLimits(settings.whole("history_page_bytes"), settings.whole("native_line_chars"))
+
+
 def _seal_extent(extents: list[TranscriptExtent], offset: int, data: bytes) -> int:
     extents.append(TranscriptExtent(offset, len(data), _digest(data)))
     return offset + len(data)
@@ -601,7 +606,7 @@ def _saved_output_names(record: dict[str, object], source: TranscriptSource) -> 
 
 def _scan_extents(stream: BinaryIO, size: int, extents: list[TranscriptExtent], offset: int,
                   state: TranscriptState, source: TranscriptSource,
-                  saved_outputs: dict[str, int]) -> CompletePrefix | MissingTranscriptBytes:
+                  saved_outputs: dict[str, int], page_bytes: int) -> CompletePrefix | MissingTranscriptBytes:
     page = bytearray()
     coverage: CompletePrefix | MissingTranscriptBytes = CompletePrefix()
     while stream.tell() < size:
@@ -623,12 +628,12 @@ def _scan_extents(stream: BinaryIO, size: int, extents: list[TranscriptExtent], 
             break
         for name in _saved_output_names(cast(dict[str, object], item), source):
             _ = saved_outputs.setdefault(name, record_at)
-        if len(page) + len(record) > PAGE_BYTES and page:
+        if len(page) + len(record) > page_bytes and page:
             offset = _seal_extent(extents, offset, bytes(page))
             page.clear()
-        for start in range(0, len(record), PAGE_BYTES):
-            chunk = record[start:start + PAGE_BYTES]
-            if len(chunk) == PAGE_BYTES:
+        for start in range(0, len(record), page_bytes):
+            chunk = record[start:start + page_bytes]
+            if len(chunk) == page_bytes:
                 offset = _seal_extent(extents, offset, chunk)
             else:
                 page.extend(chunk)
@@ -640,7 +645,7 @@ def _scan_extents(stream: BinaryIO, size: int, extents: list[TranscriptExtent], 
 
 
 def _index_tool_results(source: TranscriptSource, offset: int, references: dict[str, int],
-                        previous: tuple[SavedToolResult, ...]) -> tuple[SavedToolResult, ...]:
+                        previous: tuple[SavedToolResult, ...], page_bytes: int) -> tuple[SavedToolResult, ...]:
     prior = {result.name: result for result in previous}
     indexed: list[SavedToolResult] = []
     for name, record_offset in references.items():
@@ -650,15 +655,21 @@ def _index_tool_results(source: TranscriptSource, offset: int, references: dict[
             path = _owned_tool_result(source, result)
             before = SourceVersion.read(path)
             with path.open("rb") as stream:
-                while data := stream.read(PAGE_BYTES):
-                    offset = _seal_extent(extents, offset, data)
+                if (old := prior.get(name)) is None:
+                    while data := stream.read(page_bytes):
+                        offset = _seal_extent(extents, offset, data)
+                else:
+                    for part in old.extents:
+                        if not part.matches(stream.read(part.size)):
+                            raise HistoryGap(f"saved tool result changed: {path}")
+                        extents.append(TranscriptExtent(offset, part.size, part.digest))
+                        offset += part.size
+                    if stream.read(1):
+                        raise HistoryGap(f"saved tool result changed: {path}")
             if before != SourceVersion.read(path):
                 raise HistoryGap(f"saved tool result changed while indexing {path}")
         except OSError as error:
             raise HistoryGap(f"cannot index saved tool result at byte {record_offset}: {error}") from error
-        if (old := prior.get(name)) is not None and [part.digest for part in old.extents] != [
-                part.digest for part in extents]:
-            raise HistoryGap(f"saved tool result changed at byte {record_offset}: {path}")
         indexed.append(SavedToolResult(name, record_offset, result.start, tuple(extents)))
     return tuple(indexed)
 
@@ -737,6 +748,8 @@ class HistoryStore:
 
     @staticmethod
     def configured_root() -> Path:
+        from scripts.lib import conf
+
         if "CONF_DIR" in os.environ and conf.path("transcript_retention").is_file():
             settings = conf.read("transcript_retention")
             if root := settings.value("test_history_root", str, default="", recover_invalid=False):
@@ -758,6 +771,8 @@ class HistoryStore:
     @contextmanager
     def cleanup_lock(self) -> Generator[None]:
         """Serialize retention with publication and release of references."""
+        from scripts.lib import file_lock
+
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with file_lock.exclusive(self.root / "cleanup.lock"):
             yield
@@ -779,6 +794,8 @@ class HistoryStore:
 
     def import_manifest(self, identity: ManifestId, data: bytes) -> None:
         """Install a manifest received from a source host."""
+        from scripts.lib.atomic_file import write_bytes_atomic
+
         if _digest(data) != identity.digest or HistoryManifest.from_bytes(data).source.host != identity.host:
             raise HistoryGap(f"received a different history manifest for {identity.digest}")
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -793,6 +810,7 @@ class HistoryStore:
         """Index the complete records in one observed prefix of a local transcript."""
         if source.host != self.host:
             raise ValueError(f"index the transcript on {source.host}")
+        page_bytes = history_page_limits().page_bytes
         previous_extents: tuple[TranscriptExtent, ...] = ()
         previous_tail = CompletePrefix()
         previous_results: tuple[SavedToolResult, ...] = ()
@@ -827,13 +845,13 @@ class HistoryStore:
                         if len(observed) != previous_tail.pending_bytes or _digest(observed) != previous_tail.pending_digest:
                             raise HistoryGap("the observed transcript tail is missing or changed")
                         _ = stream.seek(offset)
-                    coverage = _scan_extents(stream, size, extents, offset, state, source, references)
+                    coverage = _scan_extents(stream, size, extents, offset, state, source, references, page_bytes)
                     observed_size = stream.seek(0, os.SEEK_END)
                     if observed_size < size or (state is TranscriptState.SEALED and observed_size != size):
                         coverage = MissingTranscriptBytes(size, "the source changed while sealing")
                 if isinstance(coverage, CompletePrefix):
                     extent_end = extents[-1].offset + extents[-1].size if extents else 0
-                    tool_results = _index_tool_results(source, extent_end, references, previous_results)
+                    tool_results = _index_tool_results(source, extent_end, references, previous_results, page_bytes)
             except (OSError, subprocess.SubprocessError) as error:
                 coverage = MissingTranscriptBytes(offset, str(error))
             manifest = HistoryManifest(source, state, predecessor, tuple(extents), coverage,
@@ -872,6 +890,8 @@ class HistoryStore:
 
     def publish_reference(self, member: str, head: ManifestId) -> None:
         """Protect all original sources before a continuing member changes session."""
+        from scripts.lib.atomic_file import write_bytes_atomic
+
         with self.cleanup_lock():
             lineage = self.lineage(head)
             path = self._reference_path(member)
@@ -897,6 +917,8 @@ class HistoryStore:
     def remove_reference(self, member: str, expected: ManifestId | ReleaseReference = ReleaseReference.CURRENT
                          ) -> None:
         """Release one reference and dispose of copies that no reference protects."""
+        from scripts.lib.atomic_file import sync_folder
+
         with self.cleanup_lock():
             path = self._reference_path(member)
             try:
@@ -936,6 +958,8 @@ class HistoryStore:
                 yield path.with_suffix(".jsonl"), ManifestId.from_bytes(path.read_bytes())
 
     def _invalidate_source(self, source: TranscriptSource, reason: str) -> None:
+        from scripts.lib.atomic_file import sync_folder
+
         source_key = _source_key(source)
         for namespace in (self.root / "views").glob("*"):
             folder = namespace / source_key
@@ -1007,6 +1031,8 @@ class HistoryStore:
                 raise
 
     def _record_gap(self, identity: ManifestId, error: BaseException) -> None:
+        from scripts.lib.atomic_file import write_bytes_atomic
+
         data = json.dumps({"manifest": asdict(identity), "reason": str(error)}).encode("utf-8")
         write_bytes_atomic(self.root / "gaps" / f"{identity.digest}.json", data, mode=0o600)
 
@@ -1036,6 +1062,8 @@ class HistoryStore:
 
     def _export_transcript(self, identity: ManifestId, manifest: HistoryManifest,
                            requested: set[int]) -> Iterator[bytes]:
+        from scripts.lib.atomic_file import write_bytes_atomic
+
         source = transcript_source(manifest.source.path)
         before = SourceVersion.read(source)
         proof = self.root / "verified" / f"{identity.digest}.json"
@@ -1060,7 +1088,9 @@ class HistoryStore:
             write_bytes_atomic(proof, saved, mode=0o400)
 
     def _stage_transcript(self, root: Path, identity: ManifestId, manifest: HistoryManifest,
-                          transfer: ReadHistoryExtents) -> Iterator[NativeHistoryPage]:
+                          transfer: ReadHistoryExtents, limits: HistoryPageLimits) -> Iterator[NativeHistoryPage]:
+        from scripts.lib.atomic_file import write_bytes_atomic
+
         content: dict[TranscriptExtent, SavedToolResult | NativeTranscriptPage] = {
             part: NativeTranscriptPage.TRANSCRIPT for part in manifest.extents
         }
@@ -1086,7 +1116,7 @@ class HistoryStore:
                     error = f"{identity.host}: unexpected bytes after history transfer"
                 if error:
                     # Read to EOF so the sender can report a missing source.
-                    while stream.read(PAGE_BYTES):
+                    while stream.read(limits.page_bytes):
                         pass
             if error:
                 raise HistoryGap(error)
@@ -1094,15 +1124,18 @@ class HistoryStore:
             data = raw_path.read_bytes()
             if not extent.matches(data):
                 raise HistoryGap(f"{raw_path}: staged bytes differ")
-            path, read_digest = _native_page(raw_path, data)
+            path, read_digest = _native_page(raw_path, data, limits.native_line_chars)
             yield NativeHistoryPage(identity, extent, path, raw_path, read_digest, content[extent])
 
     def stage(self, head: ManifestId, access: str, *, transfer: ReadHistoryExtents = _remote_history_unavailable,
               mode: HistoryViewMode = HistoryViewMode.TAKEOVER,
               ) -> StagedHistory:
         """Stage the complete lineage before giving a reader any page paths."""
+        from scripts.lib.atomic_file import write_bytes_atomic
+
         if not access:
             raise ValueError("history staging requires an access ID")
+        limits = history_page_limits()
         root = self.root / "views" / _digest(access.encode("utf-8"))
         inventory = root / f"{head.digest}.jsonl"
         pages: list[NativeHistoryPage] = []
@@ -1113,7 +1146,7 @@ class HistoryStore:
                 try:
                     if mode is HistoryViewMode.TAKEOVER or identity != head:
                         manifest.require_sealed()
-                    pages.extend(self._stage_transcript(root, identity, manifest, transfer))
+                    pages.extend(self._stage_transcript(root, identity, manifest, transfer, limits))
                 except HistorySourceDeleted as error:
                     self._record_gap(identity, error)
                     self._invalidate_source(manifest.source, str(error))
@@ -1165,6 +1198,8 @@ def _page_path(root: Path, source: TranscriptSource, extent: TranscriptExtent,
 
 
 def _write_inventory_gap(inventory: Path, source: TranscriptSource, reason: str) -> None:
+    from scripts.lib.atomic_file import write_bytes_atomic
+
     entry = {"host": source.host, "family": source.family, "native_id": source.native_id, "gap": reason}
     write_bytes_atomic(inventory, (json.dumps(entry) + "\n").encode("utf-8"), mode=0o400)
 
@@ -1186,16 +1221,19 @@ class SourceVersion:
         return (later.device, later.inode) == (self.device, self.inode) and later.size > self.size
 
 
-def _native_page(raw_path: Path, data: bytes) -> tuple[Path, str]:
+def _native_page(raw_path: Path, data: bytes, line_chars: int) -> tuple[Path, str]:
     """Give native Read short lines and keep the original bytes in the raw page."""
+    from scripts.lib.atomic_file import write_bytes_atomic
+
     text = data.decode("utf-8", errors="backslashreplace")
     lines = text.split("\n")
-    if text.encode("utf-8") == data and all(len(line) <= NATIVE_LINE_CHARS for line in lines):
+    if text.encode("utf-8") == data and all(len(line) <= line_chars for line in lines):
         return raw_path, _digest(data)
-    rendered = "\n".join("\n".join(line[start:start + NATIVE_LINE_CHARS]
-                                   for start in range(0, len(line), NATIVE_LINE_CHARS))
+    rendered = "\n".join("\n".join(line[start:start + line_chars]
+                                   for start in range(0, len(line), line_chars))
                          for line in lines).encode("utf-8")
-    path = raw_path.with_suffix(".txt")
+    digest = _digest(rendered)
+    path = raw_path.with_suffix(f".{digest}.txt")
     if not path.is_file() or path.read_bytes() != rendered:
         write_bytes_atomic(path, rendered, mode=0o400)
-    return path, _digest(rendered)
+    return path, digest

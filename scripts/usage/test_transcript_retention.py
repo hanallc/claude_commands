@@ -51,6 +51,7 @@ class RetentionTests(StaffTestCase):
             + f"# whole: 1..\ndelete_after_days={delete_days}\n"
             + f"# whole: 1..\nsample_files={sample_files}\n"
             + f"# whole: 1..\nsample_bytes={sample_bytes}\n"
+            + "# whole: 1..\nhistory_page_bytes=65536\n# whole: 1..\nnative_line_chars=1000\n"
             + f"test_history_root={self.root / 'history'}\n")
         return retention.read_policy()
 

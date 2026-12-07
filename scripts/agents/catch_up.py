@@ -406,10 +406,10 @@ class TakeoverEvidence:
     path: Path
     digest: str
 
-    def verify(self) -> None:
+    def verify(self, page_bytes: int) -> None:
         with self.path.open("rb") as stream:
             actual = sha256()
-            while chunk := stream.read(transcripts.PAGE_BYTES):
+            while chunk := stream.read(page_bytes):
                 actual.update(chunk)
         if actual.hexdigest() != self.digest:
             raise transcripts.HistoryGap(f"takeover evidence changed at {self.path}")
@@ -545,8 +545,8 @@ def _check_reader_owner(store: transcripts.HistoryStore, reader: TakeoverReader)
             raise transcripts.HistoryGap(f"staff row {reader.member} does not own a session on {store.host}")
 
 
-def _passage_text(history: transcripts.StagedHistory, passage: TakeoverPassage) -> str:
-    if passage.offset < 0 or not 0 < passage.size <= transcripts.PAGE_BYTES:
+def _passage_text(history: transcripts.StagedHistory, passage: TakeoverPassage, page_bytes: int) -> str:
+    if passage.offset < 0 or not 0 < passage.size <= page_bytes:
         raise ValueError("invalid takeover passage range")
     data = bytearray()
     end = passage.offset + passage.size
@@ -576,8 +576,9 @@ def verify_takeover(store: transcripts.HistoryStore, history: transcripts.Staged
     _check_reader_owner(store, proof.reader)
     with store.cleanup_lock():
         store.require_reference(proof.reader.member, history.head)
+    page_bytes = transcripts.history_page_limits().page_bytes
     for item in (*proof.work, *proof.receipts):
-        item.verify()
+        item.verify(page_bytes)
     pages = {page.path: page for page in history.pages}
     requested: dict[Path, transcripts.NativeHistoryPage] = {}
     pending: dict[str, ReadRequest] = {}
@@ -610,7 +611,7 @@ def verify_takeover(store: transcripts.HistoryStore, history: transcripts.Staged
         "receipts": [str(item.path) for item in proof.receipts],
         "passages": [
             {"manifest": _id_text(passage.manifest), "offset": passage.offset,
-             "size": passage.size, "text": _passage_text(history, passage)}
+             "size": passage.size, "text": _passage_text(history, passage, page_bytes)}
             for passage in proof.passages
         ],
     }
