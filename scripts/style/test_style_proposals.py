@@ -5,7 +5,7 @@ from __future__ import annotations
 from scripts.agents import remote
 
 from scripts.style.ledger_test_support import legacy_overlapping_tickets
-from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
 
 import errno
 import io
@@ -1576,7 +1576,7 @@ class StyleProposalsTests(unittest.TestCase):
                           proposal=str(issue), finding_ids=tuple(finding.finding_id for finding in findings))
         ledger.ticket_assign(ticket, "main")
         ledger.ticket_checkpoint(ticket, self.tip)
-        return ledger.ticket_merge(ticket)
+        return merged_not_built(ledger.ticket_merge(ticket))
 
     def decision_closed_as_built(self, ledger: style_ledger.Ledger) -> tuple[Path, tuple[style_ledger.HeldFinding, ...]]:
         """An approved decision closed as built with only the first of its 3 renames in the code."""
