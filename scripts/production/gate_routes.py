@@ -10,7 +10,6 @@ import re
 from typing import TYPE_CHECKING, Literal, Protocol, override
 
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
-from scripts.lib import machines
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
 from scripts.production.gate_modules import GateRefused
 from scripts.test_times import gate_record
@@ -133,6 +132,8 @@ def report_module_outcomes(outcomes: dict[str, ModuleOutcome]) -> str:
 
 
 def hold_stop_reason() -> str:
+    from scripts.lib import machines
+
     alias = next(workstation.alias for workstation in machines.workstations() if workstation.platform == "linux")
     return f"{alias} hold"
 
