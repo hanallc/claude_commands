@@ -60,6 +60,7 @@ LISTEN_FD = "REVIEW_LINKS_LISTEN_FD"
 QUEUE_MOVE_PATH = "/console/builds/queue-move"
 # The AWS page saves the quota request amounts the user tracks; nothing goes to AWS.
 QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts"
+AWS_IMAGE_READ_PATH = "/console/aws/image-read"
 # A send to one of these pages, or to a change browser, can wait for Undo. The largest is a New item with its images.
 HELD_SEND_PATHS = frozenset((review_page.PAGE_PATH, list_page.PAGE_PATH, studio_page.PAGE_PATH,
                             images.PAGE_PATH, review_page.NEW_ITEM_PATH, for_you_page.CLEAR_PATH))
@@ -2298,7 +2299,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         refusal = self.tailscale_refusal()
         if refusal:
-            if (route.path in (console_tune.PAGE_PATH, settings_page.PAGE_PATH, alerts_page.PAGE_PATH, for_you_page.CLEAR_PATH)
+            if (route.path in (console_tune.PAGE_PATH, settings_page.PAGE_PATH, alerts_page.PAGE_PATH,
+                               for_you_page.CLEAR_PATH, AWS_IMAGE_READ_PATH)
                     or route.path.startswith(send_hold.HOLD_PATH + "/")):
                 self.json_response(403, {"reason": refusal})
             elif route.path == review_page.NEW_ITEM_PATH:
@@ -2365,6 +2367,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if route.path == QUOTA_AMOUNTS_PATH:
             self.quota_amounts_post(route.query)
+            return
+        if route.path == AWS_IMAGE_READ_PATH:
+            self.aws_image_read_post(route.query)
             return
         if not self.same_origin():
             self.send_error(403)
@@ -4187,6 +4192,30 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, ValueError) as error:
             print(f"review-links AWS page publish after a save: {error}", file=sys.stderr)
         self.json_response(200, {"amounts": saved})
+
+    def aws_image_read_post(self, query: str) -> None:
+        """Read the images and publish the AWS page."""
+        if not self.same_origin(required=True):
+            self.json_response(403, {"reason": "Open Read now on this console."})
+            return
+        try:
+            if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+                raise ValueError("Use Read now on the AWS page.")
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 4096:
+                raise ValueError("Invalid image read request size.")
+            fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True, max_num_fields=1)
+            if fields != {"read_images": ["now"]}:
+                raise ValueError("Use Read now on the AWS page.")
+        except ValueError as error:
+            self.json_response(400, {"reason": str(error)})
+            return
+        try:
+            _ = aws_page.publish_configured(force_image_read=True)
+        except (OSError, ValueError) as error:
+            self.browser_failure(503, "Image storage could not be read. Try again.", error)
+            return
+        self.json_response(200, {"state": "read"})
 
     def settings_post(self, query: str) -> None:
         """Save the selected Undo time, theme or Studio closed-items switch from the console form."""
