@@ -511,9 +511,15 @@ class FirstStepTests(unittest.TestCase):
             source = gate_source(fixture, "claude_commands")
             _ = register_scaler(fixture)
             with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
+                # While AWS is on, a gate goes only to AWS (List 2521).
                 enabled = first_step.gate_targets(GATE_COMMAND, source)
-                self.assertEqual(enabled.names, ("claude-aws", "mac-linux", "natedev"))
-                self.assertEqual(enabled.exclusions, ())
+                self.assertEqual(enabled.names, ("claude-aws",))
+                self.assertEqual(enabled.exclusions, (("natedev", gate_targets.AWS_FIRST_REASON),
+                                                      ("mac-linux", gate_targets.AWS_FIRST_REASON)))
+                # A direct gate cannot take AWS, so it keeps the local targets.
+                direct = first_step.gate_targets(GATE_COMMAND, source, aws_first=False)
+                self.assertEqual(direct.names, ("claude-aws", "mac-linux", "natedev"))
+                self.assertEqual(direct.exclusions, ())
                 selected = first_step.gate_targets(GATE_COMMAND, source, requested="natedev,claude-aws")
                 self.assertEqual(selected.exclusions, (("mac-linux", placement.GATE_CALLER_EXCLUSION),))
                 _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=off\n")
