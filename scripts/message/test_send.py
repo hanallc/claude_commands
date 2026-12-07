@@ -11689,8 +11689,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     entry = daemon_session_row(daemon_owner, thread, name)
                     key = f"{prefix}-notice"
                     target = f"staff:{identity}" if test_role else f"codex:{thread}"
+                    # A test-role sender names its staff delivery; a live target decides without a staff read.
+                    delivery = ["--delivery-id", key] if test_role else []
                     options = local_options(["--to", target, "--from", "fixture", "--text", "Deliver this notice.",
-                                             "--key", key, "--once-per-key"])
+                                             "--key", key, "--once-per-key", *delivery])
                     requests: list[str] = []
 
                     def accept(connection: socket.socket) -> None:
