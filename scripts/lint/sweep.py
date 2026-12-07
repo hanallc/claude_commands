@@ -141,6 +141,7 @@ BUILD_FLOOR_KEY = "sweep_build_floor_gib"
 RECENT_KEY = "recent_minutes"
 FLOOR_LOCK_ALERT_KEY = "floor_lock_alert_minutes"
 FLOOR_ONLY_FLAG = "--floor-only"
+NIGHTLY_SWEEP_ALERT = 63
 USE_STAMP = scratch.USE_STAMP
 # Every cargo target directory on natedev was under one of these (2026-10-21). ~/.cache came in when
 # 421 GiB of idle targets under ~/.cache/trace-targets, where hana_catalyst agents point
@@ -5975,16 +5976,66 @@ def switch_removal_list() -> int:
     return 0
 
 
+def sweep_unused_folders_all_machines() -> int:
+    """Sweep unused build folders on natedev and the Mac."""
+    status = 0
+    for machine in ("natedev", "Mac"):
+        try:
+            if machine == "natedev":
+                if main(["--unused-folders"]):
+                    raise RuntimeError("the build folder sweep failed")
+            else:
+                scripts = Path(__file__).resolve().parents[1]
+                # The queue checks the installed script path.
+                mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
+                caller, lifetime = os.pipe()
+                with os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb"):
+                    _ = subprocess.run([sys.executable, str(scripts / "lib/nix_env.py"), "exec",
+                                        sys.executable, str(mac_queue_run),
+                                        "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
+                                        # Give the queue the repository path so it can run from any directory.
+                                        "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
+                                        '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders'],
+                                       check=True, capture_output=True, text=True,
+                                       pass_fds=(caller,), start_new_session=True)
+        except (Exception, KeyboardInterrupt) as error:
+            status = 1
+            reason = "interrupted by SIGINT" if isinstance(error, KeyboardInterrupt) else " ".join(str(error).splitlines())
+            detail = f"Nightly build folder sweep on {machine} failed: {reason}"
+            if isinstance(error, subprocess.CalledProcessError):
+                # The queue prints its refusal on stdout and the Mac queue prints its heading on stderr.
+                detail += " " + " ".join((cast(str, error.stderr or "") + cast(str, error.stdout or "")).splitlines())
+            print(detail, flush=True)
+            if switch.allowed(NIGHTLY_SWEEP_ALERT):
+                try:
+                    _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail),
+                                       check=True, capture_output=True, text=True, timeout=send_budget.seconds())
+                except (Exception, KeyboardInterrupt) as notice_error:
+                    print(f"Nightly build folder sweep on {machine}: notice failed: "
+                          + " ".join(str(notice_error).splitlines()), flush=True)
+                    if isinstance(notice_error, KeyboardInterrupt):
+                        raise
+            if isinstance(error, KeyboardInterrupt):
+                raise
+    return status
+
+
 class UnusedFolderArguments(argparse.Namespace):
+    all_machines: bool = False
     dry_run: bool = False
     repo: Path | None = None
 
 
 def unused_folders_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="sweep.py --unused-folders", allow_abbrev=False)
+    _ = parser.add_argument("--all-machines", action="store_true", help="sweep unused folders on natedev and the Mac")
     _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--repo", type=Path)
     args = parser.parse_args(argv, namespace=UnusedFolderArguments())
+    if args.all_machines:
+        if args.dry_run or args.repo is not None:
+            parser.error("--all-machines cannot be used with --dry-run or --repo")
+        return sweep_unused_folders_all_machines()
     try:
         scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS
         if args.repo is not None:

@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo
 
 
 from scripts.agents.remote import local_machine
+from scripts.alerts import switch
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import cargo_target_config
 from scripts.lib import file_lock
@@ -500,6 +501,83 @@ class DepInfoTests(SweepCase):
         self.assertIsNone(sweep.dep_info_output(str(target.tree / "examples" / "renamed.d"), examples))
         _ = (target.tree / "examples" / "empty.d").write_text("no target here\n")
         self.assertIsNone(sweep.dep_info_output(str(target.tree / "examples" / "empty.d"), examples))
+
+
+class AllMachineSweepTests(unittest.TestCase):
+    def test_passes_the_mac_queue_command_and_returns_zero(self) -> None:
+        scripts = Path(sweep.__file__).resolve().parents[1]
+        installed = Path("/fixture/installed")
+
+        def run(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            caller = int(argv[14])
+            self.assertEqual(argv, [
+                sys.executable, str(scripts / "lib/nix_env.py"), "exec",
+                sys.executable, str(installed / "scripts/mac_test/mac_queue_run.py"),
+                "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
+                "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
+                '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders',
+            ])
+            self.assertEqual(options, {
+                "check": True, "capture_output": True, "text": True,
+                "pass_fds": (caller,), "start_new_session": True,
+            })
+            self.assertEqual(select.select([caller], [], [], 0)[0], [])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (mock.patch.object(sweep, "sweep_unused_folders", return_value=0) as local,
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=installed) as checkout,
+              mock.patch.object(subprocess, "run", side_effect=run) as command):
+            self.assertEqual(sweep.main(["--unused-folders", "--all-machines"]), 0)
+        local.assert_called_once()
+        checkout.assert_called_once_with("claude")
+        command.assert_called_once()
+
+    def test_natedev_failure_sends_one_alert_and_still_runs_the_mac(self) -> None:
+        detail = "Nightly build folder sweep on natedev failed: the build folder sweep failed"
+        with (mock.patch.object(sweep, "sweep_unused_folders", return_value=3) as local,
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=Path("/fixture/installed")),
+              mock.patch.object(switch, "allowed", return_value=True) as allowed,
+              mock.patch.object(send_budget, "seconds", return_value=5),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as command,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(sweep.main(["--unused-folders", "--all-machines"]), 1)
+        local.assert_called_once()
+        allowed.assert_called_once_with(sweep.NIGHTLY_SWEEP_ALERT)
+        self.assertEqual(output.getvalue().strip(), detail)
+        self.assertEqual(command.call_count, 2)
+        self.assertEqual(command.call_args_list[0], mock.call(
+            session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail),
+            check=True, capture_output=True, text=True, timeout=5))
+        mac_argv = cast(list[str], command.call_args_list[1].args[0])
+        self.assertEqual(mac_argv[4], "/fixture/installed/scripts/mac_test/mac_queue_run.py")
+
+    def test_mac_failure_sends_one_alert_with_queue_output_and_returns_one(self) -> None:
+        failure = subprocess.CalledProcessError(2, "mac_queue_run.py", output="queue refused\n", stderr="Mac queue\n")
+        with (mock.patch.object(sweep, "sweep_unused_folders", return_value=0) as local,
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=Path("/fixture/installed")),
+              mock.patch.object(switch, "allowed", return_value=True),
+              mock.patch.object(send_budget, "seconds", return_value=5),
+              mock.patch.object(subprocess, "run", side_effect=[
+                  failure, subprocess.CompletedProcess([], 0)]) as command,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(sweep.main(["--unused-folders", "--all-machines"]), 1)
+        local.assert_called_once()
+        self.assertEqual(command.call_count, 2)
+        detail = output.getvalue().strip()
+        self.assertTrue(detail.startswith("Nightly build folder sweep on Mac failed:"))
+        self.assertTrue(detail.endswith("Mac queue queue refused"))
+        self.assertEqual(command.call_args_list[1], mock.call(
+            session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail),
+            check=True, capture_output=True, text=True, timeout=5))
+
+    def test_all_machines_refuses_local_only_options(self) -> None:
+        for args in (["--dry-run"], ["--repo", "/fixture/repo"]):
+            with (self.subTest(args=args), redirect_stderr(io.StringIO()),
+                  mock.patch.object(sweep, "sweep_unused_folders_all_machines") as both,
+                  self.assertRaises(SystemExit) as exit_result):
+                _ = sweep.main(["--unused-folders", "--all-machines", *args])
+            self.assertEqual(exit_result.exception.code, 2)
+            both.assert_not_called()
 
 
 class SweepTests(SweepCase):
