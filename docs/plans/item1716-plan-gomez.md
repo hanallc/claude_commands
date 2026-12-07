@@ -282,47 +282,21 @@ Phase 2 supplies the transfer claim and verified destination. It already include
 
 ### Phase 6 — Remove the live path differences  · status: done
 
-**Depends on:** Phase 4
+#### As-built
 
-brain's review of the Phase 4 repair (through familyplan, 01:00 EST Dec 7) found live calls that still differ from base. This phase removes them before Phase 4 is approved.
-
-#### Work Order
-
-**Goal:** Make every live account move command make exactly the base reads, writes and output.
-
-**Test roles.** Use the Phase 4 live-named base controls and `i1716-` test members.
-
-**Spec:**
-
-1. `agents move retry` and `agents move result` (`stop_resume.py` near 5084 and 5096) do not call `staff.initial_snapshot()`. Read test rows from the local record only, and only when the claim store folder exists. With no answer from the authority, `result` prints `No sessions need a move.` and exits 0, as on base.
-2. `moves.write_latest_request` (near 2569-2581) writes the `generation` field, and does its extra read, only for a test role.
-3. `moves.member_pin` and `moves.pin_member` take the test-role fact from the caller; remove the `MemberPinFromStaff.LOOK_UP` default. Each caller where the row is known passes `is_test_role(row.name)`: `member_launch.py` 231 and 259, `stop_resume.py` 2562 and 4716, `accounts.py` 4579-4581. A live call makes no extra read.
-4. `moves._remove_latest_request` (near 2708) keeps the base validation and its message for a bad file.
-5. Live `retry`, `result`, drain and `clear_moves` (`moves.py` 1439 and 1457, `stop_resume.py` 3892-3897) take the row fact from the caller in place of a staff record read.
-6. Remove the `RecursionError` catches (`stop_resume.py` near 3922 and 5007).
-7. The live group command returns as on base. The test pin cleanup in `move_group` (`accounts.py` 4514-4521) does not hold it.
-8. Remove the test-role refusal "The group selection changed before the stop." (`stop_resume.py` 4593) and the group Retry result that reports `target not reached` or `StopFailed` on a different account (4777-4779, 5075-5077). Phase 2 item 10 owns the selection compare-and-swap.
-9. Rename `moves.test_move_member` to `moves.development_move_member` and `moves.test_pin_command_unsupported` to `moves.development_pin_command_unsupported`.
-10. `docs/as-built/accounts.md` names the claim store path (`member-move-claims/<native_row_key>` beside the role map store) and the test-role `generation` field of the latest request file.
-11. Do not change `scripts/production/development_roles.py`; pugsley and morticia copy it byte for byte.
+- Every live account move command makes the base reads, writes, SSH requests and output. `agents move retry` and `agents move result` make no staff snapshot read. When the authority does not answer, `result` prints `No sessions need a move.` and exits 0.
+- `moves.write_latest_request` writes the `generation` field, and reads the previous request, only for a test role. The live parser ignores `generation`, and `_remove_latest_request` keeps the base validation and message.
+- `moves.member_pin` and `moves.pin_member` take the test-role fact from the caller (`is_test_role(row.name)`), with no staff lookup default. `worker_panes.py` passes its `StaffRow` to `worker_launch`; a bare staff ID takes the base path.
+- Live drain filters by batch ID before it locks and rereads a request. Live Retry, Result and `clear_moves` take the row fact from the caller.
+- The group command returns as on base. For a group with `i1716-` members, test pin cleanup runs in a separate process.
+- `moves.development_move_member` and `moves.development_pin_command_unsupported` name the test-role helpers.
 
 **Files:**
 
-- `scripts/accounts/moves.py` — impl owns items 2-5 and 9.
-- `scripts/agents/stop_resume.py` — impl owns items 1, 3, 5, 6 and 8.
-- `scripts/accounts/accounts.py` — impl owns items 3 and 7.
-- `scripts/agents/member_launch.py` — impl owns the item 3 call sites.
-- `scripts/accounts/pane_moves.py` — impl owns call-site changes for items 3 and 9.
-- `docs/as-built/accounts.md` — impl owns item 10.
-- `scripts/accounts/test_moves.py` — test owns the base sequence tests.
-- `scripts/agents/test_stop_resume.py` — test owns the retry and result tests.
-- `scripts/agents/test_member_launch.py` — test owns the launch pin tests.
+- `scripts/accounts/moves.py`, `scripts/agents/stop_resume.py`, `scripts/accounts/accounts.py`, `scripts/agents/member_launch.py`, `scripts/accounts/pane_moves.py`, `scripts/herdr/worker_panes.py` — live base paths and caller-supplied test-role facts.
+- `docs/as-built/accounts.md` — claim store path and the test-only `generation` field.
+- `scripts/accounts/test_moves.py`, `scripts/agents/test_stop_resume.py`, `scripts/agents/test_member_launch.py` — live base sequence tests that record staff reads, written file content and SSH requests.
 
-**Workers:** 2 writers
+**Binds later work:** a live call reads no staff record to decide the test-role path; each caller supplies the fact.
 
-- `impl` — hub: `scripts/accounts/moves.py`. Own the files marked impl.
-- `test` — opens as impl. Own the files marked test.
-
-**Constraints from prior phases:** `is_test_role` stays the one predicate. Live members keep the exact base request sequence. Add no check or refusal.
-
-**Acceptance gate:** The live base sequence tests record staff reads and file content as well as role map SSH commands, and each new test fails on the Phase 4 tree for items 1, 2, 3 and 5. Add: `retry` and `result` for a live member against base; a second batch after `ResumePending` for a Claude units group; the test-role launch pin read and the hand pin write against an old authority. Run `scripts.accounts.test_moves`, `scripts.accounts.test_role_map`, `scripts.accounts.test_stop_move`, `scripts.agents.test_stop_resume`, `scripts.agents.test_member_launch` and the affected gate.
+**Gotchas:** `claude_worker.py` and `accounts.py` near 1966 still launch with a bare staff ID, so a test role there takes the base pin path.
