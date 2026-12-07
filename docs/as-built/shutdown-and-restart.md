@@ -646,6 +646,14 @@ A Claude compaction summary is one block. A Codex compaction summary is encrypte
 The reader finds transcripts through `scripts/lib/transcripts.py` and reads from the end of the file in windows that double.
 `config/catch_up.conf` sets the default block count, the characters kept from one message, the tool line length and the first read window. Times use the user's zone.
 
+`scripts/agents/catch_up.py NATIVE_ID --since-compaction` prints the last compaction and all later blocks in transcript order.
+The compaction block shows the Claude summary or the Codex compaction time.
+If the block count is below `blocks` in `config/catch_up.conf`, the reader adds earlier blocks up to that total.
+Earlier blocks print before the compaction in transcript order.
+The reader skips blocks with empty text.
+If the transcript has no compaction, the reader prints from the start.
+The message and tool line limits come from `config/catch_up.conf`.
+
 `scripts/agents/catch_up.py NATIVE_ID --user-prompts --near ISO_TIME [--minutes N]` reads typed prompts from the saved transcript.
 `near_minutes` in `config/catch_up.conf` sets the default window on each side of `ISO_TIME` to 10 minutes.
 If `ISO_TIME` has no offset, the reader uses the user's time zone.
