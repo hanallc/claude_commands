@@ -3848,7 +3848,7 @@ class AdmissionServer:
             lineage = build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
             blocking = build_targets.blocking_hold(holds, own_keys[session], lineage)
             if isinstance(blocking, build_hold.Holder):
-                reasons[episode] = records.HomeHeld(blocking.name, blocking.purpose)
+                reasons[episode] = records.HomeHeld(blocking.name, blocking.purpose, blocking.words)
         return reasons
 
     def _ordered_waiters(self) -> list[tuple[Path, records.RankedWaiter]]:
@@ -5958,7 +5958,8 @@ class AdmissionServer:
             targets = tuple(dict.fromkeys(item.destination.target for item in candidates
                 if item.destination.provider != "local" and not isinstance(item.eligibility, placement.FixedExclusion)))
             reason = held_reasons.get(owner, records.ReadyForAdmission())
-            if request is not None and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked"):
+            if (request is not None and not isinstance(reason, records.HomeHeld)
+                    and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked")):
                 holder = self.local_hold_holders.get(request.episode)
                 reason = records.HomeHeld(holder.unit if isinstance(holder, placement.ResourceHolderUnit) else "", "")
             visible.append(records.WaitingStep(row["pid"], row.get("session_id", ""), row.get("session_name", ""),

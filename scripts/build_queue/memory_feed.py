@@ -89,7 +89,7 @@ from scripts.herdr.herdr import is_claude_process, is_codex_process
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
-from scripts.production import staff
+from scripts.production import hold_words, staff
 from scripts.lib import agent_program, code_version, conf, process_start, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
@@ -1333,6 +1333,7 @@ def target_notes(route: target_config.StepRoute, routes: target_availability.Mac
                 " — " + state.reason if state.reason else ""))
             if parts and parts[-1]["kind"] == "text":
                 parts[-1]["text"] = parts[-1]["text"].rstrip(".")
+            parts.extend(staff_names.text_parts(" | " + hold_words.words_line(state.words)))
             notes["because_parts"] = parts
     return notes
 
@@ -2757,6 +2758,8 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
     """Use the reason for each target in the waiting step's route."""
     admission_reason = ("" if isinstance(waiter.reason, admission_records.MachineChoiceWait)
                         else wait_why(waiter.reason))
+    if isinstance(waiter.reason, admission_records.HomeHeld):
+        admission_reason = home_hold_reason(waiter.reason)
     names = notes["targets"]
     result: dict[str, str] = {}
     for machine in names:
@@ -2781,6 +2784,10 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
     return result
 
 
+def home_hold_reason(wait: admission_records.HomeHeld) -> str:
+    return admission_records.held_text(wait) + " | " + hold_words.words_line(wait.words)
+
+
 def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     """Pair each candidate with the reason from the completed queue pass."""
     reasons: dict[str, str] = {}
@@ -2792,8 +2799,9 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
         destination = candidate.destination
         if isinstance(state, placement.FixedExclusion) or (aws and destination.provider == "scaler"):
             continue
-        if destination.provider == "local" and isinstance(local_cause, (admission_records.HomeHeld,
-                                                                       admission_records.BuildSpaceHold)):
+        if destination.provider == "local" and isinstance(local_cause, admission_records.HomeHeld):
+            reason = home_hold_reason(local_cause)
+        elif destination.provider == "local" and isinstance(local_cause, admission_records.BuildSpaceHold):
             reason = reason_phrase(local_cause, ())
         elif isinstance(state, placement.AllowedHost):
             reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
@@ -5185,7 +5193,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         if floor_wait and isinstance(cause, admission_records.NeedsMemory):
             reason = admission_client.memory_safety_floor_text(cause.reserve)
         elif isinstance(cause, admission_records.HomeHeld):
-            reason = reason_phrase(waiter.reason, numbered_waiters)
+            reason = home_hold_reason(cause)
         elif targets:
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
