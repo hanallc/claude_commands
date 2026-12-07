@@ -1,8 +1,9 @@
 """Build folder allocation preserves parent, ownership, and cleanup rules."""
 from __future__ import annotations
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Generator, Sequence
 from datetime import datetime, timezone
 import os
 import errno
@@ -13,6 +14,7 @@ import select
 import signal
 import shutil
 from pathlib import Path
+import pwd
 import stat
 import subprocess
 import sys
@@ -20,15 +22,21 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import Never, cast, final, override
+from uuid import uuid4
+from typing import ClassVar, Never, cast, final, override
 from unittest import mock
-from contextlib import AbstractContextManager, ExitStack, chdir, nullcontext, redirect_stdout
-from contextvars import ContextVar
+from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextvars import Context, ContextVar
+from dataclasses import replace
 
+from scripts.build_hold import cargo_folder
+from scripts.copies.copies_test_support import copy_fixture_snapshot
+from scripts.direct import verify_temp
+from scripts.worktree import worktrees
 from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.buildlog.store import host_name
-from scripts.lib import (build_folder_lock, build_folders as folders, conf, conf_reads, copy_record, git_files,
+from scripts.lib import (build_folder_lock, build_folders as folders, conf, conf_fixture, conf_reads, copy_record, git_files,
                          process_group, removal_guard, scratch, testing_folders, unit_runs)
 from scripts.lib.build_copies_test_support import fixture_live_build_root, write_private_build_roots
 from scripts.lib.boot_identity import boot_identity
@@ -40,14 +48,206 @@ from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file
 
 
+def _recorded_identities(record: Path) -> dict[str, list[int | str]]:
+    """Read the root record without the boot identity that a tmpfs root adds."""
+    fields = cast(dict[str, list[int | str]], json.loads(record.read_text()))
+    return {key: value[:2] for key, value in fields.items()}
+
+
 def _release_folder(path: Path) -> None:
     release = cast(Callable[[Path], None], getattr(folders, "_release_build_folder"))
     release(path)
 
 
+class ChildPublicationTests(unittest.TestCase):
+    def test_mover_call_scan_checks_for_publication_descriptors(self) -> None:
+        # Keep this list in step with the lease P3 mover inventory.
+        movers = (
+            "agents/detached_runs.py", "agents/shutdown.py", "copies/copies.py", "disks/cleanup_old_folders.py",
+            "lib/build_copies.py", "lib/build_folders.py", "lib/finished_output.py", "lib/land_main.py",
+            "lib/removal_guard.py", "lib/scratch.py", "lib/session_folder.py", "lib/session_move.py",
+            "lint/folder_audit.py", "lint/sweep.py", "mac_test/mac_queue_run.py", "mac_test/mac_queue_worker.py",
+            "mac_test/offload.py", "production/migrate_gate_words.py", "production/unit_move.py",
+            "test_times/module_run.py", "worktree/worktree_links.py", "worktree/worktrees.py",
+        )
+        wrappers = {"checked_git_child", "child_publication_descriptors", "hold_publication_names"}
+        mutations = {"branch", "checkout", "clean", "clone", "fetch", "merge", "read-tree", "update-ref"}
+        worktree_mutations = {"add", "lock", "move", "prune", "remove", "repair", "unlock"}
+        indirect = {
+            "agents/shutdown.py": {"retirement_run"},
+            "copies/copies.py": {"git", "_private_index_git", "launch_command", "mirror_run",
+                                "run_mirror_receiver", "start"},
+            "lib/build_copies.py": {"_git"},
+            "lib/build_folders.py": {"_create_build_folder", "create_verify_pin", "git", "run_build_command"},
+            "lib/land_main.py": {"run_git", "run_hook"},
+            "mac_test/mac_queue_run.py": {"run_callback"},
+            "mac_test/mac_queue_worker.py": {"run_smoke_copy", "run_smoke_folder", "run_smoke_work",
+                                             "recover_smoke_folder"},
+            "mac_test/offload.py": {"capture"},
+            "production/unit_move.py": {"_write_git"},
+            "worktree/worktrees.py": {"git"},
+        }
+        scripts = Path(__file__).resolve().parents[1]
+        explicit_writes = {"_create_build_folder", "create_verify_pin", "_remove_worktree_registration"}
+        for file in movers:
+            tree = ast.parse((scripts / file).read_text())
+            parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+            def ancestors(node: ast.AST) -> Generator[ast.AST]:
+                while node in parents:
+                    node = parents[node]
+                    yield node
+
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call) or not node.args:
+                    continue
+                call = ast.unparse(node.func)
+                if call not in {"subprocess.run", "subprocess.Popen", "git_rescue.rescue", "process_supervisor.run"}:
+                    continue
+                first = node.args[0]
+                words = [item.value for item in first.elts
+                         if isinstance(item, ast.Constant) and isinstance(item.value, str)] if isinstance(
+                             first, (ast.List, ast.Tuple)) else []
+                function = next((parent for parent in ancestors(node) if isinstance(parent, ast.FunctionDef)), None)
+                dynamic = function is not None and function.name in indirect.get(file, set())
+                if file == "mac_test/offload.py" and call != "subprocess.Popen":
+                    dynamic = False
+                literal = bool(words and (
+                    words[0] in {"cp", "rsync", "tar"}
+                    or words[0] == "git" and (mutations.intersection(words[1:])
+                                              or "worktree" in words and worktree_mutations.intersection(words))
+                ))
+                shell = dynamic and bool(words and ("-c" in words or "cleanup-copy" in words))
+                if not (call == "git_rescue.rescue" or literal or shell
+                        or dynamic and (not words or isinstance(first, (ast.List, ast.Tuple))
+                                       and any(isinstance(arg, ast.Starred) for arg in first.elts))):
+                    continue
+
+                inherited = next((keyword.value for keyword in node.keywords if keyword.arg == "pass_fds"), None)
+                used: set[str] = set()
+                if inherited is not None:
+                    used.update(item.id for item in ast.walk(inherited) if isinstance(item, ast.Name))
+                for parent in ancestors(node):
+                    if isinstance(parent, (ast.FunctionDef, ast.With)):
+                        for assignment in ast.walk(parent):
+                            if isinstance(assignment, ast.Assign) and any(
+                                isinstance(target, ast.Name) and target.id in used for target in assignment.targets
+                            ):
+                                used.update(item.id for item in ast.walk(assignment.value) if isinstance(item, ast.Name))
+                supplied: set[str] = set()
+                for parent in ancestors(node):
+                    targets: list[ast.AST] = []
+                    if isinstance(parent, ast.With):
+                        for item in parent.items:
+                            if (item.optional_vars is not None
+                                    and (isinstance(item.context_expr, ast.Call)
+                                         and ast.unparse(item.context_expr.func).split(".")[-1] in wrappers)):
+                                if (function is not None and function.name in explicit_writes
+                                        and item.context_expr.args and ast.unparse(item.context_expr.args[0]) == "()"):
+                                    continue
+                                targets.append(item.optional_vars)
+                    if isinstance(parent, ast.FunctionDef):
+                        for statement in ast.walk(parent):
+                            if (isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Call)
+                                    and ast.unparse(statement.value.func).split(".")[-1]
+                                    == "command_publication_descriptors"):
+                                targets.extend(statement.targets)
+                    if file == "mac_test/mac_queue_run.py" and isinstance(parent, ast.FunctionDef):
+                        for assignment in ast.walk(parent):
+                            if isinstance(assignment, ast.Assign) and any(
+                                isinstance(item, ast.Call) and ast.unparse(item.func).split(".")[-1] in wrappers
+                                for item in ast.walk(assignment.value)
+                            ):
+                                targets.extend(assignment.targets)
+                    supplied.update(item.id for target in targets for item in ast.walk(target) if isinstance(item, ast.Name))
+                self.assertTrue(used & supplied, f"{file}:{node.lineno}: pass the shared publication descriptors to {call}")
+
+    def test_indirect_shell_launch_passes_a_descriptor_for_each_changed_prefix(self) -> None:
+        from scripts.copies import copies
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        cwd = root / "worktrees/checkout"
+        output = root / "build/project/main"
+        stage = root / "scratch/output"
+        for path in (cwd, output, stage):
+            path.mkdir(parents=True)
+        _ = write_config_fixture(root / "build_folders.conf",
+                                 f"roots.build={root / 'build'}\nroots.build.natedev={root / 'build'}\n")
+        _ = write_config_fixture(root / "scratch.conf")
+        environment = {"HOME": str(root), "CONF_DIR": str(root), copy_record.ROOT_ENV: str(root / "scratch"),
+                       "CARGO_TARGET_DIR": str(output), "COPIES_STEP_OUTPUT": str(stage)}
+        command = ("sh", "-c", "exit 0")
+
+        def check(start: Callable[[], subprocess.Popen[str]]) -> int:
+            with mock.patch.object(subprocess, "Popen", side_effect=inspect_child):
+                _ = start()
+            return 0
+
+        def inspect_child(argv: Sequence[str], *, pass_fds: tuple[int, ...], **_options: object) -> object:
+            self.assertEqual(argv, command)
+            for path in (cwd, stage):
+                require_prefix_before_legacy(path)
+                with folders.independent_publications(), self.assertRaises(folders.PublicationNameHeld):
+                    with folders.hold_publication_names((), shared=folders.path_change_names((path,))):
+                        pass
+            state = folders._publication_state(tuple(name.root for name in names))  # pyright: ignore[reportPrivateUsage]
+            for name in names:
+                key = folders._publication_name(name).key  # pyright: ignore[reportPrivateUsage]
+                digest = folders._publication_digest((str(key.root), *key.components))  # pyright: ignore[reportPrivateUsage]
+                lock = state / "prefixes" / (digest + ".lock")
+                self.assertTrue(any(os.path.samestat(lock.stat(), os.fstat(fd)) for fd in pass_fds), name.path)
+            for descriptor in pass_fds:
+                _ = os.fstat(descriptor)
+            return mock.Mock(pid=os.getpid())
+
+        with (mock.patch.dict(os.environ, environment), folders.independent_publications(),
+              mock.patch("socket.gethostname", return_value="natedev"),
+              mock.patch.object(copies, "wait_command_child", check)):
+            names = folders.path_change_names((cwd, stage))
+            with folders.hold_publication_names((), shared=names), self.assertRaisesRegex(ValueError, "every changed name"):
+                _ = copies.launch_command(command, cwd=cwd, pass_fds=(), env=environment, text=True)
+            with folders.hold_publication_names(names):
+                result = copies.launch_command(command, cwd=cwd, pass_fds=(), env=environment, text=True)
+                gate = copies.run_prepared_gate(command, cwd=cwd, descriptors=(), environment=environment)
+                self.assertEqual((result.returncode, gate.returncode), (0, 0))
+
+    def test_build_launcher_refuses_an_empty_or_inactive_publication_hold(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        path = root / "checkout"
+        path.mkdir()
+        command = ("true",)
+        environment = {"HOME": str(root), copy_record.ROOT_ENV: str(root)}
+        with mock.patch.dict(os.environ, environment), folders.independent_publications():
+            with folders.hold_path_changes((path,)) as hold:
+                with mock.patch.object(subprocess, "Popen") as start:
+                    with self.assertRaisesRegex(ValueError, "active publication hold"):
+                        _ = folders.run_build_command(command, path=path, environment=environment, pass_fds=(),
+                                                      publication=folders.EmptyPublicationHold())
+                    start.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "every changed name"):
+                _ = folders.run_build_command(command, path=path, environment=environment, pass_fds=(), publication=hold)
+
+
 class FolderFormTests(unittest.TestCase):
     root: Path = Path()
     config: Path = Path()
+
+    def test_gate_suite_folders_in_live_test_runs_use_the_account_state(self) -> None:
+        live = Path("/fixture-live")
+        gate = live / folders.TEST_RUNS_NAME / "claude" / "wednesday" / "1"
+        main = live / folders.TEST_RUNS_NAME / "claude" / "main"
+        cases = {
+            gate: True, gate / "g-abc": True, gate / ".removing-1-ab": True, main / "t-abc": True,
+            gate / "g-abc" / "fixture": False, main / "t-abc" / "fixture": False,
+            live / folders.TEST_RUNS_NAME / "claude" / "wednesday" / "x" / "g-abc": True,
+            live / folders.TEST_RUNS_NAME / "a" / "b" / "c" / "d" / "g-abc": False,
+            live / "claude" / "wednesday" / "1" / "target" / folders.TEST_RUNS_NAME / "run" / "fixture": False,
+        }
+        with mock.patch.object(folders, "live_build_root", return_value=live):
+            for path, expected in cases.items():
+                with self.subTest(path=str(path)):
+                    self.assertEqual(folders._in_live_test_runs((path,)), expected)  # pyright: ignore[reportPrivateUsage]
 
     @override
     def setUp(self) -> None:
@@ -66,6 +266,733 @@ class FolderFormTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch("socket.gethostname", return_value="natedev")))
         self.write_config()
         _ = write_config_fixture(self.root / "copies.conf", "git_timeout_seconds=10\n")
+
+    def test_cargo_refuses_a_held_assignment_before_opening_the_output_lock(self) -> None:
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        output = folders.build_root() / "repo/unit/output"
+        workspace = cargo_folder.CargoWorkspace(checkout, str(self.root), checkout, checkout)
+        with (folders.hold_publication_names(folders.publication_names((output,))),
+              mock.patch.object(cargo_folder, "_workspace", return_value=workspace),
+              mock.patch.object(cargo_folder, "assigned_output", return_value=cargo_folder.LinkedOutput(output)),
+              ExitStack() as locks):
+            with self.assertRaises(folders.PublicationNameHeld):
+                _ = Context().run(cargo_folder.check_step, ["check"], checkout, locks, {}, enforce=True)
+        self.assertFalse(output.parent.exists())
+        self.assertFalse(os.path.lexists(checkout / "target"))
+
+    def test_verify_refuses_a_held_assignment_before_restoring_output(self) -> None:
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        output = folders.build_root() / "repo/unit/output"
+        target = checkout / "target"
+        target.symlink_to(output)
+        with (folders.hold_publication_names(folders.publication_names((output,))),
+              mock.patch.object(worktrees, "worktree_output", return_value=worktrees.output_record("repo", "unit", "output")),
+              mock.patch.object(worktrees, "checked_output", return_value=output)):
+            with self.assertRaises(folders.PublicationNameHeld):
+                _ = Context().run(verify_temp.restore_output, checkout)
+        self.assertEqual(target.readlink(), output)
+        self.assertFalse(output.parent.exists())
+
+    def test_case_variants_share_existing_ancestor_lock(self) -> None:
+        root = self.root / "output"
+        (root / "Repo" / "Unit").mkdir(parents=True)
+        original_open = os.open
+
+        def casefold_open(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if dir_fd is not None and path in {"repo", "unit"}:
+                path = str(path).capitalize()
+            return original_open(path, flags, mode, dir_fd=dir_fd)
+
+        existing = (root / "Repo" / "Unit").stat()
+        verify = cast(Callable[[folders.PublicationName], folders.VerifiedPublicationName],
+                      getattr(folders, "_publication_name"))
+        variant = folders.PublicationName(root, root / "repo" / "unit" / "new")
+        with (mock.patch.object(folders, "publication_case_sensitive", return_value=False),
+              mock.patch.object(os, "open", side_effect=casefold_open)):
+            checked = verify(variant)
+            self.assertEqual(checked.ancestor, variant.path.parent)
+            self.assertEqual((checked.device, checked.inode), (existing.st_dev, existing.st_ino))
+            with folders.hold_publication_names((folders.PublicationName(root, root / "Repo" / "Unit"),)):
+                with self.assertRaises(BlockingIOError):
+                    with folders.hold_publication_names((variant,), borrow=False):
+                        self.fail("the unit prefix is held")
+
+    def test_case_variants_contend_before_leaf_creation(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        leaf = root / "Repo" / "Unit" / "Leaf"
+        variant = root / "repo" / "unit" / "leaf"
+        with mock.patch.object(folders, "publication_case_sensitive", return_value=False):
+            with folders.hold_publication_names((folders.PublicationName(root, leaf),)):
+                with self.assertRaises(BlockingIOError):
+                    with folders.hold_publication_names((folders.PublicationName(root, variant),), borrow=False):
+                        self.fail("the leaf prefix is held")
+                self.assertFalse(leaf.exists())
+                self.assertFalse(variant.exists())
+
+    def test_callers_with_different_homes_contend_for_the_same_publication_name(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        names = (folders.PublicationName(root, root / "repo"),)
+        home = self.root / "account-home"
+        home.mkdir()
+        alias = self.root / "home-alias"
+        alias.symlink_to(home)
+        account = pwd.struct_passwd(("fixture", "", os.getuid(), os.getgid(), "", str(home), ""))
+        with (mock.patch.dict(os.environ, {"HOME": str(home)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+              mock.patch.object(pwd, "getpwuid", return_value=account)):
+            with folders.hold_publication_names(names):
+                with mock.patch.dict(os.environ, {"HOME": str(alias)}):
+                    with self.assertRaises(folders.PublicationNameHeld):
+                        with folders.hold_publication_names(names, borrow=False):
+                            self.fail("the first caller holds the publication name")
+        record, = (home / ".local/state/build-publication").glob("*/roots.json")
+        info = root.stat()
+        self.assertEqual(_recorded_identities(record), {str(root): [info.st_dev, info.st_ino]})
+
+    def test_private_config_with_live_build_root_uses_account_publication_state(self) -> None:
+        home = self.root / "account-home"
+        home.mkdir()
+        account = pwd.struct_passwd(("fixture", "", os.getuid(), os.getgid(), "", str(home), ""))
+        root = Path("/build").resolve()
+        _ = write_config_fixture(self.config, f"roots.build={root}\nroots.build.natedev={root}\n"
+                                 + f"roots.workspace={self.root / 'worktrees'}\n")
+        names = (folders.PublicationName(root, root / "publication-test"),)
+        with (mock.patch.dict(os.environ, {"HOME": str(home)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+              mock.patch.object(pwd, "getpwuid", return_value=account)):
+            with folders.hold_publication_names(names):
+                pending = folders.reserve_publication(uuid4(), "adopt unit", names, names[0])
+                with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+                    self.assertEqual(folders.publication_names((names[0].path,)), names)
+                    with self.assertRaises(folders.PublicationNameHeld):
+                        with folders.hold_publication_names(names, borrow=False):
+                            self.fail("the account holds the publication name")
+                    self.assertEqual(folders.publication_proof(pending.operation, pending.purpose, names[0], names), pending)
+                    with mock.patch.dict(os.environ, {folders.GATE_MODULE_TEMP_DIR: str(self.root / "run")}):
+                        with self.assertRaises(folders.LiveBuildRootInTest):
+                            with folders.hold_publication_names(names, borrow=False):
+                                self.fail("the run cannot publish to the live root")
+            with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+                self.assertEqual(folders.pending_publication(pending.purpose, names), pending)
+                self.assertIn(str(pending.operation), folders.publication_removal_use(names))
+        self.assertFalse((self.root / folders.FIXTURE_PUBLICATION_DIR).exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux bind mounts have distinct mount IDs.")
+    def test_publication_refuses_live_roots_bind_mounted_under_a_fixture(self) -> None:
+        live = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        mounted = self.root / "mounted"
+        mounted.mkdir()
+        (live / "output").mkdir()
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            self.fail("the publication mount test requires bwrap")
+        probe = """
+import os
+from pathlib import Path
+from unittest.mock import patch
+from scripts.lib import build_folders as folders
+
+fixture = Path(os.environ['CONF_DIR'])
+state = folders._publication_state
+assert state((fixture / 'private',)).is_relative_to(fixture)
+for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
+    with patch.object(folders, '_account_publication_state', side_effect=AssertionError('used account state')):
+        try:
+            state((root,))
+        except ValueError as error:
+            assert 'crosses a mount' in str(error), error
+        else:
+            raise AssertionError(f'{root}: a bind mount received private publication state')
+"""
+        result = subprocess.run([bwrap, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/",
+                                 "--proc", "/proc", "--ro-bind", str(live), str(mounted),
+                                 sys.executable, "-B", "-c", probe], env={**os.environ, "CONF_DIR": str(self.root)},
+                                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_account_recovery_ignores_an_invalid_private_journal(self) -> None:
+        home = self.root / "account-home"
+        home.mkdir()
+        account = pwd.struct_passwd(("fixture", "", os.getuid(), os.getgid(), "", str(home), ""))
+        root = Path("/build").resolve()
+        names = (folders.PublicationName(root, root / "publication-test"),)
+        fixture_root = self.root / "fixture"
+        fixture_root.mkdir()
+        fixture_names = (folders.PublicationName(fixture_root, fixture_root / "publication-test"),)
+        with (mock.patch.dict(os.environ, {"HOME": str(home), "CONF_DIR": str(self.root)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+              mock.patch.object(pwd, "getpwuid", return_value=account)):
+            with folders.hold_publication_names(fixture_names):
+                invalid = folders.reserve_publication(uuid4(), "adopt unit", fixture_names, fixture_names[0])
+            journal, = (self.root / folders.FIXTURE_PUBLICATION_DIR).glob(f"*/*/pending/{invalid.operation}.json")
+            _ = journal.write_text("{}", encoding="utf-8")
+            with folders.hold_publication_names(names):
+                saved = folders.reserve_publication(uuid4(), "adopt unit", names, names[0])
+            self.assertEqual(folders.pending_publication(saved.purpose, names), saved)
+            with self.assertRaisesRegex(ValueError, "invalid staff publication journal"):
+                _ = folders.pending_publication(invalid.purpose, fixture_names)
+
+    def test_publication_hold_requires_state_only_for_locked_names(self) -> None:
+        name = folders.PublicationName(self.root, self.root / "output")
+        with folders.hold_publication_names(()) as empty:
+            self.assertIsInstance(empty, folders.EmptyPublicationHold)
+            with self.assertRaisesRegex(ValueError, "outside its outer hold"), folders.hold_publication_names((name,)):
+                self.fail("the empty hold cannot lend a lock")
+        with folders.hold_publication_names((name,)) as locked:
+            assert isinstance(locked, folders.LockedPublicationHold)
+            self.assertTrue(locked.state.is_dir())
+            with self.assertRaisesRegex(ValueError, "requires protected names"):
+                _ = replace(locked, keys=frozenset(), descriptors=())
+
+    def test_cleared_environment_keeps_the_inherited_publication_state_private(self) -> None:
+        output = self.root / "output"
+        output.mkdir()
+        run = self.root / "test-run"
+        names = (folders.PublicationName(output, output / "repo"),)
+        with (mock.patch.dict(os.environ, {"HOME": str(self.root)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", str(run)),
+              mock.patch.object(pwd, "getpwuid") as lookup):
+            with folders.hold_publication_names(names):
+                record, = (run / folders.FIXTURE_PUBLICATION_DIR).glob("*/*/roots.json")
+                self.assertTrue(record.is_file())
+            lookup.assert_not_called()
+
+    def test_marked_fixtures_cannot_lock_the_same_outside_root(self) -> None:
+        other = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))).resolve()
+        names = (folders.PublicationName(root, root / "repo"),)
+        for fixture in (self.root, other):
+            config = fixture / "configuration"
+            config.mkdir()
+            environment = {"HOME": str(fixture), "CONF_DIR": str(config), folders.GATE_MODULE_TEMP_DIR: str(fixture)}
+            with (self.subTest(fixture=fixture), mock.patch.dict(os.environ, environment, clear=True),
+                  mock.patch.object(folders, "active_test_run_folder", return_value=None),
+                  mock.patch.object(folders, "_publication_inherited_run", None),
+                  mock.patch.object(pwd, "getpwuid", side_effect=AssertionError("test reached the account")),
+                  self.assertRaises(folders.LiveBuildRootInTest), folders.hold_publication_names(names)):
+                self.fail("a fixture cannot publish to a separate tree")
+            self.assertFalse((config / folders.FIXTURE_PUBLICATION_DIR).exists())
+        self.assertFalse((root / folders.FIXTURE_PUBLICATION_DIR).exists())
+
+    def test_fixture_snapshot_excludes_publication_state(self) -> None:
+        case = self.root / "case"
+        config = case / "config"
+        output = case / "output"
+        output.mkdir(parents=True)
+        config.mkdir()
+        _ = shutil.copy2(self.config, config / self.config.name)
+        names = (folders.PublicationName(output, output / "repo"),)
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config),
+                                          folders.GATE_MODULE_TEMP_DIR: str(self.root / "run")}):
+            state = cast(Callable[[Collection[Path]], Path], getattr(folders, "_publication_state"))
+            with folders.hold_publication_names(names):
+                saved = state((output,)) / "roots.json"
+                self.assertTrue(saved.is_file())
+                pending = folders.reserve_publication(uuid4(), "adopt unit", names, names[0])
+                self.assertIn(str(pending.operation), folders.publication_removal_use(names))
+            seed = self.root / "seed"
+            copy_fixture_snapshot(case, seed)
+            self.assertFalse((seed / "config" / folders.FIXTURE_PUBLICATION_DIR).exists())
+            _ = case.rename(self.root / "old-case")
+            copy_fixture_snapshot(seed, case)
+
+            restored = state((output,)) / "roots.json"
+            self.assertFalse(restored.exists())
+            with folders.hold_publication_names(names):
+                info = output.stat()
+                self.assertEqual(_recorded_identities(restored), {str(output): [info.st_dev, info.st_ino]})
+                self.assertEqual(folders.publication_removal_use(names), "")
+
+    def test_gate_restore_excludes_saved_publication_state(self) -> None:
+        from scripts.production.gate_test_support import MergeGateFixture, restore_seed
+
+        case = self.root / "case"
+        config = case / "config"
+        config.mkdir(parents=True)
+        output = case / "build"
+        output.mkdir()
+        (case / "tools/bin").mkdir(parents=True)
+
+        @final
+        class SnapshotFixture(MergeGateFixture):
+            fixture_root: ClassVar[Path] = case
+
+        names = (folders.PublicationName(output, output / "repo"),)
+        publication = config / folders.FIXTURE_PUBLICATION_DIR
+        seed = self.root / "seed"
+        seed_publication = seed / publication.relative_to(case)
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}):
+            with folders.hold_publication_names(names):
+                saved = folders.reserve_publication(uuid4(), "adopt unit", names, names[0])
+                self.assertIn(str(saved.operation), folders.publication_removal_use(names))
+            SnapshotFixture().save_fixture_seed(seed)
+            self.assertFalse(seed_publication.exists())
+            # An older seed can still contain publication state.
+            _ = shutil.copytree(publication, seed_publication)
+            _ = case.rename(self.root / "old-case")
+            restore_seed(seed, case)
+
+            self.assertFalse(publication.exists())
+            with folders.hold_publication_names(names):
+                record, = publication.glob("*/*/roots.json")
+                info = output.stat()
+                self.assertEqual(_recorded_identities(record), {str(output): [info.st_dev, info.st_ino]})
+                self.assertEqual(folders.publication_removal_use(names), "")
+
+    def test_gate_child_without_run_markers_shares_the_fixture_publication_state(self) -> None:
+        output = self.root / "output"
+        output.mkdir()
+        home = self.root / "home"
+        home.mkdir()
+        names = (folders.PublicationName(output, output / "repo"),)
+        environment = {"HOME": str(home), "CONF_DIR": str(self.root), "GATE_FIXTURE_TMP": str(self.root)}
+        with (mock.patch.dict(os.environ, {**environment, folders.GATE_MODULE_TEMP_DIR: str(self.root / "run")},
+                              clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=True),
+              mock.patch.object(pwd, "getpwuid") as lookup):
+            with folders.hold_publication_names(names):
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    with self.assertRaises(folders.PublicationNameHeld):
+                        with folders.hold_publication_names(names, borrow=False):
+                            self.fail("the parent holds the publication name")
+            lookup.assert_not_called()
+
+    def test_gate_without_a_private_run_refuses_before_reading_the_account_home(self) -> None:
+        output = self.root / "output"
+        output.mkdir()
+        names = (folders.PublicationName(output, output / "repo"),)
+        with (mock.patch.dict(os.environ, {"HOME": str(self.root)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=True),
+              mock.patch.object(pwd, "getpwuid") as lookup):
+            with self.assertRaisesRegex(folders.LiveBuildRootInTest, "publication requires a private test run"):
+                with folders.hold_publication_names(names):
+                    self.fail("the gate has no private publication state")
+            lookup.assert_not_called()
+
+    def test_private_home_without_private_config_cannot_use_account_publication_state(self) -> None:
+        account_home = self.root / "account-home"
+        account = pwd.struct_passwd(("fixture", "", os.getuid(), os.getgid(), "", str(account_home), ""))
+        state = cast(Callable[[Collection[Path]], Path], getattr(folders, "_publication_state"))
+        with (mock.patch.dict(os.environ, {"HOME": str(self.root)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+              mock.patch.object(pwd, "getpwuid", return_value=account)):
+            with self.assertRaisesRegex(folders.LiveBuildRootInTest, "HOME differs from the process account home"):
+                _ = state(())
+
+    def test_restored_gate_case_uses_its_private_config_for_publication_state(self) -> None:
+        cases = self.root / "cases"
+        case = cases / "case"
+        root = case / "build"
+        home = case / "home"
+        config = case / "config"
+        names = (folders.PublicationName(root, root / "repo"),)
+        root.mkdir(parents=True)
+        home.mkdir()
+        config.mkdir()
+        with mock.patch.dict(os.environ, {"GATE_FIXTURE_TMP": str(cases), "HOME": str(home),
+                                          "CONF_DIR": str(config),
+                                          folders.GATE_MODULE_TEMP_DIR: str(self.root / "gate-state")}):
+            state = cast(Callable[[Collection[Path]], Path], getattr(folders, "_publication_state"))
+            with folders.hold_publication_names(names):
+                record = state((root,)) / "roots.json"
+                self.assertTrue(record.is_file())
+            _ = case.rename(cases / "old-case")
+            self.assertFalse(record.exists())
+            root.mkdir(parents=True)
+            home.mkdir()
+            config.mkdir()
+            with folders.hold_publication_names(names):
+                record = state((root,)) / "roots.json"
+                info = root.stat()
+                self.assertEqual(_recorded_identities(record), {str(root): [info.st_dev, info.st_ino]})
+
+    def test_a_gate_box_keeps_its_host_record_in_the_box_home(self) -> None:
+        box_home = self.root / "box-home"
+        with folders.use_box_publication_home(box_home), folders.host_publications():
+            state = folders._publication_state((self.root / "gate",))  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(state.is_relative_to(box_home.resolve() / ".local/state/build-publication"))
+
+    def test_a_removed_root_no_longer_blocks_an_overlapping_root(self) -> None:
+        outer = self.root / "outer"
+        inner = outer / "inner"
+        inner.mkdir(parents=True)
+        with folders.independent_publications():
+            with folders.hold_publication_names((folders.PublicationName(inner, inner / "repo"),)):
+                pass
+            with (self.assertRaisesRegex(ValueError, "overlaps a recorded root"),
+                  folders.hold_publication_names((folders.PublicationName(outer, outer / "repo"),))):
+                self.fail("the live inner root did not block the outer root")
+            inner.rmdir()
+            with folders.hold_publication_names((folders.PublicationName(outer, outer / "repo"),)):
+                self.assertTrue(outer.is_dir())
+
+    def test_publication_root_change_preserves_the_prior_namespace(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        names = (folders.PublicationName(root, root / "repo"),)
+        with folders.independent_publications():
+            with folders.hold_publication_names(names):
+                pass
+            original = root.rename(self.root / "old-output")
+            root.mkdir()
+            with self.assertRaisesRegex(ValueError, "publication root identity changed") as refused:
+                with folders.hold_publication_names(names):
+                    self.fail("the prior root still owns the publication namespace")
+            self.assertIn("Restore the original root", str(refused.exception))
+            root.rmdir()
+            _ = original.rename(root)
+            with folders.hold_publication_names(names):
+                self.assertTrue(root.is_dir())
+
+    def test_a_tmpfs_root_record_from_an_earlier_boot_gives_way(self) -> None:
+        root = self.root / "memory"
+        root.mkdir()
+        names = (folders.PublicationName(root, root / "repo"),)
+        with (folders.independent_publications(),
+              mock.patch.object(folders, "_memory_root_boot", return_value="boot-a"),
+              mock.patch.object(folders, "_current_boot", return_value="boot-a") as current):
+            with folders.hold_publication_names(names):
+                pass
+            _ = root.rename(self.root / "old-memory")
+            root.mkdir()
+            with (self.assertRaisesRegex(ValueError, "publication root identity changed"),
+                  folders.hold_publication_names(names)):
+                self.fail("a changed tmpfs root in the same boot was accepted")
+            current.return_value = "boot-b"
+            with folders.hold_publication_names(names):
+                self.assertTrue(root.is_dir())
+
+    def test_inherited_publication_refuses_a_replaced_root_or_checkout(self) -> None:
+        for replace_root in (True, False):
+            root = self.root / ("root-change" if replace_root else "checkout-change")
+            checkout = root / "checkout"
+            checkout.mkdir(parents=True)
+            replaced = root if replace_root else checkout
+            expected = "publication root identity changed" if replace_root else "publication checkout changed"
+            with (self.subTest(replace_root=replace_root),
+                  mock.patch.dict(os.environ, {"SCRATCH_ROOT": str(root)}),
+                  folders.independent_publications(), folders.hold_path_changes((checkout,)) as hold,
+                  folders.pin_publication_checkout(checkout) as pin):
+                _ = replaced.rename(replaced.with_suffix(".old"))
+                checkout.mkdir(parents=True)
+                with self.assertRaisesRegex(folders.CommandPublicationRefused, expected):
+                    _ = folders.inherited_publication_hold((checkout,), (*hold.descriptors, pin))
+
+    def test_inherited_publication_checks_ownership_without_taking_a_lock(self) -> None:
+        root = self.root / "handoff"
+        checkout = root / "checkout"
+        checkout.mkdir(parents=True)
+        with (mock.patch.dict(os.environ, {"SCRATCH_ROOT": str(root)}),
+              folders.independent_publications(), folders.hold_path_changes((checkout,)) as hold,
+              folders.pin_publication_checkout(checkout) as pin, ExitStack() as descriptors):
+            lock, = hold.descriptors
+            opened_path = cast(Callable[[int, Path], Path], getattr(folders, "_open_directory_path"))
+            unlocked = os.open(opened_path(lock, checkout), os.O_RDWR)
+            _ = descriptors.callback(os.close, unlocked)
+            with mock.patch.object(fcntl, "flock", side_effect=AssertionError("handoff tried to take a lock")):
+                self.assertEqual(folders.inherited_publication_hold((checkout,), (lock, pin)).keys, hold.keys)
+                self.assertFalse(folders.inherited_publication_hold((checkout,), (unlocked, pin)).keys)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux exposes current flock ownership in fdinfo")
+    def test_inherited_publication_refuses_a_released_lock(self) -> None:
+        root = self.root / "handoff"
+        checkout = root / "checkout"
+        checkout.mkdir(parents=True)
+        with (mock.patch.dict(os.environ, {"SCRATCH_ROOT": str(root)}),
+              folders.independent_publications(), ExitStack() as descriptors):
+            with folders.hold_path_changes((checkout,)) as hold:
+                lock, = hold.descriptors
+                released = os.dup(lock)
+                _ = descriptors.callback(os.close, released)
+                fcntl.flock(released, fcntl.LOCK_UN)
+            with folders.hold_path_changes((checkout,)), folders.pin_publication_checkout(checkout) as pin:
+                self.assertFalse(folders.inherited_publication_hold((checkout,), (released, pin)).keys)
+
+    def test_unsettled_publication_protects_the_saved_name_after_release(self) -> None:
+        root = self.root / "output"
+        leaf = root / "repo" / "unit" / "leaf"
+        leaf.mkdir(parents=True)
+        name = folders.PublicationName(root, leaf)
+        names = (name,)
+        operation = uuid4()
+        with (mock.patch.dict(os.environ, {"HOME": str(self.root), "CONF_DIR": str(self.root)}, clear=True),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
+              mock.patch.object(folders, "_publication_inherited_run", None),
+              mock.patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+              mock.patch.object(pwd, "getpwuid", side_effect=AssertionError("fixture reached account publication state"))):
+            with folders.hold_publication_names(names):
+                pending = folders.reserve_publication(operation, "adopt unit", names, name)
+            with folders.hold_publication_names(names):
+                self.assertIn(str(operation), folders.publication_removal_use(names))
+                folders.settle_publication(pending)
+                self.assertEqual(folders.publication_removal_use(names), "")
+
+    def test_publication_recovery_refuses_a_redirected_journal_directory(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        name = folders.PublicationName(root, root / "repo")
+        names = (name,)
+        with folders.hold_publication_names(names) as hold:
+            assert isinstance(hold, folders.LockedPublicationHold)
+            reservation = folders.reserve_publication(uuid4(), "adopt unit", names, name)
+            pending = hold.state / "pending"
+            redirected = pending.rename(self.root / "redirected")
+            journal = redirected / f"{reservation.operation}.json"
+            original = journal.read_bytes()
+            pending.symlink_to(redirected, target_is_directory=True)
+
+            with self.assertRaisesRegex(ValueError, "invalid staff publication journal directory"):
+                _ = folders.pending_publication(reservation.purpose, names, operation=reservation.operation)
+            with self.assertRaisesRegex(ValueError, "invalid staff publication journal directory"):
+                _ = folders.publication_proof(reservation.operation, reservation.purpose, name, names)
+            with self.assertRaisesRegex(ValueError, "invalid staff publication journal directory"):
+                folders.settle_publication(reservation)
+            self.assertEqual(journal.read_bytes(), original)
+
+    def test_publication_settlement_uses_the_open_directory_after_replacement(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        name = folders.PublicationName(root, root / "repo")
+        names = (name,)
+        outside = self.root / "outside"
+        outside.mkdir()
+        real_unlink = os.unlink
+        with folders.hold_publication_names(names) as hold:
+            assert isinstance(hold, folders.LockedPublicationHold)
+            reservation = folders.reserve_publication(uuid4(), "adopt unit", names, name)
+            pending = hold.state / "pending"
+            moved = hold.state / "moved-pending"
+            journal = pending / f"{reservation.operation}.json"
+            original = journal.read_bytes()
+            outside_journal = outside / journal.name
+            _ = outside_journal.write_bytes(original)
+
+            def replace_before_unlink(path: str | Path, *, dir_fd: int | None = None) -> None:
+                if Path(path).name == journal.name:
+                    _ = pending.rename(moved)
+                    pending.symlink_to(outside, target_is_directory=True)
+                real_unlink(path, dir_fd=dir_fd)
+
+            with (mock.patch.object(os, "unlink", side_effect=replace_before_unlink),
+                  self.assertRaisesRegex(ValueError, "staff publication journal directory changed")):
+                folders.settle_publication(reservation)
+
+            self.assertEqual((moved / journal.name).read_bytes(), original)
+            self.assertEqual(outside_journal.read_bytes(), original)
+
+    def test_publication_operations_check_the_live_pending_directory(self) -> None:
+        cases = (
+            ("reserve", "mkdir", "after", 1),
+            ("reserve", "open directory", "after", 1),
+            ("reserve", "open temporary", "after", 1),
+            ("reserve", "sync file", "after", 1),
+            ("reserve", "link", "before", 1),
+            ("reserve", "link", "after", 1),
+            ("reserve", "unlink temporary", "after", 1),
+            ("reserve", "sync directory", "after", 1),
+            ("reuse", "index", "after", 1),
+            ("settle", "open journal", "after", 1),
+            ("settle", "unlink journal", "before", 1),
+            ("settle", "unlink journal", "after", 1),
+            ("settle", "sync directory", "after", 1),
+            ("index", "generation", "after", 1),
+            ("index", "parse", "before", 1),
+            ("index", "generation", "after", 2),
+            ("cached index", "generation", "after", 1),
+            ("lookup by purpose", "parse", "before", 1),
+            ("lookup by ID", "open journal", "after", 1),
+            ("lookup with no match", "open journal", "before", 1),
+            ("proof", "open journal", "after", 1),
+        )
+        for number, (operation, step, when, occurrence) in enumerate(cases):
+            with self.subTest(operation=operation, step=step, when=when, occurrence=occurrence):
+                case = self.root / f"case-{number}"
+                root = case / "output"
+                root.mkdir(parents=True)
+                _ = shutil.copyfile(self.config, case / self.config.name)
+                with (mock.patch.dict(os.environ, {"CONF_DIR": str(case)}),
+                      folders.hold_publication_names((name := folders.PublicationName(root, root / "repo"),)) as hold):
+                    assert isinstance(hold, folders.LockedPublicationHold)
+                    names = (name,)
+                    purpose = "adopt unit"
+                    operation_id = uuid4()
+                    reservation = (None if operation == "reserve" else
+                                   folders.reserve_publication(operation_id, purpose, names, name))
+                    pending = hold.state / "pending"
+                    moved = hold.state / "moved-pending"
+                    journal = pending / f"{operation_id}.json"
+                    original = journal.read_bytes() if reservation is not None else b""
+                    if operation == "cached index":
+                        self.assertIn(str(operation_id), folders.publication_removal_use(names))
+
+                    owner, attribute = {
+                        "mkdir": (os, "mkdir"),
+                        "open directory": (os, "open"),
+                        "open journal": (os, "open"),
+                        "open temporary": (os, "open"),
+                        "sync file": (os, "fsync"),
+                        "sync directory": (os, "fsync"),
+                        "link": (os, "link"),
+                        "unlink temporary": (os, "unlink"),
+                        "unlink journal": (os, "unlink"),
+                        "generation": (folders, "_pending_generation"),
+                        "index": (folders, "_read_publication_index"),
+                        "parse": (folders.PendingPublicationIndex, "read"),
+                    }[step]
+                    perform = cast(Callable[..., object], getattr(owner, attribute))
+                    seen = 0
+
+                    def move_pending() -> None:
+                        _ = pending.rename(moved)
+                        pending.mkdir()
+
+                    def intercept(first: object, *args: object, **kwargs: object) -> object:
+                        nonlocal seen
+                        match step:
+                            case "mkdir" | "open directory":
+                                selected = first == pending.name
+                            case "open journal" | "unlink journal":
+                                selected = isinstance(first, str) and first.endswith(".json")
+                            case "open temporary" | "unlink temporary":
+                                selected = isinstance(first, str) and first.endswith(".tmp")
+                            case "sync file" | "sync directory":
+                                assert isinstance(first, int)
+                                selected = stat.S_ISDIR(os.fstat(first).st_mode) == (step == "sync directory")
+                            case _:
+                                selected = True
+                        if selected:
+                            seen += 1
+                        move = selected and seen == occurrence
+                        if move and when == "before":
+                            move_pending()
+                        result = perform(first, *args, **kwargs)
+                        if move and when == "after":
+                            move_pending()
+                        return result
+
+                    refused = False
+                    try:
+                        with mock.patch.object(owner, attribute, side_effect=intercept):
+                            match operation:
+                                case "reserve" | "reuse":
+                                    _ = folders.reserve_publication(operation_id, purpose, names, name)
+                                case "settle":
+                                    assert reservation is not None
+                                    folders.settle_publication(reservation)
+                                case "index" | "cached index":
+                                    _ = folders.publication_removal_use(names)
+                                case "proof":
+                                    _ = folders.publication_proof(operation_id, purpose, name, names)
+                                case "lookup by purpose":
+                                    _ = folders.pending_publication(purpose, names)
+                                case "lookup by ID":
+                                    _ = folders.pending_publication(purpose, names, operation=operation_id)
+                                case _:
+                                    _ = folders.pending_publication(purpose, names, operation=uuid4())
+                    except ValueError as error:
+                        self.assertRegex(str(error), "staff publication journal directory changed")
+                        refused = True
+
+                    self.assertTrue(moved.is_dir())
+                    if operation == "reserve":
+                        self.assertEqual(list(moved.iterdir()), [])
+                        if refused:
+                            self.assertFalse(journal.exists())
+                        else:
+                            self.assertIn(str(operation_id), folders.publication_removal_use(names))
+                    else:
+                        self.assertTrue(refused)
+                        self.assertEqual((moved / journal.name).read_bytes(), original)
+                        self.assertFalse(journal.exists())
+
+    def test_a_new_process_indexes_original_and_staged_names_and_refuses_an_unreadable_journal(self) -> None:
+        root = self.root / "output"
+        original = root / "repo/unit/original"
+        staged = root / "repo/unit/.saved-stage"
+        original.mkdir(parents=True)
+        staged.mkdir()
+        names = (folders.PublicationName(root, original), folders.PublicationName(root, staged))
+        with folders.hold_publication_names(names):
+            pending = folders.reserve_publication(uuid4(), "adopt unit", names, names[0])
+        check = """
+from pathlib import Path
+import socket
+import sys
+from scripts.lib import build_folders as folders
+socket.gethostname = lambda: "natedev"
+root, original, staged = map(Path, sys.argv[1:])
+for path in (original, staged, original.parent, staged / "child"):
+    print(folders.publication_removal_use((folders.PublicationName(root, path),)))
+"""
+        command = [sys.executable, "-c", check, str(root), str(original), str(staged)]
+        recovered = subprocess.run(command, capture_output=True, text=True, check=True, timeout=15)
+        self.assertEqual(len(recovered.stdout.splitlines()), 4)
+        for line in recovered.stdout.splitlines():
+            self.assertIn(str(pending.operation), line)
+        journal, = (self.root / folders.FIXTURE_PUBLICATION_DIR).glob(f"*/*/pending/{pending.operation}.json")
+        _ = journal.with_name(f"{uuid4()}.json").write_text("invalid recovery state")
+        refused = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("JSONDecodeError", refused.stderr)
+
+    def test_publication_index_uses_the_open_directory_during_state_replacement(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        name = folders.PublicationName(root, root / "repo")
+        names = (name,)
+        with folders.hold_publication_names(names) as hold:
+            assert isinstance(hold, folders.LockedPublicationHold)
+            state = hold.state
+            reservation = folders.reserve_publication(uuid4(), "adopt unit", names, name)
+            replacement = state.with_name("replacement-state")
+            (replacement / "pending").mkdir(parents=True)
+            saved = state.with_name("saved-state")
+            read = cast(Callable[..., folders.PendingPublicationIndex], folders.PendingPublicationIndex.read)
+
+            def read_with_replaced_state(*args: object) -> folders.PendingPublicationIndex:
+                _ = state.rename(saved)
+                _ = replacement.rename(state)
+                try:
+                    return read(*args)
+                finally:
+                    _ = state.rename(replacement)
+                    _ = saved.rename(state)
+
+            with mock.patch.object(folders.PendingPublicationIndex, "read", side_effect=read_with_replaced_state) as parse:
+                self.assertIn(str(reservation.operation), folders.publication_removal_use(names))
+            parse.assert_called_once()
+
+    def test_cached_publication_index_refuses_an_edited_journal(self) -> None:
+        root = self.root / "output"
+        root.mkdir()
+        name = folders.PublicationName(root, root / "repo")
+        names = (name,)
+        with folders.hold_publication_names(names):
+            pending = folders.reserve_publication(uuid4(), "adopt unit", names, name)
+        self.assertIn(str(pending.operation), folders.publication_removal_use(names))
+        journal, = (self.root / folders.FIXTURE_PUBLICATION_DIR).glob(f"*/*/pending/{pending.operation}.json")
+        before = journal.parent.stat()
+        _ = journal.write_text("invalid recovery state")
+        self.assertEqual(journal.parent.stat().st_mtime_ns, before.st_mtime_ns)
+        with self.assertRaises(json.JSONDecodeError):
+            _ = folders.publication_removal_use(names)
 
     def write_config(self, *, alias: str = "claude", machine_root: str = "disk") -> None:
         _ = self.config.write_text(
@@ -185,6 +1112,113 @@ class FolderFormTests(unittest.TestCase):
                 _ = sidecar.write_text(saved)
         self.assertEqual(list(folders.held_folder_leases()), [])
 
+    def test_numbered_copy_holds_the_checkout_and_git_store_before_source_claims(self) -> None:
+        from scripts.lib import build_copies
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        source = self.root / "worktrees/widget"
+        source.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(source)], check=True, timeout=10)
+        _ = subprocess.run(["git", "-C", str(source), "remote", "add", "origin",
+                            "git@example.invalid:team/widget.git"], check=True, timeout=10)
+        revision = commit_repository(source, "source", allow_empty=True)
+        destination = folders.copy_path("widget", "proof", 1)
+        claim = folders.git_source_claims
+        observed: list[Path] = []
+
+        @contextmanager
+        def check(path: Path) -> Generator[tuple[int, ...]]:
+            require_prefix_before_legacy(source / ".git", destination)
+            observed.append(path)
+            with claim(path) as descriptors:
+                yield descriptors
+
+        with (mock.patch.object(folders, "git_source_claims", check),
+              build_copies.take_copy(source, revision, showrunner="tools", unit="proof", work="test",
+                                     purpose="test lock order") as copy):
+            self.assertEqual(copy.path, destination)
+        self.assertIn(source, observed)
+
+    def test_build_and_smoke_shell_children_receive_the_publication_descriptors(self) -> None:
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+        from scripts.mac_test import mac_queue_worker
+
+        directory = self.root / "worktrees/widget"
+        output = folders.build_root() / "widget/main"
+        status = self.root / "scratch/smoke/status"
+        directory.mkdir(parents=True)
+        output.mkdir(parents=True)
+        _ = write_config_fixture(self.root / "scratch.conf")
+        names = (directory,)
+        command = ["sh", "-c", "exit 0"]
+
+        class ShellChild:
+            args: Sequence[str] = command
+
+            def __enter__(self) -> ShellChild:
+                return self
+
+            def __exit__(self, *_error: object) -> None:
+                pass
+
+            def communicate(self, *_args: object, **_options: object) -> tuple[None, None]:
+                return None, None
+
+            def poll(self) -> int:
+                return 0
+
+        def check_launch(argv: Sequence[str], *, pass_fds: tuple[int, ...], **_options: object) -> object:
+            self.assertEqual(argv, command)
+            require_prefix_before_legacy(*names)
+            held = folders.held_publication_descriptors()
+            self.assertTrue(held)
+            self.assertEqual(pass_fds, held)
+            for descriptor in pass_fds:
+                _ = os.fstat(descriptor)
+            return ShellChild()
+
+        with (mock.patch.object(subprocess, "Popen", check_launch),
+              mock.patch.object(folders, "_finish_build_command", return_value=0)):
+            environment = {**os.environ, "CARGO_TARGET_DIR": str(output)}
+            self.assertEqual(folders.run_build_command(command, path=directory, environment=environment, pass_fds=()), 0)
+            names = (status.parent,)
+            with (mock.patch.object(mac_queue_worker, "smoke_status_path", return_value=status),
+                  mock.patch.object(mac_queue_worker, "smoke_folder_record", return_value=self.root / "absent"),
+                  mock.patch.object(scratch, "maker", return_value="fixture"),
+                  mock.patch.dict(os.environ, {"MAC_PLACEMENT": "fixture/1"})):
+                self.assertEqual(mac_queue_worker.run_smoke_copy(command), 0)
+        self.assertEqual(status.read_text(), "0\n")
+
+    def test_git_worktree_lock_and_unlock_receive_the_registration_descriptor(self) -> None:
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+        from scripts.lib import process_supervisor
+        from scripts.production import unit_move
+
+        source = self.root / "worktrees/widget"
+        source.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(source)], check=True, timeout=10)
+        revision = commit_repository(source, "source", allow_empty=True)
+        checkout = source.with_name("linked")
+        _ = subprocess.run(["git", "-C", str(source), "worktree", "add", "--detach", str(checkout), revision],
+                           check=True, capture_output=True, timeout=10)
+        registration = git_files.at(checkout).git_dir
+        real_run = process_supervisor.run
+        calls: list[str] = []
+
+        def check(command: list[str], *, timeout: float, pass_fds: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
+            require_prefix_before_legacy(registration)
+            self.assertEqual(pass_fds, folders.held_publication_descriptors())
+            calls.append(command[4])
+            return real_run(command, pass_fds=pass_fds, timeout=timeout)
+
+        _ = write_config_fixture(self.root / "production.conf")
+        with mock.patch.object(process_supervisor, "run", check):
+            _ = unit_move.git(checkout, "worktree", "lock", str(checkout))
+            self.assertTrue((registration / "locked").exists())
+            _ = unit_move.git(checkout, "worktree", "unlock", str(checkout))
+        self.assertEqual(calls, ["lock", "unlock"])
+        self.assertFalse((registration / "locked").exists())
+
     def test_free_build_copy_without_a_prepared_source_has_no_held_lease(self) -> None:
         self.init_repository()
         self.set_origin("git@example.invalid:team/widget.git")
@@ -248,6 +1282,51 @@ class FolderFormTests(unittest.TestCase):
             self.assertEqual(list(folders.held_folder_leases()), [])
         self.assertTrue(lock.is_file())
         self.assertTrue(sidecar.is_file())
+
+    def test_copy_resize_keeps_the_target_hold_before_removal_and_at_recreation(self) -> None:
+        from scripts.lib import build_copies
+
+        self.init_repository()
+        self.set_origin("git@example.invalid:team/widget.git")
+        _ = (self.root / "source.txt").write_text("source")
+        revision = commit_repository(self.root, "source", "source.txt")
+        with build_copies.take_copy(self.root, revision, showrunner="tools", unit="proof",
+                                    work="test", purpose="test size") as copy:
+            target = copy.cargo_dir
+            stage = folders.removal_stage_path(target)
+            _ = (target / "old-output").write_text("output")
+            open_lock = build_folder_lock.open_lock
+            mkdir = os.mkdir
+            observations: list[str] = []
+
+            def require_holds() -> None:
+                for path in (target, stage):
+                    name = folders.PublicationName(folders.build_root().resolve(), path)
+                    with self.assertRaises(folders.PublicationNameHeld), folders.hold_publication_names(
+                            (name,), borrow=False):
+                        self.fail(f"{path}: no removal hold.")
+
+            def check_before_lock(path: Path, directory: int, *, create: bool) -> int:
+                if path == target:
+                    require_holds()
+                    observations.append("target lock")
+                return open_lock(path, directory, create=create)
+
+            def check_recreation(path: str | bytes | Path, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+                if path == target.name or path == target:
+                    require_holds()
+                    self.assertIsNotNone(dir_fd)
+                    observations.append("target mkdir")
+                mkdir(path, mode, dir_fd=dir_fd)
+
+            with (mock.patch.object(folders, "removal_stage_path", return_value=stage),
+                  mock.patch.object(build_folder_lock, "open_lock", side_effect=check_before_lock),
+                  mock.patch.object(os, "mkdir", side_effect=check_recreation),
+                  redirect_stdout(io.StringIO())):
+                build_copies.limit_copy_size(copy, 0)
+            self.assertIn("target lock", observations[:-1])
+            self.assertEqual(observations[-1:], ["target mkdir"])
+            self.assertEqual(list(target.iterdir()), [])
 
     def test_reuse_retains_a_copy_with_a_changed_git_back_pointer(self) -> None:
         from scripts.lib import build_copies
@@ -1298,9 +2377,719 @@ class BuildFolderTests(unittest.TestCase):
         write_private_build_roots(config / "build_folders.conf", private, host_name())
         _ = write_config_fixture(config / "scratch.conf", "suffix_length=6\n")
 
+    def test_command_folder_retains_its_checkout_hold(self) -> None:
+        parent = self.root / "scratch"
+        parent.mkdir()
+        with folders.independent_publications():
+            with folders.tool_folder("copies-source", parent) as path:
+                self.assertFalse(folders.held_publication_descriptors())
+            allocation = folders.AllocateCommandFolder()
+            with folders.tool_folder("copies-source", parent, command_use=allocation) as path:
+                hold = folders.command_publication_hold((path,))
+                self.assertTrue(hold.descriptors)
+            self.assertFalse(folders.held_publication_descriptors())
+            self.assertFalse(path.exists())
+
+    def test_command_launchers_refuse_a_symlink_cargo_output(self) -> None:
+        from scripts.copies import copies
+
+        root = folders.build_root()
+        checkout = root / "checkout"
+        destination = root / "project/target"
+        checkout.mkdir(parents=True)
+        destination.mkdir(parents=True)
+        target = checkout / "target"
+        target.symlink_to(destination, target_is_directory=True)
+        environment = {"CARGO_TARGET_DIR": str(target)}
+        command = ("true",)
+        with (folders.independent_publications(), folders.hold_path_changes((checkout,)),
+              mock.patch.object(subprocess, "Popen") as start):
+            with self.assertRaisesRegex(ValueError, "Cargo output path uses a symbolic link"):
+                _ = folders.run_build_command(command, path=checkout, environment=environment, pass_fds=())
+            with self.assertRaisesRegex(ValueError, "Cargo output path uses a symbolic link"):
+                _ = copies.launch_command(command, cwd=checkout, pass_fds=(), env=environment, text=True)
+            with self.assertRaisesRegex(ValueError, "Cargo output path uses a symbolic link"):
+                _ = copies.run_prepared_gate(command, cwd=checkout, descriptors=(), environment=environment)
+            start.assert_not_called()
+
+    def test_build_launcher_leaves_cargo_output_selection_to_the_command(self) -> None:
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        root = folders.build_root()
+        checkout = root / "checkout"
+        checkout.mkdir(parents=True)
+        busy = root / "cargo-output"
+
+        def start(_command: Sequence[str], *, cwd: Path, **_options: object) -> object:
+            self.assertEqual(cwd, checkout)
+            require_prefix_before_legacy(checkout)
+            return object()
+
+        commands = (
+            ("cargo", "check", "--config", f'build.build-dir="{busy}"'),
+            ("cargo", "check", f"--target-dir={root}"),
+            ("cargo", "check", "--target-dir={tree}/../cargo-output"),
+        )
+        with (folders.independent_publications(), folders.hold_path_changes((busy,)),
+              folders.independent_publications(), mock.patch("scripts.lib.descendants.adopt_descendants"),
+              mock.patch.object(folders, "_finish_build_command", return_value=0),
+              mock.patch.object(subprocess, "Popen", side_effect=start) as launch):
+            for command in commands:
+                with self.subTest(command=command):
+                    self.assertEqual(folders.run_build_command(command, path=checkout, environment={},
+                                                               pass_fds=()), 0)
+                    self.assertEqual(launch.call_args.args[0], command)
+
+    def test_build_launcher_checks_output_links_after_acquiring_the_checkout_hold(self) -> None:
+        path = folders.build_root() / "checkout"
+        path.mkdir(parents=True)
+        output = path / "output"
+        hold_names = folders.hold_publication_names
+
+        @contextmanager
+        def add_link(names: Sequence[folders.PublicationName], *, extend: bool) -> Generator[folders.PublicationHold]:
+            with hold_names(names, extend=extend) as hold:
+                output.symlink_to(path, target_is_directory=True)
+                yield hold
+
+        with (folders.independent_publications(), mock.patch.object(folders, "hold_publication_names", add_link),
+              mock.patch.object(subprocess, "Popen") as start):
+            with self.assertRaisesRegex(folders.CommandPublicationRefused, "Cargo output path uses a symbolic link"):
+                _ = folders.run_build_command(("true",), path=path, environment={"CARGO_TARGET_DIR": str(output)},
+                                              pass_fds=())
+            start.assert_not_called()
+
+    def test_build_launcher_checks_only_the_selected_cargo_target(self) -> None:
+        checkout = folders.build_root() / "checkout"
+        checkout.mkdir(parents=True)
+        selected = checkout / "selected"
+        selected.mkdir()
+        unused = checkout / "unused"
+        unused.symlink_to(selected, target_is_directory=True)
+        environment = {"CARGO_TARGET_DIR": str(unused)}
+        with (folders.independent_publications(), mock.patch("scripts.lib.descendants.adopt_descendants"),
+              mock.patch.object(folders, "_finish_build_command", return_value=0),
+              mock.patch.object(subprocess, "Popen") as launch):
+            status = folders.run_build_command(("cargo", "check", "--target-dir", str(selected)), path=checkout,
+                                               environment=environment, pass_fds=())
+            self.assertEqual(status, 0)
+            launch.assert_called_once()
+
+    def test_checked_git_child_rejects_replacement_metadata(self) -> None:
+        repo = folders.build_root() / "replacement-repo"
+        repo.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        _ = commit_repository(repo, "Initial", allow_empty=True)
+        metadata = repo / ".git"
+        hold = folders.hold_publication_names
+
+        @contextmanager
+        def replace_metadata(*args: object, **_kwargs: object) -> Generator[folders.PublicationHold]:
+            changes = cast(tuple[folders.PublicationName, ...], args[0])
+            with hold(changes, extend=True) as acquired:
+                _ = metadata.rename(repo / ".git-former")
+                _ = shutil.copytree(repo / ".git-former", metadata)
+                yield acquired
+
+        with (mock.patch.object(folders, "hold_publication_names", replace_metadata),
+              self.assertRaisesRegex(ValueError, "the Git checkout changed")):
+            with folders.checked_git_child(repo, (repo,)):
+                self.fail("The child received replacement Git directories.")
+
+    def test_git_read_can_share_the_ancestor_of_held_registration_names(self) -> None:
+        repo = folders.build_root() / "fixed-source"
+        repo.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        _ = commit_repository(repo, "Initial", allow_empty=True)
+        with folders.hold_path_changes((repo / ".git/worktrees", repo / ".git/fixed-stage")):
+            with folders.checked_git_child(repo, (), git_changes=(), read_git=True) as (child, descriptors):
+                self.assertIsNotNone(child)
+                self.assertTrue(descriptors)
+
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(Path(folders.__file__)), *arguments],
                               text=True, capture_output=True, timeout=10)
+
+    @unittest.skipUnless(sys.platform == "linux", "Verify pins use Linux flock.")
+    def test_verify_pin_checks_its_folder_through_cleanup(self) -> None:
+        root = self.root / "session"
+        pin = root / "verify-scripts.fixture"
+        pin.mkdir(parents=True)
+        _ = (pin / ".verify-owner").write_text(f"{os.getpid()}\n")
+        info = pin.stat()
+        moved = pin.with_name("old-pin")
+        name = folders.PublicationName(root, pin)
+
+        def swap_pin(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            with (self.assertRaises(folders.PublicationNameHeld),
+                  folders.hold_publication_names((name,), borrow=False)):
+                self.fail("the pin was free after its owner mark changed")
+            self.assertTrue((pin / ".removing").is_file())
+            _ = pin.rename(moved)
+            pin.mkdir()
+            _ = (pin / "canary").write_text("keep")
+            return subprocess.CompletedProcess(["flock"], 0)
+
+        with (mock.patch.dict(os.environ, {"SESSION_TEMP_ROOT": str(root)}),
+              mock.patch.object(subprocess, "run", side_effect=swap_pin),
+              self.assertRaises(folders.RemovalTreeChanged)):
+            folders.remove_verify_pin(pin, os.getpid(), (info.st_dev, info.st_ino))
+        self.assertTrue((moved / ".removing").is_file())
+        self.assertEqual((pin / "canary").read_text(), "keep")
+
+    @unittest.skipUnless(sys.platform == "linux", "Verify pins use Linux flock.")
+    def test_verify_pin_creation_and_detached_handoff_check_the_same_folder(self) -> None:
+        from scripts.lib import verify_script_pin
+
+        repo = self.root / "repo"
+        repo.mkdir()
+        _ = subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, timeout=10)
+        for name in ("scripts/direct/verify.sh", "scripts/lib/py"):
+            script = repo / name
+            script.parent.mkdir(parents=True, exist_ok=True)
+            _ = script.write_text("#!/bin/sh\n")
+            script.chmod(0o700)
+        commit = commit_repository(repo, "Add Verify scripts")
+        root = self.root / "session"
+        parent = root / "run"
+        parent.mkdir(parents=True)
+        mkdir = os.mkdir
+        created: list[Path] = []
+
+        def check_creation(path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+                           mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+            name = os.fsdecode(path)
+            mkdir(path, mode, dir_fd=dir_fd)
+            if name.startswith("verify-scripts."):
+                pin = parent / name
+                created.append(pin)
+                with (self.assertRaises(folders.PublicationNameHeld),
+                      folders.hold_publication_names((folders.PublicationName(root, pin),), borrow=False)):
+                    self.fail("the pin was free at creation")
+
+        with mock.patch.dict(os.environ, {"SESSION_TEMP_ROOT": str(root)}):
+            with mock.patch.object(os, "mkdir", check_creation):
+                allocation = folders.create_verify_pin(parent, os.getpid(), repo, commit)
+            assert allocation is not None
+            name, identity = allocation
+            pin, = created
+            self.assertEqual(pin.name, name)
+            proof = verify_script_pin.from_code_root(pin, {
+                "VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(repo),
+                "VERIFY_SCRIPT_COMMIT": commit, "VERIFY_SCRIPT_PIN_IDENTITY": identity,
+            })
+            assert isinstance(proof, verify_script_pin.VerifyScriptPin)
+            retained = pin.with_name("earlier-pin")
+            _ = pin.rename(retained)
+            pin.mkdir()
+            _ = (pin / ".verify-owner").write_text(f"{os.getpid()}\n")
+            with self.assertRaises(folders.RemovalTreeChanged):
+                proof.take_detached_ownership()
+            self.assertTrue((pin / ".verify-owner").is_file())
+            self.assertFalse((pin / ".detached").exists())
+            (pin / ".verify-owner").unlink()
+            pin.rmdir()
+            _ = retained.rename(pin)
+            proof.take_detached_ownership()
+            self.assertTrue((pin / ".detached").is_file())
+            self.assertFalse((pin / ".verify-owner").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "Verify pins use Linux flock.")
+    def test_verify_extract_keeps_its_prefix_after_the_parent_exits(self) -> None:
+        repo = self.root / "repo"
+        repo.mkdir()
+        _ = subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, timeout=10)
+        scripts = repo / "scripts"
+        scripts.mkdir()
+        (scripts / "fixture").touch()
+        commit = commit_repository(repo, "Add a script fixture")
+        root = self.root / "session"
+        root.mkdir()
+        tools = self.root / "bin"
+        tools.mkdir()
+        resume = self.root / "resume"
+        os.mkfifo(resume)
+        tar = tools / "tar"
+        _ = tar.write_text('#!/bin/sh\nprintf "ready\\n"\nread -r value < "$RESUME_TAR"\n')
+        tar.chmod(0o700)
+        environment = {**os.environ, "SESSION_TEMP_ROOT": str(root), "RESUME_TAR": str(resume),
+                       "PATH": str(tools) + os.pathsep + os.environ["PATH"]}
+        gate = os.open(resume, os.O_RDWR)
+        self.addCleanup(os.close, gate)
+        command = [sys.executable, str(Path(folders.__file__)), "create-verify-pin",
+                   str(root), str(os.getpid()), str(repo), commit]
+        with subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, text=True) as maker:
+            assert maker.stdout is not None
+            try:
+                self.assertTrue(select.select([maker.stdout], [], [], 10)[0])
+                self.assertEqual(maker.stdout.readline(), "ready\n")
+                maker.kill()
+                _ = maker.wait(timeout=10)
+                pin, = root.glob("verify-scripts.*")
+                with (mock.patch.dict(os.environ, environment),
+                      self.assertRaises(folders.PublicationNameHeld),
+                      folders.hold_publication_names((folders.PublicationName(root, pin),), borrow=False)):
+                    self.fail("tar lost the prefix when the maker exited")
+            finally:
+                _ = os.write(gate, b"continue\n")
+            self.assertTrue(select.select([maker.stdout], [], [], 10)[0])
+            self.assertEqual(maker.stdout.read(), "")
+
+    @unittest.skipUnless(sys.platform == "linux", "Verify pins use Linux flock.")
+    def test_verify_and_lint_handoff_remove_the_pin_through_the_checked_helper(self) -> None:
+        from scripts.lib.build_steps import shell_functions
+
+        scripts = Path(__file__).resolve().parents[1]
+        repo = self.root / "repo"
+        direct = repo / "scripts/direct"
+        library = repo / "scripts/lib"
+        direct.mkdir(parents=True)
+        library.mkdir(parents=True)
+        root = self.root / "session"
+        root.mkdir()
+        (root / "lint-sweep").mkdir()
+        ready = self.root / "ready"
+        os.mkfifo(ready)
+        reader = os.open(ready, os.O_RDWR)
+        self.addCleanup(os.close, reader)
+        verify = direct / "verify.sh"
+        functions = shell_functions(scripts / "direct/verify.sh", "finish_verify_script_pin", "verify_scripts_git",
+                                    "pin_verify_scripts")
+        sweep = shell_functions(scripts / "lint/invoke.sh", "sweep_after_step")
+        _ = verify.write_text('#!/bin/bash\nset -e\nVERIFY_START_DIR="${BASH_SOURCE[0]%/*}"\n' + functions + '\n'
+            + sweep + '''
+if [[ -z "${VERIFY_SCRIPT_PIN:-}" ]]; then
+    pin_verify_scripts
+    exit 3
+fi
+pin=$VERIFY_SCRIPT_PIN
+VERIFY_OWNED_PIN=$pin
+exec 73<"$pin/.sweep-lock"
+flock -s 73
+finish_verify_script_pin
+[[ -f "$pin/.removing" ]]
+exec 73<&-
+BUILD_HELPER_ROOT="$pin/scripts"
+SWEEP_EVERY_S=1
+invoke_sweep() { :; }
+sweep_after_step fixture
+''')
+        verify.chmod(0o700)
+        python = library / "py"
+        _ = python.write_text(f'#!/bin/sh\n[ "${{1:-}}" != -IB ] || shift\nexec "{sys.executable}" -ISB "$@"\n')
+        python.chmod(0o700)
+        _ = (library / "build_folders.py").write_text(f"""\
+import os, sys
+os.environ['VERIFY_PY_ENTRY'] = {str(scripts / 'lib/build_folders.py')!r}
+sys.path.insert(0, {str(scripts.parent)!r})
+from scripts.lib import build_folders
+status = build_folders.main(sys.argv[1:])
+if sys.argv[-2:] == ['--phase', 'sweep']:
+    with open(os.environ['PIN_READY'], 'w') as result:
+        result.write(f'{{status}}\\n')
+raise SystemExit(status)
+""")
+        _ = subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, timeout=10)
+        _ = commit_repository(repo, "Add the Verify and lint caller fixture")
+        environment = {**os.environ, "SESSION_TEMP_ROOT": str(root), "TMPDIR": str(root),
+                       "XDG_RUNTIME_DIR": str(root), "PIN_READY": str(ready), "LINT_SKIP_SWEEP": "0"}
+        for key in ("VERIFY_SCRIPT_PIN", "UNIT_RUN_DIR", "UNIT_SESSION_DIR"):
+            _ = environment.pop(key, None)
+        result = subprocess.run(["bash", str(verify)], cwd=repo, env=environment, capture_output=True, text=True,
+                                timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(select.select([reader], [], [], TEST_HANG_GUARD_SECS)[0])
+        self.assertEqual(os.read(reader, 128), b"0\n")
+        self.assertFalse(list(root.glob("verify-scripts.*")))
+
+    @unittest.skipUnless(sys.platform == "linux", "Verify pins use Linux flock.")
+    def test_verify_pin_commands_use_the_shim_with_an_old_python_on_path(self) -> None:
+        source = Path(__file__).resolve().parents[1]
+        shell = (source / "direct/verify.sh").read_text()
+        functions = shell[shell.index("finish_verify_script_pin() {"):
+                          shell.index('\nif [[ -n "${VERIFY_SCRIPT_PIN:-}" && "${VERIFY_SCRIPT_PIN##*/}"')]
+        repo = self.root / "repo"
+        scripts = repo / "scripts"
+        direct = scripts / "direct"
+        library = scripts / "lib"
+        direct.mkdir(parents=True)
+        (library / "python_startup").mkdir(parents=True)
+        verify = direct / "verify.sh"
+        _ = verify.write_text(
+            '#!/bin/bash\nVERIFY_START_DIR="${BASH_SOURCE[0]%/*}"\n' + functions
+            + 'if [[ -n "${VERIFY_SCRIPT_PIN:-}" ]]; then\n'
+            + '    VERIFY_OWNED_PIN="$VERIFY_SCRIPT_PIN"\n    finish_verify_script_pin\n'
+            + 'else\n    pin_verify_scripts\nfi\n')
+        _ = (library / "python_startup/sitecustomize.py").write_text("def start_process(argv): pass\n")
+        _ = shutil.copy2(source / "lib/py", library / "py")
+        _ = (library / "build_folders.py").write_text("".join((
+            'import os, sys, shutil\nfrom pathlib import Path\n',
+            'if sys.argv[1] == "create-verify-pin":\n',
+            '    pin = Path(sys.argv[2]) / "verify-scripts.fixture"\n',
+            '    shutil.copytree(Path(sys.argv[4]) / "scripts", pin / "scripts")\n',
+            '    print(pin.name, "1:2")\n',
+            'else:\n',
+            '    assert sys.argv[1] == "remove-verify-pin" and sys.argv[4] == "1:2"\n',
+            '    shutil.rmtree(sys.argv[2])\n',
+            '    Path(os.environ["VERIFY_PIN_RESULT"]).touch()\n',
+        )))
+        _ = subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, timeout=10)
+        _ = commit_repository(repo, "Add the shim fixture")
+        cache = self.root / "cache"
+        (cache / "claude").mkdir(parents=True)
+        _ = (cache / "claude/python3-3.12").write_text(sys.executable + "\n")
+        tools = self.root / "bin"
+        tools.mkdir()
+        python = tools / "python3"
+        _ = python.write_text("#!/bin/sh\nexit 1\n")
+        python.chmod(0o700)
+        evidence = self.root / "pin-cleaned"
+        env = {**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+               "XDG_CACHE_HOME": str(cache), "VERIFY_PIN_RESULT": str(evidence), "TMPDIR": str(self.root)}
+        # A caller's unit run folder would move the pin parent out of this fixture.
+        for name in ("CLAUDE_PYTHON", "UNIT_RUN_DIR", "UNIT_SESSION_DIR"):
+            _ = env.pop(name, None)
+        result = subprocess.run(["bash", str(verify)], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(evidence.is_file(), result.stderr)
+        self.assertEqual(list(self.root.glob("verify-scripts.*")), [])
+
+    @unittest.skipUnless(sys.platform == "linux", "Verify pins use Linux flock.")
+    def test_verify_cleanup_handoffs_refuse_a_replacement_pin(self) -> None:
+        from scripts.lib import verify_script_pin
+
+        for phase, marker in (("setup", ".verify-owner"), ("sweep", ".removing"), ("detached", ".detached")):
+            with self.subTest(phase=phase):
+                pin = self.root / f"verify-scripts.{phase}"
+                pin.mkdir()
+                repo = self.root / "repo"
+                commit = "a" * 40
+                _ = (pin / ".verify-source").write_bytes(os.fsencode(repo) + b"\0" + commit.encode() + b"\0")
+                _ = (pin / marker).write_text(f"{os.getpid()}\n")
+                info = pin.stat()
+                identity = f"{info.st_dev}:{info.st_ino}"
+                proof = verify_script_pin.from_code_root(pin, {
+                    "VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(repo),
+                    "VERIFY_SCRIPT_COMMIT": commit, "VERIFY_SCRIPT_PIN_IDENTITY": identity,
+                })
+                assert isinstance(proof, verify_script_pin.VerifyScriptPin)
+                retained = pin.with_name(f"original-{phase}")
+                _ = pin.rename(retained)
+                pin.mkdir()
+                _ = (pin / marker).write_text(f"{os.getpid()}\n")
+                _ = (pin / "canary").write_text("keep")
+                if phase == "detached":
+                    with redirect_stderr(io.StringIO()) as errors:
+                        proof.remove()
+                    self.assertIn("the Verify pin changed", errors.getvalue())
+                else:
+                    with redirect_stderr(io.StringIO()):
+                        self.assertEqual(folders.main(
+                            ["remove-verify-pin", str(pin), str(os.getpid()), identity, "--phase", phase]), 2)
+                self.assertEqual((pin / "canary").read_text(), "keep")
+                self.assertTrue((retained / marker).is_file())
+
+    def test_gate_suite_uses_the_checked_mount_for_allocation_and_cleanup(self) -> None:
+        gate = self.root / "gate-mount"
+        parent = gate / "suite-parent"
+        parent.mkdir(parents=True)
+        names = (folders.PublicationName(gate, parent),)
+        request = folders.GateSuiteFolder("g-", folders.ExplicitBuildParent(parent))
+        with (conf_fixture.host_account_home(self.root / "gate-home"),
+              mock.patch.object(folders, "gate_module_mount", return_value=gate), ExitStack() as cleanup):
+            with folders.host_publications(), folders.hold_publication_names(names, borrow=False):
+                with self.assertRaises(folders.PublicationNameHeld), folders.independent_publications():
+                    _ = cleanup.enter_context(folders.temporary_build_folder(request))
+                self.assertEqual(list(parent.iterdir()), [])
+            path = cleanup.enter_context(folders.temporary_build_folder(request))
+            with folders.host_publications(), folders.hold_publication_names(names, borrow=False):
+                with folders.independent_publications():
+                    cleanup.close()
+                self.assertTrue(path.is_dir())
+            self.assertEqual(folders.build_folder_state(path), "free")
+
+    def test_mac_linux_guest_gate_uses_the_host_prefix_with_a_private_home(self) -> None:
+        from scripts.test_times import module_run
+
+        home = self.root / "host-home"
+        guest_home = self.root / "guest-home"
+        config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+        gate = self.root / "host-gate"
+        parent = gate / "test-runs/example"
+        parent.mkdir(parents=True)
+        _ = write_config_fixture(config, f"roots.gate.mac-linux={gate}\n")
+        external_config = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _ = shutil.copytree(config.parent, external_config, dirs_exist_ok=True)
+        names = (folders.PublicationName(gate, parent),)
+        info = parent.stat()
+        requests = (
+            folders.GateSuiteFolder("g-", folders.ExplicitBuildParent(parent)),
+            folders.UniqueBuildFolder("gate-recovery-", folders.ExplicitBuildParent(parent)),
+        )
+        with (mock.patch("pwd.getpwuid", return_value=mock.Mock(pw_dir=str(home))),
+              folders.mark_test_run_folder(self.root / "other-run"),
+              mock.patch.dict(os.environ, {"HOME": str(home), "CONF_DIR": str(external_config),
+                                          folders.GATE_MODULE_TEMP_DIR: ""}),
+              folders.host_publications(),
+              folders.hold_publication_names(names, borrow=False),
+              folders.independent_publications(),
+              mock.patch.dict(os.environ, {"HOME": str(guest_home)}),
+              folders.verified_guest_removal_root(parent, (info.st_dev, info.st_ino)),
+              folders.use_guest_publication_home(home)):
+            for request in requests:
+                with self.assertRaises(folders.PublicationNameHeld), folders.temporary_build_folder(request):
+                    self.fail("the host gate prefix was free during guest allocation")
+            with self.assertRaises(folders.PublicationNameHeld):
+                folders.make_test_runs_parent(parent / "nested")
+            with (self.assertRaises(folders.PublicationNameHeld),
+                  module_run.runner_folder(module_run.GateModuleLease(parent), "m0001")):
+                self.fail("the host gate prefix was free during module allocation")
+        self.assertEqual(list(parent.iterdir()), [])
+
+    def test_test_code_uses_its_fixture_home_under_a_guest_runner(self) -> None:
+        runner_home = (self.root / "runner-home").resolve()
+        fixture_home = (self.root / "fixture-home").resolve()
+        roots = (self.root / "gate",)
+        gate_home = folders._gate_publication_home  # pyright: ignore[reportPrivateUsage]
+        state = folders._publication_state  # pyright: ignore[reportPrivateUsage]
+        token = gate_home.set(runner_home)
+        self.addCleanup(gate_home.reset, token)
+        with (mock.patch.dict(os.environ, {"MAC_LINUX_GUEST_HOME": str(runner_home)}),
+              conf_fixture.host_account_home(fixture_home), folders.host_publications()):
+            with folders.without_guest_publication_home():
+                self.assertTrue(state(roots).is_relative_to(fixture_home))
+                # A gate that the test starts does not inherit the runner home.
+                self.assertNotIn("MAC_LINUX_GUEST_HOME", os.environ)
+            self.assertTrue(state(roots).is_relative_to(runner_home))
+            self.assertEqual(os.environ["MAC_LINUX_GUEST_HOME"], str(runner_home))
+
+    def test_gate_child_and_mover_use_the_same_lock_with_different_homes(self) -> None:
+        gate = self.root / "gate"
+        parent = gate / "suite-parent"
+        parent.mkdir(parents=True)
+        home = self.root / "child-home"
+        home.mkdir()
+        host_home = self.root / "host-home"
+        host_home.mkdir()
+        parent_config = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        child_config = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for config in (parent_config, child_config):
+            _ = shutil.copytree(os.environ["CONF_DIR"], config, dirs_exist_ok=True)
+        command = [
+            sys.executable, "-c", """
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+import sys
+from scripts.lib import build_folders as folders
+
+gate, parent, home = map(Path, sys.argv[1:])
+with mock.patch.object(folders.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))):
+    with folders.use_gate_publication_root(gate):
+        try:
+            folders.make_test_runs_parent(parent / "nested")
+        except folders.PublicationNameHeld:
+            sys.exit(42)
+""", str(gate), str(parent), str(host_home)]
+        environment = {**os.environ, "HOME": str(home), "CONF_DIR": str(child_config)}
+        for key in (folders.TEST_RUN_FOLDER_ENV, folders.GATE_MODULE_TEMP_DIR):
+            _ = environment.pop(key, None)
+        repository = Path(__file__).resolve().parents[2]
+        with (mock.patch("pwd.getpwuid", return_value=mock.Mock(pw_dir=str(host_home))),
+              folders.mark_test_run_folder(self.root / "other-run"),
+              mock.patch.dict(os.environ, {folders.GATE_MODULE_TEMP_DIR: "", "CONF_DIR": str(parent_config)}),
+              folders.authorized_removal_parent(parent, root=gate) as checked,
+              folders.hold_removal_names(parent, checked, gate=gate)):
+            result = subprocess.run(command, cwd=repository, env=environment, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertFalse((parent / "nested").exists())
+        result = subprocess.run(command, cwd=repository, env=environment, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_host_gate_publication_uses_one_lock_with_command_environment(self) -> None:
+        gate = self.root / "gate"
+        gate.mkdir()
+        host_home = self.root / "host-home"
+        environment = {
+            "HOME": str(self.root / "command-home"),
+            "CONF_DIR": str(self.root / "command-config"),
+            folders.TEST_RUN_FOLDER_ENV: str(self.root),
+            folders.GATE_MODULE_TEMP_DIR: str(self.root),
+            "GATE_FIXTURE_TMP": str(self.root),
+        }
+        names = (folders.PublicationName(gate, gate / "suite"),)
+        state = host_home / ".local/state/build-publication"
+        with (conf_fixture.host_account_home(host_home),
+              folders.host_publications(), folders.hold_publication_names(names, borrow=False) as hold):
+            lock, = state.glob("*/prefixes/*.lock")
+            self.assertTrue(any(os.path.samestat(lock.stat(), os.fstat(fd)) for fd in hold.descriptors))
+            with (mock.patch.dict(os.environ, environment), self.assertRaises(folders.PublicationNameHeld),
+                  folders.hold_publication_names(names, borrow=False)):
+                self.fail("the gate acquired a second lock for the same name")
+        self.assertEqual(list(state.glob("*/prefixes/*.lock")), [lock])
+
+    def test_standalone_gate_respects_a_configured_root_on_disk(self) -> None:
+        from scripts.test_times import module_run
+
+        gate = self.root / "gate-on-disk"
+        parent = gate / "test-runs/example"
+        parent.mkdir(parents=True)
+        config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+        _ = write_config_fixture(config, f"roots.gate={gate}\n")
+        names = (folders.PublicationName(gate, parent),)
+        request = folders.GateSuiteFolder("g-", folders.ExplicitBuildParent(parent))
+        recovery = folders.UniqueBuildFolder("gate-recovery-", folders.ExplicitBuildParent(parent))
+        with (mock.patch.dict(os.environ, {"HOME": str(self.root / "gate-home"),
+                                           folders.GATE_MODULE_TEMP_DIR: str(self.root)}),
+              conf_fixture.host_account_home(self.root / "gate-home"),
+              folders.host_publications(), ExitStack() as cleanup):
+            with folders.hold_publication_names(names, borrow=False), folders.independent_publications():
+                with self.assertRaises(folders.PublicationNameHeld):
+                    folders.make_test_runs_parent(parent / "nested")
+                for allocation in (request, recovery):
+                    with self.assertRaises(folders.PublicationNameHeld), folders.temporary_build_folder(allocation):
+                        self.fail("the gate allocation did not check the host prefix")
+                boundary = folders.gate_module_boundary(parent)
+                self.assertEqual(boundary, gate)
+                assert boundary is not None
+                with (folders.use_gate_publication_root(boundary), self.assertRaises(folders.PublicationNameHeld),
+                      module_run.runner_folder(module_run.GateModuleLease(parent), "m0001")):
+                    self.fail("the gate module did not check the host prefix")
+            self.assertEqual(list(parent.iterdir()), [])
+            path = cleanup.enter_context(folders.temporary_build_folder(request))
+            with folders.hold_publication_names(names, borrow=False), folders.independent_publications():
+                cleanup.close()
+                self.assertTrue(path.is_dir())
+            self.assertTrue(folders.remove_build_folder(path))
+
+    def test_prune_reserves_the_test_run_parent_before_the_legacy_claim(self) -> None:
+        root = folders.build_root().resolve()
+        copy = folders.copy_path("claude", "test-unit", 1)
+        path = root / folders.TEST_RUNS_NAME / "claude/test-unit/1"
+        path.mkdir(parents=True)
+        parent = folders.CopyTestRunsParent(path, copy, "test-unit")
+        with (folders.hold_publication_names(folders.path_change_names((path,)), borrow=False),
+              folders.independent_publications(), mock.patch.object(folders, "build_folder_claim_lock") as claim):
+            self.assertIs(folders.prune_test_runs_parents(parent), folders.TestRunsParentPrune.BUSY)
+        claim.assert_not_called()
+        self.assertTrue(path.is_dir())
+
+    def test_temporary_cleanup_releases_the_maker_lock_before_prefix_contention(self) -> None:
+        root = folders.build_root()
+        parent = root / "ancestor"
+        parent.mkdir(parents=True, exist_ok=True)
+        request = folders.UniqueBuildFolder("release-", folders.ExplicitBuildParent(parent))
+        with ExitStack() as cleanup:
+            path = cleanup.enter_context(folders.temporary_build_folder(request))
+            hold = folders.hold_removal_names
+            checked: list[Path] = []
+
+            @contextmanager
+            def check_order(path: Path, parent: folders.AuthorizedRemovalParent,
+                            *stages: Path, gate: Path | None = None) -> Generator[None]:
+                self.assertEqual(folders.build_folder_state(path), "free")
+                checked.append(path)
+                with hold(path, parent, *stages, gate=gate):
+                    yield
+
+            with (folders.hold_publication_names((folders.PublicationName(root, parent),), borrow=False),
+                  folders.independent_publications(), mock.patch.object(folders, "hold_removal_names", check_order)):
+                cleanup.close()
+            self.assertEqual(checked, [path])
+            self.assertTrue(path.is_dir())
+            self.assertEqual(folders.build_folder_state(path), "free")
+
+    def test_temporary_cleanup_holds_source_and_stage_through_release(self) -> None:
+        root = folders.build_root()
+        root.mkdir(parents=True, exist_ok=True)
+        request = folders.TestRunFolder(parent=folders.ExplicitBuildParent(root))
+        stage = folders.removal_stage_path(root / "placeholder")
+        with mock.patch.object(folders, "removal_stage_path", return_value=stage), ExitStack() as cleanup:
+            path = cleanup.enter_context(folders.temporary_build_folder(request))
+            names = folders.path_change_names((path, stage))
+            self.assertEqual(len(names), 2)
+            publish = cast(Callable[..., None], getattr(folders, "_publish_lease"))
+            seen: list[str] = []
+
+            def check_holds(event: str) -> None:
+                for name in names:
+                    with (self.assertRaises(folders.PublicationNameHeld),
+                          folders.hold_publication_names((name,), borrow=False)):
+                        self.fail(f"{name.path} was free during {event}")
+                seen.append(event)
+
+            def publish_release(path: Path, directory: int, fields: dict[str, object]) -> None:
+                if fields.get("released"):
+                    check_holds("release")
+                publish(path, directory, fields)
+
+            retire = folders.HeldFolderRemovalLease.retire_removal_metadata
+
+            def retire_sidecars(lease: folders.HeldFolderRemovalLease, *args: object) -> None:
+                check_holds("retire")
+                retire(lease, cast(folders.AuthorizedRemovalParent, args[0]),
+                       cast(dict[str, folders.SidecarIdentity], args[1]))
+
+            # A user of the test run can allocate below the shared source name.
+            child = folders.UniqueBuildFolder("child-", folders.ExplicitBuildParent(path))
+            child_stage = path / stage.name
+            with (mock.patch.object(folders, "removal_stage_path", return_value=child_stage),
+                  folders.independent_publications(), folders.temporary_build_folder(child) as folder):
+                self.assertTrue(folder.is_dir())
+            self.assertFalse(folder.exists())
+            with (mock.patch.object(folders, "_publish_lease", publish_release),
+                  mock.patch.object(folders.HeldFolderRemovalLease, "retire_removal_metadata", retire_sidecars)):
+                cleanup.close()
+            self.assertIn("release", seen)
+            self.assertIn("retire", seen)
+            self.assertFalse(path.exists())
+
+    def test_contended_test_run_release_retries_before_retaining_the_folder(self) -> None:
+        root = folders.build_root()
+        root.mkdir(parents=True, exist_ok=True)
+        request = folders.TestRunFolder(parent=folders.ExplicitBuildParent(root))
+        with folders.independent_publications(), ExitStack() as cleanup:
+            path = cleanup.enter_context(folders.temporary_build_folder(request))
+            child = path / "child"
+            child.mkdir()
+            publication = folders.hold_publication_names
+            original = cast(Callable[..., None], getattr(folders, "_publish_lease"))
+            state: list[str] = []
+
+            def check_write(folder: Path, directory: int, record: dict[str, object]) -> None:
+                if folder == path and record.get("released") is True:
+                    state.append(folders.build_folder_state(path))
+                    with (self.assertRaises(folders.PublicationNameHeld),
+                          publication((folders.PublicationName(root, path),), borrow=False)):
+                        self.fail("the released record has no prefix hold")
+                original(folder, directory, record)
+
+            # A child can hold its name while the test run publishes the release.
+            with (publication((folders.PublicationName(root, child),), borrow=False),
+                  mock.patch.object(folders, "_publish_lease", check_write)):
+                cleanup.close()
+            self.assertEqual(state, ["free"])
+            self.assertTrue(path.is_dir())
+            self.assertIs(folders.folder_lease_fields(path)["released"], True)
+
+
+    def test_a_sandbox_root_uses_the_host_identity_that_the_launcher_saved(self) -> None:
+        gate = self.root / "gate"
+        parent = gate / "test-runs/example"
+        parent.mkdir(parents=True)
+        seen, bound = gate.stat(), parent.stat()
+        host = folders.HostGateRoot(gate, (seen.st_dev + 1, 1))
+        guest = folders.GuestRemovalRoot(parent, (seen.st_dev + 1, bound.st_ino), "bind", host)
+        self.assertEqual(guest.publication_root_identity(gate, seen), host.identity)
+        # The same file system inside and outside the sandbox keeps the identity that the suite sees.
+        same = folders.GuestRemovalRoot(parent, (bound.st_dev, bound.st_ino), "bind", host)
+        self.assertEqual(same.publication_root_identity(gate, seen), (seen.st_dev, seen.st_ino))
+        self.assertEqual(guest.publication_root_identity(self.root, self.root.stat()),
+                         (self.root.stat().st_dev, self.root.stat().st_ino))
+        with mock.patch.dict(os.environ, guest.environment()):
+            self.assertEqual(folders.GuestRemovalRoot.from_environment(), guest)
+        self.assertEqual(folders.HostGateRoot.parse(folders.HostGateRoot(Path("/a:b"), (3, 4)).text()),
+                         folders.HostGateRoot(Path("/a:b"), (3, 4)))
 
     def test_a_build_root_inside_the_guest_root_supports_claims_and_removal(self) -> None:
         build = self.root / "build"
@@ -2484,6 +4273,51 @@ print('signals')
                 if existing:
                     self.assertEqual((path / "keep").read_text(), "existing output")
 
+    def test_failed_allocation_holds_source_and_stage_through_sidecar_retirement(self) -> None:
+        stage = folders.removal_stage_path(self.root / "failed")
+        retire = folders.HeldFolderRemovalLease.retire_removal_metadata
+        open_lock = build_folder_lock.open_lock
+        sources: list[Path] = []
+        first_locks: list[Path] = []
+
+        def require_holds(source: Path) -> None:
+            for path in (source, stage):
+                name = folders.PublicationName(self.root, path)
+                with self.assertRaises(folders.PublicationNameHeld), folders.hold_publication_names(
+                        (name,), borrow=False):
+                    self.fail(f"{path}: no removal hold.")
+
+        def check_before_lock(path: Path, directory: int, *, create: bool) -> int:
+            if path.parent == self.root and path.name.startswith("failed-"):
+                require_holds(path)
+                first_locks.append(path)
+            return open_lock(path, directory, create=create)
+
+        def retire_with_holds(lease: folders.HeldFolderRemovalLease, parent: folders.AuthorizedRemovalParent,
+                              expected: dict[str, folders.SidecarIdentity]) -> None:
+            if lease.folder != stage:
+                sources.append(lease.folder)
+                require_holds(lease.folder)
+            retire(lease, parent, expected)
+
+        def fail(_path: Path, _info: os.stat_result) -> None:
+            raise OSError("allocation failed")
+
+        request = folders.UniqueBuildFolder("failed-", folders.ExplicitBuildParent(self.root))
+        with (folders.use_build_root(self.root),
+              mock.patch.object(folders, "removal_stage_path", return_value=stage),
+              mock.patch.object(build_folder_lock, "open_lock", side_effect=check_before_lock),
+              mock.patch.object(folders.HeldFolderRemovalLease, "retire_removal_metadata", retire_with_holds)):
+            with mock.patch("scripts.lib.build_folders._write_lease", side_effect=OSError("allocation failed")):
+                with self.assertRaisesRegex(OSError, "allocation failed"):
+                    _ = folders.create_build_folder(request)
+            with self.assertRaisesRegex(OSError, "allocation failed"):
+                _ = folders.create_build_folder(request, on_create=fail)
+        self.assertEqual(len(sources), 2)
+        self.assertEqual(first_locks, sources)
+        for source in sources:
+            self.assertEqual(folders.temporary_allocation_entries(source), ())
+
     def test_context_uses_one_parent_descriptor_when_the_parent_path_changes(self) -> None:
         parent = self.root / "parent"
         parent.mkdir()
@@ -3656,8 +5490,10 @@ assert not loaded, loaded
         guest_root = "roots.build=~/build\nroots.build.natedev=~/build\n"
         _ = write_config_fixture(guest_config / "build_folders.conf", guest_root)
         _ = repository_config.write_text("roots.build=~/build\n")
+        # The guest home sits outside the run, so its allocation holds use a state in the run.
         with (self.subTest(run="outside", action="guest allocation"),
               mock.patch.dict(os.environ, {**repository_pin, "CONF_DIR": str(guest_config), "HOME": str(home)}),
+              mock.patch.object(folders, "_publication_state", return_value=outside_run / "publication-state"),
               folders.mark_test_run_folder(outside_run)):
             root = folders.build_root(form=folders.FixedRepositoryBuildFolders("mac"))
             self.assertEqual(root, home / "build")
@@ -4218,6 +6054,138 @@ os._exit(0)
         with path.with_suffix(".lock").open("wb") as lock:
             build_folder_lock.mark_lock(lock.fileno())
         return path
+
+    def test_legacy_stage_recovers_under_current_lease(self) -> None:
+        hidden = self.staged_tree()
+        child = hidden / "output"
+        child.mkdir()
+        with folders.use_build_root(self.root):
+            names = folders.publication_names((child,))
+            self.assertTrue(names)
+            with folders.hold_publication_names(names):
+                Context().run(self._sweep_fixture_as_build_root)
+                self.assertTrue(child.is_dir())
+                self.assertTrue(hidden.with_suffix(".lock").is_file())
+            folders.sweep_temporary_build_folders(self.root, wait=False)
+        self.assertFalse(hidden.exists())
+        self.assertFalse(hidden.with_suffix(".lock").exists())
+        self.assertFalse(folders.lease_path(hidden).exists())
+
+    def test_stage_recovery_retires_a_temporary_lease_file(self) -> None:
+        hidden = self.staged_tree()
+        info = hidden.stat()
+        lease = folders.lease_path(hidden)
+        partial = lease.with_name(lease.name + ".0123456789abcdef.tmp")
+        fields = json.dumps({"device": info.st_dev, "inode": info.st_ino})
+        _ = lease.write_text(fields)
+        _ = partial.write_text(fields)
+
+        source = self.root / "candidate"
+        self.assertTrue(folders.recover_staged_folder(source, hidden.name, info.st_dev, info.st_ino))
+        self.assertFalse(hidden.exists())
+        self.assertFalse(partial.exists())
+        self.assertFalse(lease.exists())
+        self.assertFalse(hidden.with_suffix(".lock").exists())
+
+    def _sweep_fixture_as_build_root(self) -> None:
+        with folders.use_build_root(self.root):
+            folders.sweep_temporary_build_folders(self.root, wait=False)
+
+    def test_recovery_keeps_changed_legacy_lock(self) -> None:
+        hidden = self.staged_tree()
+        source = self.root / "candidate"
+        info = hidden.stat()
+        lease = folders.lease_path(hidden)
+        _ = lease.write_text(json.dumps({"device": info.st_dev, "inode": info.st_ino}))
+        lock = hidden.with_suffix(".lock")
+        replacement = self.root / "replacement.lock"
+        _ = replacement.write_text("keep")
+
+        def replace_lock(tree: folders.CheckedRemovalTree) -> None:
+            tree.remove()
+            _ = replacement.replace(lock)
+
+        with (folders.use_build_root(self.root),
+              folders.authorized_removal_parent(source) as parent):
+            self.assertFalse(folders.recover_staged_folder(
+                source, hidden.name, info.st_dev, info.st_ino, parent=parent, delete=replace_lock))
+        self.assertEqual(lock.read_text(), "keep")
+        self.assertTrue(lease.is_file())
+
+    def test_recovery_refuses_a_detached_parent_descriptor(self) -> None:
+        parent_path = self.root / "parent"
+        stage = parent_path / self.staged_tree().name
+        parent_path.mkdir()
+        _ = (self.root / stage.name).rename(stage)
+        _ = (self.root / (stage.name + ".lock")).rename(stage.with_suffix(".lock"))
+        source = parent_path / "candidate"
+        identity = stage.stat()
+        _ = folders.lease_path(stage).write_text(json.dumps({"device": identity.st_dev, "inode": identity.st_ino}))
+        moved = self.root / "moved"
+        with (folders.use_build_root(self.root),
+              folders.authorized_removal_parent(source) as parent):
+            _ = parent_path.rename(moved)
+            parent_path.mkdir()
+            self.assertFalse(folders.recover_staged_folder(
+                source, stage.name, identity.st_dev, identity.st_ino, parent=parent))
+        self.assertTrue((moved / stage.name).is_dir())
+        self.assertEqual(list(parent_path.iterdir()), [])
+
+    def test_ordinary_removal_refuses_a_detached_parent_descriptor(self) -> None:
+        parent_path = self.root / "parent"
+        source = parent_path / "candidate"
+        source.mkdir(parents=True)
+        moved = self.root / "moved"
+        with folders.use_build_root(self.root), folders.authorized_removal_parent(source) as parent:
+            _ = parent_path.rename(moved)
+            source.mkdir(parents=True)
+            result = folders.remove_build_folder_result(source, wait=False, parent=parent)
+        self.assertEqual(result, folders.FolderRemovalResult.PROTECTED)
+        self.assertEqual(list(moved.iterdir()), [moved / source.name])
+        self.assertEqual(list(parent_path.iterdir()), [source])
+
+    def test_removal_reports_a_stage_sidecar_that_cannot_be_unlinked(self) -> None:
+        source = self.root / "candidate"
+        source.mkdir()
+        stage = folders.removal_stage_path(source)
+        lease = folders.lease_path(stage)
+        unlink = os.unlink
+
+        def keep_stage_lease(name: str, *, dir_fd: int | None = None) -> None:
+            if name == lease.name and dir_fd is not None:
+                raise PermissionError("cannot unlink the stage lease")
+            unlink(name, dir_fd=dir_fd)
+
+        with (mock.patch.object(folders, "removal_stage_path", return_value=stage),
+              mock.patch.object(os, "unlink", side_effect=keep_stage_lease)):
+            result = folders.remove_build_folder_result(source, wait=False)
+        self.assertEqual(result, folders.FolderRemovalResult.CLEANUP_KEPT)
+        self.assertFalse(source.exists())
+        self.assertFalse(stage.exists())
+        self.assertTrue(lease.is_file())
+        self.assertTrue(stage.with_suffix(".lock").is_file())
+
+    def test_source_cleanup_keeps_replaced_sidecars(self) -> None:
+        for present, suffix in ((False, ".lease.json"), (True, ".lock")):
+            with self.subTest(present=present, sidecar=suffix):
+                source = self.root / f"candidate-{present}"
+                if present:
+                    source.mkdir()
+                lock = source.with_suffix(".lock")
+                lease = folders.lease_path(source)
+                lock.touch()
+                _ = lease.write_text("{}")
+                replacement = self.root / "replacement"
+                _ = replacement.write_text("keep")
+
+                def replace_sidecar(path: Path) -> None:
+                    _ = replacement.replace(path.with_name(path.name + suffix))
+
+                result = folders.remove_build_folder_result(source, wait=False, before_release=replace_sidecar)
+                self.assertEqual(result, folders.FolderRemovalResult.LOCK_CHANGED)
+                self.assertEqual(source.with_name(source.name + suffix).read_text(), "keep")
+                self.assertTrue(lock.exists())
+                self.assertTrue(lease.exists())
 
     @unittest.skipUnless(sys.platform == "linux", "Linux identifies file mounts by mount ID.")
     def test_a_sweep_keeps_all_files_in_the_staged_sibling_with_a_file_mount(self) -> None:

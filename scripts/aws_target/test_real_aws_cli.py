@@ -79,31 +79,12 @@ SCENARIOS = {
         'test_remove_gate_image_switches_to_the_official_image_before_deleting_the_gate_image',
         'test_remove_gate_image_reads_events_when_the_update_wait_fails',
     ),
-    'test_deploy.HanaSetupFailureTests': (
-        'test_hana_setup_updates_only_iam_policies_and_saves_the_template_hash',
-        'test_hana_down_resolves_a_pending_launch_before_teardown',
-        'test_hana_down_waits_for_a_disk_hidden_after_aws_accepts_creation',
-        'test_hana_down_recovers_the_request_and_disk_from_a_saved_instance',
-    ),
-    'test_hana_setup.HanaSetupTests': (
-        'test_root_replacement_installs_the_scaler_policy_before_starting',
-        'test_root_replacement_replays_the_token_and_polls_the_returned_task_id',
-        'test_setup_reserves_costs_before_creating_resources_and_registers_only_after_stop',
-        'test_existing_data_attachment_only_waits_for_the_volume',
-        'test_image_upload_registers_imds_v2_root_disk_and_saves_the_zone_subnet',
-    ),
-    'test_hana_provider.HanaProviderTests': (
-        'test_bootstrap_start_observe_publish_stop_and_policy_cover_the_same_calls',
-        'test_execution_objects_use_the_exact_boot_and_scoped_policy',
-        'test_bootstrap_recovery_reads_the_saved_user_data',
-    ),
-    'test_hana_transport.HanaTransportPolicyTests': (
-        'test_source_upload_signing_and_policy_use_scoped_provider_operations',),
     'test_cloud_gate.CloudGateTests': (
         'test_expired_pending_sweep_searches_both_regions',
         'test_expired_uncertain_launch_keeps_reservation_until_reconciliation',
         'test_stopped_instance_reports_a_confirmed_spot_interruption',
         'test_reconcile_closes_the_missing_box_in_a_batch',
+        'test_worker_confirms_termination_after_the_request_times_out',
         'test_current_files_upload_once_and_use_a_signed_home_get_in_the_fallback_region',
     ),
     'test_gate_instances.GateInstancesTests': (
@@ -125,11 +106,6 @@ SCENARIOS = {
         'test_archive_run_books_the_get_and_reports_the_archive_cost',
         'test_archive_reports_the_result_after_the_worker_offers_multipart_links',
     ),
-    'test_spot_end.SpotEndTests': (
-        'test_a_failed_create_leaves_no_request_box_disk_bucket_or_stack',
-        'test_end_boxes_finds_an_untagged_request_from_the_box',
-    ),
-    'test_retained.RetainedTests': ('test_deleted_since_combines_every_matching_stack_by_id',),
     'test_plan_identity.PlanIdentityTests': (
         'test_create_encrypts_one_key_and_repeat_keeps_the_matching_key',
         'test_encryption_failure_revokes_the_key_and_keeps_output_private',
@@ -139,8 +115,6 @@ SCENARIOS = {
     ),
     'test_test_identity.TestIdentityTests': (
         'test_install_check_and_replace_key_for_same_account',),
-    'test_plan_run.PlanSetupTests': (
-        'test_stack_owned_plan_passes_with_the_current_allow_list',),
     'test_plan_run.GatePlanTests': (
         'test_existing_stacks_pass_in_configured_order',
         'test_plan_reuses_saved_regional_image_by_id',

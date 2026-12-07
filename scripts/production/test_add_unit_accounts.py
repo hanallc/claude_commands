@@ -15,6 +15,7 @@ from unittest.mock import patch
 from scripts.production import add_unit
 from scripts.lib import autocompact
 from scripts.lib.test_models_registry import write_registry
+from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.agents import inventory
 from scripts.accounts import accounts
 from scripts.message import sessions
@@ -37,6 +38,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def setUp(self) -> None:
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PROC": "/proc"})))
         super().setUp()
+        write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
 
     def test_account_fixture_refuses_an_unexpected_pid_probe(self) -> None:
         self.assertEqual(os.environ["HERDR_PROC"], str(self.root / "proc"))

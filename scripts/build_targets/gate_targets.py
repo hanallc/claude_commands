@@ -16,8 +16,9 @@ from scripts.lib.build_steps import (
 )
 from scripts.mac_test.claim_state import WHOLE_MAC
 
-PARENT_RESERVATION = "the gate uses its parent reservation"
+PARENT_RESERVATION = "runs on the machine of its main run"
 TARGET_NOT_CONFIGURED = "the target is not configured"
+AWS_FIRST_REASON = "AWS is on. Default Claude gates use only AWS."
 
 
 SSH_CONNECT_TIMEOUT_SECONDS = 8
@@ -141,8 +142,12 @@ def is_claude_gate_source(repo_root: Path) -> bool:
 
 
 def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
-                          keep_closed: bool = True) -> placement.GateTargets | NoEnabledTarget:
-    """Keep every configured target that can run this gate when its switch and lane open."""
+                          aws_first: bool = True, keep_closed: bool = True) -> placement.GateTargets | NoEnabledTarget:
+    """Select the configured candidates for a Claude gate.
+
+    Default gates use only the scaler while it can start gates (List 2521).
+    With keep_closed, a candidate can take the gate when its switch and lane open.
+    """
     if (flag := local_only_flag(command)) is not None:
         return placement.GateTargets((), ()).restrict((), local_only_reason(flag, local_gate_name()),
             retained_labels=frozenset({placement.LOCAL_GATE_REASON_LABEL}))
@@ -150,7 +155,7 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
         return placement.GateTargets((), ()).restrict((), "repo", retained_labels=frozenset())
     registry = conf.read("build_targets")
     builder = placement_constraint_builder()
-    names: list[str] = []
+    names: dict[str, str] = {}
     configuration_errors: list[str] = []
     eligible: set[str] = set()
     configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.STRICT_PLACEMENT,
@@ -171,7 +176,7 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
             else:
                 eligible.add(placement.SCALER_GATE_REASON_LABEL)
             if not reason or keep_closed:
-                names.append(target.name)
+                names[target.name] = label
             continue
         try:
             limit = target_config.enabled_lane_limit(registry, target.name, "claude_commands", required=True)
@@ -190,7 +195,7 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
             if candidate.destination.target != target.name:
                 continue
             if isinstance(candidate.eligibility, placement.AllowedHost):
-                names.append(target.name)
+                names[target.name] = label
                 if not isinstance(limit, target_config.ClosedLane):
                     eligible.add(label)
                 break
@@ -200,5 +205,10 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
                                                                                  candidate.eligibility.reason))
     if not names or (not eligible and configuration_errors):
         return NoEnabledTarget(". ".join(configuration_errors)) if configuration_errors else NoEnabledTarget()
+    scaler = placement.SCALER_GATE_REASON_LABEL
+    if aws_first and scaler in eligible:
+        names = {name: label for name, label in names.items() if label == scaler}
+        reasons.update((label, AWS_FIRST_REASON) for label in eligible - {scaler})
+        eligible = {scaler}
     return placement.GateTargets(tuple(names), tuple((label, reason)
         for label, reason in reasons.items() if label not in eligible))

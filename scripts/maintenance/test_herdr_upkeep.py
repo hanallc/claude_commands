@@ -24,7 +24,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import sessions
 from scripts.message.codex_test_support import write_codex_account
 from scripts.production import gate, staff, the_list
-from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file, private_publication_peer
 from scripts.whoami import account
 
 
@@ -178,9 +178,10 @@ class UpkeepTests(unittest.TestCase):
         for folder in folders.values():
             folder.mkdir()
         # The staff record orders rows by id. The id of "omega" puts a row that starts after the exited row.
-        rows = {name: fixture_member("producer", name=name,
-                    worktree=staff.PresentWorktree(other if name == "remote" else machine, folder))
-                for name, folder in folders.items()}
+        with private_publication_peer(case.root):
+            rows = {name: fixture_member("producer", name=name,
+                        worktree=staff.PresentWorktree(other if name == "remote" else machine, folder))
+                    for name, folder in folders.items()}
         _ = staff.set_hold(str(rows["paused"].id), staff.Paused("now", "user", "keep stopped"))
         _ = staff.set_hold(str(rows["exited"].id), staff.Exited("now", "user", "keep stopped"))
         _ = write_registry(case.root / "configuration/models.conf", {"producer_defaults": {"model": "claude:opus:max"}})

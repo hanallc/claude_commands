@@ -20,7 +20,7 @@ from unittest import mock
 import unittest
 from zoneinfo import ZoneInfo
 
-from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
+from scripts.aws_target import aws_trial, config, ledger, spend
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
@@ -402,11 +402,6 @@ class LedgerTests(CostFixture):
         costs = self.guard(now).evidence.costs
         assert isinstance(costs, ledger.CostEstimate)
         self.assertEqual((costs.daily.usd, costs.monthly.usd), (Decimal('1.18'), Decimal('10.09')))
-        scope = run_cost.SpotHoursScope(('m7a.4xlarge',), {'us-east-2': ('m7a.4xlarge',)})
-        hours = run_cost.day_hours_checks(self.book, datetime.fromtimestamp(today, UTC),
-            datetime.fromtimestamp(today + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1),
-            settlement=config.read_settings(self.settings))
-        self.assertEqual(sum((row.hana_reserved_hours for row in hours.values()), Decimal(0)), Decimal(0))
 
     def test_run_related_usage_stays_on_run_days_and_unknown_usage_stays_on_idle_days(self) -> None:
         self.costs({'cost_explorer_read_usd': '.01', 'cost_explorer_interval_seconds': '86400'})
@@ -447,35 +442,6 @@ class LedgerTests(CostFixture):
                     self.assertEqual(spend_day.query_usd, Decimal('.01'), day)
                     self.assertEqual(sum(row.usd for row in spend_day.intervals), expected + Decimal('.01'), day)
 
-    def test_dispatch_and_observed_acceptance_keep_the_original_hana_hours(self) -> None:
-        self.inventory(self.start)
-        self.observe(self.start, 'terminated')
-        now = self.start + 3600
-        journal = self.state / 'hana' / 'provider'
-        journal.mkdir(parents=True)
-        _ = (journal / 'renewed-start.json').write_text(json.dumps({
-            'action': 'start', 'generation': 2, 'dispatched': True, 'start_refusal_code': 'Blocked',
-        }))
-        scope = run_cost.SpotHoursScope(('m7a.4xlarge',), {'us-east-2': ('m7a.4xlarge',)})
-        for record in (
-                {'action': 'start', 'generation': 1, 'dispatched': True},
-                {'action': 'start', 'generation': 1, 'cancelled': True},
-                {'action': 'start', 'generation': 1, 'dispatched': True, 'cancelled': True},
-                {'action': 'start', 'generation': 1, 'accepted': True, 'accepted_at': now - 1800}):
-            with self.subTest(record=record):
-                _ = (journal / 'start.json').write_text(json.dumps(record))
-                with self.book.transaction() as evidence:
-                    evidence.hana_compute = [ledger.HanaComputeExposure(
-                        self.start, now, 2, Decimal(2), ledger.HanaExposureClosed(now), region='us-east-2')]
-                accrued = self.book.accrued_cost(self.settings, now, window='day')
-                # A possible start in an earlier generation keeps the full hour.
-                self.assertEqual((accrued.cost, accrued.reserves, accrued.limit_count),
-                                 (Decimal(2), Decimal(0), Decimal(2)))
-                hours = run_cost.day_hours_checks(self.book, datetime.fromtimestamp(self.start, UTC),
-                    datetime.fromtimestamp(self.start + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1),
-                    settlement=config.read_settings(self.settings))
-                self.assertEqual(sum((row.hana_reserved_hours for row in hours.values()), Decimal(0)), Decimal(1))
-
     def test_legacy_start_cancellation_keeps_the_base_exposure(self) -> None:
         self.inventory(self.start)
         self.observe(self.start, 'terminated')
@@ -500,11 +466,6 @@ class LedgerTests(CostFixture):
         costs = preview.evidence.costs
         assert isinstance(costs, ledger.CostEstimate)
         self.assertEqual((costs.daily.usd, costs.monthly.usd), (Decimal(2), Decimal(2)))
-        scope = run_cost.SpotHoursScope(('m7a.4xlarge',), {'us-east-2': ('m7a.4xlarge',)})
-        hours = run_cost.day_hours_checks(self.book, datetime.fromtimestamp(self.start, UTC),
-            datetime.fromtimestamp(self.start + 86400, UTC), 'us-east-2', 'm7a.8xlarge', scope, Decimal(1),
-            settlement=config.read_settings(self.settings))
-        self.assertEqual(sum((row.hana_reserved_hours for row in hours.values()), Decimal(0)), Decimal(1))
 
     def test_active_builder_at_utc_midnight_keeps_the_base_estimate(self) -> None:
         midnight = self.start + 86400

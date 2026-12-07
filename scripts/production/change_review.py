@@ -5745,9 +5745,9 @@ def _visible(options: CommandLine, key: review.QuestionKey) -> Visible:
         console_text.require(f"## {item.change}\n\n{item.check}\n\nYou see: {item.see}", "change",
                              identity=key, title=item.change, refusal=ChangeReviewError)
     except ChangeReviewError as error:
-        if not key.refusal_scope:
+        if not options.request_id:
             raise
-        raise ChangeReviewError(f"{error}\nRepeat the add with --request-id {key.refusal_scope}.") from error
+        raise ChangeReviewError(f"{error}\nRepeat the add with --request-id {options.request_id}.") from error
     return item
 
 
@@ -6164,7 +6164,8 @@ def _run(options: CommandLine) -> int:
             if merged:
                 _require_main(repo, merged)
             path = _list(options)
-            key = replace(console_text.key_for_identity("change", f"{path.resolve()}/add"), refusal_scope=request_id)
+            refusal_scope = options.request_id or f"caller:{staff.caller_identity()}"
+            key = replace(console_text.key_for_identity("change", f"{path.resolve()}/add"), refusal_scope=refusal_scope)
             item, rank = _visible(options, key), _rank_option(options, path)
             record = staff.snapshot()
             production = production_doc(options.production, record=record)

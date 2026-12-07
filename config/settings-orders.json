@@ -2,6 +2,7 @@
   "accounts": {
     "claude_credit_accounts": 90,
     "codex_credit_accounts": 63,
+    "github_unlock_days": 106,
     "login_sitting_interval_days": 25,
     "next_move_percent": 82
   },
@@ -13,31 +14,30 @@
   "aws_target": {
     "accounting_zone": 8,
     "daily_limit_usd": 70,
-    "limit_reserve_usd": 56
+    "limit_reserve_usd": 56,
+    "refresh_interval_s": 108
   },
   "build_admission": {
     "agent_swap_share_percent": 74,
-    "cloud_gate_slots": 49,
-    "gpu_test_slots": 75,
     "head_stall_alert_minutes": 9,
     "max_runs.natedev.claude_commands": 52,
     "max_runs.natedev.hana": 51
   },
   "build_folders": {
-    "roots.gate.mac-linux": 67
+    "roots.gate.mac-linux": 105
   },
   "build_targets": {
     "cap.claude-aws.claude_commands": 49,
     "cap.hana-gpu.hana": 75,
     "cap.hana-gpu.hana.gpu_tests": 75,
-    "enabled.claude-aws": 53,
-    "enabled.hana-aws": 34,
+    "enabled.claude-aws": 110,
     "enabled.hana-gpu": 3,
     "enabled.mac": 65,
-    "enabled.mac-linux": 72,
+    "enabled.mac-linux": 107,
     "lanes.claude-aws.claude_commands": 49,
     "lanes.hana-gpu.hana": 75,
     "lanes.hana-gpu.hana.gpu_tests": 75,
+    "lanes.mac.bevy_brp": 111,
     "lanes.natedev.claude_commands": 101,
     "lanes.natedev.hana": 51,
     "lanes.natedev.hana.gpu_tests": 75,
@@ -71,10 +71,6 @@
   },
   "gate": {
     "gate_time_limit_factor": 5
-  },
-  "hana_aws": {
-    "enabled": 34,
-    "source_allowed_ignored": 1
   },
   "lint": {
     "sweep": 11,

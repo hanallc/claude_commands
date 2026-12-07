@@ -135,6 +135,7 @@ class AttemptDeclined:
     reason: str
 
 
+AWS_GATE_MACHINE_FAILURE = AttemptDeclined("The AWS gate lost a machine or launch")
 HANA_IMAGE_STALE = "The Hana image is stale. Run deploy.py hana-setup --plan to review replacement."
 
 

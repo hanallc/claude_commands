@@ -9,10 +9,9 @@ from contextvars import ContextVar
 from enum import Enum, auto
 from pathlib import Path
 import os
-import re
 from typing import Literal
 from scripts.build_targets.execution_transport import (
-    ExecutionTransport, HanaControlTransport, HanaGpuNextestTransport, SshCommandTransport,
+    ExecutionTransport, HanaGpuNextestTransport, SshCommandTransport,
 )
 
 
@@ -151,7 +150,6 @@ ConfigError = conf.Unusable
 
 
 LANE_EXEMPT_UNIT_KEY = "lanes.exempt_unit"
-SINGLE_LANE_TARGETS = frozenset({"mac", "hana-aws"})
 CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
 
 
@@ -243,7 +241,7 @@ def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_t
     key = lane_key(target, repository, gpu_tests=gpu_tests)
 
     def limit(raw: str) -> LaneLimit:
-        if raw not in {"0", "1"} and (target in SINGLE_LANE_TARGETS
+        if raw not in {"0", "1"} and (target == "mac"
                 or registered_gate_guest(registry, target, repository)):
             raise ValueError("expected 0 or 1")
         if raw == "unlimited":
@@ -528,25 +526,18 @@ def read_execution_transport(target: SshTarget, *,
                              ) -> ExecutionTransport:
     """Select the transport before reading connection settings."""
     def transport_kind(value: str) -> str:
-        if value == "ssh" or (target.platform == "linux" and value == "hana-control"):
+        if value == "ssh":
             return value
         if value == "hana-gpu" and target.platform == "linux" and target.name == "hana-gpu":
             return value
-        raise ValueError("expected ssh, Linux hana-control, or the Linux hana-gpu target")
-
-    def reporting_host(value: str) -> str:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value):
-            raise ValueError("expected a safe Hana reporting alias")
-        return value
+        raise ValueError("expected ssh or the Linux hana-gpu target")
 
     settings = conf.read(target.settings) if isinstance(configuration, conf.UseConfiguredValue) else configuration
     transport = settings.value("execution_transport", transport_kind, default="ssh",
                                recover_invalid=target.name != "hana-gpu")
     if transport == "hana-gpu":
         return HanaGpuNextestTransport(target.settings, target.name)
-    if transport == "ssh":
-        return SshCommandTransport(target.settings)
-    return HanaControlTransport(target.settings, settings.value("host", reporting_host))
+    return SshCommandTransport(target.settings)
 
 
 def command_target_name(given: str | None) -> str:

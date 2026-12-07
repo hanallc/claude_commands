@@ -86,7 +86,13 @@ The queue must confirm that the saved attempt is current.
 The gate checks a supplied assignment at startup.
 The assignment source key must match the test checkout for `--tests-only`, `--affected` and the nightly.
 Without a supplied assignment, a direct gate asks `first_step.admitted_run` to place the test checkout.
-The queue offers all targets that are on and can run the gate, including AWS.
+Direct Claude gates, nightly gates, and gates in a copy shell use the same default placement rule.
+While AWS is on (`enabled.claude-aws=on`), AWS is the only default target.
+natedev can take a default gate only while AWS is off and `lanes.natedev.claude_commands` is above zero.
+The queue skips targets that are off.
+If no target can take the run, the run keeps its place in the queue.
+The queue shows the reason for the wait.
+See [Gate placement](build-targets.md#gate-placement).
 A gate inside `copies.py run -- sh -c ...` uses the numbered copy and requests its own placement.
 This includes `--affected`, which selects and runs the affected tests in that copy.
 A direct integrate job asks after it creates the merge tree.
@@ -174,9 +180,9 @@ On status 80, `copies.py run` requests settlement.
 For Mac Linux, the wrapper needs a no-run report before it requests a replacement.
 The wrapper writes the replacement assignment to the same file and runs the gate on the assigned machine.
 After a prelaunch refusal, another attempt on the same guest requires a fresh availability reading.
-When the queue needs a guest reading, it waits before it considers later machines in registry order.
-The first eligible machine in that order takes the run.
-A busy, blocked, off, or unreachable guest lets placement consider the next machine immediately.
+When the queue needs a guest reading, it waits before it considers later targets in the request.
+The first eligible target in registry order takes the run.
+If the guest is busy, blocked, off, or unreachable, the queue considers the next target in the request immediately.
 An eligible named machine can take the run while the guest is in backoff.
 The queue waits at most 30 seconds for the reading.
 The next queue pass uses the result or treats the guest as unreachable.
@@ -188,9 +194,7 @@ A base check uses the prepared base commit.
 A copy setup failure blocks the checkpoint and reports the test log path.
 The checkpoint skips the rerun and the base check after a copy setup failure.
 Bump gates use `copies.py gate-step` when they have placement targets.
-The checkpoint passes no target names to `gate-step`; `gate-step` selects the configured targets (List 845).
-A claude gate uses the configured targets that its placement rules permit when the caller gives no targets.
-See [Gate placement](build-targets.md#gate-placement).
+The checkpoint lets `gate-step` use the default placement rule.
 If the guest cannot return a result after a test started, the gate reports status 80 and gives the reason.
 Each failure with a stream status names that status and the last 1200 characters of the stream standard error (`stream_report`).
 If the guest returns a failure, the gate reports the guest and the failed jobs.
@@ -270,9 +274,9 @@ The boot script downloads the guest program before Python starts.
 Production also downloads the request that contains the module list.
 User data contains the download links instead of the program or module paths.
 Production and trial use curl with signed HTTPS links for every box transfer.
-The guest performs no type check and installs no basedpyright package.
-The gate runs requested AWS type checks on natedev after the cloud result returns.
-A cloud result that reports a time limit ends the gate before those checks.
+The box installs basedpyright for a nightly or types-only request that names `type_dirs`.
+If a remote result lacks the nightly type check, the gate queues a types-only run under the default placement rule.
+A cloud result that reports a time limit ends the gate before it queues a type check.
 
 The route tries all public zones at `m7a.8xlarge`, then all zones at `m7a.4xlarge`.
 Both sizes use one-time Spot with termination on interruption and shutdown.
@@ -349,14 +353,14 @@ The gate bucket blocks public access, requires HTTPS, encrypts objects, and remo
 | `machines` | Four CPU types | Read each type's kind and vCPUs. Use list order to break a price tie. |
 | `test_machines` | Two enabled GPU types and one off | List the trial types and their vCPUs. Add `off` as the fourth word to disable a type. |
 | `cap.trial` | `1.00` | Limit each test machine trial's Spot price in USD per hour. |
-| `slots` | `9` | Supply the later queue limit. |
+| `trial_module_limit` | `9` | Limit the module count of one paired trial. |
 | `lifetime_minutes` | `20` | Bound preparation, tests, and result delivery. |
 | `root_gib` | `40` | Hold the disposable system and checkout. |
 | `cap.claude-aws.claude_commands` (`build_targets.conf`) | `0.80` | Limit the Spot price and cost reservation. |
 | `attempt_allowance_usd` | `0.02` | Reserve storage, IPv4, and transfer charges. |
 | `log_push_s` | `5` | Send progress logs. |
 | `result_poll_s` | `2` | Check remote results. |
-| `unreachable_wait_seconds` (`build_targets.conf`) | `600` | End a run whose box sends no new log for this long, counted from launch. The box ends. An assigned run fails with `unreachable`; a run with no assignment runs again on natedev. Paired trials are not checked. |
+| `unreachable_wait_seconds` (`build_targets.conf`) | `600` | Mark an assigned run as `unreachable` and stop its box after this many seconds without a new log. Paired trials check the EC2 state. |
 | `observe_outage_s` | `180` | Keep polling a running box through a short AWS outage. |
 | `launch_reply_tries` | `2` | Recover an uncertain launch reply. |
 | `api_timeout_s` | `30` | Bound each scaler API command. |
@@ -831,7 +835,7 @@ Types, admission, isolated reruns, and later checks on the merge keep their exis
 
 **Nightly.** `gate.py --nightly --merge-branch B [--production <showrunner name>] [--checkout DIR]` fetches `origin/B`.
 It uses the production's standing checkout through `copies.standing(owner, repo, copies.CommittedSource(commit))`.
-It requests placement for the fetched checkout and uses the registry's default targets.
+It requests placement for the fetched checkout under the default placement rule.
 The nightly ignores caller target lists and AWS box and region pins.
 `copies.py run` and `copies.py gate-step` launch the nightly without reserving a gate target.
 `copies.py run --replace` forwards the waiting run IDs to the fetched checkout's queue request.
@@ -885,7 +889,7 @@ The gate caps each diagnostic line at 512 bytes.
 **Daily type check.** `copies.py basedpyright --repo DIR --production <showrunner> [--branch B]` type checks `origin/B` through the queue. The default branch is `main`.
 It fetches `origin/B` with no credential prompt.
 It runs `./scripts/lib/py scripts/production/gate.py --types-only --merge-branch B --production <showrunner>` in a copy of that commit.
-The copy's own gate script lets the queue place the run on AWS.
+The copy's gate script requests placement under the default placement rule.
 The copy owner is the configured `owner.nightly`.
 `gate.py --types-only` runs basedpyright over `NIGHTLY_TYPE_DIRS` and starts no test module.
 The job name is the test nightly job.
@@ -898,7 +902,7 @@ The launcher gives `node` the `type_checker_heap_mib` heap limit from `gate.conf
 A box with no `node` or `sh` installs nothing.
 The AWS result check accepts one type check job only when the request names `type_dirs`.
 If a remote runner returns no nightly type check, the gate queues a types-only run for the same checkout.
-The type check uses the registry defaults and keeps the completed test results.
+The type check uses the default placement rule and keeps the completed test results.
 The nightly records completed test failures before it queues the type check.
 An interrupt during that wait reports the completed test failures when it has them.
 An unavailable type check gives no verdict when the nightly has no known test failures.
@@ -965,10 +969,8 @@ The AWS trial sends the host's module times as a separate S3 object.
 The trial host reads its root `nixpkgs` input revision from `/etc/nixos/flake.lock` before creating resources.
 The guest uses that revision for Python, SQLite, Chromium, and the other Nix packages.
 The guest links `google-chrome` to Chromium before the system profile bind mount for headless chart tests.
-The cloud gate runs tests only, like natedev's `--tests-only` run.
-It supplies no `type_dirs` and prepares no full type environment.
-The nightly run does the full type check.
-The guest installs no basedpyright package. The two real-tool tests have left this branch.
+The paired AWS trial runs tests only.
+It sends no `type_dirs` and installs no basedpyright package.
 Root prepares the shell links and a temporary system profile bind mount with Python at `/run/current-system/sw/bin/python3`.
 Before the bind mount, `cp -a` copies the system profile links and preserves their targets in `/nix/store`.
 The guest runs as the unprivileged `gate-trial` user with its own home and runtime directory.
