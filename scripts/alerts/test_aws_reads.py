@@ -6,7 +6,7 @@ from typing import cast
 import unittest
 from unittest import mock
 
-from scripts.alerts import aws_reads, registry, switch
+from scripts.alerts import aws_reads, switch
 
 
 class AwsReadNoticeTests(unittest.TestCase):
@@ -15,7 +15,7 @@ class AwsReadNoticeTests(unittest.TestCase):
         with (mock.patch.object(switch, 'allowed', return_value=True) as allowed,
               mock.patch.object(subprocess, 'run', return_value=result) as run):
             self.assertTrue(aws_reads.send_notice('fixture-key', 'Read failed.', 5))
-        allowed.assert_called_once_with(registry.AWS_PAGE_READ_ALERT)
+        allowed.assert_called_once_with(aws_reads.AWS_PAGE_READ_ALERT)
         command = cast(list[str], run.call_args.args[0])
         self.assertIn('--once-per-key', command)
         self.assertEqual(command[command.index('--key') + 1], 'fixture-key')

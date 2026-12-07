@@ -9,11 +9,13 @@ import sys
 from typing import TypedDict, cast
 from uuid import uuid4
 
-from scripts.alerts import registry, switch
+from scripts.alerts import switch
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import exclusive
 from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
+
+AWS_PAGE_READ_ALERT = 68
 
 
 class OutageState(TypedDict):
@@ -22,7 +24,7 @@ class OutageState(TypedDict):
 
 
 def send_notice(key: str, message: str, timeout: float) -> bool:
-    if not switch.allowed(registry.AWS_PAGE_READ_ALERT):
+    if not switch.allowed(AWS_PAGE_READ_ALERT):
         return True
     command = send_argv('--to', 'bob', '--from', 'AWS page', '--key', key, '--once-per-key',
                         '--timeout', f'{timeout:g}', '--text', message)

@@ -67,7 +67,6 @@ class Missing:
 
 
 BUILT = Built()
-AWS_PAGE_READ_ALERT = 68
 
 
 @dataclass(frozen=True)
@@ -346,7 +345,7 @@ SECTIONS: tuple[Section, ...] = (
         Alert(66, "AWS machine watch", "AWS starts no run while a run waits",
               (_seconds("build_targets", "excluded_notice_seconds"),), "bob, builds", _fixed("Once per outage"),
               "AWS starts a run", MACHINE_WATCH),
-        Alert(AWS_PAGE_READ_ALERT, "AWS page read failed", "An AWS read on the page fails", NONE, "bob",
+        Alert(68, "AWS page read failed", "An AWS read on the page fails", NONE, "bob",
               _fixed("Once per outage"), "Next good read", "scripts/alerts/aws_reads.py"),
     )),
     Section("Accounts and keys", (
