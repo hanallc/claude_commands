@@ -1013,19 +1013,24 @@ If AWS might have accepted a launch, the worker keeps its first token until it c
 An open reservation or an unconfirmed launch keeps the assignment current until local records confirm its end.
 A confirmed Spot interruption before a final result starts another cloud attempt.
 A lost box or a result with the wrong attempt, commit, or tree uses the same retry budget.
+A result transfer fault or a deadline without a complete result uses the same retry budget.
+A post-launch progress write fault uses the same retry budget.
 `spot_interruption_retries=2` permits two retries, which can reach another zone and then another region.
 The retry uses the next choice in the saved launch order.
 The route keeps its cloud slot across retries.
 The route saves the interruption count and the next choice in the claim state before each retry.
 Resume restores both values under the same claim.
+A resume can use an unused retry after the ledger confirms the end of the previous box.
 A repeat with a new claim can reset the retry budget until the recovery fix lands.
 Each retry gets a new attempt ID and passes the existing spend and attempt checks.
 The worker confirms cleanup of the previous box and reservation before the retry.
+The ledger can confirm termination after finding the instance by its launch token.
 Only a Spot log tied to the run's launch and source can supply passed modules to the next box.
-The next box discards passes from a mismatched result.
+The route checks the attempt, commit, and tree again before it restores saved passes.
 The final fallback row includes the interruption count when retries or capacity choices end.
 An assigned gate exits 79 when the journal confirms no launch.
-It exits 75 when a known machine fault prevents a verdict and the run cannot retry.
+It exits 75 when a known machine fault prevents a verdict and the AWS assignment cannot retry.
+A checkpoint without replacement placement stays blocked.
 It exits 80 when the route cannot classify the launch or the missing verdict. The route sends bob one alert per claim.
 A complete gate failure keeps its failed result and gets no retry.
 An uncertain launch or termination keeps its cost reservation until reconciliation confirms the end.
@@ -1048,9 +1053,9 @@ It continues cleanup for the other bookings.
 The queue reads settlement for the exact claim from its dispatch journal.
 The queue also checks deployment and Spot quota evidence from local files.
 The worker checks the current spending caps before each fresh assigned launch.
-A wrapper that owns the placement can request settlement after status 80.
-It keeps the episode for a replacement when the journal confirms no launch.
-The wrapper preserves status 80 if the settlement request or replacement fails.
+A wrapper that owns the placement can request settlement after status 75 or 80.
+It asks for replacement placement in the same episode.
+The wrapper preserves the status if the settlement request or replacement fails.
 When cleanup is due, the queue requests the reconcile service for an expired booking in the journal.
 The service uses the ledger directory and account settings from the assignment.
 The request returns before reconciliation completes.

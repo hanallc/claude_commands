@@ -33,7 +33,9 @@ from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.lib import build_folders, process_stat
-from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process
+from scripts.lib.build_steps import (
+    GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process,
+)
 from scripts.lib.process_group import signal_descendant
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.build_hold.owning_session import NoOwningSession
@@ -689,7 +691,8 @@ class GatePlacementFixture:
 
 @final
 class CheckpointGatePlacementTests(unittest.TestCase):
-    def check_exit_status(self, status: int, *, retry_failed_steps: bool, output: str = RED_OUTPUT) -> None:
+    def check_exit_status(self, status: int, *, retry_failed_steps: bool, output: str = RED_OUTPUT,
+                          merge_head: str = "merged-tip") -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         production = ProductionDocument(root / "production.md", "fixture", "merge", root,
                                         root / "production.log", ZoneInfo("UTC"))
@@ -701,7 +704,7 @@ class CheckpointGatePlacementTests(unittest.TestCase):
                                 return_value=subprocess.CompletedProcess(command, status, output, "")) as child,
               self.assertRaises(checkpoint_gate.Stop) as stopped):
             _ = checkpoint_gate.run_test_steps(production, [step], frozenset(), frozenset({"known_flake"}), log,
-                                               retry_failed_steps=retry_failed_steps, merge_head="merged-tip")
+                                               retry_failed_steps=retry_failed_steps, merge_head=merge_head)
         child.assert_called_once()
         if status in (0, 1):
             assert isinstance(stopped.exception, checkpoint_gate.RedCheckpointTests)
@@ -761,6 +764,11 @@ class CheckpointGatePlacementTests(unittest.TestCase):
 
     def test_unknown_guest_result_blocks_the_checkpoint_without_a_retry(self) -> None:
         self.check_exit_status(GATE_UNSETTLED_LAUNCH_STATUS, retry_failed_steps=True)
+
+    def test_aws_machine_failure_blocks_both_checkpoint_types_without_a_red_result(self) -> None:
+        for head in ("", "merged-tip"):
+            with self.subTest(merge_head=head):
+                self.check_exit_status(GATE_MACHINE_FAILURE_STATUS, retry_failed_steps=True, merge_head=head)
 
     def test_silent_guest_output_does_not_select_a_flaky_test(self) -> None:
         fixture = GatePlacementFixture(self)
