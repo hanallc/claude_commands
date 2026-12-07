@@ -3523,9 +3523,12 @@ class Deployment:
                     with step('up', 'removing superseded image permissions', self.settings_path):
                         self._gate_change(api, stack_id, template, gate_update_values(stack, parameters, known))
             if cpu_images or not (self.directory / CPU_GATE_IMAGE_STATE).exists():
-                replacements = frozenset((ledger.text(row, 'region'),
-                    ledger.text(row, 'cpu_image' if row.get('cpu_image') else 'image')) for row in regional)
-                removal = teardown.SupersededCpuImages(replacements, preserve_home=not cpu_images)
+                replacements: set[tuple[str, str]] = set()
+                for row in regional:
+                    image = row.get('cpu_image') or row.get('image')
+                    if isinstance(image, str) and image:
+                        replacements.add((ledger.text(row, 'region'), image))
+                removal = teardown.SupersededCpuImages(frozenset(replacements), preserve_home=not cpu_images)
                 if teardown.remove_regional_images(api, self.directory, removal):
                     print('CPU gate images: removed the old images and snapshots', flush=True)
                 shared_cost = {'gate-shared': money(str(values.number('shared_usd_per_month')))} if cpu_images else {}

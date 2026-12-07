@@ -3902,6 +3902,10 @@ sys.exit(7)
         subject, _commands = self.gate_fixture()
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
         (self.state / 'gate-region-times.json').mkdir()
+        images = self.state / 'regional-images.json'
+        saved = {'us-west-2:ami-old': {'region': 'us-west-2', 'image': 'ami-old',
+                                       'cpu_gate': True, 'snapshots': ['snap-old']}}
+        write_text_atomic(images, json.dumps(saved))
         network = deploy.RegionalNetwork('us-west-2', 'fixture-vpc', [], 'fixture-image')
         with (mock.patch.object(subject, 'regional_network', return_value=network),
                 mock.patch.object(subject, 'regional_gate_stack', return_value={'region': network.region}),
@@ -3911,6 +3915,7 @@ sys.exit(7)
         self.assertEqual(warnings, ['cloud-gate: warning: could not write gate-region-times.json'] * 2)
         manifest = remote.read_record(self.state / 'gate-deployment.json')
         self.assertEqual([row['region'] for row in ledger.rows(manifest, 'regions')], ['us-east-2', 'us-west-2'])
+        self.assertEqual(remote.read_record(images), saved)
 
     def test_gate_up_saves_each_successful_region_before_a_later_region_fails(self) -> None:
         subject, _commands = self.gate_fixture()
