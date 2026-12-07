@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -27,11 +28,12 @@ from pathlib import Path
 from statistics import median
 from typing import Literal, NotRequired, TypedDict
 
+from scripts.alerts import aws_reads
 from scripts.aws_target import (
     admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger,
     quota_amounts, quota_requests, remote, run_cost, spend as aws_spend, spot_table, teardown,
 )
-from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, execute_command
+from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, AwsCli, AwsUnavailable, aws_error_code, execute_command
 from scripts.lib import conf, user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import read_step_names
@@ -316,6 +318,50 @@ class RegionalImageRead(TypedDict):
     error: str
 
 
+class ReadFailureCause(StrEnum):
+    PERMISSION = 'missing permission'
+    CREDENTIALS = 'no credentials'
+    TIMEOUT = 'timeout'
+    OTHER = 'other'
+
+
+@dataclass(frozen=True)
+class ReadFailure:
+    cause: ReadFailureCause
+    action: str = ''
+
+    def detail(self) -> str:
+        return f'{self.cause} ({self.action})' if self.action else str(self.cause)
+
+
+def read_failure(error: Exception, action: str = '') -> ReadFailure:
+    """Keep only the cause class and the denied AWS action."""
+    text = str(error)
+    code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
+    if re.search(r'\b(?:AccessDenied(?:Exception)?|UnauthorizedOperation|not authorized)\b',
+                 f'{code} {text}', re.IGNORECASE):
+        denied = re.search(r'\b(?:ec2|servicequotas|ce|sts):[A-Z][A-Za-z0-9]+\b', text)
+        return ReadFailure(ReadFailureCause.PERMISSION, denied[0] if denied else action)
+    if (code in KEY_REFUSED_CODES or text.partition('\n')[0].strip() in KEY_REFUSED_CODES or re.search(
+            r'no (?:AWS )?credentials|unable to locate credentials|partial credentials|credentials? (?:were )?not found'
+            + r'|NoCredentialsError|config profile .* could not be found|plan key is (?:locked|missing)',
+            text, re.IGNORECASE)):
+        return ReadFailure(ReadFailureCause.CREDENTIALS)
+    if (isinstance(error, TimeoutError | subprocess.TimeoutExpired) or re.search(
+            r'timeout|timed out|TimeoutExpired|deadline expired', text, re.IGNORECASE)):
+        return ReadFailure(ReadFailureCause.TIMEOUT)
+    return ReadFailure(ReadFailureCause.OTHER)
+
+
+SNAPSHOT_READS = {
+    'price': ('Spot price', 'ec2:DescribeSpotPriceHistory'),
+    'Standard quota': ('Standard quota', 'servicequotas:GetServiceQuota'),
+    'G and VT quota': ('G and VT quota', 'servicequotas:GetServiceQuota'),
+}
+QUOTA_HISTORY_ACTION = 'servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota'
+PLACEMENT_SCORE_ACTION = 'ec2:GetSpotPlacementScores'
+
+
 class ImageStorageRow(TypedDict):
     region: str
     name: ImageRepository
@@ -352,7 +398,7 @@ class PageData(TypedDict):
     placement_scores: TableData
     quotas: list[TableRowsData]
     quota_history: QuotaHistoryData
-    cached_spot_status: dict[str, Literal['read failed', 'old']]
+    cached_spot_status: dict[str, str]
     runs: list[RunCostData]
     hours: HoursComparisonData | HoursComparisonUnavailableData
 
@@ -405,7 +451,7 @@ def hours_row_data(row: spot_table.MachineHoursRow) -> ComparedHoursRowData | Un
 
 
 def placement_score_table(regions: Sequence[str], readings: Sequence[ledger.SpotPlacementReading],
-                          now: int) -> spot_table.Table:
+                          now: int, *, observed_reads: dict[str, str | None] | None = None) -> spot_table.Table:
     columns = (
         (ledger.SpotPlacementTypeSet.GATE_32_VCPU, 8, '32 vCPU (8 boxes)'),
         (ledger.SpotPlacementTypeSet.ALL_GATE_TYPES, 8, 'All types (8 boxes)'),
@@ -435,6 +481,13 @@ def placement_score_table(regions: Sequence[str], readings: Sequence[ledger.Spot
                 locations.add(entry.location)
                 scores[entry.location, request.type_set, request.boxes].append((reading.at, entry.score))
 
+    if observed_reads is not None:
+        for (scope, types, boxes, region), reading in attempts.items():
+            if region in regions:
+                name = f'Spot placement score read ({scope.value}, {types.value}, {boxes} boxes) in {region}'
+                observed_reads[name] = (read_failure(AwsUnavailable(reading.reason), PLACEMENT_SCORE_ACTION).detail()
+                                        if isinstance(reading, ledger.SpotPlacementFailure) else None)
+
     def cell(location: ledger.SpotPlacementLocation, types: ledger.SpotPlacementTypeSet, boxes: int) -> str:
         zonal = isinstance(location, ledger.SpotPlacementZone)
         if zonal and boxes != 8:
@@ -442,12 +495,18 @@ def placement_score_table(regions: Sequence[str], readings: Sequence[ledger.Spot
         scope = ledger.SpotPlacementScope.ZONE if zonal else ledger.SpotPlacementScope.REGION
         attempt = attempts.get((scope, types, boxes, location.region))
         observed = scores.get((location, types, boxes), [])
+        note = ''
+        if isinstance(attempt, ledger.SpotPlacementFailure):
+            cause = read_failure(AwsUnavailable(attempt.reason), PLACEMENT_SCORE_ACTION).detail()
+            note = f' Spot placement score read failed: {cause}.'
         if not observed:
-            return f'Missing ({attempt.reason})' if isinstance(attempt, ledger.SpotPlacementFailure) else 'Missing'
+            if isinstance(attempt, ledger.SpotPlacementFailure) and re.fullmatch(r'[A-Z][A-Za-z0-9]+', attempt.reason):
+                return f'Missing ({attempt.reason}).{note}'
+            return f'Missing.{note}' if note else 'Missing'
         at, latest = observed[0]
         stale = now - at >= 2 * 3600 or (attempt is not None and attempt.at > at)
         prefix = 'Stale: ' if stale else ''
-        return f'{prefix}{latest} / {median(score for _, score in observed):g} / {len(observed)}'
+        return f'{prefix}{latest} / {median(score for _, score in observed):g} / {len(observed)}{note}'
 
     rows = tuple((place.region, place.zone_id if isinstance(place, ledger.SpotPlacementZone) else 'Region',
                   *(cell(place, types, boxes) for types, boxes, _ in columns))
@@ -645,6 +704,16 @@ def quota_request_note(reason: str) -> str:
     return 'The page could not measure quota request history.'
 
 
+NO_QUOTA_HISTORY = 'The snapshot has no quota request history for this region.'
+
+
+def quota_history_failure(reading: quota_requests.QuotaRequestReading) -> ReadFailure | None:
+    if isinstance(reading, quota_requests.QuotaRequestReadFailed | quota_requests.QuotaRequestsNotMeasured):
+        if reading.reason != NO_QUOTA_HISTORY:
+            return read_failure(AwsUnavailable(reading.reason), QUOTA_HISTORY_ACTION)
+    return None
+
+
 def quota_request_columns(reading: quota_requests.QuotaRequestReading,
                           applied: Decimal | AppliedQuotaUnavailable, now: int) -> QuotaRequestColumns:
     # The columns show only a request that AWS has not closed.
@@ -658,16 +727,20 @@ def quota_request_columns(reading: quota_requests.QuotaRequestReading,
     unavailable: QuotaRequestColumns = {'wanted': '—', 'request': 'not measured', 'age': '—'}
     if isinstance(reading, quota_requests.NoQuotaRequest | quota_requests.QuotaRequest):
         unavailable['request'] = '—'
-    elif isinstance(reading, quota_requests.QuotaRequestReadFailed):
-        unavailable['detail'] = 'request read failed'
-    elif reading.reason == 'The snapshot has no quota request history for this region.':
+    elif reading.reason == NO_QUOTA_HISTORY:
         unavailable['history_missing'] = True
     else:
-        unavailable['note'] = quota_request_note(reading.reason)
+        failure = quota_history_failure(reading)
+        if failure is not None:
+            detail = f'Quota request history read failed: {failure.detail()}.'
+            unavailable.update(detail=detail, note=detail)
+        if isinstance(reading, quota_requests.QuotaRequestsNotMeasured):
+            unavailable['note'] = quota_request_note(reading.reason)
     return unavailable
 
 
-def quota_history_data(tables: spot_table.SpotTables, now: int, regions: Set[str]) -> QuotaHistoryData:
+def quota_history_data(tables: spot_table.SpotTables, now: int, regions: Set[str], *,
+                       observed_reads: dict[str, str | None] | None = None) -> QuotaHistoryData:
     standard, gpu = (
         {row[0]: value if isinstance(value := numbers[1], Decimal) else AppliedQuotaUnavailable.NOT_MEASURED
          for row, numbers in zip(table.rows, table.values, strict=True)}
@@ -683,6 +756,13 @@ def quota_history_data(tables: spot_table.SpotTables, now: int, regions: Set[str
         request = history.gpu
         data['standard'][region] = quota_request_columns(history.standard, standard[region], now)
         data['gpu'][region] = quota_request_columns(request, gpu[region], now)
+        if observed_reads is not None:
+            for label, reading in (('Standard', history.standard), ('G and VT', request)):
+                name = f'{label} quota request history read in {region}'
+                if isinstance(reading, quota_requests.QuotaRequest | quota_requests.NoQuotaRequest):
+                    observed_reads[name] = None
+                elif (failure := quota_history_failure(reading)) is not None:
+                    observed_reads[name] = failure.detail()
         if (isinstance(request, quota_requests.QuotaRequest)
                 and request.status not in quota_requests.CLOSED_QUOTA_REQUEST_STATUSES
                 and request.status is not quota_requests.QuotaRequestStatus.UNKNOWN):
@@ -693,15 +773,57 @@ def quota_history_data(tables: spot_table.SpotTables, now: int, regions: Set[str
 GATE_SWITCH_ON = aws_config.AwsOn()
 
 
+def snapshot_failure_detail(failure: aws_target.SnapshotFailure) -> tuple[str, str]:
+    label, action = SNAPSHOT_READS.get(failure.read, ('AWS snapshot', ''))
+    detail = read_failure(AwsUnavailable(f'{failure.reason}\n{failure.error}'), action).detail()
+    return label, detail
+
+
+def snapshot_notices(tables: spot_table.SpotTables, regions: Set[str],
+                     observed_reads: dict[str, str | None] | None) -> tuple[list[SnapshotLine], dict[str, str]]:
+    errors: dict[str, str] = {}
+    statuses: dict[str, str] = {}
+    for read in tables.regions:
+        if read.region not in regions:
+            continue
+        failure = read.failure
+        if failure is not None:
+            label, detail = snapshot_failure_detail(failure)
+            stamp = datetime.fromtimestamp(failure.at, UTC).isoformat()
+            text = f'{read.region}: {label} read failed: {detail}. Last failure at {stamp}.'
+            if read.age_s is not None:
+                text += f' Last good read {spot_table.minutes_ago(read.age_s)}.'
+            errors[read.region] = text
+            statuses[read.region] = f'read failed: {detail}'
+            if observed_reads is not None:
+                observed_reads[f'{label} read in {read.region}'] = detail
+        elif read.stale:
+            statuses[read.region] = 'old'
+        if observed_reads is not None:
+            if failure is None and read.age_s is not None:
+                observed_reads[f'AWS snapshot read in {read.region}'] = None
+            # A snapshot stops at its first failed read in each region.
+            for kind, (label, _) in SNAPSHOT_READS.items():
+                if failure is not None and (failure.read == kind or failure.read not in SNAPSHOT_READS):
+                    break
+                if failure is not None or read.age_s is not None:
+                    observed_reads[f'{label} read in {read.region}'] = None
+    lines: list[SnapshotLine] = [{'region': region, 'text': errors.get(region, text)}
+                                 for region, text in tables.snapshot_rows if not region or region in regions]
+    return lines, statuses
+
+
 def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
               configured_regions: Set[str],
               launch_records: Sequence[Mapping[str, object]] = (), limit_notes: Sequence[str] = (),
               late_bill: LateBillData = NO_LATE_BILL,
               gate_switch: aws_config.CloudGateSwitch = GATE_SWITCH_ON,
-              saved_amounts: quota_amounts.Amounts | None = None) -> PageData:
+              saved_amounts: quota_amounts.Amounts | None = None,
+              observed_reads: dict[str, str | None] | None = None) -> PageData:
     region_order = sorted(configured_regions, key=region_filter_key)
-    placement = placement_score_table(region_order, placement_readings, now)
+    placement = placement_score_table(region_order, placement_readings, now, observed_reads=observed_reads)
+    snapshot, cached_spot_status = snapshot_notices(tables, configured_regions, observed_reads)
     hours: HoursComparisonData | HoursComparisonUnavailableData
     if isinstance(tables.hours, spot_table.HoursComparison):
         percent = format(tables.hours.max_gap_ratio, '%').removesuffix('%')
@@ -722,14 +844,12 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
         'regions': region_order,
         'region_names': {region: AWS_REGION_NAMES[region] for region in region_order if region in AWS_REGION_NAMES},
         'quota_amounts': saved_amounts or quota_amounts.empty(),
-        'snapshot': [{'region': region, 'text': text} for region, text in tables.snapshot_rows
-                     if not region or region in configured_regions],
+        'snapshot': snapshot,
         'prices': [table_rows_data(_table_in_regions(table, configured_regions)) for table in tables.prices],
         'placement_scores': table_data(_table_in_regions(placement, configured_regions)),
         'quotas': [table_rows_data(_table_in_regions(table, configured_regions)) for table in tables.quotas],
-        'quota_history': quota_history_data(tables, now, configured_regions),
-        'cached_spot_status': {read.region: 'read failed' if read.failure else 'old'
-                               for read in tables.regions if read.region in configured_regions and (read.failure or read.stale)},
+        'quota_history': quota_history_data(tables, now, configured_regions, observed_reads=observed_reads),
+        'cached_spot_status': cached_spot_status,
         'runs': [{'scope': costs.scope.name, 'label': costs.scope.label, 'noun': costs.scope.noun,
                   'explanation': costs.explanation,
                   'tables': [table_data(_table_in_regions(without_prices(table), configured_regions)) for table in costs.tables],
@@ -896,6 +1016,7 @@ def _image_scopes(directory: Path, regions: tuple[str, ...], home_region: str) -
 
 def _read_image_region(api: AwsCli, scope: ImageScope, tag: str, now: int) -> RegionalImageRead:
     target = api.in_region(scope.region)
+    action = 'ec2:DescribeImages'
     try:
         found = ledger.rows(target.call('describe-images', '--owners', 'self', '--filters', tag), 'Images')
         # CPU images from older deployments use the saved image IDs.
@@ -909,6 +1030,7 @@ def _read_image_region(api: AwsCli, scope: ImageScope, tag: str, now: int) -> Re
         ids = sorted({snapshot for values in snapshots.values() for snapshot in values})
         sizes: dict[str, int] = {}
         if ids:
+            action = 'ec2:DescribeSnapshots'
             reply = target.call('describe-snapshots', '--owner-ids', 'self', '--snapshot-ids', *ids)
             sizes = {ledger.text(row, 'SnapshotId'): ledger.nonnegative_integer(row, 'FullSnapshotSizeInBytes')
                      for row in ledger.rows(reply, 'Snapshots')
@@ -925,8 +1047,9 @@ def _read_image_region(api: AwsCli, scope: ImageScope, tag: str, now: int) -> Re
                          'size_bytes': sum(sizes[snapshot] for snapshot in snapshots[image])})
         return {'region': scope.region, 'read_at': now, 'images': rows, 'error': ''}
     except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        print(f'aws_page: {scope.region}: image storage read failed ({type(error).__name__})', file=sys.stderr)
-        return {'region': scope.region, 'read_at': now, 'images': [], 'error': 'Image storage read failed.'}
+        detail = read_failure(error, action).detail()
+        print(f'aws_page: {scope.region}: image storage read failed: {detail}', file=sys.stderr)
+        return {'region': scope.region, 'read_at': now, 'images': [], 'error': detail}
 
 
 def _cached_image_reads(path: Path, signature: str, now: int) -> dict[str, RegionalImageRead]:
@@ -1008,7 +1131,7 @@ def _image_storage_data(directory: Path, at: int, now: int, scopes: Sequence[Ima
     for read in sorted(readings, key=lambda read: region_filter_key(read['region'])):
         region = read['region']
         if read['error']:
-            errors.append({'region': region, 'text': read['error']})
+            errors.append({'region': region, 'text': f"Image storage read failed: {read['error']}."})
         for image in sorted(read['images'], key=lambda image: image['created_at'], reverse=True):
             name = image['name']
             repository = _image_repository(name)
@@ -1038,7 +1161,8 @@ def _image_storage_data(directory: Path, at: int, now: int, scopes: Sequence[Ima
 
 
 def image_storage(directory: Path, now: int, regions: tuple[str, ...], configuration: conf.ConfigRead,
-                  api: AwsCli, *, force: bool = False) -> ImageStorageData:
+                  api: AwsCli, *, force: bool = False,
+                  observed_reads: dict[str, str | None] | None = None) -> ImageStorageData:
     """Read the image inventory once a day or when the published images change."""
     scopes = _image_scopes(directory, regions, api.region)
     tag = f"Name=tag:{configuration.text('cost_explorer_tag_key')},Values={configuration.text('cost_explorer_tag_value')}"
@@ -1052,6 +1176,8 @@ def image_storage(directory: Path, now: int, regions: tuple[str, ...], configura
         with ThreadPoolExecutor(max_workers=8) as workers:
             for read in workers.map(partial(_read_image_region, api, tag=tag, now=now), missing):
                 cached[read['region']] = read
+                if observed_reads is not None:
+                    observed_reads[f"Image storage read in {read['region']}"] = read['error'] or None
         try:
             saved = [read for read in cached.values() if not read['error']]
             write_text_atomic(path, json.dumps({'signature': signature, 'readings': saved}) + '\n')
@@ -1094,13 +1220,15 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     except (OSError, ValueError) as error:
         print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
         saved_amounts = None
+    observed_reads: dict[str, str | None] | None = {} if image_api is not None else None
     data = page_data(tables, spend, now, placement, configured_regions=configured_regions,
                      launch_records=gate_pricing.launch_records,
                      limit_notes=limit_notes, late_bill=late_bill_data(watched),
                      gate_switch=aws_config.cloud_gate_launch_switch(),
-                     saved_amounts=saved_amounts)
+                     saved_amounts=saved_amounts, observed_reads=observed_reads)
     if image_api is not None:
-        data['image_storage'] = image_storage(directory, now, region_list, configuration, image_api, force=force_image_read)
+        data['image_storage'] = image_storage(directory, now, region_list, configuration, image_api,
+                                              force=force_image_read, observed_reads=observed_reads)
     comparisons = run_cost.gate_comparisons(directory, now, gate_configuration, configuration, gate_pricing=gate_pricing)
     gate_time_price = table_data(_table_in_regions(gate_time_price_table(comparisons), configured_regions))
     gate_time_data = {'table': gate_time_price, 'regions': data['regions']}
@@ -1117,6 +1245,11 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     page_path = folder / PAGE_NAME
     folder.mkdir(parents=True, exist_ok=True)
     write_text_atomic(page_path, page, new_file_mode=0o644)
+    if observed_reads is not None:
+        try:
+            aws_reads.update(directory, observed_reads, configuration.whole('notification_timeout_s'))
+        except conf.Unusable as error:
+            print(f'aws_page: cannot send AWS read notices: {error}', file=sys.stderr)
     return page_path
 
 
