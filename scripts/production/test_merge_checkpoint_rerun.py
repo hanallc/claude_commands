@@ -6,13 +6,17 @@ from scripts.production import checkpoint_gate
 import argparse
 import json
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, redirect_stdout
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
+import runpy
 import shlex
 import shutil
 import signal
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import cast, final
 import unittest
@@ -35,6 +39,36 @@ class Killed(BaseException):
 
 def setUpModule() -> None:
     configure_test_environment()
+
+
+class PublisherListTests(unittest.TestCase):
+    def test_publisher_resolves_the_list_after_the_document_is_removed(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        doc = root / "production.md"
+        review_list = root / "review list.md"
+        _ = doc.write_text(f"- **Change review:** `{review_list}` — review list\n", encoding="utf-8")
+        read_text = Path.read_text
+
+        def read_and_remove(path: Path, *, encoding: str) -> str:
+            text = read_text(path, encoding=encoding)
+            path.unlink()
+            return text
+
+        output = StringIO()
+        script = str(Path(__file__).with_name("merge_checkpoint.py"))
+        with (patch.object(Path, "read_text", autospec=True, side_effect=read_and_remove) as read,
+              patch.object(change_review, "showrunner_of", side_effect=FileNotFoundError(doc)),
+              patch.object(change_review, "list_ready_rows", return_value=[]),
+              patch.object(signal, "signal"), patch.object(signal, "pthread_sigmask"),
+              patch.object(sys, "stdin", StringIO()),
+              patch.object(sys, "argv", [script, "--publish-review", str(root), str(doc), "main"]),
+              redirect_stdout(output), self.assertRaises(SystemExit) as exit_status):
+            _ = runpy.run_path(script, run_name="__main__")
+
+        self.assertEqual(exit_status.exception.code, 0)
+        self.assertIn(f"0 row(s) added to {review_list}", output.getvalue())
+        self.assertFalse(doc.exists())
+        read.assert_called_once_with(doc, encoding="utf-8")
 
 
 @final

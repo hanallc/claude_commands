@@ -18,23 +18,33 @@ json_string() {
     value=${value//$'\t'/\\t}
     value=${value//$'\b'/\\b}
     value=${value//$'\f'/\\f}
-    printf '"%s"' "$value"
+    printf -v "$2" '"%s"' "$value"
 }
-json_args() {
-    local separator='' argument
-    printf '['
+format_json_args() {
+    local separator='' argument quoted
+    arguments_json='['
     for argument in "$@"; do
-        printf '%s' "$separator"
-        json_string "$argument"
+        json_string "$argument" quoted
+        arguments_json+=$separator$quoted
         separator=,
     done
-    printf ']'
+    arguments_json+=']'
+}
+json_args() {
+    local arguments_json
+    format_json_args "$@"
+    printf '%s' "$arguments_json"
+}
+format_command() {
+    local command_json arguments_json
+    json_string "${0##*/}" command_json
+    format_json_args "$@"
+    printf -v event '{"command":%s,"args":%s' "$command_json" "$arguments_json"
 }
 record_command() {
-    printf '{"command":'
-    json_string "${0##*/}"
-    printf ',"args":'
-    json_args "$@"
+    local event
+    format_command "$@"
+    printf '%s' "$event"
 }
 '''
 
@@ -151,29 +161,28 @@ for saved in "$MAC_TEST_STATE_DIR/run.json" "$MAC_TEST_STATE_DIR"/claims/*.json;
     fi
     claim_file=$saved
 done
-event=$(
-    record_command "$@"
+if [[ -n $claim_file ]]; then
+    IFS= read -r -d '' claim_json < "$claim_file" || :
+fi
+{
+    flock -x 1 || exit $?
+    format_command "$@"
     if [[ -n $claim_file ]]; then
-        IFS= read -r -d '' claim < "$claim_file" || :
-        printf ',"claimed":true,"claim":%s' "${claim//$'\n'/}"
+        event+=',"claimed":true,"claim":'${claim_json//$'\n'/}
     else
-        printf ',"claimed":false'
+        event+=',"claimed":false'
     fi
     if [[ $command == rsync ]]; then
         for argument in "$@"; do
             if [[ $argument == --exclude-from=* ]]; then
-                IFS= read -r -d '' exclude < "${argument#*=}" || :
-                printf ',"exclude":'
-                json_string "$exclude"
+                IFS= read -r -d '' exclude_contents < "${argument#*=}" || :
+                json_string "$exclude_contents" exclude_json
+                event+=',"exclude":'$exclude_json
                 break
             fi
         done
     fi
-    printf '}'
-)
-{
-    flock -x 1 || exit $?
-    printf '%s\n' "$event"
+    printf '%s}\n' "$event"
 } >> "$root/events.jsonl" || exit $?
 
 await_release() {
