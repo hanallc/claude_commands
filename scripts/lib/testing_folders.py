@@ -33,10 +33,7 @@ _prepared_parent: PreparedTestRunsParent | SelectParentFromCheckout = SELECT_PAR
 
 def prepare_test_runs_parent(checkout: Path) -> PreparedTestRunsParent:
     """Prepare the selected checkout's parent for private test folders."""
-    return _prepare_parent(build_folders.test_runs_parent(checkout))
-
-
-def _prepare_parent(parent: Path) -> PreparedTestRunsParent:
+    parent = build_folders.test_runs_parent(checkout)
     build_folders.make_test_runs_parent(parent)
     with build_folders.test_run_publications(parent, build_folders.active_test_run_folder()):
         build_folders.sweep_temporary_build_folders(parent, wait=False)
@@ -85,10 +82,7 @@ def test_run_folder(
 ) -> Generator[Path]:
     """Give a test command a private folder under its selected parent."""
     if isinstance(parent, SelectParentFromCheckout):
-        module = os.environ.get(build_folders.GATE_MODULE_TEMP_DIR)
-        # A gate module keeps nested runs in its own folder. The checkout can be a run copy that the run holds.
-        parent = (_prepare_parent(Path(module) / build_folders.TEST_RUNS_NAME) if module
-                  else prepare_test_runs_parent(Path(__file__).resolve().parents[2]))
+        parent = prepare_test_runs_parent(Path(__file__).resolve().parents[2])
     with _test_run_folder(parent) as folder:
         yield folder
 

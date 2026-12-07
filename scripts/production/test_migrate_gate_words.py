@@ -1,7 +1,7 @@
 """Check the one-time migration against an isolated copy of the stores."""
 from __future__ import annotations
 
-from contextlib import chdir, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, chdir, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import fcntl
@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import BinaryIO, cast
 import unittest
 from unittest import mock
@@ -19,8 +20,15 @@ from scripts.buildlog import record, store
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED
 from scripts.build_queue.progress_profile import profile_key
 from scripts.lib import build_folders, conf_fixture, file_lock
-from scripts.lib.testing_folders import test_run_folder
+from scripts.lib.testing_folders import PreparedTestRunsParent, test_run_folder
 from scripts.production import migrate_gate_words as migration
+
+
+def private_run_folder() -> AbstractContextManager[Path]:
+    """Give a run folder below this test's temporary folder. The checkout can be a run copy that its run holds."""
+    parent = Path(tempfile.gettempdir()) / build_folders.TEST_RUNS_NAME
+    build_folders.make_test_runs_parent(parent)
+    return test_run_folder(PreparedTestRunsParent(parent))
 
 
 @dataclass(frozen=True)
@@ -54,7 +62,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         return output.getvalue()
 
     def test_rewrites_the_stores_once_and_keeps_buildlog_offsets(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         old_gate, old_affected = migration.WORDS
         launches = case.aws / "cloud-gate-launches.jsonl"
         rows: list[dict[str, object]] = []
@@ -156,7 +164,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual(contents(), after)
 
     def test_refuses_to_write_when_a_writer_holds_a_store_lock(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         launches = case.save(case.aws / "cloud-gate-launches.jsonl",
                              json.dumps({"mode": migration.OLD_GATE}) + "\n")
         pending = case.save(case.buildlog / "pending-steps" / "case.json",
@@ -171,7 +179,7 @@ class MigrateGateWordsTests(unittest.TestCase):
             self.assertEqual((launches.read_bytes(), pending.read_bytes()), before)
 
     def test_aws_writer_takes_the_journal_lock_before_opening_the_log(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         append = store.locked_append
 
         def locked_append(path: Path):
@@ -187,7 +195,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual(row["mode"], "gate")
 
     def test_migrates_distinct_affected_profiles_without_a_peak_journal(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         old_word = migration.OLD_AFFECTED
         root = case.admission / "progress_profiles"
         saved = ("fixture", "repo-key", old_word, "selection", "package", "sample", ["a", "b"], 3)
@@ -210,7 +218,7 @@ class MigrateGateWordsTests(unittest.TestCase):
                       self.run_migration(case, "--profile-keys", str(keys)))
 
     def test_scans_words_that_cross_chunk_boundaries(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         row = json.dumps({"step": migration.OLD_GATE, "failed_step": f"owner\t{migration.OLD_AFFECTED}\tfull"}) + "\n"
         path = case.save(case.buildlog / "fixture" / "2026-01.jsonl", row + row)
         with mock.patch.object(migration, "SCAN_CHUNK", row.index(migration.OLD_GATE) + 2):
@@ -220,7 +228,7 @@ class MigrateGateWordsTests(unittest.TestCase):
             self.assertEqual(cast(object, json.loads(line)), {"step": "gate", "failed_step": "owner\ttest-affected\tfull"})
 
     def test_reports_unidentified_profile_hashes_and_keeps_their_records(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         folder = case.admission / "progress_profiles"
         legacy = profile_key(("fixture", "orphan", migration.OLD_AFFECTED, "", "full", "", ["module"], 2))
         current = profile_key(("fixture", "other", "test", "", "full", "", ["module"], 2))
@@ -239,7 +247,7 @@ class MigrateGateWordsTests(unittest.TestCase):
                 self.assertEqual(new_record.read_text(), "current profile")
 
     def test_dry_run_skips_locked_peak_history_and_continues(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         old_step = migration.OLD_AFFECTED
         key = ("fixture", "fixture-repo", old_step, "", "full", "", ["module"], 2)
         profile = case.save(case.admission / "progress_profiles" / profile_key(key) / "run.json", "profile")
@@ -275,7 +283,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertIn("Admission progress profiles: rewrote 1 records", output)
 
     def test_fixture_migration_rechecks_the_destination_with_both_names_held(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         gate = case.root / "fixtures"
         source = gate / "g-retained" / "mg-fixture" / migration.OLD_FIXTURE_FOLDER
         target = source.with_name("gate-tests")
@@ -301,7 +309,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual(list(target.iterdir()), [])
 
     def test_nested_gate_parent_uses_the_registered_host_gate_root(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         gate = case.root / "host-gate"
         nested = gate / "nested"
         source = nested / "g-retained" / "mg-fixture" / migration.OLD_FIXTURE_FOLDER
@@ -317,7 +325,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual((source.with_name("gate-tests") / "result").read_text(), "keep")
 
     def test_explicit_fixture_parent_does_not_register_a_host_root(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         outer = case.root / "fixtures"
         host = outer / "configured-gate"
         source = outer / "g-kept" / "mg-one" / migration.OLD_FIXTURE_FOLDER
@@ -334,7 +342,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual((source.with_name("gate-tests") / "result").read_text(), "keep")
 
     def test_live_scan_finds_gate_test_runs_under_each_temporary_root(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         system_tmp = case.root / "system-tmp"
         configured = case.root / "configured"
         environment = {name: str(case.root / name) for name in ("TMPDIR", "TEMP", "TMP")}
@@ -358,7 +366,7 @@ class MigrateGateWordsTests(unittest.TestCase):
             self.assertEqual((suite / "gate-tests" / "result").read_text(), "retained")
 
     def test_finds_nested_gate_fixtures_only_in_retained_suite_folders(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         case.buildlog.mkdir()
         fallback = case.root / "gate-test-runs" / "g-retained" / "gate-test-runs" / "mg-outer"
         outer = fallback / migration.OLD_FIXTURE_FOLDER
@@ -379,7 +387,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual(other.read_text(), "unrelated")
 
     def test_reclaims_only_migration_stages_under_the_writer_locks(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case = StateCopy(self.enterContext(private_run_folder()).resolve())
         month = case.save(case.buildlog / "fixture/2026-01.jsonl", '{"step":"gate"}\n')
         stage = case.save(month.with_name(f".{month.name}{migration.STAGING_SUFFIX}"), "partial month")
         pending = case.save(case.buildlog / "pending-steps" / f".missing.json{migration.STAGING_SUFFIX}",
@@ -403,7 +411,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual(unexpected.read_text(), "outside the store")
 
     def test_live_write_uses_only_the_aws_launch_lock(self) -> None:
-        fixture_home = self.enterContext(test_run_folder()).resolve()
+        fixture_home = self.enterContext(private_run_folder()).resolve()
         case = StateCopy(fixture_home / "state")
         live_root = fixture_home / ".local" / "state"
         live_root.parent.mkdir()
@@ -443,7 +451,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertFalse(retired.exists())
 
     def test_live_preview_and_write_use_the_configured_aws_directory(self) -> None:
-        fixture_home = self.enterContext(test_run_folder()).resolve()
+        fixture_home = self.enterContext(private_run_folder()).resolve()
         live = StateCopy(fixture_home / ".local" / "state")
         live.root.mkdir(parents=True)
         configured = fixture_home / "configured-targets"
@@ -469,7 +477,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertFalse((live.root / "build-targets").exists())
 
     def test_live_migration_refuses_a_relative_aws_state_directory(self) -> None:
-        fixture_home = self.enterContext(test_run_folder()).resolve()
+        fixture_home = self.enterContext(private_run_folder()).resolve()
         live = StateCopy(fixture_home / ".local" / "state")
         live.root.mkdir(parents=True)
         configured = "targets"
