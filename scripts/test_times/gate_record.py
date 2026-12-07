@@ -511,13 +511,30 @@ def report_not_written(error: BaseException, *, record_name: str = "gate run") -
     _report_record_error(f"{record_name} not written", error)
 
 
+def validate_attempts(modules: Sequence[ModuleRun], executions: Sequence[Execution]) -> None:
+    """Check the identity of each attempt before pairing its log with a record."""
+    if len(modules) != len(executions):
+        raise ValueError("The buildlog record names different attempts")
+    attempts: dict[tuple[str, str], int] = {}
+    for module, job in zip(modules, executions, strict=True):
+        key = job.suite, job.module
+        attempt = attempts.get(key, 0) + 1
+        attempts[key] = attempt
+        if (module["suite"] != job.suite or module["module"] != job.module or module["attempt"] != attempt
+                or module["status"] != job.status or module["restart"] != job.restart):
+            raise ValueError("The buildlog record names different attempts")
+
+
 def keep_failure_logs(record_id: str, host: str, epoch: float, modules: Sequence[ModuleRun],
                       executions: Sequence[Execution]) -> None:
     """Keep each failed attempt under the host that recorded the gate."""
     from scripts.buildlog import record
 
-    for module in modules:
+    validate_attempts(modules, executions)
+    for module, job in zip(modules, executions, strict=True):
         module["log"] = ""
+        if job.stop_reason:
+            module["stop_reason"] = job.stop_reason
     failures = [(module, job) for module, job in zip(modules, executions, strict=True)
                 if job.status != 0 and not job.restart]
     if failures:

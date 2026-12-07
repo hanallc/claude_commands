@@ -1962,7 +1962,7 @@ def finalize_gate(cloud: AssignedCloudGateRoute, routed: RoutedGateTree, run: Ga
     tree, dirty = read_gate_checkout(cloud, routed.repo)
     if tree != routed.tree or not tested_tree_matches:
         raise GateRefused("The checkout changed during the gate")
-    if run.passed and not dirty and isinstance(pending, PendingTestPass):
+    if run.eligible_for_pass_ledger and not dirty and isinstance(pending, PendingTestPass):
         pending.publish_if_eligible(tree, modules_match)
     if isinstance(pending, PendingEmptyAffectedPass):
         record_gate_run(pending.ledger, (), (), {}, {}, started_at=pending.started_at, wall_s=0.0,
@@ -2579,7 +2579,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         if shared and result.memory_stopped:
                             tell_memory_stop(repo, job, governor_gib, mode, can_retry_memory_stop(result))
                         if not shared and result.returncode:
-                            print(f"--- {result.suite}/{result.module} exit={result.returncode} ---\n"
+                            print(f"--- module attempt failure: {result.name} exit={result.returncode} ---\n"
                                   + failure_log_tail(result.output) + "\n--- end module failure ---", flush=True)
                         if not shared:
                             print_module_record(f"{result.suite}/{result.module} exit={result.returncode}"
@@ -2864,7 +2864,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     cpu_jobs = ", ".join(f"{run_cpu[key]:.2f} s {key}" for key in most_cpu) or "(none)"
     print(f"Most CPU: {cpu_jobs}; total {sum(run_cpu.values()):.2f} s", flush=True)
     print(f"One-minute load: start={starting_load:.2f} max={maximum_load:.2f} end={ending_load:.2f}", flush=True)
-    if run.passed and not reused and ledger is not None and isinstance(selection, (AffectedSelection, FullSuite)):
+    if not reused and ledger is not None and isinstance(selection, (AffectedSelection, FullSuite)) and run.eligible_for_pass_ledger:
         pending_pass = PendingTestPass(ledger, selection, discovered, required)
         routed = routed_gate_tree(repo)
         if isinstance(routed, RoutedGateTree):
@@ -3990,12 +3990,11 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
 
     A run counts on an origin/main first-parent commit. A run on a main candidate, a commit whose
     first parent is on main such as a merge gate's merge commit, is kept; record_pushed_main counts
-    it after the push. A team run on its own change does not count. A run stopped at its time limit
-    or by SIGTERM did not finish. A red on a newer main commit joins the open result of its module,
-    and a pass on a later main commit closes it. With owner_told, the production owner already has
-    the notice, so a red without a team gets no second one.
+    it after the push. A deadline counts only completed outcomes. A run on a team change or a run
+    stopped by SIGTERM does not count. A later red on main joins the open result for the module.
+    A later pass closes that result. When owner_told is true, the production owner already has the notice.
     """
-    if run.time_limit_report or _GATE_RECEIVED_SIGTERM.get():
+    if _GATE_RECEIVED_SIGTERM.get():
         return
     try:
         listing = git(repo, "rev-list", "--first-parent", MAIN_REF)
@@ -4007,6 +4006,8 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
         if commit not in main and parent not in main:
             return
         result = _main_run(repo, run, commit, parent)
+        if run.time_limit_report and not (result.red or result.passed):
+            return
         with main_red_lock(wait=True) as directory:
             if commit in main:
                 _count_main_run(directory, repo, result, owner_told=owner_told)

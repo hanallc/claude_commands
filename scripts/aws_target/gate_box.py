@@ -1164,7 +1164,8 @@ def encode_run(run: object) -> dict[str, object]:
     # A missing executions list means the executions are the jobs: no module ran twice.
     executions = {} if run.executions == run.jobs else {'executions': [encode_job(job) for job in run.executions]}
     red_stop = {'stopped_on_red': run.red_stop.record()} if isinstance(run.red_stop, GateStoppedOnRed) else {}
-    waiting = {'deadline_waiting': [item.name for item in run.deadline_waiting]} if run.deadline_waiting else {}
+    waiting = ({'deadline_waiting': [item.name for item in run.deadline_waiting]}
+               if run.time_limit_report or run.deadline_waiting else {})
     return {'jobs': jobs, **executions, **red_stop, **waiting,
             'seconds': run.seconds, 'peak_memory_mib': run.peak_memory_mib,
             'tests_reused': run.tests_reused, 'selection_certified': run.selection_certified,
@@ -1235,6 +1236,19 @@ def decode_run(value: object) -> GateRun:
     jobs = tuple(job(item) for item in rows(row, 'jobs'))
     executions = tuple(job(item) for item in rows(row, 'executions')) if 'executions' in row else jobs
     waiting = module_names(row, 'deadline_waiting') if 'deadline_waiting' in row else ()
+    report = str(row.get('time_limit_report', ''))
+    if report and 'deadline_waiting' not in row:
+        running = set(report.split('\n', 1)[0].partition('running modules: ')[2].split(', '))
+
+        def placeholder(result: GateJobResult) -> bool:
+            return (result.kind is GateJobKind.TEST_MODULE and result.returncode == 124 and result.seconds == 0
+                    and result.killed_for.startswith('time limit:') and result.name not in running
+                    and isinstance(result.wall_clock, gate_record.WallClockNotRecorded))
+
+        started = {result.name for result in executions if not placeholder(result)}
+        waiting = tuple(result.name for result in jobs if placeholder(result) and result.name not in started)
+        jobs = tuple(result for result in jobs if result.name not in waiting)
+        executions = tuple(result for result in executions if result.name not in waiting)
     attempted = {result.name for result in (*jobs, *executions)}
     if waiting and (not row.get('time_limit_report') or attempted.intersection(waiting)):
         raise ValueError('The result has an invalid list of modules at the deadline')
@@ -1255,7 +1269,7 @@ def decode_run(value: object) -> GateRun:
     return GateRun(jobs, number(row, 'seconds'),
                    number(row, 'peak_memory_mib'), row['tests_reused'] is True,
                    row['selection_certified'] is True, executions,
-                   str(row.get('time_limit_report', '')), red_stop=red_stop,
+                   report, red_stop=red_stop,
                    deadline_waiting=tuple(ModuleDidNotRun(name) for name in waiting))
 
 

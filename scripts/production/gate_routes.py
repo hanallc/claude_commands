@@ -253,6 +253,10 @@ class GateRun:
                 and not self.time_limit_report and not self.deadline_waiting
                 and all(job.outcome is ModuleOutcome.PASSED for job in self.jobs))
 
+    @property
+    def eligible_for_pass_ledger(self) -> bool:
+        return self.passed and ModuleOutcome.FLAKE not in self.module_outcomes().values()
+
 
 @dataclass(frozen=True)
 class GuestGateBlocked:

@@ -118,6 +118,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         self.assertTrue(run.passed, log)
         self.assertIn("Rerun alone: hooks/test_first.py passed", log)
         self.assertEqual(checkpoint_gate.gate_rerun_red(["gate.py"], log), frozenset({"hooks/test_first.py"}))
+        self.assertEqual(self.pass_records(), [])
         self.assertNotIn("modules did not run", log)
         starts = [f"{row['suite']}/{row['module']}" for row in self.module_events() if row["event"] == "start"]
         self.assertEqual(starts, ["hooks/test_first.py", "hooks/test_first.py", "lib/test_first.py", "lib/test_second.py"])

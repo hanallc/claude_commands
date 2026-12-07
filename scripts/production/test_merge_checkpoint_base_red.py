@@ -25,6 +25,21 @@ def setUpModule() -> None:
 
 @final
 class RedNameTests(unittest.TestCase):
+    def test_main_probe_reads_both_attempts_from_an_older_mac_guest(self) -> None:
+        module = "lib/test_first.py"
+        modules = frozenset({module})
+        for first, retry, expected in (
+            ("first assertion", "second assertion", merge_checkpoint.MainRed(modules)),
+            ("killed: peak memory exceeds the limit", "second assertion", None),
+            ("first assertion", "killed: still running after 600 s, the module time limit", None),
+            ("first assertion", "test_first.py: a test read live memory /fixture", None),
+        ):
+            with self.subTest(first=first, retry=retry):
+                output = (f"Mac Linux guest gate failed\n--- {module} first run exit=1 ---\n{first}\n"
+                          f"--- {module} exit=1 ---\n{retry}\n")
+                self.assertEqual(merge_checkpoint.main_red(GATE, subprocess.CompletedProcess(GATE, 1, "", output),
+                                                          modules), expected)
+
     def test_main_probe_requires_a_second_ordinary_failure(self) -> None:
         failed = GateJobResult("lib", "test_first.py", 1, 1, "first failure")
         stopped = GateJobResult("lib", "test_busy.py", 124, 10, "time limit", killed_for="time limit")
