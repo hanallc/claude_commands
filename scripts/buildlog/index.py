@@ -19,7 +19,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -883,10 +883,19 @@ def read_set_id(connection: sqlite3.Connection, value: str | None) -> int | None
     return row[0]
 
 
+type ReadSetStamp = tuple[int, int, int, int, int]
+type VerifiedReadSets = dict[Path, tuple[ReadSetStamp, int]]
+
+
+def read_set_stamp(path: Path) -> ReadSetStamp:
+    status = path.stat()
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
+
+
 def module_read_set_id(connection: sqlite3.Connection, module: Mapping[str, object], host_folder: Path,
-                       field: ReadSetField) -> int | None:
+                       field: ReadSetField, verified_read_sets: VerifiedReadSets) -> int | None:
     """Index the inline list or the sidecar that its digest names."""
-    from scripts.test_times.gate_record import READ_SET_DIGEST, kept_read_set_text, read_set_text
+    from scripts.test_times.gate_record import READ_SET_DIGEST, kept_read_set_text, read_set_path, read_set_text
 
     if field in module:
         try:
@@ -905,7 +914,19 @@ def module_read_set_id(connection: sqlite3.Connection, module: Mapping[str, obje
             "SELECT id FROM gate_read_sets WHERE digest = ?", (bytes.fromhex(digest),)).fetchone())
         if known is not None:
             return known[0]
-    return read_set_id(connection, kept_read_set_text(host_folder, field, digest))
+        return read_set_id(connection, kept_read_set_text(host_folder, field, digest))
+    path = read_set_path(host_folder, digest)
+    try:
+        stamp = read_set_stamp(path)
+        cached = verified_read_sets.get(path)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        set_id = read_set_id(connection, kept_read_set_text(host_folder, field, digest))
+        if set_id is not None and read_set_stamp(path) == stamp:
+            verified_read_sets[path] = stamp, set_id
+    except OSError:
+        return None
+    return set_id
 
 
 def pick(record: dict[str, object], columns: list[Column]) -> dict[str, object]:
@@ -1108,7 +1129,8 @@ def nextest_gpu_class(connection: sqlite3.Connection, step_id: str,
     return NextestGpuClass.UNKNOWN
 
 
-def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src: str) -> None:
+def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src: str, host_folder: Path,
+                 verified_read_sets: VerifiedReadSets) -> None:
     """Replace a gate run and all its suite, module, and test rows."""
     from scripts.test_times.gate_record import TYPE_CHECK_JOB, RecordedConfigReads, config_read_record
 
@@ -1138,8 +1160,6 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
     }
     for suite_row in entries(record, "suites"):
         insert(connection, "gate_suites", pick({**suite_row, **parent}, GATE_SUITE_COLUMNS))
-    # A newer row names each read set by its digest; the set file is in the host folder.
-    host_folder = store.root() / PurePath(src).parent
     for module in module_rows:
         configs = config_read_record(module.get("config_reads"))
         config_reads = json.dumps(sorted(configs.stems)) if isinstance(configs, RecordedConfigReads) else None
@@ -1148,11 +1168,11 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
                                                 "module_ended_at": module.get("ended_at"),
                                                 "config_reads": config_reads,
                                                 "folder_scans_set": module_read_set_id(
-                                                    connection, module, host_folder, "folder_scans"),
+                                                    connection, module, host_folder, "folder_scans", verified_read_sets),
                                                 "content_reads_set": module_read_set_id(
-                                                    connection, module, host_folder, "content_reads"),
+                                                    connection, module, host_folder, "content_reads", verified_read_sets),
                                                 "used_reads_set": module_read_set_id(
-                                                    connection, module, host_folder, "used_reads")},
+                                                    connection, module, host_folder, "used_reads", verified_read_sets)},
                                                 GATE_MODULE_COLUMNS))
         owner: GateTestOwner = {
             **parent,
@@ -1284,7 +1304,7 @@ def marks(handle: BinaryIO, offset: int) -> str:
 
 
 def read_file(connection: sqlite3.Connection, path: Path, src: str, known: tuple[int, str] | None,
-              touched_calls: set[str]) -> int:
+              touched_calls: set[str], verified_read_sets: VerifiedReadSets | None = None) -> int:
     """Index the complete lines past the stored offset; returns the lines read."""
     with path.open("rb") as handle:
         size = os.fstat(handle.fileno()).st_size
@@ -1300,11 +1320,14 @@ def read_file(connection: sqlite3.Connection, path: Path, src: str, known: tuple
         # One line at a time, so a full read does not hold a whole month file in memory.
         new_offset = offset
         lines = 0
+        if verified_read_sets is None:
+            verified_read_sets = {}
+        host_folder = path.parent
         for raw in handle:
             if not raw.endswith(b"\n") or new_offset + len(raw) > size:
                 break
             new_offset += len(raw)
-            lines += read_line(connection, raw, src, touched_calls)
+            lines += read_line(connection, raw, src, touched_calls, host_folder, verified_read_sets)
         stored = marks(handle, new_offset)
     _ = connection.execute(
         "INSERT OR REPLACE INTO files (path, offset, marks) VALUES (?, ?, ?)", (src, new_offset, stored)
@@ -1312,7 +1335,8 @@ def read_file(connection: sqlite3.Connection, path: Path, src: str, known: tuple
     return lines
 
 
-def read_line(connection: sqlite3.Connection, raw: bytes, src: str, touched_calls: set[str]) -> int:
+def read_line(connection: sqlite3.Connection, raw: bytes, src: str, touched_calls: set[str],
+              host_folder: Path, verified_read_sets: VerifiedReadSets) -> int:
     """Index one complete JSON line; returns 1 when it adds a record."""
     if not raw.strip():
         return 0
@@ -1330,7 +1354,10 @@ def read_line(connection: sqlite3.Connection, raw: bytes, src: str, touched_call
     adder = ADDERS.get(str(typed.get("kind")))
     if adder is None:
         return 0
-    adder(connection, typed, src)
+    if adder is add_gate_run:
+        add_gate_run(connection, typed, src, host_folder, verified_read_sets)
+    else:
+        cast(Callable[[sqlite3.Connection, dict[str, object], str], None], adder)(connection, typed, src)
     kind = typed.get("kind")
     if kind in ("step", "call", "ssh_attempt"):
         call_id = typed.get("id" if kind == "call" else "call_id")
@@ -1407,9 +1434,11 @@ def build_missing_in(root: Path, current: Path) -> int:
             lines = 0
             with closing(open_for_update(staging)) as connection:
                 touched_calls: set[str] = set()
+                verified_read_sets: VerifiedReadSets = {}
                 for path in sorted(root.glob("*/*.jsonl")):
                     _ = connection.execute("BEGIN IMMEDIATE")
-                    lines += read_file(connection, path, path.relative_to(root).as_posix(), None, touched_calls)
+                    lines += read_file(connection, path, path.relative_to(root).as_posix(), None, touched_calls,
+                                       verified_read_sets)
                     _ = connection.execute("COMMIT")
                 _ = connection.execute("BEGIN IMMEDIATE")
                 if touched_calls:
@@ -1525,11 +1554,12 @@ def update_in(root: Path) -> int:
                 _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('root', ?)", (str(root),))
             lines = 0
             touched_calls: set[str] = set()
+            verified_read_sets: VerifiedReadSets = {}
             present: set[str] = set()
             for path in sorted(root.glob("*/*.jsonl")):
                 src = path.relative_to(root).as_posix()
                 present.add(src)
-                lines += read_file(connection, path, src, known.get(src), touched_calls)
+                lines += read_file(connection, path, src, known.get(src), touched_calls, verified_read_sets)
             for gone in set(known) - present:
                 forget(connection, gone)
             if touched_calls:

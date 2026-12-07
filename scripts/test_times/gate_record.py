@@ -358,11 +358,14 @@ def kept_read_set_text(host_folder: Path, field: ReadSetField, digest: object) -
     if not isinstance(digest, str) or not READ_SET_DIGEST.fullmatch(digest):
         return None
     try:
-        text = read_set_path(host_folder, digest).read_text(encoding="utf-8")
+        data = read_set_path(host_folder, digest).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            return None
+        text = data.decode("utf-8")
         canonical = read_set_text(field, cast(object, json.loads(text)))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
-    return text if canonical == text and read_set_digest(text) == digest else None
+    return text if canonical == text else None
 
 
 @dataclass(frozen=True)
