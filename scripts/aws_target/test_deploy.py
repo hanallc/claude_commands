@@ -3204,6 +3204,39 @@ sys.exit(7)
         self.assertFalse(notify('fixture-key', object(), 1.0))
         self.assertIn('cloud-gate: Spot prices and quotas read', output.getvalue())
 
+    def test_official_gate_inventory_uses_the_snapshot_cost_lock(self) -> None:
+        subject, _commands = self.gate_fixture()
+        book = ledger.CostLedger(self.state)
+        hana = ledger.PricedResource(teardown.hana_snapshot_cost_name('us-east-2', 'nixos-hana-new'), Decimal('0.20'))
+        lock_path = self.state / teardown.IMAGE_SNAPSHOT_COST_LOCK
+        record_inventory = ledger.CostLedger.record_inventory
+        def advance(seconds: float) -> None:
+            self.set_clock(self.now + math.ceil(seconds))
+
+        subject.pause = advance
+
+        @contextmanager
+        def snapshot_lock(path: Path) -> Generator[file_lock.LockResult]:
+            self.assertEqual(path, lock_path)
+            with file_lock.exclusive(path) as lock:
+                previous = book.read_snapshot().inventories[-1]
+                if hana not in previous.resources:
+                    book.record_inventory(ledger.ResourceInventory(self.now, (*previous.resources, hana),
+                        'Fixture Hana registration', builder_removed=previous.builder_removed))
+                yield lock
+
+        def check_write(current: ledger.CostLedger, inventory: ledger.ResourceInventory) -> None:
+            if inventory.source == 'gate deployment':
+                self.assertIs(file_lock.probe_existing_exclusive(lock_path), file_lock.LockAvailability.HELD)
+                self.assertIn(hana, inventory.resources)
+            record_inventory(current, inventory)
+
+        with (mock.patch.object(teardown, 'exclusive', new=snapshot_lock),
+              mock.patch.object(ledger.CostLedger, 'record_inventory', new=check_write),
+              redirect_stdout(StringIO())):
+            self.assertTrue(subject.gate_up(approve_resources=True))
+        self.assertIn(hana, book.read_snapshot().inventories[-1].resources)
+
     def cpu_gate_artifact(self) -> tuple[Path, str, dict[str, object]]:
         text_setting(self.root / 'cloud_gate.conf', 'packages', 'git  \tpython3')
         tools: dict[str, object] = {

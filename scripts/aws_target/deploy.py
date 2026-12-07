@@ -2821,7 +2821,8 @@ class Deployment:
                 if name == hana_image.RECORD and saved.get('state') == 'pending':
                     keep_snapshots.add(ledger.text(saved, 'snapshot'))
             if teardown.remove_hana_images(api, self.directory, scope, keep_images=keep_images,
-                                           keep_snapshots=keep_snapshots, approve_destroy=approve_destroy):
+                                           keep_snapshots=keep_snapshots, approve_destroy=approve_destroy,
+                                           clock=self.clock, pause=self.pause):
                 print(f'{command}: removed the old Hana images and snapshots')
             elif isinstance(scope, teardown.TaggedHanaImages) and approve_destroy:
                 print(f'{command}: no unused Hana images or snapshots to remove')
@@ -3492,12 +3493,8 @@ class Deployment:
                     if row.get('image') and row['image'] != official.get(region):
                         allow_cpu_gate_images(transition, partition, {region: ledger.text(row, 'image')})
             if not cpu_images:
-                book = ledger.CostLedger(self.directory)
-                inventory = book.read_snapshot().inventories
-                resources = tuple(resource for resource in inventory[-1].resources if resource.name != 'gate-shared') if inventory else ()
-                book.record_inventory(ledger.ResourceInventory(int(self.clock()), resources + (
-                    ledger.PricedResource('gate-shared', money(str(values.number('shared_usd_per_month')))),), 'gate deployment',
-                    builder_removed=bool(inventory and inventory[-1].builder_removed)))
+                teardown.record_gate_shared_cost(self.directory, self.clock,
+                    money(str(values.number('shared_usd_per_month'))), pause=self.pause)
             home_template = TEMPLATE.read_bytes()
             known = ledger.mapping(ledger.mapping(cast(object, json.loads(home_template)))['Parameters'])
             changes = gate_update_values(stack, transition, known)

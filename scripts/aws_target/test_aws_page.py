@@ -24,7 +24,7 @@ from scripts.aws_target import (
 )
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.test_machines import machine_entries
-from scripts.aws_target.aws_cli import AwsCli
+from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
 from scripts.lib import conf, conf_reads
 from scripts.review_links import page_frame, record_table
 from scripts.review_links.browser_test_support import chrome_page_dom, shared_chrome
@@ -108,8 +108,10 @@ gpu_spot_quota_request_vcpus=32
 
 
 class AwsImageStorageTests(PageCostFixture):
-    def fixture_images(self) -> tuple[int, AwsCli, list[tuple[str, ...]]]:
+    def fixture_images(self, *, failing_regions: set[str] | None = None) -> tuple[int, AwsCli, list[tuple[str, ...]]]:
         now = ledger_test_support.instant('2026-02-02T12:00:00Z')
+        if failing_regions is None:
+            failing_regions = {'eu-west-1'}
         workload = ledger_test_support.write_hana_config()
         ledger_test_support.text_setting(workload, 'ami_id', '')
         self.configure_gate('spot_candidate_regions=us-east-2 us-west-2 eu-west-1\n')
@@ -140,7 +142,7 @@ class AwsImageStorageTests(PageCostFixture):
                     self.assertEqual(options, ('--owners', 'self', '--filters', 'Name=image-id,Values=ami-gate'))
                 else:
                     self.assertEqual(options, ('--owners', 'self', '--filters', 'Name=tag:Project,Values=fixture-build'))
-                    if region == 'eu-west-1':
+                    if region in failing_regions:
                         return subprocess.CompletedProcess(arguments, 1, '', 'Private error')
                     if region == 'us-west-2':
                         regional = []
@@ -159,8 +161,21 @@ class AwsImageStorageTests(PageCostFixture):
 
         return now, AwsCli('build-scaler', 'us-east-2', 1, execute), calls
 
+    def record_hana_removal(self) -> None:
+        path = self.state / 'hana' / teardown.CREATED_HANA_IMAGE_REMOVALS / '000000000000-us-east-2.json'
+        path.parent.mkdir()
+        _ = path.write_text(json.dumps({'ami-hana-old': {
+            'image': 'ami-hana-old', 'region': 'us-east-2', 'snapshots': ['snap-hana-old'],
+            'name': 'nixos-hana-old', 'created': '2026-01-31T10:00:00Z',
+        }}))
+
+    def read_storage(self, now: int, api: AwsCli) -> aws_page.ImageStorageData:
+        return aws_page.image_storage(self.state, now, ('us-east-2', 'us-west-2', 'eu-west-1'),
+                                      conf.read(self.settings), api)
+
     def test_publisher_reads_image_copies_and_uses_recorded_snapshot_prices(self) -> None:
-        now, api, calls = self.fixture_images()
+        now, api, calls = self.fixture_images(failing_regions=set())
+        self.record_hana_removal()
 
         def publish(at: int, *, force: bool = False) -> aws_page.ImageStorageData:
             page = aws_page.publish(self.state, at, self.root / 'page', settings_path=self.settings,
@@ -172,7 +187,7 @@ class AwsImageStorageTests(PageCostFixture):
 
         data = publish(now)
         self.assertEqual(len(calls), 6)
-        self.assertEqual(data['errors'], [{'region': 'eu-west-1', 'text': 'Image storage read failed.'}])
+        self.assertEqual(data['errors'], [])
         self.assertEqual(data['periods']['month'], ['2026-01-01', '2026-02-01'])
         self.assertEqual(data['periods']['week'], ['2026-01-26', '2026-02-02'])
         current, replaced, gate = data['rows']
@@ -191,6 +206,72 @@ class AwsImageStorageTests(PageCostFixture):
         updated = publish(now + 3)
         self.assertEqual(len(calls), 18)
         self.assertFalse(any(row['replaced'] for row in updated['rows']))
+
+    def test_hana_registration_does_not_mark_an_image_without_a_removal_record(self) -> None:
+        now, api, _ = self.fixture_images()
+        self.assertFalse(any(row['replaced'] for row in self.read_storage(now, api)['rows']))
+        self.record_hana_removal()
+        marked, = [row for row in self.read_storage(now + 1, api)['rows'] if row['replaced']]
+        self.assertEqual((marked['name'], marked['size_gib']), ('hana', '10'))
+
+    def test_failed_cpu_removal_marks_a_copy_after_the_official_image_replaces_it(self) -> None:
+        now, api, _ = self.fixture_images()
+        region = 'us-west-2'
+        manifest = self.state / 'gate-deployment.json'
+        _ = manifest.write_text(json.dumps({'regions': [{'region': region, 'image': 'ami-official'}]}))
+        saved = self.state / 'regional-images.json'
+        _ = saved.write_text(json.dumps({'copy': {
+            'region': region, 'image': 'ami-gate', 'cpu_gate': True, 'snapshots': ['snap-gate'],
+        }}))
+        self.assertFalse(any(row['replaced'] for row in self.read_storage(now, api)['rows']))
+
+        def fail_removal(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(tuple(arguments[6:-2]), ('deregister-image', '--image-id', 'ami-gate'))
+            return subprocess.CompletedProcess(arguments, 1, '', 'fixture refusal')
+
+        admin = AwsCli('fixture', 'us-east-2', 1, fail_removal)
+        scope = teardown.SupersededCpuImages(frozenset({(region, 'ami-official')}))
+        with self.assertRaisesRegex(AwsUnavailable, 'fixture refusal'):
+            _ = teardown.remove_regional_images(admin, self.state, scope)
+        replaced, = [row for row in self.read_storage(now + 1, api)['rows'] if row['replaced']]
+        self.assertEqual((replaced['region'], replaced['name']), (region, 'claude_commands'))
+        _ = manifest.write_text(json.dumps({'regions': [{'region': region, 'cpu_image': 'ami-gate'}]}))
+        self.assertFalse(any(row['replaced'] for row in self.read_storage(now + 2, api)['rows']))
+
+    def test_failed_image_read_retries_only_that_region_and_keeps_other_expiry_times(self) -> None:
+        failing = {'eu-west-1'}
+        now, api, calls = self.fixture_images(failing_regions=failing)
+        first = self.read_storage(now, api)
+        self.assertEqual(first['errors'], [{'region': 'eu-west-1', 'text': 'Image storage read failed.'}])
+        self.assertEqual(len(calls), 6)
+        calls.clear()
+        failed = self.read_storage(now + 1, api)
+        self.assertEqual(failed['errors'], first['errors'])
+        self.assertEqual([call[4] for call in calls], ['eu-west-1'])
+        calls.clear()
+        failing.clear()
+        recovered = self.read_storage(now + 2, api)
+        self.assertEqual(recovered['errors'], [])
+        self.assertEqual(recovered['rows'], first['rows'])
+        self.assertEqual([call[4] for call in calls], ['eu-west-1'])
+        calls.clear()
+        _ = self.read_storage(now + 86400, api)
+        self.assertEqual(sorted(call[4] for call in calls), ['us-east-2'] * 2 + ['us-west-2'] * 3)
+
+    def test_image_costs_use_the_same_cents_for_each_period(self) -> None:
+        _, api, _ = self.fixture_images(failing_regions=set())
+        now = ledger_test_support.instant('2026-02-28T12:00:00Z')
+        book = ledger.CostLedger(self.state)
+        book.record_inventory(ledger.ResourceInventory(now, (
+            ledger.PricedResource(teardown.hana_snapshot_cost_name('us-east-2', 'nixos-hana-new'), Decimal('0.12')),
+            ledger.PricedResource(teardown.hana_snapshot_cost_name('us-east-2', 'nixos-hana-old'), Decimal('0.10')),
+        ), 'Fixture snapshot prices'))
+        storage = self.read_storage(now, api)
+        daily, weekly, monthly, annual = (
+            [sum(cents) for row in storage['rows'] if (cents := row['costs'][period]) is not None]
+            for period in cast(tuple[aws_page.ImagePeriod, ...], ('day', 'week', 'month', 'year')))
+        self.assertEqual(daily, [12, 10])
+        self.assertEqual((weekly, monthly, annual), (daily, daily, daily))
 
     @unittest.skipUnless(shutil.which('google-chrome'), 'Chrome is required for the image table check')
     def test_image_storage_period_controls_show_totals_and_missing_prices(self) -> None:
@@ -219,6 +300,7 @@ document.body.dataset.imageTest = String(monthly && annual && errors &&
     @unittest.skipUnless(shutil.which('google-chrome'), 'Chrome is required for the image table check')
     def test_image_read_now_refreshes_the_table_and_keeps_the_period(self) -> None:
         now, api, _ = self.fixture_images()
+        self.record_hana_removal()
         with mock.patch.dict(os.environ, {'USER_ZONE': 'America/New_York'}):
             page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings, image_api=api)
             _ = (self.state / 'hana/image.json').write_text(json.dumps({'image': 'ami-hana-old'}))

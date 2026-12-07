@@ -1500,19 +1500,20 @@ when the push changes the page code and the pushing checkout is at the pushed co
 The Image storage card follows the Spend card (List 2478).
 It shows each owned `hana` and `claude_commands` image in the configured Spot regions.
 It shows the region code, region name, snapshot size in GiB, and image age in UTC days.
-It marks an older copy as Replaced when the same region has a current image.
+It marks a copy as Replaced when a removal record names the copy and AWS still lists it.
 The page uses the scaler to read images with the deployment tag and their Standard snapshots.
 It also reads legacy CPU gate images by their saved IDs.
-The publisher keeps the image read for 24 hours and reads again when the saved image IDs change.
+The publisher keeps each successful regional read for 24 hours and reads again when the saved image IDs change.
 The hourly buildlog and image deployment commands start the publisher.
 Last read shows the time of the image read in the user's zone.
 Read now starts the same image read and refreshes the table.
-A failed read shows an error for that region.
+A failed read shows an error for that region. The next publish reads that region again.
 Day, Week, Month and Year show costs by UTC period.
 The estimate divides the monthly snapshot price by the days in each month.
 The estimate counts the image's creation day through the current day.
-The Total sums the displayed costs.
+All periods use the same rounded daily balances. The Total sums the displayed costs.
 CPU gate deployment and Hana image registration record monthly prices from the AWS Price List in the cost ledger.
+Hana image removal drops the price when it deletes the snapshot.
 A copy with no recorded cost shows `no price` in each cost column.
 The Prices and quotas card follows the Image storage card.
 Each successful regional Spot reading saves all requested instance types in `requested_types`.

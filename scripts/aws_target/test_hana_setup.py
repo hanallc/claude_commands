@@ -1329,8 +1329,10 @@ class HanaSetupTests(CostFixture):
 
     def test_completed_snapshot_with_the_image_description_is_registered_without_upload(self) -> None:
         calls, local, uploads = self.run_image(existing=False, snapshot_states=('completed',))
-        self.assertIn(('describe-snapshots', ('--owner-ids', 'self', '--filters',
-                      'Name=description,Values=nixos-hana-26.05.fixture-0123456789ab')), calls)
+        self.assertEqual([args for operation, args in calls if operation == 'describe-snapshots'], [
+            ('--owner-ids', 'self', '--filters', 'Name=description,Values=nixos-hana-26.05.fixture-0123456789ab'),
+            ('--snapshot-ids', 'fixture-snapshot'),
+        ])
         self.assertEqual([call[0] for call in local], ['nix'])
         self.assertEqual([call[3:] for call in uploads], [['wait', '--seconds-between-attempts', '15',
                                                         '--max-attempts', '240', 'fixture-snapshot']])
@@ -1346,7 +1348,8 @@ class HanaSetupTests(CostFixture):
         self.assertEqual(hana_image.saved(self.state), hana_image.PendingImageRegistration(
             'nixos-hana-26.05.fixture-0123456789ab', 'fixture-snapshot'))
         calls, local, uploads = self.run_image(existing=False)
-        self.assertNotIn('--owner-ids', dict(calls)['describe-snapshots'])
+        self.assertEqual([args for operation, args in calls if operation == 'describe-snapshots'],
+                         [('--snapshot-ids', 'fixture-snapshot')])
         self.assertEqual([call[0] for call in local], ['nix'])
         self.assertEqual([call[3:] for call in uploads], [['wait', '--seconds-between-attempts', '15',
                                                         '--max-attempts', '240', 'fixture-snapshot']])
