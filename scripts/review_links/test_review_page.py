@@ -381,6 +381,24 @@ class ReviewPageTests(unittest.TestCase):
         body, _ = self.refusal_studio_body(snapshot, key)
         self.assertEqual(body.count(b'value="answer"'), 1)
 
+    def test_refusal_studio_card_keeps_the_full_command_in_one_code_block(self) -> None:
+        unit = self.fixture.unit
+        command = 'const result = a ? b : c;\n\n```\nconst ticks = "`````";\n'
+        draft = update_registration.RefusalQuestion(
+            f'{unit.id}/{unit.current_session}/refusal', 'close the question', command,
+            'The action changes a shared record.', 'The user settled the question.',
+            (('Close it', 'Run `review close`.'), ('Leave it', 'The question stays open.')), tool='REPL')
+        record = update_registration.file_refusal_question(unit, datetime.now(user_zone()), draft)
+        self.assertIn(f'\n``````\n{command}\n``````\n', record.item.get('question', ''))
+        snapshot = review_page.build_snapshot(self.root)
+        body, _ = self.refusal_studio_body(snapshot, review_items.question_record_key(record))
+        self.assertEqual(body.count(b'<pre><code>'), 1)
+        self.assertIn(f'<pre><code>{html.escape(command)}</code></pre>'.encode(), body)
+        self.assertIn(b'<p>Tool: REPL</p>', body)
+        self.assertIn(b'<strong>Why the unit ran it</strong>', body)
+        self.assertIn(b'<strong>Answers</strong>', body)
+        self.assertIn(b'<strong>Close it</strong>: Run <code>review close</code>.', body)
+
     def test_unfiled_refusal_stays_a_native_question_in_review(self) -> None:
         members = staff.snapshot()
         with patch.object(answer_sources, 'file_saved_question', return_value=None):

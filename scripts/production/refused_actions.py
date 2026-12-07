@@ -30,12 +30,24 @@ _MISSING_TRANSCRIPT_GRACE = 86400
 _COMMAND = "~/.claude/scripts/lib/py -m scripts.production.refused_actions"
 _DECODE_STALL_SECONDS = 120
 _LABEL_FIELDS = ("command", "code", "file_path", "notebook_path", "url", "pattern", "query", "prompt")
-_RUN_WORD = re.compile(r"\brun\b", re.IGNORECASE)
+_COMMAND_LIMIT = 2000
+_RUN_WORD = re.compile(r"\b(?:runs?|rerun)\b", re.IGNORECASE)
 _ANSWER_CODE = re.compile(r"(?<![\\`])`([^`\n]+)`(?!`)")
 _RUN_ANSWER_HELP = "Put the exact command in backticks in an answer that asks Nate to run it."
 
 
-class PendingRefusal(TypedDict):
+class ToolCommand(TypedDict):
+    tool: str
+    text: str
+
+
+class PendingRefusal(ToolCommand):
+    at: float
+    reason: str
+    notified: NotRequired[list[staff.StaffId]]
+
+
+class LegacyPendingRefusal(TypedDict):
     at: float
     label: str
     reason: str
@@ -46,7 +58,7 @@ class TranscriptPosition(TypedDict):
     source: str
     offset: int
     complete: bool
-    calls: dict[str, str]
+    calls: dict[str, ToolCommand | str]
 
 
 class UnitRefusals(TypedDict):
@@ -69,8 +81,23 @@ class RefusalScan:
     deadline: float
     repair_seconds: float
 
+
+def _limited_command(text: str) -> str:
+    extra = len(text) - _COMMAND_LIMIT
+    return f"{text[:_COMMAND_LIMIT]} … ({extra} more characters)" if extra > 0 else text
+
+
+def _read_pending(saved: PendingRefusal | LegacyPendingRefusal) -> PendingRefusal:
+    if "text" in saved:
+        return saved
+    pending = PendingRefusal(at=saved["at"], reason=saved["reason"], tool="", text=_limited_command(saved["label"]))
+    if "notified" in saved:
+        pending["notified"] = saved["notified"]
+    return pending
+
+
 def _read_state(path: Path, now: float) -> tuple[UnitRefusals, bool]:
-    """Load the refusal state and report whether the watch start needs a save."""
+    """Load the refusal state and report whether it needs a save."""
     try:
         saved = cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
@@ -81,12 +108,14 @@ def _read_state(path: Path, now: float) -> tuple[UnitRefusals, bool]:
     starts_watch = "resumed_through" not in fields
     _ = fields.setdefault("sessions", [])
     _ = fields.setdefault("positions", {})
-    _ = fields.setdefault("refusals", {})
+    saved_refusals = cast(dict[str, PendingRefusal | LegacyPendingRefusal], fields.get("refusals", {}))
+    refusals = {identity: _read_pending(refusal) for identity, refusal in saved_refusals.items()}
+    fields["refusals"] = refusals
     _ = fields.setdefault("resumed", {})
     state = cast(UnitRefusals, cast(object, fields))
     if starts_watch:
         _set_refusal_cutoff(state, now)
-    return state, starts_watch
+    return state, starts_watch or refusals != saved_refusals
 
 
 def _save_state(path: Path, state: UnitRefusals) -> None:
@@ -100,19 +129,19 @@ def _locked_state(folder: Path, member: staff.StaffId, now: float) -> Generator[
         if lock is file_lock.LockResult.BUSY:
             raise BlockingIOError(f"The refusal records for {member} are in use.")
         path = folder / f"{member}.json"
-        state, starts_watch = _read_state(path, now)
+        state, needs_save = _read_state(path, now)
         before = json.dumps(state)
         try:
             yield state
         finally:
-            if starts_watch or json.dumps(state) != before:
+            if needs_save or json.dumps(state) != before:
                 _save_state(path, state)
             for marker in staff.refusal_handoff_paths(member):
                 if marker.name in state["sessions"]:
                     marker.unlink(missing_ok=True)
 
 
-def _label(block: transcripts.ContentBlock) -> str:
+def _tool_command(block: transcripts.ContentBlock) -> ToolCommand:
     fields = block.get("input", {})
     for field in _LABEL_FIELDS:
         if isinstance(value := fields.get(field), str):
@@ -120,8 +149,7 @@ def _label(block: transcripts.ContentBlock) -> str:
             break
     else:
         text = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
-    name = block.get("name") or "Tool"
-    return text if name == "Bash" else f"{name}: {text}"
+    return ToolCommand(tool=block.get("name") or "Tool", text=_limited_command(text))
 
 
 def _classifier_reason(entry: transcripts.TranscriptEntry, block: transcripts.ContentBlock) -> str:
@@ -138,16 +166,16 @@ def _classifier_reason(entry: transcripts.TranscriptEntry, block: transcripts.Co
 def _observe(state: UnitRefusals, position: TranscriptPosition, entry: transcripts.TranscriptEntry,
              member: staff.StaffId, session: str) -> None:
     for block in transcripts.blocks_of(entry):
-        if entry.get("type") == "assistant" and block.get("type") == "tool_use" and (tool := block.get("id")):
-            position["calls"][tool] = _label(block)
+        if entry.get("type") == "assistant" and block.get("type") == "tool_use" and (call_id := block.get("id")):
+            position["calls"][call_id] = _tool_command(block)
         if entry.get("type") != "user" or block.get("type") != "tool_result":
             continue
-        tool = block.get("tool_use_id", "")
-        label = position["calls"].pop(tool, f"Tool call {tool}")
+        call_id = block.get("tool_use_id", "")
+        call = position["calls"].pop(call_id, None)
         reason = _classifier_reason(entry, block)
-        if not tool or not reason:
+        if not call_id or not reason:
             continue
-        identity = f"{member}/{session}/{tool}"
+        identity = f"{member}/{session}/{call_id}"
         if identity in state["resumed"]:
             continue
         try:
@@ -159,10 +187,17 @@ def _observe(state: UnitRefusals, position: TranscriptPosition, entry: transcrip
         at = stamp.timestamp()
         if at <= state["resumed_through"]:
             continue
+        if isinstance(call, str):
+            call = ToolCommand(tool="", text=_limited_command(call))
         if (pending := state["refusals"].get(identity)) is not None:
             pending["at"] = min(pending["at"], at)
+            pending["reason"] = reason
+            if call is not None:
+                pending.update(tool=call["tool"], text=call["text"])
             continue
-        state["refusals"][identity] = PendingRefusal(at=at, label=label, reason=reason)
+        if call is None:
+            call = ToolCommand(tool="", text=_limited_command(f"Tool call {call_id}"))
+        state["refusals"][identity] = PendingRefusal(**call, at=at, reason=reason)
 
 
 def _source_key(path: Path, stat: os.stat_result) -> str:
@@ -354,7 +389,6 @@ def _set_refusal_cutoff(state: UnitRefusals, cutoff: float) -> None:
 class RefusalNotice:
     member: staff.StaffRow
     identity: str
-    refusal: PendingRefusal
     recipient: staff.StaffId
 
 
@@ -378,7 +412,7 @@ def _collect_notices(state: UnitRefusals, member: staff.StaffRow, members: staff
             else:
                 already_sent = any(previous != member.id for previous in notified)
             if not already_sent:
-                notices.append(RefusalNotice(member, identity, refusal, recipient))
+                notices.append(RefusalNotice(member, identity, recipient))
 
 
 def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> None:
@@ -395,11 +429,12 @@ def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> No
             return
         identity = shlex.quote(notice.identity)
         unit = member.name
+        tool_line = f"Tool: {refusal['tool']}\n" if refusal['tool'] not in ("", "Bash") else ""
         words = (
             f"{unit} had a permission refusal.\n\n"
             f"Refusal ID: {notice.identity}\n"
-            f"Command: {notice.refusal['label']}\n"
-            f"Reason: {notice.refusal['reason']}\n\n"
+            f"{tool_line}Command: {refusal['text']}\n"
+            f"Reason: {refusal['reason']}\n\n"
             f"If work continues, run this command in the {unit} session.\n"
             f"{_COMMAND} resumed {identity}\n\n"
             f"If work stops and needs Nate, run this command in the {unit} session.\n"
@@ -530,7 +565,8 @@ def _file_answers(options: RefusalArguments) -> tuple[tuple[str, str], ...]:
         answer, _, effect = value.partition(":")
         if not answer.strip() or not effect.strip() or record_store.has_line_break(value):
             raise ValueError('Use --answer "<answer>: <what it does>" on one line.')
-        if _RUN_WORD.search(effect) and not any(match[1].strip() for match in _ANSWER_CODE.finditer(effect)):
+        if _RUN_WORD.search(effect) and not any(" " in code or "/" in code for code in
+                                               (match[1].strip() for match in _ANSWER_CODE.finditer(effect))):
             raise ValueError(_RUN_ANSWER_HELP)
         answers.append((answer.strip(), effect.strip()))
     return tuple(answers)
@@ -588,14 +624,15 @@ def main(argv: list[str] | None = None) -> int:
             discovery = _discover(state, member, job)
             if command == "pending":
                 for identity, refusal in state["refusals"].items():
-                    print(f"{identity} {refusal['label']}")
+                    prefix = f"{refusal['tool']}: " if refusal['tool'] not in ("", "Bash") else ""
+                    print(f"{identity} {prefix}{refusal['text']}")
             elif command == "file":
                 refusal = state["refusals"].get(options.identity)
                 if refusal is None:
                     raise _unknown_refusal(discovery)
                 draft = update_registration.RefusalQuestion(
-                    options.identity, options.action.strip(), refusal["label"], refusal["reason"],
-                    options.why.strip(), answers)
+                    options.identity, options.action.strip(), refusal["text"], refusal["reason"],
+                    options.why.strip(), answers, tool=refusal["tool"])
                 card = update_registration.file_refusal_question(member, datetime.fromtimestamp(job.now, user_zone()), draft)
                 print(card.item.get("review_id", card.path.stem))
             else:

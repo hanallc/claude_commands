@@ -1536,10 +1536,11 @@ class RefusalQuestion:
     reason: str
     why: str
     answers: tuple[tuple[str, str], ...]
+    tool: str = ""
 
 
 def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQuestion) -> QuestionRecord:
-    """Save one refusal card per refusal ID and file its Studio item."""
+    """Save or update the refusal card and file its Studio item."""
     with staff.slot_operation(asker.id, asker.name):
         members = staff.snapshot()
         current = members.by_id(asker.id)
@@ -1548,8 +1549,18 @@ def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQu
         record = _saved_refusal_question(current.id, draft.identity)
         if record is None:
             owner = refusal_review_owner(current, members)
+            path = record_store.default_question_folder(owner.id) / _refusal_filename(current.id, draft.identity)
+            item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text="", asked_by=current.id,
+                                   permission_refusals=[draft.identity])
             with wrap_question_locks(owner.id, wait=False):
-                record = _save_refusal_question(owner, current, now, draft)
+                record = _save_refusal_question(QuestionRecord(path, owner.id, current.id, item, "open"), current, draft)
+        elif record.status == "open":
+            with wrap_question_locks(record.owner, wait=False):
+                record = _read_refusal_question(record.path, record.owner)
+                if not _covers_refusal(record, current.id, draft.identity):
+                    raise OSError("The saved question has a different refusal ID.")
+                if record.status == "open":
+                    record = _save_refusal_question(record, current, draft)
     file_open_refusal_in_studio(record, members)
     return record
 
@@ -1721,22 +1732,22 @@ def repair_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapsho
         file_open_refusal_in_studio(record, members)
 
 
-def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: datetime,
-                          draft: RefusalQuestion) -> QuestionRecord:
+def _save_refusal_question(record: QuestionRecord, asker: staff.StaffRow, draft: RefusalQuestion) -> QuestionRecord:
     title = f"{asker.name} is stopped: {draft.action}"
     lead = f"The permission check refused this action: {draft.action.removesuffix('.')}."
     console_text.require((title, lead), "list field")
-    command = "\n".join(f"    {line}" for line in draft.command.split("\n"))
-    body = "\n".join((lead, "", command, "",
-                       draft.reason, "", "Why the unit ran the command", "", draft.why,
-                       "", "Answers", "",
-                       *(f"- **{answer}**. {effect}" for answer, effect in draft.answers)))
-    path = record_store.default_question_folder(owner.id) / _refusal_filename(asker.id, draft.identity)
-    item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=title, asked_by=asker.id,
-                           permission_refusals=[draft.identity], question=body)
-    record = QuestionRecord(path, owner.id, asker.id, item, "open")
-    _ = _publish_question(record, wait=False)
-    return record
+    longest = max((len(match[0]) for match in re.finditer(r"`+", draft.command)), default=0)
+    fence = "`" * max(3, longest + 1)
+    tool = (f"Tool: {draft.tool}", "") if draft.tool not in ("", "Bash") else ()
+    body = "\n".join((lead, "", *tool, fence, draft.command, fence, "",
+                       draft.reason, "", "**Why the unit ran it**", "", draft.why,
+                       "", "**Answers**", "",
+                       *(f"- **{answer}**: {effect}" for answer, effect in draft.answers)))
+    if record.item["text"] == title and record.item.get("question") == body:
+        return record
+    saved = replace(record, item={**record.item, "text": title, "question": body})
+    _ = _publish_question(saved, wait=False)
+    return saved
 
 
 class RefusalQuestionClose(Enum):
