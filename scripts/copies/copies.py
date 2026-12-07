@@ -5094,9 +5094,20 @@ def detach_run(arguments: list[str]) -> int | None:
     return None
 
 
+def _descriptor_open(descriptor: int) -> bool:
+    try:
+        _ = os.fstat(descriptor)
+    except OSError:
+        return False
+    return True
+
+
 @contextmanager
-def recorder_source_publication(source: Path) -> Generator[None]:
-    """Use the source hold passed by Verify."""
+def recorder_source_publication(source: Path, *, when_passed: bool = False) -> Generator[None]:
+    """Use the source hold passed by Verify.
+
+    With when_passed, a caller that did not inherit the lease descriptors takes its own names.
+    """
     if str(source) != os.environ.get("COPIES_STEP_SOURCE"):
         yield
         return
@@ -5104,6 +5115,9 @@ def recorder_source_publication(source: Path) -> Generator[None]:
         descriptors = tuple(int(fd) for fd in os.environ.get("COPIES_COMMAND_LEASE_FDS", "").split(",") if fd)
     except ValueError as error:
         raise build_folders.CommandPublicationRefused("invalid command lease descriptors") from error
+    if when_passed and not all(_descriptor_open(fd) for fd in descriptors):
+        yield
+        return
     hold = build_folders.inherited_publication_hold((source,), descriptors)
     with build_folders.borrow_publication_hold(hold), _command_locks(descriptors):
         _ = build_folders.command_publication_hold((source,))
@@ -5128,14 +5142,16 @@ def main(argv: list[str] | None = None) -> int:
             if not args.tree:
                 raise CopyError("hold requires --tree. Run verify.sh again.")
             source = Path(os.path.abspath(Path(args.repo or "").expanduser()))
-            with recorder_source_publication(source):
-                if not args.scratch:
+            if not args.scratch:
+                # A step can run in a systemd scope that did not inherit the run's lease descriptors.
+                with recorder_source_publication(source, when_passed=True):
                     return run_copy_step(source.resolve(), args)
-                with requested_source(source.resolve(), StagedSource(args.tree), NO_MERGE) as checkout:
-                    if command := command_tail(args.command):
-                        return subprocess.run(command, cwd=checkout).returncode
-                    print(checkout, flush=True)
-                    _ = sys.stdin.read(1)
+            with (recorder_source_publication(source),
+                  requested_source(source.resolve(), StagedSource(args.tree), NO_MERGE) as checkout):
+                if command := command_tail(args.command):
+                    return subprocess.run(command, cwd=checkout).returncode
+                print(checkout, flush=True)
+                _ = sys.stdin.read(1)
             return 0
         if args.action == "snapshot-tree":
             source = Path(args.repo or "").expanduser().resolve()
