@@ -192,6 +192,10 @@ class GateStop(Enum):
 class ModuleDidNotRun:
     name: str
 
+    @property
+    def kind(self) -> GateJobKind:
+        return GateJobKind.TYPE_CHECK if self.name == "/".join(gate_record.TYPE_CHECK_JOB) else GateJobKind.TEST_MODULE
+
 
 @dataclass(frozen=True)
 class GateStoppedOnRed:
@@ -235,7 +239,7 @@ class GateRun:
 
     def test_module_paths(self) -> tuple[str, ...]:
         names = tuple(job.name for job in self.jobs if job.kind is GateJobKind.TEST_MODULE)
-        names += tuple(module.name for module in self.unstarted_modules)
+        names += tuple(module.name for module in self.unstarted_modules if module.kind is GateJobKind.TEST_MODULE)
         names += tuple(module.name for module in self.reused_modules)
         return tuple(f"scripts/{name}" for name in names)
 

@@ -853,6 +853,26 @@ class GuestCheckoutTests(unittest.TestCase):
 
 
 class GuestEntryTests(unittest.TestCase):
+    def test_guest_deadline_preserves_a_type_check_that_did_not_start(self) -> None:
+        report = 'time limit: limit 3 s; elapsed 4.000 s; running modules: (none)'
+        check = gate.GateJobResult('types', 'basedpyright', 124, 0, report, killed_for=report,
+                                   kind=GateJobKind.TYPE_CHECK)
+        guest_run = GateRun((check,), 4, 0, time_limit_report=report)
+        request = mac_linux.GuestRequest(attempt='attempt', commit='commit', tree='tree', origin_main='main',
+                                        runner_commit='runner', mode='gate', full=True, selection=[],
+                                        type_dirs=['scripts'], type_checker='', module_time_limit_s=10,
+                                        run_time_limit_seconds=20, jobs=2, unit='fixture')
+        source = mac_linux.CandidateSource('head', 'commit', 'tree', 'main', 'origin', 'runner',
+                                           frozenset(), ModuleCoverage.SUBSET)
+        keys = {key: request[key] for key in ('attempt', 'commit', 'tree', 'origin_main')}
+        result = json.dumps({**keys, 'gate': gate_box.encode_run(guest_run), 'verdict': 'fail'})
+        reply = mac_linux.GuestReply(result, 1, mac_linux.BundleForm.FIRST, mac_linux.BundleReason.FIRST_RUN, '', True)
+        run = mac_linux.reply_run(reply, request, source)
+        self.assertFalse(run.passed)
+        self.assertEqual(run.jobs, ())
+        self.assertEqual(run.test_module_paths(), ())
+        self.assertEqual(run.module_outcomes(), {check.name: ModuleOutcome.DID_NOT_RUN})
+
     def test_guest_result_preserves_only_offered_reuse_with_exact_coverage(self) -> None:
         executed = gate.GateJobResult('fixture', 'test_run.py', 0, 1, '')
         reused = ReusedModule('fixture', 'test_reused.py', 'previous', '6:' + 'a' * 64)

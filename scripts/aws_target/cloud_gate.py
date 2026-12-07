@@ -2047,13 +2047,14 @@ def validate_run_modules(run: gate.GateRun, request: dict[str, object]) -> None:
     """Accept each requested module once, and one type check only when the request names type_dirs."""
     tests = [job for job in run.jobs if job.kind is gate.GateJobKind.TEST_MODULE]
     checks = [job for job in run.jobs if job.kind is gate.GateJobKind.TYPE_CHECK]
+    waiting_checks = sum(job.kind is gate.GateJobKind.TYPE_CHECK for job in run.unstarted_modules)
     modules = run.test_module_paths()
-    if (len(tests) + len(checks) != len(run.jobs) or len(checks) > (1 if request.get('type_dirs') else 0)
+    if (len(tests) + len(checks) != len(run.jobs) or len(checks) + waiting_checks > (1 if request.get('type_dirs') else 0)
             or len(modules) != len(set(modules)) or set(modules) != set(cast(list[str], request['modules']))):
         raise ValueError('The result has a different module list')
-    executed = {(job.kind, job.name) for job in run.executions}
-    if any((job.kind, job.name) not in executed for job in run.jobs):
-        raise ValueError('The result lists a job without an execution')
+    executed = {(job.kind, job.suite, job.module): (job.returncode, job.outcome) for job in run.executions}
+    if any(executed.get((job.kind, job.suite, job.module)) != (job.returncode, job.outcome) for job in run.jobs):
+        raise ValueError('The result lists a job without an execution that matches its status')
     if run.reused_modules:
         offered: set[gate_record.ReusedModule] = {
             gate_record.reused_module(row) for row in ledger.rows(request, 'module_passes')
@@ -2068,9 +2069,10 @@ def validate_run_modules(run: gate.GateRun, request: dict[str, object]) -> None:
 def result_record(row: dict[str, object], run: gate.GateRun) -> dict[str, object]:
     """Remove the old placeholder rows for modules that did not start."""
     record = ledger.mapping(row['record'])
-    if not run.deadline_waiting or 'deadline_waiting' in ledger.mapping(row['gate']):
+    old_reply = 'deadline_waiting' not in ledger.mapping(row['gate'])
+    waiting = {module.name for module in run.deadline_waiting if old_reply or module.kind is gate.GateJobKind.TYPE_CHECK}
+    if not waiting:
         return record
-    waiting = {module.name for module in run.deadline_waiting}
     modules = [module for module in ledger.rows(record, 'modules')
                if not (f"{module.get('suite')}/{module.get('module')}" in waiting
                        and module.get('status') == 124 and module.get('wall_s') == 0)]

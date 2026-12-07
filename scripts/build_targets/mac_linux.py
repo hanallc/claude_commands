@@ -3447,6 +3447,7 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
     if len(modules) != len(source.modules) or frozenset(modules) != source.modules:
         raise GuestUnavailable('the guest result has a different module list')
     type_jobs = tuple((job.kind, job.suite, job.module) for job in run.jobs if job.kind is not GateJobKind.TEST_MODULE)
+    type_jobs += tuple((job.kind, *TYPE_CHECK_JOB) for job in run.deadline_waiting if job.kind is GateJobKind.TYPE_CHECK)
     expected = ((GateJobKind.TYPE_CHECK, *TYPE_CHECK_JOB),) if request['type_dirs'] else ()
     if type_jobs != expected:
         raise GuestUnavailable('the guest result has a different type-check job list')

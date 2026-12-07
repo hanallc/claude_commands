@@ -62,7 +62,7 @@ from scripts.build_targets import target_config
 from scripts.production import affected_modules
 from scripts.production import change_review, gate, nightly_run
 from scripts.production.gate_modules import GateRefused
-from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRun
+from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRun, ModuleDidNotRun
 from scripts.production.gate_test_support import nightly_child_checkout
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
@@ -4195,6 +4195,24 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         incomplete = replace(run, executions=executions)
                         cloud_gate.validate_result({**row, 'gate': gate_box.encode_run(incomplete)}, request)
 
+    def test_aws_pass_requires_a_matching_final_execution(self) -> None:
+        passed = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, '')
+        failed = replace(passed, returncode=1)
+        timed_out = replace(passed, returncode=124, killed_for='time limit: fixture')
+        row = self.result()
+        for executions in ((failed,), (timed_out,), (replace(timed_out, returncode=0),),
+                           (replace(passed, memory_stopped=True),), (passed, timed_out)):
+            with self.subTest(executions=executions):
+                run = gate.GateRun((passed,), 1, 2, executions=executions)
+                record = gate_box.completion_record(run, 'attempt', 'commit', 'tree', 'fixture-guest',
+                                                    self.now, self.now + 1, 'gate')
+                with self.assertRaisesRegex(ValueError, 'execution that matches its status'):
+                    cloud_gate.validate_result({**row, 'gate': gate_box.encode_run(run), 'record': record}, self.request)
+        rerun = gate.GateRun((passed,), 2, 2, executions=(failed, passed))
+        record = gate_box.completion_record(rerun, 'attempt', 'commit', 'tree', 'fixture-guest',
+                                            self.now, self.now + 2, 'gate')
+        cloud_gate.validate_result({**row, 'gate': gate_box.encode_run(rerun), 'record': record}, self.request)
+
     def test_missing_final_log_allows_local_fallback(self) -> None:
         self.fake.has_log = False
         self.assertEqual(self.execute()['status'], 'fallback')
@@ -4727,6 +4745,31 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         real, = ledger.rows(saved, 'modules')
         self.assertEqual((real['module'], real['status']), ('test_busy.py', 124))
         self.assertTrue(real['log'])
+
+    def test_aws_deadline_accepts_an_unstarted_type_check_without_an_attempt(self) -> None:
+        report = 'time limit: limit 3 s; elapsed 4.000 s; running modules: (none)'
+        waiting = ModuleDidNotRun('fixture/test_waiting.py')
+        check = gate.GateJobResult(*gate_record.TYPE_CHECK_JOB, 124, 0, report, killed_for=report,
+                                   kind=gate.GateJobKind.TYPE_CHECK)
+        legacy = gate.GateRun((check,), 4, 0, time_limit_report=report, deadline_waiting=(waiting,))
+        record = gate_box.completion_record(legacy, 'attempt', 'commit', 'tree', 'fixture-guest',
+                                            self.now, self.now + 4, 'gate')
+        row = {**self.result(1), 'gate': gate_box.encode_run(legacy), 'record': record}
+        request = {**self.request, 'modules': ['scripts/fixture/test_waiting.py'], 'type_dirs': ['scripts']}
+        cloud_gate.validate_result(row, request)
+        with self.assertRaisesRegex(ValueError, 'complete verdict'):
+            cloud_gate.validate_result({**row, 'verdict': 'pass'}, request)
+        with self.assertRaisesRegex(ValueError, 'different module list'):
+            cloud_gate.validate_result(row, {**request, 'type_dirs': []})
+        run = gate_box.decode_run(row['gate'])
+        self.assertFalse(run.passed)
+        self.assertEqual(run.jobs, ())
+        self.assertEqual(run.executions, ())
+        self.assertEqual(run.module_outcomes()[check.name], 'did-not-run')
+        self.assertEqual(gate_box.decode_run(gate_box.encode_run(run)), run)
+        cloud_gate.import_record(self.folder, row)
+        saved, = store.locked_rows(store.host_file('aws', self.now))
+        self.assertEqual(saved['modules'], [])
 
     def test_import_retries_after_append_without_appending_again(self) -> None:
         destination = store.host_file('aws', self.now)

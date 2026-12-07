@@ -1221,7 +1221,7 @@ def encode_run(run: object) -> dict[str, object]:
     unstarted = run.unstarted_modules
     for item in unstarted:
         suite, module = item.name.split('/', 1)
-        skipped_job = GateJobResult(suite, module, 124, 0, '', killed_for='module did not run')
+        skipped_job = GateJobResult(suite, module, 124, 0, '', killed_for='module did not run', kind=item.kind)
         jobs.append({**encode_job(skipped_job), 'did_not_run': True})
     executions = ({} if not unstarted and run.executions == run.jobs
                   else {'executions': [encode_job(job) for job in run.executions]})
@@ -1306,30 +1306,35 @@ def decode_run(value: object) -> GateRun:
     if placeholders:
         names = {result.name for result in placeholders}
         if ('executions' not in row or len(names) != len(placeholders) or names != set(waiting).union(skipped)
-                or any(result.kind is not GateJobKind.TEST_MODULE or result.seconds != 0 or result.returncode != 124
+                or any(result.kind is not ModuleDidNotRun(result.name).kind or result.seconds != 0 or result.returncode != 124
                        or not isinstance(result.wall_clock, gate_record.WallClockNotRecorded)
                        for result in placeholders)):
             raise ValueError('The result has a different module list')
     report = str(row.get('time_limit_report', ''))
-    if report and 'deadline_waiting' not in row:
+    if report:
         running = set(report.split('\n', 1)[0].partition('running modules: ')[2].split(', '))
+        legacy_modules = 'deadline_waiting' not in row
 
         def placeholder(result: GateJobResult) -> bool:
-            return (result.kind is GateJobKind.TEST_MODULE and result.returncode == 124 and result.seconds == 0
+            # Older boxes list an unstarted type check even when they send deadline_waiting.
+            legacy_job = (result.kind is GateJobKind.TYPE_CHECK and (result.suite, result.module) == gate_record.TYPE_CHECK_JOB
+                          or legacy_modules and result.kind is GateJobKind.TEST_MODULE)
+            return (legacy_job and result.returncode == 124 and result.seconds == 0
                     and result.killed_for.startswith('time limit:') and result.name not in running
                     and isinstance(result.wall_clock, gate_record.WallClockNotRecorded))
 
         started = {result.name for result in executions if not placeholder(result)}
-        waiting = tuple(result.name for result in jobs if placeholder(result) and result.name not in started)
-        jobs = tuple(result for result in jobs if result.name not in waiting)
-        executions = tuple(result for result in executions if result.name not in waiting)
+        legacy_waiting = tuple(result.name for result in jobs if placeholder(result) and result.name not in started)
+        waiting += legacy_waiting
+        jobs = tuple(result for result in jobs if result.name not in legacy_waiting)
+        executions = tuple(result for result in executions if result.name not in legacy_waiting)
     attempted = {result.name for result in (*jobs, *executions)}
     reused = reused_module_results(row)
     reused_names = {module.name for module in reused}
     if (len(reused_names) != len(reused) or reused_names.intersection(attempted)
             or reused_names.intersection(waiting) or reused_names.intersection(skipped)):
         raise ValueError('The result has an invalid list of reused modules')
-    if waiting and (not row.get('time_limit_report') or attempted.intersection(waiting)):
+    if waiting and (not row.get('time_limit_report') or len(waiting) != len(set(waiting)) or attempted.intersection(waiting)):
         raise ValueError('The result has an invalid list of modules at the deadline')
     red_stop: GateStop | GateStoppedOnRed = GateStop.NO_CONFIRMED_RED
     if 'stopped_on_red' in row:
