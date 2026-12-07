@@ -25,7 +25,7 @@ from scripts.for_you.action import (
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
-from scripts.production import producer_map, record_store, staff, update_registration
+from scripts.production import record_store, staff, update_registration
 from scripts.rebuild import need
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
@@ -321,6 +321,8 @@ def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot) -> 
     """Find the requester and the staff above it for the action card."""
     chain = [requester]
     if requester.kind in ("unit", "showrunner"):
+        from scripts.production import producer_map
+
         showrunner = producer_map.showrunner_of(requester, members)
         if showrunner.id != requester.id:
             chain.append(showrunner)
