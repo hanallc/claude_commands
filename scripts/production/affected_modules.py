@@ -1218,7 +1218,7 @@ def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository,
             return (path for path in changed if path == prefix or path.startswith(prefix + "/"))
 
 
-MODULE_INPUT_VERSION: Final = 4
+MODULE_INPUT_VERSION: Final = 5
 MODULE_RUNNER_FILES: Final = (
     "scripts/aws_target/gate_box.py",
     "scripts/lib/py",
@@ -1355,6 +1355,10 @@ def module_input_key(candidate: ModuleInputTree | UnknownModuleInput, module: st
             try:
                 source = conf_reads.parse_input(row)
             except (ValueError, RecursionError):
+                return unknown
+            # An isolated child can use fixture defaults without loading the audit hook.
+            if (source.location == "repository" and source.path == f"config/{source.stem}.conf"
+                    and source.policy.directory_set and not source.policy.repository_fallback):
                 return unknown
             if source.policy != policy or candidate.config_source_hash(source) != source.digest:
                 return unknown

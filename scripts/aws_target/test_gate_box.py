@@ -32,7 +32,7 @@ from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.process_stat import process_fields
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import gate
+from scripts.production import affected_modules, gate
 from scripts.production.gate_routes import GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome
 from scripts.test_times import gate_record, module_run
 
@@ -63,7 +63,7 @@ class GateBoxTests(unittest.TestCase):
                 expected = shlex.quote(f"{sha256(controller).hexdigest()} {sha256(guest.encode()).hexdigest()}")
                 self.assertIn(f"export GATE_CONTROLLER_INPUTS={expected}", session)
 
-    def test_module_tool_profile_uses_the_boot_profile_order(self) -> None:
+    def test_ordinary_aws_builds_a_module_key_without_basedpyright(self) -> None:
         script = gate_box.user_data({'step': 'size'}, 'f' * 40, 20, 5, 1800)
         session = trial_tests.boot_session(script)
         self.assertIn('export GATE_NIX_TOOL_PROFILE="$system_profile $tool_folders $tool_outputs"', session)
@@ -76,7 +76,7 @@ class GateBoxTests(unittest.TestCase):
         launcher = module_run.LauncherIdentity("scripts/lib/py", sha256((repo / "scripts/lib/py").read_bytes()).hexdigest())
         interpreter = Path(sys.executable).resolve()
         identity = module_run.LauncherIdentity(str(interpreter), sha256(interpreter.read_bytes()).hexdigest())
-        expected = module_run.ModuleToolProfile(host, module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141"),
+        expected = module_run.ModuleToolProfile(host, module_run.ModuleToolVersions("3.13", "2.51", "22", "141"),
                                                profile, launcher, identity, controller)
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = (folder / "python3-3.12").write_text(str(interpreter) + "\n")
@@ -87,8 +87,12 @@ class GateBoxTests(unittest.TestCase):
                   subprocess.CompletedProcess([], 0, f"{interpreter}\n3.13\n", ""),
                   *(subprocess.CompletedProcess([], 0, version, "") for version in expected.versions[1:]),
               ]) as probe):
-            self.assertEqual(gate_box.aws_module_tool_profile(repo), expected)
-            self.assertEqual(probe.call_count, 6)
+            actual = gate_box.aws_module_tool_profile(repo)
+            self.assertEqual(actual, expected)
+            self.assertEqual(probe.call_count, 5)
+        tree = affected_modules.ModuleInputTree.read(repo, "HEAD", repo / "config")
+        key = affected_modules.module_input_key(tree, "scripts/aws_target/test_gate_box.py", [], [], actual)
+        self.assertIsInstance(key, affected_modules.ModuleInputKey)
         with (mock.patch.dict(os.environ, {**environment, "GATE_NIX_TOOL_PROFILE": "/nix/store/a-system /usr/bin"}),
               mock.patch.object(subprocess, "run") as probe):
             self.assertIs(gate_box.aws_module_tool_profile(repo), module_run.UnknownModuleInput.UNKNOWN)

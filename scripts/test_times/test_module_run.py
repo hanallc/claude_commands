@@ -107,7 +107,6 @@ class ModuleToolProfileTests(unittest.TestCase):
         repo = RUNNER.parents[2]
         tools = {
             "git": "git version 2.51.0",
-            "/fixture/checker": "basedpyright 1.31.0",
             "node": "v22.0.0",
             "google-chrome": "Chromium 141.0.0",
         }

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -653,6 +653,29 @@ def write_gate_run(run: GateRun, executions: Sequence[Execution]) -> None:
             if "boot_id" in run:
                 end["boot_id"] = run["boot_id"]
             write_gate_folder_event(end, report_failure=False)
+
+
+def write_pass_invalidations(executions: Iterable[Execution]) -> None:
+    """Record red module keys from a run without a timing record."""
+    failures: set[tuple[str, str, str]] = set()
+    for job in executions:
+        if (job.status and not job.stop_reason and not job.restart and isinstance(job.times, dict)
+                and (key := job.times.get("input_key")) is not None and valid_module_key(key)):
+            failures.add((job.suite, job.module, key))
+    if not failures:
+        return
+    try:
+        from scripts.buildlog import record, store
+
+        epoch = time.time()
+        host = store.host_name()
+        store.append_line(store.host_file(host, epoch), {
+            "kind": "module_pass_invalidation", "v": record.RECORD_VERSION, "id": record.new_id(host, epoch),
+            "modules": [{"suite": suite, "module": module, "input_key": key}
+                        for suite, module, key in sorted(failures)],
+        })
+    except Exception as error:
+        report_not_written(error, record_name="module pass invalidation")
 
 
 def write_gate_folder_event(event: GateFolderStart | GateFolderEnd, *, report_failure: bool = True) -> None:

@@ -2349,11 +2349,29 @@ def kept_jobs(request: dict[str, object]) -> tuple[gate.GateJobResult, ...]:
 def join_kept_passes(request: dict[str, object], run: gate.GateRun,
                      record: dict[str, object]) -> tuple[gate.GateRun, dict[str, object]]:
     """Add the lost boxes' passed modules to the run and to its buildlog record."""
+    if not request.get(LOST_BOXES):
+        return run, record
+
+    def forget_key(job: gate.GateJobResult) -> gate.GateJobResult:
+        if not isinstance(job.times, dict) or 'input_key' not in job.times:
+            return job
+        times = job.times.copy()
+        _ = times.pop('input_key')
+        return replace(job, times=times)
+
+    # A lost box can have failed attempts without a result.
+    modules: list[gate_record.ModuleRun] = []
+    for module in cast(list[gate_record.ModuleRun], record['modules']):
+        saved = module.copy()
+        _ = saved.pop('input_key', None)
+        _ = saved.pop('reuse_evidence', None)
+        modules.append(saved)
+    record = {**record, 'modules': modules}
+    run = replace(run, jobs=tuple(map(forget_key, run.jobs)), executions=tuple(map(forget_key, run.executions)))
     kept = kept_jobs(request)
     if not kept:
         return run, record
     joined = replace(run, jobs=kept + run.jobs, executions=kept + (run.executions or run.jobs))
-    modules = cast(list[gate_record.ModuleRun], record['modules'])
     added = gate_record.module_runs(gate_box.execution_records(gate.GateRun(kept, 0.0, 0.0)), gate_record.slow_test_s())
     suites = cast(list[dict[str, object]], record.get('suites', []))
     named = {str(suite['suite']) for suite in suites}

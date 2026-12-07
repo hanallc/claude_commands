@@ -57,7 +57,7 @@ from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import affected_modules, change_review, gate, promotion, staff
 from scripts.production.gate_modules import GateRefused, discover_test_modules
-from scripts.production.gate_routes import ModuleOutcome
+from scripts.production.gate_routes import ModuleOutcome, NoGateRecord
 from scripts.production.test_change_review import ProducerFixture
 from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_member, fixture_unit_location, isolated_source_readers, isolated_staff_file, source_environment,
@@ -937,7 +937,7 @@ class GateModuleKeyTests(unittest.TestCase):
             _ = subprocess.run(["git", "-C", str(repo), *argv], capture_output=True, check=True)
         checked = gate.head_test_tree(repo)
         profile = module_run.ModuleToolProfile(
-            module_run.ModuleHostKind.LOCAL, module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141"),
+            module_run.ModuleHostKind.LOCAL, module_run.ModuleToolVersions("3.13", "2.51", "22", "141"),
             python_launcher=module_run.LauncherIdentity("scripts/lib/py", "a" * 64),
             python_interpreter=module_run.LauncherIdentity("/bin/python", "b" * 64),
         )
@@ -946,14 +946,23 @@ class GateModuleKeyTests(unittest.TestCase):
                                          "config_reads": [], "used_reads": ["first.txt"]}
         second: gate_record.ModuleTimes = {**first, "used_reads": ["second.txt"]}
         jobs = [gate.GateJobResult("demo", "test_example.py", 0, 1, "", times=times) for times in (first, second)]
-        gate.keep_gate_module_keys(repo, checked, profile, jobs)
+        tree = affected_modules.ModuleInputTree.read(repo, checked.tree, repo / "config")
+        assert isinstance(tree, affected_modules.ModuleInputTree)
+        watch = module_run.ChildReadWatch(repo, checkout_folders=tree.parents)
+        self.addCleanup(watch.close)
+        gate.keep_gate_module_keys(repo, checked, profile, jobs, candidate=tree, watch=watch)
         self.assertTrue(gate_record.valid_module_key(first.get("input_key")))
         self.assertTrue(gate_record.valid_module_key(second.get("input_key")))
         self.assertNotEqual(first.get("input_key"), second.get("input_key"))
 
         _ = first.pop("input_key")
-        _ = (repo / "first.txt").write_text("changed\n")
-        gate.keep_gate_module_keys(repo, checked, profile, jobs[:1])
+        watched = repo / "first.txt"
+        committed = watched.read_bytes()
+        _ = watched.write_text("changed\n")
+        self.assertEqual(watched.read_text(), "changed\n")
+        _ = watched.write_bytes(committed)
+        self.assertEqual(gate.clean_test_tree(repo), checked)
+        gate.keep_gate_module_keys(repo, checked, profile, jobs[:1], candidate=tree, watch=watch)
         self.assertNotIn("input_key", first)
 
 
@@ -965,6 +974,28 @@ class DirectGatePlacementTests(unittest.TestCase):
                             "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
                             "commit", "-qm", "Fixture", "--allow-empty"], check=True)
         return source
+
+    def test_named_mac_linux_red_records_only_pass_invalidations(self) -> None:
+        source = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        assignment = placed("mac-linux").assignment
+        times: gate_record.ModuleTimes = {
+            "wall_s": 1, "cpu_s": 1, "tests_s": 0, "tests_run": 0, "failures": 1, "errors": 0, "skipped": 0,
+            "tests": [], "input_key": "5:" + "a" * 64,
+        }
+        job = gate.GateJobResult("fixture", "test_example.py", 1, 1, "red", times=times)
+        run = gate.GateRun((job,), 1, 0, executions=(job,))
+        invalidated: list[gate_record.Execution] = []
+        with (mock.patch.object(conf, "read", return_value=mock.Mock(value=mock.Mock(return_value=True))),
+              mock.patch.object(gate, "read_gate_checkout", return_value=("fixture-tree", set())),
+              mock.patch.object(mac_linux, "route", return_value=run) as route,
+              mock.patch.object(gate_record, "write_pass_invalidations", side_effect=invalidated.extend),
+              mock.patch.object(gate_record, "write_gate_run") as write_run,
+              redirect_stderr(io.StringIO())):
+            result = gate.run_gate_suites(source, target=gate.MacLinuxAssignment(assignment), named=(job.name,))
+        self.assertFalse(result.passed)
+        self.assertIsInstance(cast(object, route.call_args.kwargs["record"]), NoGateRecord)
+        self.assertEqual(invalidated, [job.execution_record()])
+        write_run.assert_not_called()
 
     def admission(self, source: Path, command: tuple[str, ...], *, target: str = "mac-linux"
                   ) -> first_step.FirstStepAdmission:

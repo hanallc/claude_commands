@@ -1801,17 +1801,21 @@ def gate_module_tool_profile(repo: Path, location: GateSuiteLocation
 
 def keep_gate_module_keys(repo: Path, tested: CleanTestTree | UnrecordableTestTree,
                           profile: module_run.ModuleToolProfile | module_run.UnknownModuleInput,
-                          executions: Sequence[GateJobResult]) -> None:
+                          executions: Sequence[GateJobResult], *,
+                          candidate: affected_modules.ModuleInputTree, watch: module_run.ChildReadWatch,
+                          red_only: bool = False) -> None:
     if not isinstance(tested, CleanTestTree) or isinstance(profile, module_run.UnknownModuleInput):
         return
     try:
-        if clean_test_tree(repo) != tested:
+        watch.drain()
+        if not watch.complete or clean_test_tree(repo) != tested:
             return
-        candidate = affected_modules.ModuleInputTree.read(repo, tested.tree, conf.directory())
         with cancellation.deferred_stops():
             for job in executions:
                 cancellation.check()
                 if job.kind is not GateJobKind.TEST_MODULE or not isinstance(job.times, dict):
+                    continue
+                if red_only and not job.returncode:
                     continue
                 key = affected_modules.module_input_key(candidate, f"scripts/{job.name}", job.times.get("used_reads"),
                                                          job.times.get("config_reads"), profile)
@@ -2363,11 +2367,16 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     if hold is not None:
         hold.wait_until_free()
     box_gate = isinstance(suite_location, GateBoxParent)
-    record_box = box_gate and isinstance(selected, SelectedModules) and bool(os.environ.get("GATE_CONTROLLER_INPUTS"))
+    record_box = box_gate and isinstance(selected, (SelectedModules, NamedModules)) and bool(os.environ.get("GATE_CONTROLLER_INPUTS"))
     record_guest = isinstance(suite_location, MacLinuxGuestGateParent)
-    if not named and (shared or record_box or record_guest):
+    if shared or record_box or record_guest:
         try:
-            tested_tree = clean_test_tree(repo)
+            # The remote runners check out a synthetic commit for a dirty source tree.
+            subject = checked_git(repo, "show", "-s", "--format=%s", "HEAD") if record_box or record_guest else ""
+            if subject in {"Cloud gate snapshot", "Mac Linux gate snapshot"}:
+                tested_tree = UnrecordableTestTree("remote snapshot of a dirty checkout")
+            else:
+                tested_tree = clean_test_tree(repo)
         except (GateRefused, OSError) as error:
             tested_tree = UnrecordableTestTree(str(error))
             print(f"Test tree unavailable; tests cannot be reused or recorded: {str(error).replace(chr(10), '; ')}", flush=True)
@@ -2408,9 +2417,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 if isinstance(selection, AffectedSelection):
                     selected_paths = set(selection.modules)
                     modules = [(suite, path) for suite, path in modules if path in selected_paths]
-    record_inputs = sys.platform == "linux" and not named and not reused and bool(modules) and (
-        shared or record_box or record_guest)
+    record_attempts = sys.platform == "linux" and not reused and bool(modules) and (shared or record_box or record_guest)
     tool_profile: module_run.ModuleToolProfile | module_run.UnknownModuleInput = module_run.UnknownModuleInput.UNKNOWN
+    input_tree: affected_modules.ModuleInputTree | module_run.UnknownModuleInput = module_run.UnknownModuleInput.UNKNOWN
+    checkout_watch: module_run.ChildReadWatch | None = None
+    record_inputs = False
     module_progress = machine.module_progress if isinstance(machine, WholeMachine) else None
 
     def print_module_record(line: str) -> None:
@@ -2545,7 +2556,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
             yield
             waited = hold.seconds if hold is not None else 0.0
             elapsed = time.monotonic() - began - (waited - initial_hold_seconds)
-            keep_gate_module_keys(repo, tested_tree, tool_profile, executions)
+            if record_inputs and isinstance(input_tree, affected_modules.ModuleInputTree) and checkout_watch is not None:
+                keep_gate_module_keys(repo, tested_tree, tool_profile, executions, candidate=input_tree,
+                                      watch=checkout_watch, red_only=named)
+            if named and shared:
+                gate_record.write_pass_invalidations(job.execution_record() for job in executions)
             status = int(not suite_result().passed)
             record(status, aborted=False)
         except BaseException:
@@ -2571,7 +2586,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
            if isinstance(suite_location, MacLinuxGuestGateParent) else nullcontext()),
           (build_folders.verified_guest_removal_root(gate_parent, (gate_info.st_dev, gate_info.st_ino))
            if gate_info is not None else nullcontext()),
-          (gate_recovery(repo) if shared else private_gate_recovery(repo, gate_parent)) as recovery, record_suite(),
+          (gate_recovery(repo) if shared else private_gate_recovery(repo, gate_parent)) as recovery,
+          ExitStack() as input_watches, record_suite(),
           gate_temporary(recovery, folder_tool, gate_parent) as temporary,
           ExitStack() as module_folders,
           admission_client.declared_step(plan),
@@ -2579,14 +2595,26 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
            gate_reservation(repo, temporary, hold_check, type_dirs=type_dirs, mode=mode) if needs_shared_slots
            else nullcontext(None)) as reservation,
           (cpu_pool_scope() if needs_shared_slots else nullcontext(NoSharedCPU())) as cpu_pool):
-        if record_inputs and isinstance(tested_tree, CleanTestTree):
+        if record_attempts and isinstance(tested_tree, CleanTestTree):
             tool_profile = gate_module_tool_profile(repo, suite_location)
         # The wall time and the time limit start here, after the queue admits the gate.
         began = time.monotonic()
         started_at = datetime.now(UTC).timestamp()
         deadline = began + time_limit.seconds if isinstance(time_limit, gate_record.GateTimeLimit) else float("inf")
         initial_hold_seconds = hold.seconds if hold is not None else 0.0
+        compile_bytecode(repo)
+        if isinstance(tested_tree, CleanTestTree) and isinstance(tool_profile, module_run.ModuleToolProfile):
+            input_tree = affected_modules.ModuleInputTree.read(repo, tested_tree.tree, conf.directory())
+            if isinstance(input_tree, affected_modules.ModuleInputTree):
+                try:
+                    checkout_watch = module_run.ChildReadWatch(input_tree.repository, checkout_folders=input_tree.parents)
+                    _ = input_watches.callback(checkout_watch.close)
+                    record_inputs = checkout_watch.complete and clean_test_tree(repo) == tested_tree
+                except (GateRefused, OSError) as error:
+                    print(f"Module reads unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
         environment = {**os.environ, "TMPDIR": str(temporary), "BUILDLOG_CALLER": mode.value}
+        _ = environment.pop(module_run.RECORD_USED_READS, None)
+        _ = environment.pop(module_run.RECORD_MODULE_INPUTS, None)
         if record_inputs:
             environment.update({module_run.RECORD_USED_READS: "1", module_run.RECORD_MODULE_INPUTS: "1"})
         if placed:
@@ -2594,7 +2622,6 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         elif reservation is not None:
             environment = reservation.child_environment(environment)
         _ = environment.pop("PYTHONPATH", None)
-        compile_bytecode(repo)
         # A prefix hides the bytecode beside each source and the compiled standard library.
         _ = environment.pop("PYTHONPYCACHEPREFIX", None)
         types_python = typecheck_python() if type_dirs else ""
@@ -2864,7 +2891,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 with cancellation.deferred_stops():
                     for job in running:
                         cancellation.check()
-                        if record_inputs and job.kind is GateJobKind.TEST_MODULE:
+                        if record_attempts and not named and job.kind is GateJobKind.TEST_MODULE:
                             executions.append(GateJobResult(
                                 job.suite, job.module, job.process.returncode or 124, time.monotonic() - job.started, "",
                                 killed_for=job.killed_for or "gate stopped before the module finished",
@@ -5045,6 +5072,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             raise MacLinuxTookNoRun(f"Mac Linux guest took no run: {outcome.reason}")
         first_failures = {job.name: job for job in reversed(outcome.executions)
                           if job.kind is GateJobKind.TEST_MODULE and job.returncode and not job.restart}
+        if named and isinstance(record, NoGateRecord):
+            gate_record.write_pass_invalidations(job.execution_record() for job in outcome.executions or outcome.jobs)
         outcomes = outcome.module_outcomes()
         for job in outcome.jobs:
             if (outcomes.get(job.name) is ModuleOutcome.FLAKE

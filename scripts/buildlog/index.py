@@ -549,6 +549,11 @@ TABLES: dict[str, tuple[list[Column], str, str]] = {
         "PRIMARY KEY (run_id, suite, module, attempt, test)",
         "per-test rows of a gate module, kept only for tests that failed or took at least slow_test_s (config/test_times.conf)",
     ),
+    "module_pass_invalidations": (
+        [("suite", "TEXT", "test suite"), ("module", "TEXT", "test module"),
+         ("input_key", "TEXT", "key of the failed inputs"), ("src", "TEXT", "source file")],
+        "PRIMARY KEY (suite, module, input_key, src)", "module keys that failed outside a gate timing record",
+    ),
     "ssh_attempts": (SSH_ATTEMPT_COLUMNS, "", "SSH attempts, including retained capacity after completion"),
     "queue_bumps": (QUEUE_BUMP_COLUMNS, "", "one row per user or session move to the head of the memory queue"),
     "mac_idle": (MAC_IDLE_COLUMNS, "", "one Mac idle case per cause per verify call; actions keep the call as the test owner"),
@@ -581,6 +586,9 @@ VIEWS: dict[str, tuple[str, str]] = {
         """SELECT m.run_id, m.suite, m.module, m.input_key, m.started_at, m.config_reads, m.used_reads_set
 FROM gate_modules AS m
 WHERE m.reuse_evidence = 'clean'
+AND NOT EXISTS (
+    SELECT 1 FROM module_pass_invalidations AS bad
+    WHERE bad.suite = m.suite AND bad.module = m.module AND bad.input_key = m.input_key)
 AND NOT EXISTS (
     SELECT 1 FROM gate_modules AS bad
     WHERE bad.suite = m.suite AND bad.module = m.module AND bad.reuse_evidence = 'unstable')
@@ -1147,6 +1155,15 @@ def nextest_gpu_class(connection: sqlite3.Connection, step_id: str,
     return NextestGpuClass.UNKNOWN
 
 
+def add_module_pass_invalidation(connection: sqlite3.Connection, record: dict[str, object], src: str) -> None:
+    from scripts.test_times.gate_record import valid_module_key
+
+    for module in entries(record, "modules"):
+        suite, name, key = (module.get(field) for field in ("suite", "module", "input_key"))
+        if isinstance(suite, str) and suite and isinstance(name, str) and name and valid_module_key(key):
+            insert(connection, "module_pass_invalidations", {"suite": suite, "module": name, "input_key": key, "src": src})
+
+
 def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src: str, host_folder: Path,
                  verified_read_sets: VerifiedReadSets) -> None:
     """Replace a gate run and all its suite, module, and test rows."""
@@ -1312,7 +1329,8 @@ def add_ssh_attempt(connection: sqlite3.Connection, record: dict[str, object], s
 
 
 ADDERS = {"gate_run": add_gate_run, "ssh_attempt": add_ssh_attempt, "queue_bump": add_queue_bump, "mac_idle": add_mac_idle, "hold_build": add_hold_build, "hold_event": add_hold_event, "step": add_step, "call": add_call, "ci_run": add_ci_run, "sample": add_sample,
-          "memory_snapshot": add_memory_snapshot, "sccache_sample": add_sccache_sample}
+          "memory_snapshot": add_memory_snapshot, "sccache_sample": add_sccache_sample,
+          "module_pass_invalidation": add_module_pass_invalidation}
 
 
 def forget(connection: sqlite3.Connection, src: str) -> None:

@@ -111,7 +111,6 @@ class ModuleHostKind(StrEnum, metaclass=_ModuleHostKindType):
 class ModuleToolVersions(NamedTuple):
     python: str
     git: str
-    basedpyright: str
     node: str
     chromium: str
 
@@ -197,7 +196,7 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
     if (overrides.intersection(os.environ) or not _known_nix_profile(host, nix_profile)
             or (host is ModuleHostKind.AWS and (controller is None or not controller.complete()))):
         return UnknownModuleInput.UNKNOWN
-    commands = ("git", os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "node", "google-chrome")
+    commands = ("git", "node", "google-chrome")
     try:
         root = repo.resolve()
         python = root / "scripts/lib/py"
@@ -441,14 +440,27 @@ RECORD_USED_READS: Final = "RECORD_USED_READS"
 RECORD_MODULE_INPUTS: Final = "RECORD_MODULE_INPUTS"
 TIMES_KEY: Final = "used_reads"
 
-IN_MOVED_TO: Final = 0x00000080
+IN_MODIFY: Final = 0x00000002
+IN_ATTRIB: Final = 0x00000004
+IN_CLOSE_WRITE: Final = 0x00000008
 IN_CLOSE_NOWRITE: Final = 0x00000010
+IN_MOVED_FROM: Final = 0x00000040
+IN_MOVED_TO: Final = 0x00000080
 IN_CREATE: Final = 0x00000100
+IN_DELETE: Final = 0x00000200
+IN_DELETE_SELF: Final = 0x00000400
+IN_MOVE_SELF: Final = 0x00000800
+IN_UNMOUNT: Final = 0x00002000
 IN_Q_OVERFLOW: Final = 0x00004000
+IN_DONT_FOLLOW: Final = 0x02000000
 IN_ISDIR: Final = 0x40000000
 IN_NONBLOCK: Final = os.O_NONBLOCK
 IN_CLOEXEC: Final = os.O_CLOEXEC
 WATCH_MASK: Final = IN_CLOSE_NOWRITE | IN_CREATE | IN_MOVED_TO
+CHECKOUT_CHANGE_MASK: Final = (
+    IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE
+    | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT | IN_DONT_FOLLOW
+)
 EVENT_HEADER: Final = struct.Struct("iIII")
 
 
@@ -620,10 +632,11 @@ class NoChildReadWatch:
 
 @final
 class ChildReadWatch:
-    """Watch a folder tree for the files that any process reads in it."""
+    """Watch temporary folder reads or changes in a Git checkout."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, checkout_folders: Iterable[str] | None = None) -> None:
         self.root = root
+        self.watch_changes = checkout_folders is not None
         self.libc = ctypes.CDLL(None, use_errno=True)
         self.descriptor = cast(int, self.libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC))
         if self.descriptor < 0:
@@ -631,10 +644,17 @@ class ChildReadWatch:
         self.folders: dict[int, str] = {}
         self.reads: set[str] = set()
         self.complete = True
-        self.add_tree(str(root))
+        if checkout_folders is None:
+            self.add_tree(str(root))
+        else:
+            for folder in checkout_folders:
+                if not self.add(str(root / folder)):
+                    self.complete = False
+                    break
 
     def add(self, folder: str) -> bool:
-        watch = cast(int, self.libc.inotify_add_watch(self.descriptor, os.fsencode(folder), WATCH_MASK))
+        mask = CHECKOUT_CHANGE_MASK if self.watch_changes else WATCH_MASK
+        watch = cast(int, self.libc.inotify_add_watch(self.descriptor, os.fsencode(folder), mask))
         if watch < 0:
             # A folder that went away holds no later read; any other failure loses reads.
             if ctypes.get_errno() != 2:
@@ -662,6 +682,9 @@ class ChildReadWatch:
             try:
                 data = os.read(self.descriptor, 1 << 16)
             except BlockingIOError:
+                return
+            if self.watch_changes:
+                self.complete = False
                 return
             offset = 0
             while offset < len(data):
