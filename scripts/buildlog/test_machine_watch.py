@@ -351,8 +351,10 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
     def test_the_natedev_hold_does_not_switch_off_aws(self) -> None:
         self.publish_view((START,), eligibility=placement.AllowedHost())
-        with mock.patch.object(mac_test, "local_hold", return_value=mac_test.OffOnPurpose("hold")):
-            self.assertFalse(mac_test.machine_switched_off("claude-aws"))
+        holds = self.root / "holds"
+        holds.mkdir()
+        _ = (holds / "nate").write_text("2026-11-23T00:00:00Z kernel update\n")
+        self.assertFalse(mac_test.machine_switched_off("claude-aws"))
 
     def test_aws_switched_off_sends_nothing(self) -> None:
         notice = self.notice("claude-aws")

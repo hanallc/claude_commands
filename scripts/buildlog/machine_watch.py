@@ -181,14 +181,15 @@ class NoSavedNotice:
 NO_SAVED_NOTICE = NoSavedNotice()
 
 
-def read_notice(path: Path) -> SavedNotice | NoSavedNotice:
+def read_notice(path: Path, *, include_waiting_since: bool = False) -> SavedNotice | NoSavedNotice:
+    """Read the notice. The watch can also read the timestamp that identifies the AWS wait."""
     row = mac_idle.read_record(path)
     since, sent, kind = row.get("since"), row.get("sent"), row.get("kind")
     if not mac_idle_alert.nonnegative_time(since) or type(sent) is not bool or kind not in list(NoticeKind):
         return NO_SAVED_NOTICE
     notice = SavedNotice(since=float(cast(float, since)), sent=sent, kind=NoticeKind(cast(str, kind)))
     waiting_since = row.get("waiting_since")
-    if mac_idle_alert.nonnegative_time(waiting_since):
+    if include_waiting_since and mac_idle_alert.nonnegative_time(waiting_since):
         notice["waiting_since"] = float(cast(float, waiting_since))
     return notice
 
@@ -642,7 +643,7 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
         # A block or a hold does not stop the notice: an outage with the switch on is an error (List 2531).
         path.unlink(missing_ok=True)
         return
-    saved = read_notice(path)
+    saved = read_notice(path, include_waiting_since=True)
     awaiting_guest_answer = False
     if target.name == MAC_LINUX_TARGET and not isinstance(saved, NoSavedNotice) and saved["kind"] is NoticeKind.PUSH:
         answer = _guest_answer_after(saved["since"])
