@@ -618,9 +618,12 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
     return item_text_html(cast(str, value)) or "Not recorded"
 
 
+def source_label_html(source: str, names: staff_names.StaffNames) -> str:
+    return names.html(source, owner_name(names.members, staff.StaffId(source)))
+
+
 def log_source_html(source: str, names: staff_names.StaffNames) -> str:
-    label = names.html(source, owner_name(names.members, staff.StaffId(source)))
-    return " <small>— " + label + "</small>"
+    return " <small>— " + source_label_html(source, names) + "</small>"
 
 
 def time_html(moment: datetime, today: datetime) -> str:
@@ -628,11 +631,13 @@ def time_html(moment: datetime, today: datetime) -> str:
 
 
 def log_row(index: str, moment: datetime, body: str, today: datetime, *,
-            question: Literal["Question", "Answer"] | None = None) -> str:
+            question: Literal["Question", "Answer"] | None = None, answerer: str = "") -> str:
+    """List 2495: an answer row names who answered: "Answer from linus"."""
     color_class = ''
     if question is not None:
         color_class = ' class="question"'
-        body = f'<strong>{question}</strong>' + body
+        label = f"Answer from {answerer}" if question == "Answer" and answerer else question
+        body = f'<strong>{label}</strong>' + body
     return f'<li{color_class} data-log-index="{index}">' + time_html(moment, today) + '<div>' + body + '</div></li>'
 
 
@@ -670,6 +675,7 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
     question: Literal["Question", "Answer"] | None = None
+    answerer = ""
     if isinstance(content, the_list.FieldChange):
         heading = content.action + by
         body = f'<strong>{heading}</strong>'
@@ -703,10 +709,12 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
         body += item_text_html(content.words, paragraphs=True)
     elif isinstance(content, the_list.QuestionAnswered):
         question = "Answer"
-        body = " to question " + html.escape(content.question_id) + by
+        answerer = source_label_html(the_list.source_without_clock(change.source), names)
+        body = " to question " + html.escape(content.question_id)
     elif isinstance(content, the_list.ReturnedAnswer):
         question = "Answer"
-        body = by + item_text_html(content.words, paragraphs=True)
+        answerer = source_label_html(the_list.source_without_clock(change.source), names)
+        body = item_text_html(content.words, paragraphs=True)
     elif isinstance(content, the_list.QuestionClosed):
         question = "Question"
         body = (" " + html.escape(content.question.question_id) + " closed with the item" + by
@@ -749,7 +757,7 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
         body = item_text_html(content) + by
     else:
         return ""
-    return log_row(str(index), change.time, body, today, question=question)
+    return log_row(str(index), change.time, body, today, question=question, answerer=answerer)
 
 
 class ItemLog(NamedTuple):
@@ -802,10 +810,9 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                         else datetime.fromisoformat(answer.answered_at).astimezone(UTC))
             source = (the_list.source_without_clock(answer_entry.source) if answer_entry is not None
                       else question.recipient_id(record.keeper))
-            answer_body = log_source_html(source, names)
             rows.append((answered, log_row(f"{identity}-answered", answered,
-                                           answer_body + item_text_html(answer.text, paragraphs=True), today,
-                                           question="Answer")))
+                                           item_text_html(answer.text, paragraphs=True), today,
+                                           question="Answer", answerer=source_label_html(source, names))))
     rows.reverse()
     rows.extend(extra_rows)
     if (extra_rows or answers.difference(unread_answers)
@@ -1663,9 +1670,9 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
             body += f'<h3>Answer from {answerer}{marker}{answered}</h3>' + answer_html(answer.text, answer_links)
             if answered_at is not None:
                 newest = answered_at if newest is None else max(newest, answered_at)
-                rows.append((answered_at, log_row(f"{row_key}-answered", answered_at, f" <small>— {answerer}</small>"
-                                                  + question_text_html(answer.text, answer_links, paragraphs=True), today,
-                                                  question="Answer")))
+                rows.append((answered_at, log_row(f"{row_key}-answered", answered_at,
+                                                  question_text_html(answer.text, answer_links, paragraphs=True), today,
+                                                  question="Answer", answerer=answerer)))
         cards.append(QuestionCard(f'<section class="page-question"{answer_key}>' + body + '</section>',
                                   newest, pending or missing_time or unread and bool(answer_key), tuple(rows),
                                   unread and bool(answer_key), filed_answer))
@@ -2613,14 +2620,31 @@ def log_toggle_html(log_id: str, count: int) -> str:
             + f'<span class="list-chevron" aria-hidden="true">›</span>Log <b>{count}</b></button>')
 
 
-def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames) -> str:
-    """Item 1029: the status of a question item says the state of its answer, never the question again."""
-    answered = [exchange for exchange in item.filed_exchanges if isinstance(exchange.answer, list_exchange.ExchangeAnswer)]
-    if not answered:
-        return ""
-    actor = answered[-1].answerer
-    who = actor.name if isinstance(actor, list_exchange.RecordedAnswerer) else owner_name(names.members, staff.StaffId(actor))
-    return f"Answered by {who}."
+def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames,
+                      keeper: staff.StaffId) -> tuple[str, datetime | None]:
+    """Item 1029: the status of a question item says the state of its answer, never the question again.
+
+    List 2495: the newest answer gives the name and the time, from a filed exchange or a List question.
+    """
+    answers: list[tuple[datetime | None, str]] = []
+    for exchange in item.filed_exchanges:
+        if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
+            actor = exchange.answerer
+            who = actor.name if isinstance(actor, list_exchange.RecordedAnswerer) else owner_name(names.members, staff.StaffId(actor))
+            stamp = exchange.answer.time if isinstance(exchange.answer.time, datetime) else None
+            answers.append((stamp, who))
+    sources = {change.what.question_id: the_list.source_without_clock(change.source)
+               for change in item.log if isinstance(change.what, the_list.QuestionAnswered)}
+    for question in item.questions:
+        if question.answer is not None:
+            source = sources.get(question.question_id, question.recipient_id(keeper))
+            stamp = datetime.fromisoformat(question.answer.answered_at).astimezone(UTC)
+            answers.append((stamp, owner_name(names.members, staff.StaffId(source))))
+    if not answers:
+        return "", None
+    dated = [(stamp, who) for stamp, who in answers if stamp is not None]
+    stamp, who = max(dated, key=lambda answer: answer[0]) if dated else answers[-1]
+    return f"Answered by {who}.", stamp
 
 
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
@@ -2653,7 +2677,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     status_time = progress.status_time if isinstance(progress.status_time, datetime) else None
     followup_open = question and the_list.has_open_followup(item)
     if question and not followup_open and (not latest_status.strip() or repeats_question(latest_status, asked)):
-        latest_status = answer_state_text(item, names)
+        latest_status, answered_at = answer_state_text(item, names, entry.keeper)
+        status_time = answered_at or status_time
     delivered = the_list.delivered_status_lines(item)
     duplicate_status = bool(delivered) or (isinstance(item.report, the_list.ListReport)
                                            and latest_status.strip() == item.report.words.strip())

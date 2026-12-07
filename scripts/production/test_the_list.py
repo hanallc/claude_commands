@@ -186,14 +186,17 @@ class TheListTests(unittest.TestCase):
         self.list_config = self.root / ".claude/config/the_list.conf"
         self.list_config.parent.mkdir(parents=True)
         _ = self.list_config.with_name("console.conf").write_text(f"page.list.owner={MORTY.id}\n")
-        settings = {**LIST_TEXT_LIMITS, "series_run_limit": 730, "confirm_wait_minutes": 15, "max_tags": 3}
+        settings = {**LIST_TEXT_LIMITS, "series_run_limit": 730, "confirm_wait_minutes": 15, "max_tags": 3,
+                    "question_answer.owner_minutes": 10, "question_answer.producer_minutes": 10}
         _ = self.list_config.write_text("".join(f"# whole: 1..\n{key}={limit}\n" for key, limit in settings.items()))
         _ = self.enterContext(patch.object(the_list, "now", return_value=START))
         self.enterContext(accepting_console_text())
         _ = self.send_patch.start()
         self.addCleanup(self.send_patch.stop)
 
-    def record_notice(self, recipient: staff.StaffRow, text: str, *, accept_deferred: bool = False) -> None:
+    def record_notice(self, recipient: staff.StaffRow, text: str, *, urgent: bool = False,
+                      accept_deferred: bool = False, once_key: str = "") -> None:
+        del urgent, once_key
         if accept_deferred:
             self.assertIn("name an ETA", text)
         self.notices.append((recipient.id, text))
@@ -208,6 +211,37 @@ class TheListTests(unittest.TestCase):
             changes: the_list.ItemChanges | None = None) -> the_list.ListItem:
         return the_list.add(MORTY.id, title, owner=RUNNER.id, source="nate", number=number,
                             changes=changes if changes is not None else {})
+
+    def test_unanswered_question_orders_the_owner_then_the_producer(self) -> None:
+        """List 2495: after 10 minutes the owner gets an urgent order; after 10 more, the producer gets one."""
+        item = self.add("Answer nate")
+        asked = question_record.Question("Q1", START.isoformat(), "Why did the run stop?")
+        store = the_list._store(MORTY.id)  # pyright: ignore[reportPrivateUsage]
+        the_list._save(store, replace(item, producer=BOB.id, questions=(asked,)))  # pyright: ignore[reportPrivateUsage]
+        members = staff.snapshot()
+        sent: list[tuple[staff.StaffId, bool]] = []
+
+        def record(recipient: staff.StaffRow, text: str, *, urgent: bool = False, once_key: str = "",
+                   accept_deferred: bool = False) -> None:
+            del accept_deferred
+            self.assertIn(f"answer {item.id} --keeper {MORTY.id} --question Q1", text)
+            self.assertTrue(once_key)
+            sent.append((recipient.id, urgent))
+
+        with patch.object(the_list, "_send_assignment_notice", side_effect=record):
+            for minutes, expected in ((9, []), (10, [(RUNNER.id, True)]), (15, [(RUNNER.id, True)]),
+                                      (20, [(RUNNER.id, True), (BOB.id, True)]),
+                                      (40, [(RUNNER.id, True), (BOB.id, True)])):
+                with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
+                    the_list.remind_unanswered_questions(store, members)
+                self.assertEqual(sent, expected, minutes)
+            current = the_list.load(MORTY.id, item.id)
+            answered = replace(asked, answer=question_record.Answer("It ran out of disk.", START.isoformat()))
+            the_list._save(store, replace(current, questions=(answered,)))  # pyright: ignore[reportPrivateUsage]
+            sent.clear()
+            with patch.object(the_list, "now", return_value=START + timedelta(hours=2)):
+                the_list.remind_unanswered_questions(store, members)
+            self.assertEqual(sent, [])
 
     def old_record(self, title: str = "Deliver the page", *,
                    changes: the_list.ItemChanges | None = None) -> the_list.ListItem:

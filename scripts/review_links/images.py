@@ -14,7 +14,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from importlib import import_module
@@ -877,7 +877,8 @@ class ImageReplyStore(image_store.ImageQuestionStore):
     @override
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
         key = console_text.key_for_identity("reply", f"image/{item}/{question_id}")
-        console_text.require(answer.text, "reply", identity=key, refusal=question_record.AnswerRefused)
+        # List 2495: an answer to a question of nate saves at the first call, in its simple form when it fails.
+        answer = replace(answer, text=console_text.settle(answer.text, "reply", key=key).words)
         super().set_answer(item, question_id, answer)
         console_text.clear_refusal(key)
 

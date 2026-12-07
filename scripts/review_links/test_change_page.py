@@ -661,25 +661,18 @@ class ChangePageTests(unittest.TestCase):
             self.assertNotIn('<pre>', body)
         self.assertIn('p{white-space:pre-wrap;', selected)
 
-    def test_answer_question_holds_a_draft_before_saving_the_answer(self) -> None:
+    def test_answer_question_saves_a_failed_draft_in_its_simple_form(self) -> None:
+        """List 2495: an answer to a question of nate is never refused; it saves at the first call."""
         status = change_page.DeliveryStatus(self.root)
         question = status.ask(self.page, "C1", "What happens next?")
         assert isinstance(question, change_page.QuestionDelivery)
         arguments = ["answer-question", "--production", "page-owner", "--list", str(self.review_list),
                      "--row", "C1", "--question", question.question_id, "--text"]
-        path = status.path(self.page, "C1")
-        before = path.read_bytes()
+        simple = review.QuestionReviewFailed("Read /tmp/report.txt.", ("omit-file-path",),
+                                             rewrite="The window stays open.")
         with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.temporary / "notify")}),
-              patch.object(review, "review_question",
-                           return_value=review.QuestionAccepted("The window stays open.")) as reader):
-            errors = StringIO()
-            with redirect_stderr(errors):
-                self.assertEqual(change_page.main([*arguments, "Read /tmp/report.txt."]), 1)
-            self.assertIn("Revise the reply draft. omit-file-path: /tmp/report.txt", errors.getvalue())
-            self.assertEqual(path.read_bytes(), before)
-            reader.assert_not_called()
-
-            self.assertEqual(change_page.main([*arguments, "The window stays open."]), 0)
+              patch.object(review, "review_question", return_value=simple) as reader):
+            self.assertEqual(change_page.main([*arguments, "Read /tmp/report.txt."]), 0)
             saved = status.slots(self.page, "C1").question
             self.assertEqual(saved, change_page.AnsweredQuestion(
                 question.question_id, question.text, "The window stays open."))

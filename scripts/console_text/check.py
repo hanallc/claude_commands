@@ -9,7 +9,7 @@ import argparse
 import re
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, TypedDict, cast, get_args
 
@@ -250,6 +250,34 @@ def require(text: str | Sequence[str], kind: Kind, *, identity: str | review.Que
             reasons.append(reason)
     if reasons:
         raise refusal(" ".join(reasons))
+
+
+@dataclass(frozen=True)
+class Settled:
+    """The words to save, and the reason when the reader was unavailable."""
+    words: str
+    unavailable: str | None = None
+
+
+def settle(text: str, kind: Kind, *, key: review.QuestionKey) -> Settled:
+    """Return the words to save at the first call. Never refuse them (List 2495).
+
+    A failed draft saves the reader's simple form. With no simple form, the words save as given.
+    """
+    result = check(text, kind, key=key)
+    if isinstance(result, review.QuestionReviewUnavailable):
+        return Settled(text, result.reason)
+    if not refusal_reason(result, kind):
+        return Settled(text)
+    rewrite = result.rewrite if isinstance(result, review.QuestionReviewFailed) else ""
+    if not rewrite and isinstance(result, review.QuestionReviewFailed) and not result.model_refusal:
+        # The fast check found the fault, so the reader has not seen the words yet.
+        try:
+            model = review.review_question(key, text, console_kind=kind)
+        except (OSError, ValueError):
+            model = result
+        rewrite = model.rewrite if isinstance(model, review.QuestionReviewFailed) else ""
+    return Settled(rewrite.strip() or text)
 
 
 def refusal_reason(result: review.QuestionOutcome, kind: Kind) -> str:

@@ -3014,7 +3014,8 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
     """Review the reply and return a function that checks and saves it."""
     selected, repeated = _submission_reply_target(path, key, words, token, owner)
     review_key = reply_review_key(selected, key.request_id)
-    unavailable = None if repeated else review_console_reply(selected, words, key.request_id, key=review_key)
+    settled = (console_text.Settled(words) if repeated
+               else review_console_reply(selected, words, key.request_id, key=review_key))
 
     def save() -> bool:
         with (outstanding_lock(state_root() / "outstanding" / (owner + ".json")),
@@ -3024,7 +3025,7 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
                 return False
             if current != selected:
                 raise record_store.SubmissionError("The selected Question changed.")
-            record_followup_reply(current.item, words, current.owner, review_unavailable=unavailable)
+            record_followup_reply(current.item, settled.words, current.owner, review_unavailable=settled.unavailable)
             write_question_record(current)
             console_text.clear_refusal(review_key)
             return True
@@ -3068,14 +3069,14 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
     scope = question_scope(record.owner, identities.record)
     selected, exchange = _native_reply_target(record, text, question_id)
     review_key = reply_review_key(selected, question_id)
-    unavailable = review_console_reply(selected, text, question_id, key=review_key)
+    settled = review_console_reply(selected, text, question_id, key=review_key)
 
     def save() -> None:
         with outstanding_lock(outstanding_path(scope)), _question_number_lock(record.owner):
             current, current_exchange = _native_reply_target(record, text, question_id)
             if (current, current_exchange) != (selected, exchange):
                 raise RegistrationFailure("reply", "The selected Question changed.")
-            record_followup_reply(current.item, text, who, review_unavailable=unavailable)
+            record_followup_reply(current.item, settled.words, who, review_unavailable=settled.unavailable)
             _ = _publish_question(current, allow_unnumbered_reply=True)
         console_text.clear_refusal(review_key)
         _file_list_exchange(current, identities.record)
@@ -3255,14 +3256,9 @@ def reply_review_key(record: QuestionRecord, exchange: str) -> review.QuestionKe
 
 
 def review_console_reply(record: QuestionRecord, text: str, exchange: str, *,
-                         key: review.QuestionKey | None = None) -> str | None:
-    """Hold a failed draft or return the reason the reviewer was unavailable."""
-    from scripts.notify import review
-
-    outcome = console_text.check(text, "reply", key=key or reply_review_key(record, exchange))
-    if isinstance(outcome, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
-        raise RegistrationFailure("reply", "reply held for review: " + question_review_details(outcome))
-    return outcome.reason if isinstance(outcome, review.QuestionReviewUnavailable) else None
+                         key: review.QuestionKey | None = None) -> console_text.Settled:
+    """Return the reply words to save. A failed draft saves in its simple form, never refused (List 2495)."""
+    return console_text.settle(text, "reply", key=key or reply_review_key(record, exchange))
 
 
 def questions(production: Production, path: Path | None, *, identities: QuestionStaff | None = None) -> None:

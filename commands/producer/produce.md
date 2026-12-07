@@ -136,6 +136,8 @@ Act on nate's Tell. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
+The answer saves at the first call. When the text fails the reply check, the reader's simple form saves in its place.
+When a question of nate has no answer after `question_answer.owner_minutes` (the_list.conf), the item owner gets an urgent order. After `question_answer.producer_minutes` more, the item producer gets the same order.
 
 Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use. An item has at most 3 tags.
 At nate's request, assign your item to a different producer with `the_list.py update --id L<n> --producer <name>`.

@@ -6649,6 +6649,81 @@ def fire_scheduled(interval: timedelta) -> None:
         resume_after = deferred_after or resume_after
         if resume_after != previous:
             write_text_atomic(cursor, resume_after + "\n")
+        with suppress(TimeoutError):
+            remind_unanswered_questions(store, staff.snapshot())
+
+
+class QuestionReminder(StrEnum):
+    """The two orders for a question of nate with no answer (List 2495)."""
+    OWNER = "owner"
+    PRODUCER = "producer"
+
+
+_QUESTION_WATCH_FIELDS = frozenset({"questions", "state"})
+
+
+def _question_reminder_due(asked: datetime, moment: datetime) -> tuple[QuestionReminder, ...]:
+    settings = conf.read("the_list")
+    first = asked + timedelta(minutes=settings.whole("question_answer.owner_minutes"))
+    second = first + timedelta(minutes=settings.whole("question_answer.producer_minutes"))
+    return tuple(reminder for reminder, due in ((QuestionReminder.OWNER, first), (QuestionReminder.PRODUCER, second))
+                 if moment >= due)
+
+
+def _question_reminder_target(item: ListItem, question: question_record.Question, reminder: QuestionReminder,
+                              keeper: staff.StaffId) -> staff.StaffId:
+    if reminder is QuestionReminder.PRODUCER:
+        return item.producer or keeper
+    recipient = question.recipient_id(keeper)
+    if recipient == keeper and not isinstance(item.owner, UnassignedOwner):
+        return item.owner
+    return recipient
+
+
+def _question_reminder_text(item: ListItem, question: question_record.Question, reminder: QuestionReminder,
+                            asked: datetime, owner_name: str, keeper: staff.StaffId) -> str:
+    waited = "has no answer" if reminder is QuestionReminder.OWNER else f"still has no answer from {owner_name}"
+    return (f"URGENT: nate asked question {question.question_id} on List item {item.number} at "
+            f"{shown_time(asked, labeled=True)}, and it {waited}. Answer it now. Run this command:\n"
+            f"~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer L{item.number} "
+            f"--keeper {keeper} --question {question.question_id} --text '<your answer>'\n"
+            f"nate's question: {question.words}")
+
+
+def remind_unanswered_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot) -> None:
+    """Send the urgent orders for a question of nate with no answer (List 2495).
+
+    The owner gets an order after the first wait; the producer gets one after the second wait.
+    A receipt file keeps each order to one send.
+    """
+    receipts = store.folder() / ".question-reminders"
+    for path in sorted(store.folder().glob("L*.md")):
+        operation_deadline.check()
+        try:
+            fields = record_store.read_header(path, keys=_QUESTION_WATCH_FIELDS)
+            if fields.get("state") == [ItemState.CLOSED.value] or "null" not in "".join(fields.get("questions", [])):
+                continue
+            item = load(store.owner, path.stem)
+            moment = now()
+            for question in item.questions:
+                if question.answer is not None:
+                    continue
+                asked = datetime.fromisoformat(question.asked_at)
+                for reminder in _question_reminder_due(asked, moment):
+                    receipt = receipts / f"{item.id}-{question.question_id}-{reminder.value}"
+                    if receipt.exists():
+                        continue
+                    target = members.by_id(_question_reminder_target(item, question, reminder, store.owner))
+                    if target is None:
+                        continue
+                    owner = members.by_id(_question_reminder_target(item, question, QuestionReminder.OWNER, store.owner))
+                    text = _question_reminder_text(item, question, reminder, asked,
+                                                   owner.name if owner is not None else "its owner", store.owner)
+                    _send_assignment_notice(target, text, urgent=True, once_key=f"list-question-late:{receipt.name}")
+                    receipts.mkdir(mode=0o700, exist_ok=True)
+                    write_text_atomic(receipt, moment.isoformat() + "\n", new_file_mode=0o600)
+        except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"the_list: {path.stem}: question reminder: {error}", file=sys.stderr)
 
 
 def start_scheduled_job(interval: timedelta) -> None:
@@ -10229,8 +10304,8 @@ class _ListQuestionStore:
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
         _ = self.require_answerer(load(self.keeper, item), question_id)
         key = console_text.key_for_identity("reply", f"list/{self.keeper}/{item}/{question_id}")
-        console_text.require(answer.text, "reply", identity=key,
-                             refusal=question_record.AnswerRefused)
+        # List 2495: an answer to a question of nate is never refused. A failed text saves in its simple form.
+        answer = replace(answer, text=console_text.settle(answer.text, "reply", key=key).words)
         store = _store(self.keeper)
         with store.locked():
             current = load(self.keeper, item)

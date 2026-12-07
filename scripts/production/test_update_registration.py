@@ -779,17 +779,12 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertIn("0 due, 0 deferred, 1 waiting for a reply", waiting.stdout)
         self.assertNotIn("Keep the layout?", self.run_command("next").stdout)
 
-        with mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(self.state / "notify")}):
-            with mock.patch.object(review, "review_question") as reviewer:
-                held = self.run_command("reply", "--item", "Choose the layout", "--text", "Use /tmp/layout.toml.")
-        self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
-        self.assertIn("reply held for review: omit-file-path: /tmp/layout.toml", held.stdout)
-        reviewer.assert_not_called()
-        self.assertIn("waiting for the asker's reply", self.run_command("open").stdout)
-
+        # List 2495: a failed reply saves at the first call, in the reader's simple form.
         words = "Use the layout settings."
-        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(words)) as reviewer:
-            replied = self.run_command("reply", "--item", "Choose the layout", "--text", words)
+        simple = review.QuestionReviewFailed("Use /tmp/layout.toml.", ("omit-file-path",), rewrite=words)
+        with mock.patch.dict(self.env, {"NOTIFY_STATE_DIR": str(self.state / "notify")}):
+            with mock.patch.object(review, "review_question", return_value=simple) as reviewer:
+                replied = self.run_command("reply", "--item", "Choose the layout", "--text", "Use /tmp/layout.toml.")
         self.assertEqual(reviewer.call_args.kwargs["console_kind"], "reply")
         self.assertEqual(replied.returncode, 0, replied.stdout + replied.stderr)
         self.assertIn("reply: ok", replied.stdout)

@@ -281,6 +281,8 @@ class QuestionReviewFailed:
     details: tuple[str, ...]
     failures: tuple[RuleFailure, ...] = ()
     model_refusal: bool = field(default=True, compare=False)
+    rewrite: str = field(default="", compare=False)
+    """The Console reader's simple form of the draft, when it gave one."""
 
 
 @dataclass(frozen=True)
@@ -1650,7 +1652,8 @@ def review_question(key: QuestionKey, question: str, revision: bool = False, *,
         details = tuple(rule for rule in outcome.failed_rules if rule not in quoted_rules)
         # A Console rewrite contains validated feedback on the draft.
         result = QuestionReviewFailed(question, details, outcome.failures,
-                                      model_refusal=isinstance(outcome, Rewritten))
+                                      model_refusal=isinstance(outcome, Rewritten),
+                                      rewrite=outcome.version.body if isinstance(outcome, Rewritten) else "")
     save_question_review(key, result)
     return result
 

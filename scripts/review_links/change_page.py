@@ -1983,7 +1983,8 @@ class DeliveryStatus:
         if isinstance(self.question_for_reply(self.slots(page, row), question_id, text), AnsweredQuestion):
             return NO_ANSWER_TIME
         key = console_text.key_for_identity("reply", f"{page.review_list}/{row}/{question_id}")
-        console_text.require(text, "reply", identity=key, refusal=question_record.AnswerRefused)
+        # List 2495: an answer to a question of nate saves at the first call, in its simple form when it fails.
+        saved_words = console_text.settle(text, "reply", key=key).words
         with self.locked():
             slots = self.slots(page, row)
             question = self.question_for_reply(slots, question_id, text)
@@ -2001,7 +2002,7 @@ class DeliveryStatus:
                     change_review.record_review_log(page.review_list, row, "feedback: " + question.text, production,
                                                     feedback_request_id=question.question_id)
             answered_at = datetime.now(user_zone())
-            self.write_slots(page, row, replace(slots, question=completed(question_id, question.text, text)),
+            self.write_slots(page, row, replace(slots, question=completed(question_id, question.text, saved_words)),
                              answered_at=answered_at, answered_by=author)
         console_text.clear_refusal(key)
         return answered_at
@@ -4355,8 +4356,12 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
     if not text:
         raise update_registration.RegistrationFailure("reply", "the reply is empty")
     review_key = update_registration.reply_review_key(record, question_id)
-    unavailable = (update_registration.review_console_reply(record, text, question_id, key=review_key)
-                   if isinstance(selected, OpenQuestion) else None)
+    if isinstance(selected, OpenQuestion):
+        # List 2495: a failed reply saves in its simple form at the first call.
+        settled = update_registration.review_console_reply(record, text, question_id, key=review_key)
+        saved_words, unavailable = settled.words, settled.unavailable
+    else:
+        saved_words, unavailable = text, None
     with status.locked(), update_registration.wrap_question_locks(record.owner):
         current = read_current()
         slots = status.slots(page, row)
@@ -4386,7 +4391,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
                       and (position == max(asks) if position >= 0 else latest_slot and not asks))
             if not latest:
                 current.item["followup"] = {"text": question.text, "sent": ""}
-            update_registration.record_followup_reply(current.item, text, who, review_unavailable=unavailable)
+            update_registration.record_followup_reply(current.item, saved_words, who, review_unavailable=unavailable)
             assert "followups" in current.item and "answered_at" in current.item
             current.item["followups"][-1].update(question_id=question_id, replied_at=current.item["answered_at"])
             if not latest and pending is not None:
@@ -4464,9 +4469,9 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
             save = investigation.prepare_answer(
                 source.record.owner, source.record.id, words, question_id=question_id)
         else:
-            save = decision_store.prepare_answer(item, words, who)
             review_key = console_text.key_for_identity("reply", f"{path}/{row}/{question_id}")
-            console_text.require(words, "reply", identity=review_key, refusal=question_record.AnswerRefused)
+            # List 2495: a failed answer saves in its simple form at the first call.
+            save = decision_store.prepare_answer(item, console_text.settle(words, "reply", key=review_key).words, who)
 
         with status.locked():
             slots = status.slots(page, row)

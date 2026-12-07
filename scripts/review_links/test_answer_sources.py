@@ -571,7 +571,7 @@ class AnswerSourceTests(unittest.TestCase):
                 item, = (item for item in the_list.records(KEEPER.id)
                          if item.native_question == the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
                 self.assertTrue(the_list.has_open_followup(item))
-                with (patch.object(update_registration, "review_console_reply", return_value=None),
+                with (patch.object(update_registration, "review_console_reply", return_value=console_text.Settled("Two minutes.")),
                       patch.object(update_registration, "_file_list_exchange"), redirect_stdout(io.StringIO())):
                     update_registration.reply(scope, record.item["text"], "Two minutes.")
                 saved = update_registration.read_question_record(record.path)
@@ -609,7 +609,7 @@ class AnswerSourceTests(unittest.TestCase):
                          if item.native_question == the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
                 _ = the_list.ask_question(KEEPER.id, item.id,
                     the_list.PageRequest(f"studio-{close.__name__}", "question", "How long?"), status)
-                with patch.object(update_registration, "review_console_reply", return_value=None), redirect_stdout(io.StringIO()):
+                with patch.object(update_registration, "review_console_reply", return_value=console_text.Settled("Two minutes.")), redirect_stdout(io.StringIO()):
                     update_registration.reply(scope, title, "Two minutes.")
 
                 saved = update_registration.read_question_record(record.path)

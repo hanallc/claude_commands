@@ -104,6 +104,8 @@ Send each answer or review result to the item's owner in the same turn, in nate'
 Treat List page feedback as nate's words for the named item.
 Answer questions on your List items with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer L<N> --question <id> --text "<answer>"`.
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
+The answer saves at the first call. When the text fails the reply check, the reader's simple form saves in its place.
+When a question of nate has no answer after `question_answer.owner_minutes` (the_list.conf), the item owner gets an urgent order. After `question_answer.producer_minutes` more, the item producer gets the same order.
 You may answer any List question.
 Act through `the_list.py` and tell the owner, as for any instruction from nate.
 
