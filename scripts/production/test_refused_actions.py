@@ -373,6 +373,9 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertTrue(the_list.has_open_question_to_nate(filed))
 
     def test_scan_files_open_refusals_before_rotating_through_a_bounded_closed_batch(self) -> None:
+        _ = (self.root / "config/the_list.conf").write_text(
+            "# whole: 1..\nrefusal_repair.closed_records=4\n" + "# range: 0.001..\nrefusal_repair.closed_seconds=1.0\n",
+            encoding="utf-8")
         with patch.object(answer_sources, "file_saved_question"):
             for tool in ("open", *(f"closed-{index}" for index in range(6))):
                 self.call(tool, "mv old new", NOW - MINUTE)
@@ -419,6 +422,58 @@ class RefusedActionTests(RefusedActionFixture):
                 visited.clear()
                 self.scan()
                 self.assertEqual(visited, [opened.path, *expected])
+
+    def test_scan_reads_open_records_before_the_configured_closed_batch(self) -> None:
+        config = self.root / "config/the_list.conf"
+        _ = config.write_text("# whole: 1..\nrefusal_repair.closed_records=2\n"
+                              + "# range: 0.001..\nrefusal_repair.closed_seconds=0.25\n", encoding="utf-8")
+        with patch.object(answer_sources, "file_saved_question"):
+            for tool in ("closed-a", "closed-b", "closed-c", "open-a", "open-b"):
+                self.call(tool, "mv old new", NOW - MINUTE)
+                self.file(tool)
+        records = self.questions()
+        closed = sorted(record.path for record in records
+                        if any("/closed-" in key for key in record.item.get("permission_refusals", [])))
+        opened = sorted(record.path for record in records if record.path not in closed)
+        self.assertEqual((len(closed), len(opened)), (3, 2))
+        for record in records:
+            if record.path in closed:
+                with (update_registration.wrap_question_locks(record.owner),
+                      update_registration.save_studio_refusal_end(record, the_list.now(), the_list.PAGE_SOURCE)):
+                    pass
+        read = update_registration.read_question_record
+        seen: list[Path] = []
+        clock = 0.0
+        read_seconds = 0.3
+        glob = Path.glob
+
+        def closed_paths_first(folder: Path, pattern: str) -> Iterator[Path]:
+            if folder == opened[0].parent and pattern == "question-*-refusal-*.md":
+                yield from (*closed, *opened)
+            else:
+                yield from glob(folder, pattern)
+
+        def read_record(path: Path, owner: str = "") -> update_registration.QuestionRecord:
+            nonlocal clock
+            seen.append(path)
+            if path in closed:
+                clock += read_seconds
+            return read(path, owner)
+
+        with (patch.object(Path, "glob", closed_paths_first),
+              patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(update_registration, "read_question_record", side_effect=read_record),
+              patch.object(update_registration, "file_open_refusal_in_studio")):
+            self.scan()
+        self.assertEqual(seen, [*opened, closed[0]])
+        seen.clear()
+        read_seconds = 0.01
+        with (patch.object(Path, "glob", closed_paths_first),
+              patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(update_registration, "read_question_record", side_effect=read_record),
+              patch.object(update_registration, "file_open_refusal_in_studio")):
+            self.scan()
+        self.assertEqual(seen, [*opened, *closed[1:]])
 
     def test_scan_sends_new_notices_before_a_slow_studio_filing_fails(self) -> None:
         self.call("old", "mv old new", NOW - MINUTE)

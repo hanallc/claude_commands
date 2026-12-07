@@ -106,13 +106,57 @@ class ListPageTests(ListPageFixture):
                     if action == "close":
                         saved = the_list.close(MORTY.id, item.id, "Stopped in Studio.", source=the_list.PAGE_SOURCE)
                         self.assertIs(saved.state, the_list.ItemState.CLOSED)
+                        if not missing:
+                            closed = update_registration.read_question_record(record.path, record.owner)
+                            self.assertEqual(closed.status, "closed")
+                            self.assertEqual(closed.item.get("closed_by"), the_list.PAGE_SOURCE)
+                            self.assertEqual(closed.item.get("question"), record.item.get("question"))
+                            with patch.object(answer_sources, "file_saved_question") as file:
+                                update_registration.file_open_refusal_in_studio(closed, staff.snapshot())
+                            file.assert_not_called()
                     else:
                         saved = the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.BUG,
                                                         source=the_list.PAGE_SOURCE)
                         self.assertIs(the_list.item_type(saved), the_list.ItemType.BUG)
                 self.assertNotIn(the_list.ItemMark.NEEDS_ME, saved.marks)
-                if not missing:
+                if not missing and action == "turn into":
                     self.assertEqual(update_registration.read_question_record(record.path, record.owner), record)
+
+    def test_refusal_does_not_offer_or_accept_until_delivered(self) -> None:
+        _, item = self.refusal_question_fixture()
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        members = staff.snapshot()
+        form = list_page.feedback_form(list_page.ListRecord(MORTY.id, item), list_page.form_secret(status.root),
+                                       members=members, parking_label="", schedule=the_list.NoSchedule.UNSET,
+                                       today=NOW, routing=the_list.ListQuestionRouting(members), unread_answers=frozenset())
+        self.assertIn('data-later-preset="soon"', form)
+        self.assertNotIn("Until delivered", form)
+        _, fields = self.cut_question_form(item, status)
+        with self.assertRaisesRegex(the_list.ListError, "Choose a time for this question"):
+            _ = list_page.save_action(status.root, urlencode({**fields, "action": "park", "words": "",
+                                                             "until": "delivered"}), status)
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+
+    def test_refusal_close_and_conversion_report_an_unreadable_source(self) -> None:
+        for corruption in ("invalid registration", "second copy"):
+            with self.subTest(corruption=corruption):
+                record, item = self.refusal_question_fixture()
+                if corruption == "invalid registration":
+                    text = re.sub(r"(?m)^registration: .*", "registration: ?", record.path.read_text())
+                    _ = record.path.write_text(text, encoding="utf-8")
+                else:
+                    duplicate = record.path.parent / "archive" / record.path.name
+                    duplicate.parent.mkdir(exist_ok=True)
+                    _ = shutil.copyfile(record.path, duplicate)
+                with self.assertRaisesRegex(the_list.ListError, "Cannot read the source question"):
+                    _ = the_list.close(MORTY.id, item.id, "Stopped in Studio.", source=the_list.PAGE_SOURCE)
+                with self.assertRaisesRegex(the_list.ListError, "Cannot read the source question"):
+                    _ = the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.BUG, source=the_list.PAGE_SOURCE)
+                with self.assertRaisesRegex(the_list.ListError, "Cannot read the source question"):
+                    _ = the_list.make_work_item(MORTY.id, item.id, the_list.WorkItemKind.BUG, source="fixture")
+                self.assertEqual(the_list.load(MORTY.id, item.id), item)
+                if corruption == "invalid registration":
+                    record.path.unlink()
 
     def test_studio_close_reports_the_refusal_save_error(self) -> None:
         record, item = self.refusal_question_fixture()

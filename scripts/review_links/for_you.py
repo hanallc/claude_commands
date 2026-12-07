@@ -24,7 +24,7 @@ from scripts.for_you.action import (
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
-from scripts.production import list_exchange, record_store, staff, update_registration
+from scripts.production import list_exchange, record_store, refused_actions, staff, update_registration
 from scripts.rebuild import need
 from scripts.review_links import page_frame
 from scripts.statusline import rebuild_row
@@ -107,6 +107,8 @@ class ForYouRow:
     item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT
     requester_chain: tuple[ActionRequesterName, ...] = ()
     question_href: str = ""
+    refusal_episode: str = ""
+    filing_failures: int = 0
 
     @property
     def is_question_card(self) -> bool:
@@ -124,6 +126,10 @@ class ForYouRow:
     @property
     def clear_id(self) -> str:
         return self.occurrence or self.key
+
+    @property
+    def refusal_close_id(self) -> str:
+        return f"close-refusal/{self.key.removeprefix('question/')}/{self.refusal_episode}" if self.refusal_episode else ""
 
 
 @dataclass(frozen=True)
@@ -391,10 +397,19 @@ def action_clear_parts(card_id: str) -> tuple[str, str | ActionClearCheck]:
     return action_id(identifier), revision if separator else ActionClearCheck.UNCHANGED_SINCE_CREATION
 
 
+def refusal_close_parts(card_id: str) -> tuple[staff.StaffId, str, str]:
+    match = re.fullmatch(r"close-refusal/([A-Za-z0-9][A-Za-z0-9_.-]*)/([^/]+)/(initial|refusal:[a-f0-9]{64})", card_id)
+    if match is None or not update_registration.is_refusal_question_file(match[2]):
+        raise ValueError("Choose a refusal question to close.")
+    return staff.StaffId(match[1]), match[2], match[3]
+
+
 def validate_clear_id(card_id: str) -> None:
     if card_id.startswith(("question/", "list-go/")):
         raise ValueError("Answer the question to close it.")
-    if card_id.startswith("action/"):
+    if card_id.startswith("close-refusal/"):
+        _ = refusal_close_parts(card_id)
+    elif card_id.startswith("action/"):
         _ = action_clear_parts(card_id)
     elif rebuild_clear_path(card_id) is None:
         raise ValueError("Choose a For you card to clear.")
@@ -403,6 +418,11 @@ def validate_clear_id(card_id: str) -> None:
 def clear_card(card_id: str) -> None:
     """Record a clear for one occurrence."""
     validate_clear_id(card_id)
+    if card_id.startswith("close-refusal/"):
+        from scripts.production import the_list
+
+        the_list.close_refusal_from_for_you(*refusal_close_parts(card_id))
+        return
     if card_id.startswith("action/"):
         key, revision = action_clear_parts(card_id)
         store = ActionStore()
@@ -474,16 +494,16 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         if question.status != "open" or "permission_refusals" not in question.item:
             continue
         key = update_registration.staff_question_source_key(question)
+        episode = update_registration.staff_question_exchange_id(question.item)
         href = ""
         try:
             saved = the_list.refusal_studio_item(question, sources=sources, require_receipt=False)
             if saved is not None:
                 destination, item = saved
-                if (item.state is the_list.ItemState.CLOSED
-                        or the_list.parking_active(item.parked_until, now)):
+                if (item.state is the_list.ItemState.CLOSED or (isinstance(item.parked_until, datetime)
+                        and the_list.parking_active(item.parked_until, now))):
                     continue
                 exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
-                episode = update_registration.staff_question_exchange_id(question.item)
                 if any(exchange.exchange_id == episode and exchange.answer is not list_exchange.QuestionWithoutAnswer.OPEN
                        for exchange in exchanges):
                     continue
@@ -495,7 +515,8 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
                               names.get(question.asker, question.asker), question.item.get("question", ""),
                               "", question.item["since"], "open", "automatic", "",
-                              requester_reference=question.asker, question_href=href))
+                              requester_reference=question.asker, question_href=href, refusal_episode=episode,
+                              filing_failures=0 if href else refused_actions.filing_failures(question, sources=sources)))
     return rows
 
 

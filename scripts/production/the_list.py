@@ -4487,8 +4487,18 @@ def refusal_still_open_in_studio(record: update_registration.QuestionRecord) -> 
     return saved is not None and has_open_question_to_nate(saved[1])
 
 
+def _read_list_question_source(owner: staff.StaffId, filename: str, members: staff.StaffSnapshot
+                               ) -> update_registration.QuestionRecord | update_registration.MissingStaffQuestion:
+    try:
+        return update_registration.read_filed_staff_question(owner, filename, members)
+    except FileNotFoundError:
+        return update_registration.MissingStaffQuestion.ABSENT
+    except (OSError, ValueError, update_registration.RegistrationFailure) as error:
+        raise ListError(f"Cannot read the source question. {error}") from error
+
+
 @contextmanager
-def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool
+def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *, close_moved: bool = False
                     ) -> Generator[update_registration.QuestionRecord | None]:
     prompt = _refusal_prompt(load(keeper, identity)) if enabled else None
     if prompt is None:
@@ -4499,22 +4509,42 @@ def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool
     owner = staff_id(owner_text, "question owner")
     with update_registration.wrap_question_locks(owner):
         members = staff.snapshot()
-        try:
-            record = update_registration.read_filed_staff_question(owner, filename, members)
-        except FileNotFoundError:
-            record = update_registration.MissingStaffQuestion.ABSENT
+        record = _read_list_question_source(owner, filename, members)
         if (not isinstance(record, update_registration.QuestionRecord)
                 or "permission_refusals" not in record.item or record.status != "open"
                 or update_registration.staff_question_exchange_id(record.item) != episode):
             yield None
             return
         linked = refusal_studio_item(record, require_receipt=False)
-        if (linked is None or not same_destination(linked[0], investigation.ListDestination(keeper, linked[1].number))
-                or linked[1].id != identity or _refusal_prompt(linked[1]) != prompt):
+        at_item = (linked is not None and same_destination(linked[0], investigation.ListDestination(keeper, linked[1].number))
+                   and linked[1].id == identity and _refusal_prompt(linked[1]) == prompt)
+        if not at_item and not close_moved:
             yield None
             return
         yield record
-        update_registration.file_studio_refusal_end(record, members)
+        if at_item:
+            update_registration.file_studio_refusal_end(record, members)
+
+
+def close_refusal_from_for_you(owner: staff.StaffId, filename: str, episode: str) -> None:
+    """Close the refusal shown on the card and its Studio item if it has one."""
+    with update_registration.wrap_question_locks(owner):
+        record = _read_list_question_source(owner, filename, staff.snapshot())
+        if (not isinstance(record, update_registration.QuestionRecord) or "permission_refusals" not in record.item
+                or update_registration.staff_question_exchange_id(record.item) != episode):
+            raise ListError("The refusal question changed. Refresh For you.")
+        if record.status == "closed":
+            return
+        saved = refusal_studio_item(record, require_receipt=False)
+        prompt = (update_registration.staff_question_source_key(record), episode)
+        if saved is not None and saved[1].state is not ItemState.CLOSED and _refusal_prompt(saved[1]) == prompt:
+            _ = close(saved[0].keeper, saved[1].id, "Closed in For you.", source=PAGE_SOURCE)
+            return
+        try:
+            with update_registration.save_studio_refusal_end(record, now(), PAGE_SOURCE):
+                pass
+        except update_registration.RegistrationFailure as error:
+            raise ListError(str(error)) from error
 
 
 _NO_ACKNOWLEDGED_EXCHANGES: frozenset[ReturnedAnswerId] = frozenset()
@@ -8802,7 +8832,7 @@ def _require_filed_close_before_conversion(keeper: staff.StaffId, item: ListItem
         raise ListError(refusal)
     _, owner, filename = source.key.split("/", 2)
     members = staff.snapshot()
-    record = update_registration.read_filed_staff_question(staff_id(owner, "question owner"), filename, members)
+    record = _read_list_question_source(staff_id(owner, "question owner"), filename, members)
     if isinstance(record, update_registration.QuestionRecord):
         withdrawal = update_registration.list_question_withdrawal(record)
         if isinstance(withdrawal, update_registration.ListQuestionWithdrawal):
@@ -8881,8 +8911,11 @@ def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
         elif isinstance(notice, PageItemNotice):
             require_active_parking(until, moment)
         _open(item)
-        if until is ParkUntilDelivered.DELIVERED and item.state is ItemState.DELIVERED:
-            raise ListError("This item is already delivered.")
+        if until is ParkUntilDelivered.DELIVERED:
+            if is_refusal_question(item):
+                raise ListError("Choose a time for this question.")
+            if item.state is ItemState.DELIVERED:
+                raise ListError("This item is already delivered.")
         schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule)
         if isinstance(schedule, ScheduledSeries):
             return replace(item, schedule=schedule)
@@ -9297,7 +9330,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
             return FieldChange("Closed", fields)
 
         access = AllItems.INCLUDED if isinstance(assigned_to, ListCloseCaller) else assigned_to
-        with _studio_refusal(keeper, identity, studio_refusal) as refusal:
+        with _studio_refusal(keeper, identity, studio_refusal, close_moved=True) as refusal:
             result = _change(keeper, identity, edit, close_event, source, unread=False, page_action=notice,
                              assigned_to=access, question_move=(QuestionMove.CLOSE_WITHOUT_ANSWER if studio_refusal
                                  else QuestionMove.CLOSE), refusal=refusal)

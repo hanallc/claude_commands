@@ -8,6 +8,19 @@ from scripts.review_links import item_links, list_page
 
 
 class ItemLinkTests(unittest.TestCase):
+    def test_only_the_issue_that_names_a_list_item_links(self) -> None:
+        markup = ('<p>See issue #2461. Keep border: 1px solid #222, fill=&quot;#222&quot;, '
+                  'bug #12 and step #2. <svg fill="#222"></svg></p>')
+        targets = {number: item_links.ItemLinkTarget("keeper", number, f"Item {number}", False)
+                   for number in (2461, 222, 12, 2)}
+
+        self.assertEqual(tuple(item_links.reference_numbers(markup)), (2461,))
+        for location in item_links.ItemLinkLocation:
+            with self.subTest(location=location):
+                linked = item_links.link_html(markup, targets.get, location)
+                self.assertEqual(re.findall(r'<a [^>]+>([^<]+)</a>', linked), ["#2461"])
+                self.assertEqual(re.sub(r'<a [^>]+>([^<]+)</a>', r'\1', linked), markup)
+
     def test_hash_numbers_link_items_and_keep_css_issues_and_code_as_text(self) -> None:
         markup = ("<p>See: #2461. Use background: #222 and border-color: #333. "
                   "Read issue #123 and pull request #456. <code>#2461</code></p>")

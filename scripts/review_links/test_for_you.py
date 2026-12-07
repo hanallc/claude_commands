@@ -26,7 +26,7 @@ from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStor
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib import atomic_file
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import staff, the_list, update_registration
+from scripts.production import refused_actions, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.rebuild import need
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, for_you_page, page_frame, review_items, review_page, staff_names
@@ -73,6 +73,9 @@ class ForYouTests(unittest.TestCase):
             f"rebuild.generations={self.root / 'generations.log'}",
             f"rebuild.cache={self.cache}")), encoding="utf-8")
         self.write_comparison()
+        timer = self.root / "notifier/refused-actions/conf"
+        timer.parent.mkdir(parents=True)
+        _ = timer.write_text("EVERY=1\n", encoding="utf-8")
         self.store = ActionStore(self.root / "actions")
         self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.store.folder),
                                                "REBUILD_NEEDS_DIR": str(self.root / "needs"),
@@ -118,7 +121,7 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(waiting.unavailable, ())
         markup = for_you_page._render(waiting, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
         self.assertIn('data-count="1" data-count-confirmed', markup)
-        self.assertIn('The Studio question is not ready.', markup)
+        self.assertIn('This question is not ready to answer yet. It is tried again each minute.', markup)
         self.assertIn('<time datetime="2026-12-05T09:00:00-08:00">Dec 05, 2026, 09:00</time>', markup)
         self.assertIn('data-for-you-partial role="status" hidden', markup)
         self.assertIn('data-for-you-sources role="status" hidden', markup)
@@ -142,6 +145,58 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(for_you.read(self.config, members=members, include_running_revision=False).open_rows, ())
         item = the_list.load(route.destination.keeper, f"L{route.destination.number}")
         self.assertIs(item.state, the_list.ItemState.CLOSED)
+
+    def test_unfiled_refusal_shows_the_notifier_interval(self) -> None:
+        members, unit = self.refusal_members()
+        timer = self.root / "notifier/refused-actions/conf"
+        _ = timer.write_text("EVERY=3\n", encoding="utf-8")
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch.object(answer_sources, "file_saved_question")):
+            _ = self.file_refusal(unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
+        row, = for_you.read(self.config, members=members, include_running_revision=False).open_rows
+
+        self.assertIn("This question is not ready to answer yet. It is tried again every 3 minutes.",
+                      for_you_page.card(row))
+
+    def test_legacy_refusal_parked_until_delivered_still_appears_in_for_you(self) -> None:
+        members, unit = self.refusal_members()
+        with patch.object(staff, "snapshot", return_value=members):
+            record = self.file_refusal(unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
+        saved = the_list.refusal_studio_item(record)
+        assert saved is not None
+        destination, item = saved
+        parked = replace(item, parked_until=the_list.ParkUntilDelivered.DELIVERED)
+        with patch.object(the_list, "refusal_studio_item", return_value=(destination, parked)):
+            row, = self.read().open_rows
+        self.assertTrue(row.question_href)
+
+    def test_unfiled_refusal_shows_a_fault_at_the_configured_scan_count(self) -> None:
+        members, unit = self.refusal_members()
+        _ = write_config_fixture(self.root / "the_list.conf", "# whole: 1..\nrefusal_repair.failed_scans=2\n")
+        now = datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles"))
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch.object(answer_sources, "file_saved_question")):
+            record = self.file_refusal(unit, now)
+        job = refused_actions.RefusalScan(self.root / "projects", self.root / "watch", self.root / "send",
+                                          staff.OWNER_MACHINE, now.timestamp(), 0, 10)
+        no_members = staff.StaffSnapshot(())
+        with (patch.object(answer_sources, "file_saved_question", side_effect=OSError("Studio cannot save.")),
+              redirect_stderr(StringIO())):
+            for failures in (1, 2):
+                refused_actions.scan(job, no_members)
+                row, = for_you.read(self.config, members=members, include_running_revision=False).open_rows
+                self.assertEqual(row.filing_failures, failures)
+                markup = for_you_page.card(row)
+                if failures < 2:
+                    self.assertIn("It is tried again each minute.", markup)
+                else:
+                    self.assertIn("This question cannot be filed in Studio.", markup)
+                    self.assertIn("Ask the showrunner to check the refusal scan, or close this item.", markup)
+        with patch.object(staff, "snapshot", return_value=members):
+            refused_actions.scan(job, members)
+        self.assertEqual(refused_actions.filing_failures(record), 0)
+        row, = for_you.read(self.config, members=members, include_running_revision=False).open_rows
+        self.assertIn("Open question", for_you_page.card(row))
 
     def test_parked_refusal_returns_to_for_you_at_its_deadline(self) -> None:
         members, unit = self.refusal_members()

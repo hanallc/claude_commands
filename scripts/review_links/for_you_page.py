@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 from scripts.for_you.action import SERVICE_REQUESTER_KEYS, ActionListItem
 from scripts.lib import conf
 from scripts.lib.user_zone import shown_time, user_zone
-from scripts.production import producer_map, staff, the_list
+from scripts.production import producer_map, refused_actions, staff, the_list
 from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
 
 PAGE_PATH = "/console/for-you.html"
@@ -56,7 +56,14 @@ def _item_targets(rows: tuple[for_you.ForYouRow, ...],
 
 def question_link(row: for_you.ForYouRow) -> str:
     if not row.question_href and row.key.startswith("question/"):
-        return '<p role="status">The Studio question is not ready.</p>'
+        if row.filing_failures >= refused_actions.filing_failure_limit():
+            return ('<p role="status">This question cannot be filed in Studio. '
+                    'Ask the showrunner to check the refusal scan, or close this item.</p>')
+        minutes = refused_actions.retry_minutes()
+        retry = ("It is tried again each minute." if minutes == 1 else
+                 f"It is tried again every {minutes} minutes." if minutes is not None else
+                 "Ask the showrunner to check the refusal scan.")
+        return f'<p role="status">This question is not ready to answer yet. {retry}</p>'
     address = urlsplit(row.question_href)
     if not (address.netloc or address.scheme) and address.path in ("/console/list.html", page_frame.STUDIO_PAGE_PATH):
         item = parse_qs(address.fragment).get("item", [""])[0]
@@ -132,8 +139,15 @@ def card(row: for_you.ForYouRow, *,
         f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
     focus_attr = (f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
                   if row.is_question_card or isinstance(row.item, ActionListItem) else "")
+    card_id = row.clear_id
     if row.is_question_card:
-        body += f'</div><div>{question_link(row)}{metadata}</div>'
+        close = ""
+        if close_id := row.refusal_close_id:
+            card_id = close_id
+            clear_attr = f' data-clear-id="{html.escape(card_id, quote=True)}"'
+            close = ('<div class="for-you-close"><button type="button" class="button-outline" '
+                     'data-for-you-clear data-for-you-close>Close item</button></div>')
+        body += f'</div><div>{question_link(row)}{metadata}{close}</div>'
     else:
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
@@ -143,7 +157,7 @@ def card(row: for_you.ForYouRow, *,
                  + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
                  + page_frame.copy_code_block(row.command) + metadata + '</div>')
         clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
-    revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
+    revision = hashlib.sha256((card_id + "\0" + body).encode()).hexdigest()
     return (f'<article class="for-you-card" data-action="{html.escape(row.key, quote=True)}"'
             + clear_attr + focus_attr
             + f' data-card-revision="{revision}">{body}</article>')
@@ -311,22 +325,23 @@ SCRIPT = r'''(() => {
   const card=button.closest('[data-clear-id]'),id=card.dataset.clearId;
   if(pending.has(id) || cleared.has(id)) return;
   const title=card.querySelector('h2').textContent;
+  const closing=button.hasAttribute('data-for-you-close');
   notice.hidden=true;notice.textContent='';
   pending.add(id);drawCards();
   try{
    const response=await heldFetch('/console/for-you-clear',{
     method:'POST',body:new URLSearchParams({token:cards.dataset.clearToken,card:id}),
-    requestTimeoutSeconds:pageRequestSeconds(),undoText:'Cleared.',
+    requestTimeoutSeconds:pageRequestSeconds(),undoText:closing ? 'Closed.' : 'Cleared.',
    },null);
    if(!response.ok){
     const reply=await response.json().catch(()=>null);
-    throw new Error(reply?.reason || 'The clear failed.');
+    throw new Error(reply?.reason || (closing ? 'The close failed.' : 'The clear failed.'));
    }
    cleared.add(id);
    void live.refresh(true);
   }catch(error){
    if(!(error instanceof SendUndone)){
-    notice.textContent='Could not clear '+title+'. '+(error.message || 'Try again.');
+    notice.textContent=(closing ? 'Could not close ' : 'Could not clear ')+title+'. '+(error.message || 'Try again.');
     notice.hidden=false;
    }
   }finally{
