@@ -2527,7 +2527,7 @@ class ImageQuestionTests(ImagesFixture):
         self.ask(record)
         with redirect_stderr(StringIO()) as error:
             self.assertEqual(images.main(['answer', '--id', record['id'], '--question', 'Q9', '--text', 'Wrong']), 1)
-        self.assertIn('Unknown question id', error.getvalue())
+        self.assertIn('Unknown question id Q9. Open question: Q1.', error.getvalue())
         images.answer_question(self.root, record['id'], 'Q1', 'First answer')
         before = images.records(self.root)
         with self.assertRaisesRegex(question_record.AnswerRefused, 'already has an answer'):
