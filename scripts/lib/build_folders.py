@@ -2395,6 +2395,15 @@ def repo_word(repository: Path) -> str:
     return word_from_checkout(repository)
 
 
+def _rust_checkouts(rust: Path) -> list[Path]:
+    """List the folders in ~/rust that hold a Git folder; a missing ~/rust gives none."""
+    try:
+        entries = sorted(rust.iterdir())
+    except OSError:
+        return []
+    return [entry for entry in entries if not entry.is_symlink() and (entry / ".git").is_dir()]
+
+
 def verified_main_checkouts() -> dict[str, Path]:
     """Read the repo words and registered main checkouts on this host."""
     prefix = "main_checkout."
@@ -2409,7 +2418,10 @@ def verified_main_checkouts() -> dict[str, Path]:
             continue
         keys.add(prefix + word)
     configured = settings.values(*sorted(keys)) if keys else {}
-    sources = {"claude": str(Path.home() / ".claude")}
+    # A repo word with no key for this host has its main checkout at ~/rust/<word>.
+    rust = Path.home() / "rust"
+    sources = {entry.name: str(entry) for entry in _rust_checkouts(rust)}
+    sources["claude"] = str(Path.home() / ".claude")
     sources.update((key.removeprefix(prefix), value)
                    for key, value in configured.items() if value)
     verified: dict[str, Path] = {}
