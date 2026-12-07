@@ -1055,8 +1055,7 @@ class ProfileDemotionTests(unittest.TestCase):
                         journal = case.journal()
                         fields = cast(dict[str, object], json.loads(journal.read_text()))
                         self.assertIn("profile_operation", fields)
-                        staff_path = Path(os.environ["STAFF_FILE"])
-                        receipt_dir = staff_path.with_name(staff_path.name + "-profiles")
+                        receipt_dir = case.staff_file.with_name(case.staff_file.name + "-profiles")
                         self.assertEqual(list(receipt_dir.glob("*.json")), [])
                         if stop_at == "legacy destination":
                             del fields["profile_operation"]

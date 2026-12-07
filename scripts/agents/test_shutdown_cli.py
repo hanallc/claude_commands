@@ -5006,7 +5006,7 @@ class NamedProfileRenameTests(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         PaneWorld().setup(self)
-        self.registry = Path(os.environ["CONF_DIR"]) / "models.conf"
+        self.registry = self.root / "conf" / "models.conf"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(self.registry),
                                                                       "MODELS_CONFIG_TIER_ONLY": "1"})))
         _ = self.enterContext(mock.patch.object(shutdown, "rename_send_notice"))

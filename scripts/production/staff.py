@@ -48,7 +48,6 @@ from scripts.agents.staff_record import (
     retain_local_staff_read as retain_local_staff_read,
 )
 from scripts.lib import git_files, ssh_text
-from scripts.production.development_roles import is_test_role
 
 # The status line imports this module on each refresh. Defer imports for other paths.
 if TYPE_CHECKING:
@@ -3990,6 +3989,8 @@ class ProfileOperationReceipt:
 
     @classmethod
     def decode(cls, value: object) -> ProfileOperationReceipt:
+        from scripts.production.development_roles import is_test_role
+
         fields = cast(dict[str, object], value)
         members = tuple(ProfileMemberChange(StaffRow.from_json(before), StaffRow.from_json(after),
                                             tuple(old_keys), tuple(new_keys))
@@ -4132,6 +4133,8 @@ def _profile_cohort(rows: Sequence[StaffRow], receipt: ProfileOperationReceipt) 
 
 
 def _require_unfenced_staff(previous: Sequence[StaffRow], proposed: Sequence[StaffRow], operation: str) -> None:
+    from scripts.production.development_roles import is_test_role
+
     current = {row.id: row for row in previous}
     changed = {row.id: row for row in proposed}
     if not any((before := current.get(identity)) != (after := changed.get(identity))
@@ -4331,6 +4334,8 @@ def _recover_profile_operation(receipt: ProfileOperationReceipt) -> StaffRow:
 def _profile_edit(identity: StaffId, destination: ProfileDestination,
                   edit: Callable[[list[StaffRow]], StaffRow], *, operation: str = "",
                   expected_children: tuple[StaffId, ...] = ()) -> StaffRow:
+    from scripts.production.development_roles import is_test_role
+
     legacy = False
 
     def prepare(rows: list[StaffRow], _pending: set[StaffId],
@@ -4402,6 +4407,8 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
 
 
 def _find_profile_rename(old: str, new: str, *, recover: bool) -> StaffRow | None:
+    from scripts.production.development_roles import is_test_role
+
     if not is_test_role(new):
         return None
     if not is_owner():
@@ -4449,6 +4456,8 @@ class TransferProfileRecovery:
 
 def recover_profile_transfer(giving: StaffId, unit: str, receiving: StaffId) -> TransferProfileRecovery | None:
     """Recover a test transfer by the parent IDs and the original unit selector."""
+    from scripts.production.development_roles import is_test_role
+
     if not is_owner():
         result = _remote(["profile-operation", "recover-transfer"], input_text=json.dumps([giving, unit, receiving]))
         return None if result is None else TransferProfileRecovery.decode(result)
@@ -4500,6 +4509,8 @@ def record_profile_transfer_delivery(operation: str, state: ProfileNoticeState) 
 def test_director_group(record: StaffSnapshot, source: StaffRow, parent: StaffId,
                         children: Sequence[StaffId]) -> bool:
     """Check that the director and every affected member belong to development."""
+    from scripts.production.development_roles import is_test_role
+
     return is_test_role(source.name) and all(
         (row := record.by_id(identity)) is not None and is_test_role(row.name) for identity in (source.id, parent, *children))
 
@@ -4507,6 +4518,8 @@ def test_director_group(record: StaffSnapshot, source: StaffRow, parent: StaffId
 def restore_profile_directors(operation: str, source: StaffRow, children: tuple[StaffId, ...], *,
                               validate_only: bool = False) -> StaffRow:
     """Validate or restore the saved director group and its saved profile rows."""
+    from scripts.production.development_roles import is_test_role
+
     if not is_test_role(source.name):
         raise StaffRefused(f"{source.id}: profile restoration requires a test director")
     if not is_owner():
