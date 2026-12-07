@@ -85,6 +85,19 @@ def run_gate_step(case: unittest.TestCase, argv: list[str]) -> subprocess.Comple
 
 
 class CheckpointGateTests(unittest.TestCase):
+    def test_batch_probe_uses_the_confirmed_red_modules(self) -> None:
+        red = frozenset({"lib/test_gate.py"})
+        output = ("--- lib/test_memory.py exit=1 ---\nmemory stop\n"
+                  "--- lib/test_gate.py rerun alone exit=1 ---\nfailed assertion\n"
+                  "Red module: lib/test_gate.py\n1 modules did not run\n")
+        self.assertTrue(checkpoint_gate.batch_probe_reproduced(GATE, output, red))
+        probe = subprocess.CompletedProcess(GATE, 1, output, "")
+        self.assertEqual(merge_checkpoint.main_red(GATE, probe, red | {"lib/test_memory.py"}),
+                         merge_checkpoint.MainRed(red))
+        self.assertEqual(checkpoint_gate.red_names(GATE, output), red)
+        flake = "Rerun alone: lib/test_flake.py passed (first run exit 1, 0.12 s)\n"
+        self.assertEqual(checkpoint_gate.gate_rerun_red(GATE, flake), frozenset({"lib/test_flake.py"}))
+
     def test_gate_module_argument_to_another_script_uses_the_nextest_parser(self) -> None:
         command = ["python3", "other.py", "-m", "scripts.production.gate"]
         output = "    FAIL [  0.1s] (1/1) bin checks::failed\n--- lib/test_gate.py exit=1 ---\n"
@@ -915,6 +928,22 @@ class GatePlacementFixture:
 
 @final
 class CheckpointGatePlacementTests(unittest.TestCase):
+    def test_gate_flake_blocks_single_and_batch_checkpoints(self) -> None:
+        flake = "Rerun alone: lib/test_infrastructure.py passed (first run exit 1, 0.10 s)\n"
+        recovered = subprocess.CompletedProcess(COMMAND, 0, flake, "")
+        for retry in (True, False):
+            with self.subTest(retry=retry):
+                fixture = GatePlacementFixture(self)
+                run = mock.Mock(return_value=recovered)
+                with self.assertRaises(checkpoint_gate.RedCheckpointTests) as stopped:
+                    _ = fixture.run_step(run, retry_failed_steps=retry)
+                self.assertEqual(stopped.exception.red[0].names, frozenset({"lib/test_infrastructure.py"}))
+                run.assert_called_once()
+        fixture = GatePlacementFixture(self)
+        failed = subprocess.CompletedProcess(COMMAND, 1, RED_OUTPUT, "")
+        with self.assertRaises(checkpoint_gate.RedCheckpointTests) as stopped:
+            _ = fixture.run_step(mock.Mock(side_effect=[failed, recovered]), retry_failed_steps=True)
+        self.assertEqual(stopped.exception.red[0].names, frozenset({"lib/test_infrastructure.py"}))
     def check_exit_status(self, status: int, *, retry_failed_steps: bool, output: str = RED_OUTPUT) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         production = ProductionDocument(root / "production.md", "fixture", "merge", root,

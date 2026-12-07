@@ -39,11 +39,11 @@ from dataclasses import replace
 from datetime import UTC, datetime, tzinfo
 from unittest import mock
 from scripts.build_targets import mac_linux
-from scripts.buildlog import treekey
+from scripts.buildlog import store, treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import (build_folders, conf, conf_fixture, finished_output, process_group, removal_guard, scratch,
+from scripts.lib import (build_folders, cancellation, conf, conf_fixture, finished_output, process_group, removal_guard, scratch,
                          session_folder, testing_folders, waiting_rows)
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_copies_test_support import write_private_build_roots
@@ -55,8 +55,9 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_start import Gone, Started, Zombie, process_start
 from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import change_review, gate, promotion, staff
+from scripts.production import affected_modules, change_review, gate, promotion, staff
 from scripts.production.gate_modules import GateRefused, discover_test_modules
+from scripts.production.gate_routes import ModuleOutcome, NoGateRecord
 from scripts.production.test_change_review import ProducerFixture
 from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_member, fixture_unit_location, isolated_source_readers, isolated_staff_file, source_environment,
@@ -66,6 +67,7 @@ from scripts.production.gate_test_support import (
     FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites, write_nightly_child_program,
 )
 from scripts.production.test_gate_default_placement import placed
+from scripts.test_times import gate_record, module_run
 from scripts.test_times.gate_record import GateTimeLimit
 
 
@@ -923,6 +925,49 @@ class GateBytecodeTests(unittest.TestCase):
             self.assertEqual(list(repo.rglob("__pycache__")), [])
 
 
+class GateModuleKeyTests(unittest.TestCase):
+    def test_gate_keys_use_fresh_reads_and_require_an_unchanged_tree(self) -> None:
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = "scripts/demo/test_example.py"
+        for path in (*affected_modules.MODULE_RUNNER_FILES, source, "first.txt", "second.txt"):
+            file = repo / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            _ = file.write_text(path + "\n")
+        commands = [("init", "-q"), ("add", "."), ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                                   "commit", "-qm", "Fixture files")]
+        for argv in commands:
+            _ = subprocess.run(["git", "-C", str(repo), *argv], capture_output=True, check=True)
+        checked = gate.head_test_tree(repo)
+        profile = module_run.ModuleToolProfile(
+            module_run.ModuleHostKind.LOCAL, module_run.ModuleToolVersions("3.13", "2.51", "22", "141"),
+            python_launcher=module_run.LauncherIdentity("scripts/lib/py", "a" * 64),
+            python_interpreter=module_run.LauncherIdentity("/bin/python", "b" * 64),
+        )
+        first: gate_record.ModuleTimes = {"wall_s": 1, "cpu_s": 1, "tests_s": 0, "tests_run": 0,
+                                         "failures": 0, "errors": 0, "skipped": 0, "tests": [],
+                                         "config_reads": [], "used_reads": ["first.txt"]}
+        second: gate_record.ModuleTimes = {**first, "used_reads": ["second.txt"]}
+        jobs = [gate.GateJobResult("demo", "test_example.py", 0, 1, "", times=times) for times in (first, second)]
+        tree = affected_modules.ModuleInputTree.read(repo, checked.tree, repo / "config")
+        assert isinstance(tree, affected_modules.ModuleInputTree)
+        watch = module_run.ChildReadWatch(repo, checkout_folders=tree.parents)
+        self.addCleanup(watch.close)
+        gate.keep_gate_module_keys(repo, checked, profile, jobs, candidate=tree, watch=watch)
+        self.assertTrue(gate_record.valid_module_key(first.get("input_key")))
+        self.assertTrue(gate_record.valid_module_key(second.get("input_key")))
+        self.assertNotEqual(first.get("input_key"), second.get("input_key"))
+
+        _ = first.pop("input_key")
+        watched = repo / "first.txt"
+        committed = watched.read_bytes()
+        _ = watched.write_text("changed\n")
+        self.assertEqual(watched.read_text(), "changed\n")
+        _ = watched.write_bytes(committed)
+        self.assertEqual(gate.clean_test_tree(repo), checked)
+        gate.keep_gate_module_keys(repo, checked, profile, jobs[:1], candidate=tree, watch=watch)
+        self.assertNotIn("input_key", first)
+
+
 class DirectGatePlacementTests(unittest.TestCase):
     def checkout(self, folder: str) -> Path:
         source = Path(folder).resolve()
@@ -931,6 +976,25 @@ class DirectGatePlacementTests(unittest.TestCase):
                             "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
                             "commit", "-qm", "Fixture", "--allow-empty"], check=True)
         return source
+
+    def test_named_mac_linux_rerun_invalidates_the_module_after_a_pass(self) -> None:
+        source = self.checkout(self.enterContext(tempfile.TemporaryDirectory()))
+        assignment = placed("mac-linux").assignment
+        job = gate.GateJobResult("fixture", "test_example.py", 1, 1, "red")
+        passed = replace(job, returncode=0)
+        run = gate.GateRun((passed,), 1, 0, executions=(job, passed))
+        invalidated: list[tuple[str, str]] = []
+        with (mock.patch.object(conf, "read", return_value=mock.Mock(value=mock.Mock(return_value=True))),
+              mock.patch.object(gate, "read_gate_checkout", return_value=("fixture-tree", set())),
+              mock.patch.object(mac_linux, "route", return_value=run) as route,
+              mock.patch.object(gate_record, "write_pass_invalidations", side_effect=invalidated.extend),
+              mock.patch.object(gate_record, "write_gate_run") as write_run,
+              redirect_stderr(io.StringIO())):
+            result = gate.run_gate_suites(source, target=gate.MacLinuxAssignment(assignment), named=(job.name,))
+        self.assertTrue(result.passed)
+        self.assertIsInstance(cast(object, route.call_args.kwargs["record"]), NoGateRecord)
+        self.assertEqual(invalidated, [(job.suite, job.module)])
+        write_run.assert_not_called()
 
     def admission(self, source: Path, command: tuple[str, ...], *, target: str = "mac-linux"
                   ) -> first_step.FirstStepAdmission:
@@ -1826,9 +1890,10 @@ gate.run_gate_suites = fail_suites
             process = cast(subprocess.Popen[str], mock.Mock(spec=subprocess.Popen, pid=987654321,
                                                             returncode=1 if suite == "alpha" else None))
             self.write(log, f"{suite} fixture failure output\n")
+            started = now
             if suite == "beta":
                 now = 10.0
-            return gate.RunningGateJob(suite, path, process, now, 0, log.open("r+"), log, path.name)
+            return gate.RunningGateJob(suite, path, process, started, 0, log.open("r+"), log, path.name)
 
         def stop(jobs: Sequence[gate.RunningGateJob]) -> None:
             for job in jobs:
@@ -1837,7 +1902,7 @@ gate.run_gate_suites = fail_suites
         with (mock.patch.dict(os.environ, self.environment),
               mock.patch.object(time, "monotonic", side_effect=lambda: now),
               mock.patch.object(time, "sleep"),
-              mock.patch.object(os, "cpu_count", return_value=1),
+              mock.patch.object(os, "cpu_count", return_value=2),
               mock.patch.object(gate, "start_gate_job", side_effect=start),
               mock.patch.object(gate, "stop_gate_jobs", side_effect=stop),
               mock.patch.object(os, "wait4", return_value=(0, 0, resource.getrusage(resource.RUSAGE_SELF))),
@@ -1846,16 +1911,19 @@ gate.run_gate_suites = fail_suites
             run = gate.run_suites(self.checkout, machine=machine, time_limit=GateTimeLimit(10))
 
         self.assertFalse(run.passed)
-        self.assertEqual({job.suite: job.returncode for job in run.jobs}, {"alpha": 1, "beta": -15, "gamma": 124})
+        self.assertEqual({job.suite: job.returncode for job in run.jobs}, {"alpha": 1, "beta": -signal.SIGTERM})
+        self.assertEqual([job.name for job in run.executions], ["alpha/test_first.py", "beta/test_first.py"])
+        self.assertEqual(run.module_outcomes(), {"alpha/test_first.py": ModuleOutcome.UNCONFIRMED,
+                                                 "beta/test_first.py": ModuleOutcome.STOPPED,
+                                                 "gamma/test_first.py": ModuleOutcome.DID_NOT_RUN})
         self.assertIn("alpha fixture failure output", run.time_limit_report)
         self.assertIn("beta fixture failure output", run.time_limit_report)
         lines = output.getvalue().splitlines()
-        failure = lines.index("alpha fixture failure output")
-        self.assertLess(failure, lines.index("Starting module: beta/test_first.py"))
-        self.assertIn("beta fixture failure output", lines)
-        pending = lines.index("--- gamma/test_first.py exit=124 ---")
-        self.assertEqual(lines[pending + 1], "did not start before the time limit")
-        self.assertEqual(lines.count("did not start before the time limit"), 1, lines)
+        failure = lines.index("--- module attempt failure: alpha/test_first.py exit=1 ---")
+        self.assertLess(lines.index("Starting module: beta/test_first.py"), failure)
+        self.assertEqual(lines[failure + 1], "alpha fixture failure output")
+        self.assertIn("Module outcome: gamma/test_first.py did-not-run", lines)
+        self.assertNotIn("Starting module: gamma/test_first.py", lines)
 
     @gate_suites("hooks")
     def test_gate_module_uses_private_temp_and_drops_the_caller_session(self) -> None:
@@ -1960,7 +2028,7 @@ gate.run_gate_suites = fail_suites
         self.assertTrue(all(call["cwd"] == str(self.checkout) for call in launches))
         timings = gate.read_measures(self.state / "runner" / "module_seconds.json")
         self.assertEqual(set(timings), {"hooks/test_first.py", "hooks/tests/test_first.py"})
-        self.assertEqual(self.pass_records()[0]["suites"], ["hooks"])
+        self.assertEqual(self.pass_records(), [])
 
     def test_gate_ignores_the_inherited_module_folder_for_placement(self) -> None:
         temporary = self.fixture_root.parent
@@ -2061,6 +2129,28 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(len(made), 2)
         self.assertEqual(cleaned, set(made))
         self.assertTrue(all(not path.exists() for path in made))
+
+    @gate_suites("hooks")
+    def test_box_gate_keeps_the_daily_read_switch_without_a_tool_profile(self) -> None:
+        root = self.root / "box-gate"
+        root.mkdir()
+        prepare = gate.test_module_environment
+
+        def prepare_module(folder: Path, environment: dict[str, str]) -> dict[str, str]:
+            self.assertEqual(environment.get(module_run.RECORD_USED_READS), "1")
+            self.assertNotIn(module_run.RECORD_MODULE_INPUTS, environment)
+            return prepare(folder, environment)
+
+        environment = {**self.environment, "GATE_CONTROLLER_INPUTS": "fixture", module_run.RECORD_USED_READS: "1"}
+        with (mock.patch.dict(os.environ, environment), conf_fixture.host_account_home(self.root / "home"),
+              mock.patch.object(gate, "gate_module_tool_profile",
+                                return_value=module_run.UnknownModuleInput.UNKNOWN) as profile,
+              mock.patch.object(gate, "test_module_environment", side_effect=prepare_module) as prepare_job):
+            run = gate.run_suites(self.checkout, machine=gate.WholeMachine(), suite_location=gate.GateBoxParent(root),
+                                  selected=gate.SelectedModules(("scripts/hooks/test_first.py",)))
+        self.assertTrue(run.passed)
+        profile.assert_called_once()
+        prepare_job.assert_called_once()
 
     def test_folders_without_test_modules_and_cached_files_are_not_suites(self) -> None:
         scripts = self.checkout / "scripts"
@@ -2567,6 +2657,43 @@ class GateRecoveryTests(MergeGateFixture):
         self.assertEqual(os.read(descriptor, 2), b"t")
 
     @gate_suites("hooks", "lib")
+    def test_cancelled_named_gate_records_a_completed_red(self) -> None:
+        self.write(self.state / "fail-first-hooks", "fail")
+        finish = gate.finish_gate_job
+
+        def finish_and_cancel(job: gate.RunningGateJob, status: int) -> gate.GateJobResult:
+            result = finish(job, status)
+            if status == 1:
+                cancellation.stop(KeyboardInterrupt())
+            return result
+
+        modules = gate.NamedModules(("scripts/hooks/test_first.py", "scripts/lib/test_first.py"))
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(gate, "finish_gate_job", side_effect=finish_and_cancel),
+              self.assertRaises(KeyboardInterrupt)):
+            _ = gate.run_suites(self.checkout, selected=modules, max_running_jobs=1,
+                                time_limit=gate_record.NoGateTimeLimit("named modules"))
+
+        paths = Path(self.environment["BUILDLOG_DIR"]).glob("*/*.jsonl")
+        invalidations = [row["modules"] for path in paths for row in store.locked_rows(path)
+                         if row.get("kind") == "module_pass_invalidation"]
+        self.assertEqual(invalidations, [[{"suite": "hooks", "module": "test_first.py"}]])
+        self.assertEqual(self.gate_run_records(), [])
+
+    @gate_suites("hooks")
+    def test_local_named_rerun_invalidates_the_module_after_a_pass(self) -> None:
+        self.write(self.state / "fail-first-hooks", "once")
+        result = self.run_gate("--tests-only", "--module", "hooks/test_first.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Rerun alone: hooks/test_first.py passed", result.stdout)
+
+        paths = Path(self.environment["BUILDLOG_DIR"]).glob("*/*.jsonl")
+        invalidations = [row["modules"] for path in paths for row in store.locked_rows(path)
+                         if row.get("kind") == "module_pass_invalidation"]
+        self.assertEqual(invalidations, [[{"suite": "hooks", "module": "test_first.py"}]])
+        self.assertEqual(self.gate_run_records(), [])
+
+    @gate_suites("hooks", "lib")
     def test_tests_only_sigterm_at_job_loop_back_jumps(self) -> None:
         lifeline = self.state / "held-module-lifeline"
         self.enterContext(process_group.fixture_process_lifeline(lifeline))
@@ -2589,12 +2716,11 @@ class GateRecoveryTests(MergeGateFixture):
                     stop_jobs = gate.stop_gate_jobs
                     loop = gate._run_suites
                     lines, first = inspect.getsourcelines(loop)
-                    line = first + next(i for i, text in enumerate(lines) if text.strip() == "while pending or running:")
-                    jumps = [i.offset for i in dis.get_instructions(loop)
-                             if i.positions.lineno == line and "JUMP" in i.opname
-                             and isinstance(i.argval, int) and i.argval < i.offset]
-                    assert 1 <= len(jumps) <= 2, jumps
-                    target = jumps[0] if {has_pending} else jumps[-1]
+                    index = next(i for i, text in enumerate(lines) if text.strip() == "while pending or running or retries:")
+                    column = lines[index].index("pending" if {has_pending} else "running")
+                    target, = [i.offset for i in dis.get_instructions(loop)
+                               if i.positions.lineno == first + index and i.positions.col_offset == column
+                               and "JUMP" in i.opname and isinstance(i.argval, int) and i.argval < i.offset]
 
                     def run_one_job_at_a_time(*args, **options):
                         return run_suites(*args, max_running_jobs=1, **options)

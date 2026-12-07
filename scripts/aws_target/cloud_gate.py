@@ -59,6 +59,10 @@ from scripts.lib.file_lock import LockResult, exclusive
 from scripts.build_queue import admission_records
 from scripts.production import affected_modules
 from scripts.production.gate_modules import GateRefused, is_test_module
+from scripts.production.gate_routes import (
+    GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome, read_module_outcomes, read_red_report,
+    report_module_outcomes,
+)
 from scripts.production import gate
 from scripts.style.git_process import parse_tree_listing
 from scripts.test_times import gate_record
@@ -504,11 +508,14 @@ def safe_launch_reason(reason: str, links: dict[str, str]) -> str:
 class ModuleProgress:
     """Keep the module total and the names of completed test modules."""
     _header = re.compile(r'Runner: ([0-9]{1,9}) modules, whole machine, [0-9]{1,9} CPUs')
-    _result = re.compile(r'(.+) exit=-?[0-9]{1,9} seconds=[0-9]{1,12}\.[0-9]{1,9}(?: stopped)?')
+    _result = re.compile(r'(.+) exit=(-?[0-9]{1,9}) seconds=([0-9]{1,12}\.[0-9]{1,9})( stopped)?')
 
     def __init__(self) -> None:
         self.total = 0
         self.finished: set[str] = set()
+        self.passed: dict[str, float] = {}
+        self.failed: set[str] = set()
+        self.stopped: set[str] = set()
 
     def observe(self, line: str) -> None:
         start = self._header.fullmatch(line)
@@ -517,7 +524,13 @@ class ModuleProgress:
         else:
             result = self._result.fullmatch(line)
             if result and result[1] != '/'.join(gate_record.TYPE_CHECK_JOB):
-                self.finished.add(result[1])
+                name, status, seconds, stopped = result.groups()
+                self.finished.add(name)
+                if stopped or int(status):
+                    _ = self.passed.pop(name, None)
+                    (self.stopped if stopped else self.failed).add(name)
+                elif name not in self.failed and name not in self.stopped:
+                    self.passed[name] = float(seconds)
 
     def counter(self) -> progress_profile.ProgressCounter | progress_profile.NoCounter:
         if not self.total:
@@ -1922,28 +1935,77 @@ class GateWorker:
                 discard_settled_source_archive(folder, self.book, attempt)
 
 
+@dataclass(frozen=True)
+class ProgressFailure:
+    status: int
+    output: str
+
+
 def time_limit_result(request: dict[str, object], text: str, elapsed: float,
                       limit: float, vcpus: int) -> dict[str, object]:
-    """Keep a red result when the box does not return its own result."""
-    completed = {match[1]: (int(match[2]), float(match[3])) for match in re.finditer(
-        r"(?m)^(\S+) exit=(-?\d+) seconds=(\d+\.\d+)(?: stopped)?$", text)}
-    started = set(re.findall(r"(?m)^Starting module: (\S+)$", text))
-    running = sorted(started - completed.keys())
-    report = (f"time limit: limit {limit:g} s; elapsed {elapsed:.3f} s; "
-              f"running modules: {', '.join(running) or '(none)'}")
-    jobs: list[gate.GateJobResult] = []
-    for path in cast(list[str], request['modules']):
-        name = path.removeprefix('scripts/')
+    """Recover attempts when the box reaches the deadline without a result."""
+    requested = tuple(path.removeprefix('scripts/') for path in cast(list[str], request['modules']))
+    selected = set(requested)
+    failure_logs: dict[str, ProgressFailure] = {}
+    completed: dict[str, gate.GateJobResult] = {}
+    running: set[str] = set()
+    executions: list[gate.GateJobResult] = []
+    events = re.finditer(
+        r"(?m)^(?:Starting module: (?P<start>\S+)|(?P<finish>\S+) exit=(?P<status>-?\d+)"
+        + r" seconds=(?P<seconds>\d+\.\d+)(?P<stopped> stopped)?|"
+        + r"--- (?:module attempt failure: )?(?P<failure>\S+) exit=(?P<failure_status>-?\d+) ---\n"
+        + r"(?P<output>(?:(?!^--- (?:module attempt failure: )?\S+ exit=-?\d+ ---$).*\n)*?)"
+        + r"--- end module failure ---)$", text)
+    for event in events:
+        name = event['start'] or event['finish'] or event['failure']
+        if name not in selected:
+            continue
+        if event['failure']:
+            failure_logs[name] = ProgressFailure(int(event['failure_status']), event['output'].removesuffix('\n'))
+            continue
+        if event['start']:
+            running.add(name)
+            _ = failure_logs.pop(name, None)
+            continue
+        running.discard(name)
         suite, module = name.split('/', 1)
-        status, seconds = completed.get(name, (124, elapsed if name in started else 0.0))
-        failure = re.search(r'(?ms)^--- ' + re.escape(name) + r' exit=-?\d+ ---\n(.*?)\n--- end module failure ---', text)
-        output = gate.failure_log_tail(failure[1]) if failure else report if status else ''
-        jobs.append(gate.GateJobResult(suite, module, status, seconds, output,
-                                      killed_for=report if name not in completed else ''))
+        status = int(event['status'])
+        failure = failure_logs.pop(name, None)
+        output = failure.output if failure is not None and failure.status == status else ''
+        killed_for = ''
+        if event['stopped'] or status == 124:
+            detail = output.partition('\n')[0]
+            killed_for = detail if detail.startswith(('killed:', 'time limit:')) else 'The module stopped on the box.'
+        result = gate.GateJobResult(suite, module, status, float(event['seconds']),
+                                    gate.failure_log_tail(output) if output else '', killed_for=killed_for)
+        completed[name] = result
+        executions.append(result)
+    report = (f"time limit: limit {limit:g} s; elapsed {elapsed:.3f} s; "
+              f"running modules: {', '.join(sorted(running)) or '(none)'}")
+    for name in sorted(running):
+        suite, module = name.split('/', 1)
+        failure = failure_logs.get(name)
+        stopped = gate.GateJobResult(suite, module, 124, 0, failure.output if failure else report, killed_for=report)
+        executions.append(stopped)
+        completed[name] = stopped
+    jobs: list[gate.GateJobResult] = []
+    waiting: list[ModuleDidNotRun] = []
+    for name in requested:
+        if name in completed:
+            jobs.append(completed[name])
+        else:
+            waiting.append(ModuleDidNotRun(name))
+    run = gate.GateRun(tuple(jobs), elapsed, 0, executions=tuple(executions), time_limit_report=report,
+                       deadline_waiting=tuple(waiting))
+    outcomes = run.module_outcomes()
+    confirmed, skipped_count = read_red_report(text)
+    red = tuple(name for name in requested if name in confirmed and outcomes[name] is ModuleOutcome.RED)
+    if red:
+        skipped = tuple(waiting) if len(waiting) == skipped_count else ()
+        run = replace(run, red_stop=GateStoppedOnRed(red, skipped), deadline_waiting=() if skipped else tuple(waiting))
     details = [f"--- {job.suite}/{job.module} exit={job.returncode} ---\n{job.output}"
-               for job in jobs if job.returncode and not job.killed_for]
-    report = '\n'.join([report, *details])
-    run = gate.GateRun(tuple(jobs), elapsed, 0, executions=tuple(jobs), time_limit_report=report)
+               for job in jobs if job.ordinary_failure]
+    run = replace(run, time_limit_report='\n'.join(line for line in (report, *details, report_module_outcomes(outcomes)) if line))
     now = time.time()
     record = gate_box.completion_record(run, ledger.text(request, 'attempt'), ledger.text(request, 'commit'),
                                         ledger.text(request, 'tree'), store.host_name(), now - elapsed, now,
@@ -1982,10 +2044,22 @@ def validate_run_modules(run: gate.GateRun, request: dict[str, object]) -> None:
     """Accept each requested module once, and one type check only when the request names type_dirs."""
     tests = [job for job in run.jobs if job.kind is gate.GateJobKind.TEST_MODULE]
     checks = [job for job in run.jobs if job.kind is gate.GateJobKind.TYPE_CHECK]
-    modules = ['scripts/' + job.suite + '/' + job.module for job in tests]
+    modules = run.test_module_paths()
     if (len(tests) + len(checks) != len(run.jobs) or len(checks) > (1 if request.get('type_dirs') else 0)
             or len(modules) != len(set(modules)) or set(modules) != set(cast(list[str], request['modules']))):
         raise ValueError('The result has a different module list')
+
+
+def result_record(row: dict[str, object], run: gate.GateRun) -> dict[str, object]:
+    """Remove the old placeholder rows for modules that did not start."""
+    record = ledger.mapping(row['record'])
+    if not run.deadline_waiting or 'deadline_waiting' in ledger.mapping(row['gate']):
+        return record
+    waiting = {module.name for module in run.deadline_waiting}
+    modules = [module for module in ledger.rows(record, 'modules')
+               if not (f"{module.get('suite')}/{module.get('module')}" in waiting
+                       and module.get('status') == 124 and module.get('wall_s') == 0)]
+    return {**record, 'modules': modules}
 
 
 def validate_result(row: dict[str, object], request: dict[str, object], *, instance: str = '') -> None:
@@ -1999,11 +2073,15 @@ def validate_result(row: dict[str, object], request: dict[str, object], *, insta
     host = ledger.text(row, 'host')
     if not host or Path(host).name != host or host in ('.', '..'):
         raise ValueError('Invalid remote host')
-    record = ledger.mapping(row['record'])
+    record = result_record(row, run)
     if (record.get('id') != 'gate-' + ledger.text(request, 'attempt') or record.get('tree') != request['tree']
             or record.get('sha') != request['commit'] or record.get('host') != row.get('host')
             or record.get('kind') != 'gate_run' or record.get('status') != int(not run.passed)):
         raise ValueError('The buildlog record differs from the result')
+    if run.unstarted_modules:
+        waiting = {module.name for module in run.unstarted_modules}
+        if any(f"{module.get('suite')}/{module.get('module')}" in waiting for module in ledger.rows(record, 'modules')):
+            raise ValueError('The buildlog record includes a module that did not run')
 
 
 def _import_already_appended(marker: Path, handle: BinaryIO, destination: Path, record_id: str) -> bool:
@@ -2030,7 +2108,10 @@ def _import_already_appended(marker: Path, handle: BinaryIO, destination: Path, 
 
 
 def import_record(folder: Path, row: dict[str, object]) -> None:
-    record = ledger.mapping(row['record'])
+    run = gate_box.decode_run(row['gate'])
+    record = result_record(row, run)
+    if record is not row['record']:
+        row = {**row, 'record': record, 'gate': gate_box.encode_run(run)}
     host = ledger.text(record, 'host')
     if not host or Path(host).name != host or host in ('.', '..'):
         raise ValueError('Invalid remote host')
@@ -2044,9 +2125,22 @@ def import_record(folder: Path, row: dict[str, object]) -> None:
         offset = handle.tell()
         if not _import_already_appended(marker, handle, destination, record_id):
             save(marker, {'id': record_id, 'destination': str(destination), 'offset': offset})
-            run = gate_box.decode_run(row['gate'])
-            gate_record.keep_failure_logs(record_id, store.CLOUD_GATE_PLACE, at,
-                cast(list[gate_record.ModuleRun], record['modules']), gate_box.execution_records(run))
+            modules = cast(list[gate_record.ModuleRun], record['modules'])
+            executions = gate_box.execution_records(run)
+            if len(modules) < len(executions):
+                # Restore omitted stop rows and keep the timing data from the box.
+                gate_record.validate_attempts(modules, [job for job in executions if not job.stop_reason])
+                restored = gate_record.module_runs(executions, gate_record.slow_test_s())
+                kept = (module for module in restored if not module.get('stop_reason'))
+                for module, saved in zip(kept, modules, strict=True):
+                    attempt = module['attempt']
+                    module.update(saved)
+                    module['attempt'] = attempt
+                modules = restored
+                record['modules'] = modules
+                record['tests_run'] = sum(module['tests_run'] for module in modules)
+            gate_record.validate_attempts(modules, executions)
+            gate_record.keep_failure_logs(record_id, store.CLOUD_GATE_PLACE, at, modules, executions)
             store.append_locked(handle, gate_record.row_with_kept_read_sets(record, destination.parent))
     from scripts.buildlog.record import keep_result
     imported: dict[str, object] = {'id': record_id}
@@ -2183,26 +2277,6 @@ def request_test_modules(repo: Path, tree: str, selected: gate.AllModules | gate
 LOST_BOXES = 'lost_boxes'
 
 
-def lost_box_passes(text: str, modules: Sequence[str]) -> dict[str, float]:
-    """Return the seconds of each requested module that passed on a box that AWS ended.
-
-    A module with a red or stopped result on that box runs again on the next box with the first-run rules.
-    """
-    requested = set(modules)
-    passed: dict[str, float] = {}
-    red: set[str] = set()
-    for line in text.splitlines():
-        result = re.fullmatch(r'(\S+) exit=(-?\d+) seconds=(\d+\.\d+)( stopped)?', line)
-        if result is None or 'scripts/' + result[1] not in requested:
-            continue
-        module = 'scripts/' + result[1]
-        if int(result[2]) or result[4]:
-            red.add(module)
-        else:
-            passed[module] = float(result[3])
-    return {module: seconds for module, seconds in passed.items() if module not in red}
-
-
 def lost_box(folder: Path, *, aws_ended: bool) -> dict[str, object]:
     """Describe a box that ended with no gate result.
 
@@ -2214,14 +2288,21 @@ def lost_box(folder: Path, *, aws_ended: bool) -> dict[str, object]:
     outcome = folder / 'outcome.json'
     saved = read(launch)
     request = read(folder / 'request.json')
-    passes = (lost_box_passes(log.read_text() if log.exists() else '', cast(list[str], request['modules']))
-              if aws_ended else {})
+    progress = ModuleProgress()
+    if log.exists():
+        for line in log.read_text().splitlines():
+            progress.observe(line)
+    modules = cast(list[str], request['modules'])
+    gate_record.write_pass_invalidations((suite, name) for _, suite, name in (path.split('/', 2) for path in modules)
+                                         if f'{suite}/{name}' in progress.failed)
+    kept = [{'module': module, 'seconds': progress.passed[module.removeprefix('scripts/')]}
+            for module in sorted(modules) if aws_ended and module.removeprefix('scripts/') in progress.passed]
     # The worker writes launch.json when AWS accepts the box, and gate.log when it reads a new push.
     ended = log if log.exists() else outcome
     return {'attempt': folder.name, 'region': saved.get('region', ''), 'zone': saved.get('zone', ''),
             'launched_at': int(launch.stat().st_mtime) if launch.exists() else 0,
             'ended_at': int(ended.stat().st_mtime) if ended.exists() else 0, 'aws_ended': aws_ended,
-            'kept': [{'module': module, 'seconds': seconds} for module, seconds in sorted(passes.items())]}
+            'kept': kept}
 
 
 def kept_passes(request: dict[str, object]) -> dict[str, tuple[str, float]]:
@@ -2264,17 +2345,37 @@ def kept_jobs(request: dict[str, object]) -> tuple[gate.GateJobResult, ...]:
 def join_kept_passes(request: dict[str, object], run: gate.GateRun,
                      record: dict[str, object]) -> tuple[gate.GateRun, dict[str, object]]:
     """Add the lost boxes' passed modules to the run and to its buildlog record."""
+    if not request.get(LOST_BOXES):
+        return run, record
+
+    def forget_pass_key(job: gate.GateJobResult) -> gate.GateJobResult:
+        if job.returncode or not isinstance(job.times, dict) or 'input_key' not in job.times:
+            return job
+        times = job.times.copy()
+        _ = times.pop('input_key')
+        return replace(job, times=times)
+
+    # A lost box can have failed attempts without a result.
+    modules: list[gate_record.ModuleRun] = []
+    for module in cast(list[gate_record.ModuleRun], record['modules']):
+        saved = module.copy()
+        if saved['status'] == 0:
+            _ = saved.pop('input_key', None)
+            if saved.get('reuse_evidence') == 'clean':
+                _ = saved.pop('reuse_evidence')
+        modules.append(saved)
+    record = {**record, 'modules': modules}
+    run = replace(run, jobs=tuple(map(forget_pass_key, run.jobs)), executions=tuple(map(forget_pass_key, run.executions)))
     kept = kept_jobs(request)
     if not kept:
         return run, record
     joined = replace(run, jobs=kept + run.jobs, executions=kept + (run.executions or run.jobs))
-    modules = cast(list[gate_record.ModuleRun], record['modules'])
     added = gate_record.module_runs(gate_box.execution_records(gate.GateRun(kept, 0.0, 0.0)), gate_record.slow_test_s())
     suites = cast(list[dict[str, object]], record.get('suites', []))
     named = {str(suite['suite']) for suite in suites}
     new_suites = [{'suite': suite, 'wall_s': max(job.seconds for job in kept if job.suite == suite), 'status': 0}
                   for suite in sorted({job.suite for job in kept} - named)]
-    return joined, {**record, 'modules': [*modules, *added], 'suites': sorted([*suites, *new_suites], key=lambda suite: str(suite['suite']))}
+    return joined, {**record, 'modules': [*added, *modules], 'suites': sorted([*suites, *new_suites], key=lambda suite: str(suite['suite']))}
 
 
 def publish_first_counter(sidecar: Path, request: dict[str, object]) -> None:
@@ -3000,7 +3101,8 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
         validate_result(row, request)
         head = ledger.text(request, 'head')
         selection = gate_box.completion_selection(ledger.text(request, 'mode'), split=request.get('split') is True)
-        run, box_record = join_kept_passes(request, gate_box.decode_run(row['gate']), ledger.mapping(row['record']))
+        run = gate_box.decode_run(row['gate'])
+        run, box_record = join_kept_passes(request, run, result_record(row, run))
         completed = CloudCompleted(run)
     except (OSError, ValueError, KeyError, TypeError) as error:
         return CloudDeclined(str(error))
@@ -3012,7 +3114,12 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
         dispatch.outcome = completed
     record = {**box_record, 'selection': selection}
     import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})
-    print((folder / 'gate.log').read_text(), end='', flush=True)
+    log = (folder / 'gate.log').read_text()
+    print(log, end='', flush=True)
+    if not run.passed or any(job.returncode for job in run.executions):
+        outcomes = run.module_outcomes()
+        if outcomes and outcomes != read_module_outcomes(log):
+            print('\n' + report_module_outcomes(outcomes), flush=True)
     return completed
 
 

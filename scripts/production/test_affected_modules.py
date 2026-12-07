@@ -18,25 +18,389 @@ import posixpath
 import signal
 import subprocess
 import sqlite3
+import sys
 import tempfile
 import unittest
-from typing import cast, override
+from typing import ClassVar, cast, override
 from unittest import mock
 from weakref import ref
 
 from scripts.buildlog import index as buildlog_index
+from scripts.lib import conf, conf_reads
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
 from scripts.production import source_facts
 from scripts.production.extraction_worker_test_support import (
     block_extraction_worker, fail_extraction_worker, kill_extraction_worker_for_new_test,
 )
+from scripts.test_times import module_run
 from scripts.test_times.gate_record import module_read_record
 from scripts.test_times.gate_record_test_support import gate_run
 
 # Pooled tests use three spawn workers: more than two slices, and a fixed
 # start cost for each worker. The pool code has no branch on the count.
 POOL_PROCESSES = 3
+
+
+class ModuleInputKeyTests(unittest.TestCase):
+    module: ClassVar[str] = "scripts/demo/test_example.py"
+    launcher: ClassVar[module_run.LauncherIdentity] = module_run.LauncherIdentity("scripts/lib/py", "a" * 64)
+    interpreter: ClassVar[module_run.LauncherIdentity] = module_run.LauncherIdentity("/bin/python3", "d" * 64)
+    controller: ClassVar[module_run.ControllerInputs] = module_run.ControllerInputs("b" * 64, "c" * 64)
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.repo: Path = Path()
+        self.config_dir: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        self.config_dir = root / "live"
+        self.config_dir.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        for path in (
+            self.module, "scripts/lib/py", "scripts/lib/package_root.py",
+            "scripts/lib/python_startup/sitecustomize.py", "scripts/test_times/module_run.py",
+            "scripts/production/gate.py", "scripts/aws_target/gate_box.py", "data/read.txt", "data/listed/first.txt",
+            "data/listed/nested/deep.txt", "data/unread.txt", "config/demo.conf",
+        ):
+            self.write(path, "initial\n")
+        self.write("config/demo.conf", "value=initial\n")
+
+    def git(self, *args: str) -> None:
+        _ = subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, check=True)
+
+    def write(self, path: str, contents: str) -> None:
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _ = target.write_text(contents)
+
+    def commit(self) -> None:
+        self.git("add", ".")
+        self.git("commit", "-qm", "Fixture changes")
+
+    def config_evidence(self, source: Path, *, registry: bool = False) -> list[str]:
+        from scripts.lib.models_registry import registry_text
+
+        log = self.config_dir.parent / "config-reads"
+        _ = log.write_bytes(b"")
+        scope = json.dumps([str(self.repo), str(self.config_dir)])
+        with mock.patch.dict(os.environ, {"CONF_INPUT_SCOPE": scope}), conf_reads.record_reads(log):
+            if registry:
+                _ = registry_text(source)
+            else:
+                _ = conf.read(source).text("value")
+        return log.read_text().splitlines()
+
+    def test_key_rejects_an_explicit_registry_outside_the_input_roots(self) -> None:
+        self.write("config/models.conf", "value=default\n")
+        self.write("data/models.conf", "value=tracked\n")
+        self.commit()
+        external = self.config_dir.parent / "models.conf"
+        _ = external.write_text("value=external\n")
+        self.assertIs(self.key(configs=self.config_evidence(external, registry=True)),
+                      module_run.UnknownModuleInput.UNKNOWN)
+        tracked = self.repo / "data/models.conf"
+        record = self.config_evidence(tracked, registry=True)
+        self.assertIsInstance(self.key(configs=record), affected.ModuleInputKey)
+        self.write("data/models.conf", "value=changed\n")
+        self.commit()
+        self.assertIs(self.key(configs=record), module_run.UnknownModuleInput.UNKNOWN)
+
+    def test_key_refuses_config_bytes_that_changed_after_the_read(self) -> None:
+        self.commit()
+        source = self.config_dir / "demo.conf"
+        _ = source.write_text("value=old\r\n")
+        record = self.config_evidence(source)
+        self.assertIsInstance(self.key(configs=record), affected.ModuleInputKey)
+        _ = source.write_text("value=new\r\n")
+        self.assertIs(self.key(configs=record), module_run.UnknownModuleInput.UNKNOWN)
+        self.assertIs(self.key(configs=["demo"]), module_run.UnknownModuleInput.UNKNOWN)
+
+    def test_key_refuses_a_config_with_a_possible_host_override(self) -> None:
+        self.write("config/demo.conf", "value=default\nvalue.another-host=override\n")
+        self.commit()
+        live = self.config_dir / "demo.conf"
+        with mock.patch.object(conf, "local_host_key_name", return_value="this-host"):
+            repository = self.config_evidence(self.repo / "config/demo.conf")
+            self.assertIs(self.key(configs=repository), module_run.UnknownModuleInput.UNKNOWN)
+            _ = live.write_text("value=local\nvalue.another-host=override\n")
+            self.assertIs(self.key(configs=self.config_evidence(live)), module_run.UnknownModuleInput.UNKNOWN)
+
+    def test_key_refuses_an_isolated_childs_implicit_fixture_config(self) -> None:
+        self.write("config/disks.conf", "drives=/\n")
+        self.commit()
+        root = self.config_dir.parent
+        code = f"""\
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0, {str(Path(affected.__file__).resolve().parents[2])!r})
+from scripts.lib import conf, conf_reads
+from scripts.test_times import module_run
+repo, live, reads, log, times = map(Path, sys.argv[1:6])
+conf_reads.set_shift_read_log(str(log.with_suffix('.shift')))
+with conf_reads.record_reads(log, conf_reads.ConfigInputScope(repo, live)):
+    with patch.object(conf, 'repository_root', return_value=repo):
+        if sys.argv[6] == 'implicit':
+            config = conf.read_or_repository('disks')
+            assert 'drives.natedev' in config.settings
+        else:
+            config = conf.read(repo / 'config/disks.conf')
+            assert 'drives.natedev' not in config.settings
+watch = SimpleNamespace(drain=lambda: None, complete=True, reads=set(), root=live)
+module_run.add_used_reads(times, reads, watch, repo, log)
+"""
+        for mode in ("explicit", "implicit"):
+            with (self.subTest(mode=mode), mock.patch.dict(os.environ, {"CONF_DIR": str(self.config_dir)})):
+                if mode == "implicit":
+                    _ = os.environ.pop(conf.RECOVERY_REPOSITORY_FALLBACK_ENV, None)
+                else:
+                    os.environ[conf.RECOVERY_REPOSITORY_FALLBACK_ENV] = "1"
+                reads, log, times = (root / f"{mode}-{name}" for name in ("used", "config", "times"))
+                _ = times.write_text("{}")
+                result = subprocess.run([sys.executable, "-I", "-c", code, str(self.repo), str(self.config_dir),
+                                         str(reads), str(log), str(times), mode], cwd=root,
+                                        capture_output=True, text=True, check=False, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                evidence = cast(dict[str, object], json.loads(times.read_text()))
+                configs = evidence["config_reads"]
+                key = self.key(reads=evidence["used_reads"], configs=configs)
+                if mode == "implicit":
+                    self.assertNotIn("@implicit_fixture", cast(list[object], configs))
+                    self.assertIs(key, module_run.UnknownModuleInput.UNKNOWN)
+                else:
+                    self.assertIsInstance(key, affected.ModuleInputKey)
+
+    def test_config_lookup_policy_changes_the_key_with_the_same_bytes(self) -> None:
+        self.commit()
+        source = self.config_dir / "demo.conf"
+        _ = source.write_text("value=live\n")
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in {"CONF_DIR", conf.RECOVERY_REPOSITORY_FALLBACK_ENV}}
+        with mock.patch.dict(os.environ, environment, clear=True):
+            default = self.key(configs=self.config_evidence(source))
+        with mock.patch.dict(os.environ, {**environment, "CONF_DIR": str(self.config_dir)}, clear=True):
+            no_fallback = self.key(configs=self.config_evidence(source))
+        with mock.patch.dict(os.environ, {**environment, "CONF_DIR": str(self.config_dir),
+                                          conf.RECOVERY_REPOSITORY_FALLBACK_ENV: "1"}, clear=True):
+            fallback = self.key(configs=self.config_evidence(source))
+        self.assertEqual(len({default, no_fallback, fallback}), 3)
+
+    def key(self, reads: object = (), configs: object = (),
+            profile: module_run.ModuleToolProfile | None = None, *, candidate: affected.ModuleInputTree | None = None
+            ) -> affected.ModuleInputKey | module_run.UnknownModuleInput:
+        tree = candidate if candidate is not None else affected.ModuleInputTree.read(self.repo, "HEAD", self.config_dir)
+        tools = profile if profile is not None else module_run.ModuleToolProfile(
+            module_run.ModuleHostKind.NATEDEV,
+            module_run.ModuleToolVersions("3.13.1", "2.51.0", "22.0.0", "141.0.0"),
+            python_launcher=self.launcher, python_interpreter=self.interpreter,
+        )
+        return affected.module_input_key(tree, self.module, [] if reads == () else reads,
+                                         [] if configs == () else configs, tools)
+
+    def test_changes_to_a_read_file_module_or_runner_change_the_key(self) -> None:
+        self.commit()
+        reads = ["data/read.txt"]
+        previous = self.key(reads)
+        self.assertIsInstance(previous, affected.ModuleInputKey)
+        for path in ("data/read.txt", self.module, "scripts/lib/py",
+                     "scripts/lib/python_startup/sitecustomize.py", "scripts/test_times/module_run.py"):
+            with self.subTest(path=path):
+                self.write(path, "changed\n")
+                self.commit()
+                current = self.key(reads)
+                self.assertIsInstance(current, affected.ModuleInputKey)
+                self.assertNotEqual(current, previous)
+                previous = current
+
+    def test_direct_and_recursive_listings_use_the_candidate_entries(self) -> None:
+        self.commit()
+        direct = self.key(["data/listed/"])
+        recursive = self.key(["data/listed/**"])
+        for key in (direct, recursive):
+            self.assertIsInstance(key, affected.ModuleInputKey)
+        for listing in ("/", "/**"):
+            self.assertIs(self.key([listing]), module_run.UnknownModuleInput.UNKNOWN)
+        self.write("data/listed/nested/another.txt", "added\n")
+        self.commit()
+        self.assertEqual(self.key(["data/listed/"]), direct)
+        self.assertNotEqual(self.key(["data/listed/**"]), recursive)
+        self.write("data/listed/another.txt", "added\n")
+        self.commit()
+        self.assertNotEqual(self.key(["data/listed/"]), direct)
+
+    def test_ignored_entries_refuse_the_key_for_the_listed_directory(self) -> None:
+        ignored = "data/listed/nested/ignored.txt"
+        self.write(".gitignore", f"/{ignored}\n")
+        self.commit()
+        direct = ["data/listed/nested/"]
+        recursive = ["data/listed/**"]
+        before = self.key(direct)
+        self.assertIsInstance(before, affected.ModuleInputKey)
+        self.assertIsInstance(self.key(recursive), affected.ModuleInputKey)
+
+        self.write(ignored, "visible in the listing\n")
+        self.assertFalse(affected.dirty_paths(self.repo))
+        for reads in (direct, recursive):
+            self.assertIs(self.key(reads), module_run.UnknownModuleInput.UNKNOWN)
+        self.assertIsInstance(self.key(["data/listed/"]), affected.ModuleInputKey)
+
+        (self.repo / ignored).unlink()
+        self.assertEqual(self.key(direct), before)
+
+    def test_git_listing_keeps_carriage_returns_and_non_utf8_bytes(self) -> None:
+        path = os.fsdecode(b"data/listed/a\rb\xff")
+        self.write(path, "contents\n")
+        self.commit()
+        reads = ["data/listed/"]
+        before = self.key(reads)
+        self.assertIsInstance(before, affected.ModuleInputKey)
+        _ = (self.repo / path).rename(self.repo / path.replace("\r", "\n"))
+        self.assertIs(self.key(reads), module_run.UnknownModuleInput.UNKNOWN)
+        self.commit()
+        after = self.key(reads)
+        self.assertIsInstance(after, affected.ModuleInputKey)
+        self.assertNotEqual(after, before)
+
+    def test_aws_guest_launcher_changes_the_key(self) -> None:
+        self.commit()
+        versions = module_run.ModuleToolVersions("3.13", "2.51", "22", "141")
+        tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.AWS, versions,
+                                             ("/nix/store/system", "/nix/store/tools/bin"),
+                                             python_launcher=self.launcher, python_interpreter=self.interpreter,
+                                             controller=self.controller)
+        before = self.key(profile=tools)
+        self.assertIsInstance(before, affected.ModuleInputKey)
+        self.write("scripts/aws_target/gate_box.py", "changed fonts\n")
+        self.commit()
+        after = self.key(profile=tools)
+        self.assertIsInstance(after, affected.ModuleInputKey)
+        self.assertNotEqual(after, before)
+
+    def test_config_file_override_gives_no_key_for_the_read_stem(self) -> None:
+        self.write("config/models.conf", "value=repository\n")
+        self.commit()
+        record = self.config_evidence(self.repo / "config/models.conf")
+        demo = self.config_evidence(self.repo / "config/demo.conf")
+        before = self.key(configs=record)
+        self.assertIsInstance(before, affected.ModuleInputKey)
+        override = self.config_dir.parent / "models.conf"
+        _ = override.write_text("value=pinned\n")
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(override)}):
+            self.assertIs(self.key(configs=record), module_run.UnknownModuleInput.UNKNOWN)
+            self.assertIsInstance(self.key(configs=demo), affected.ModuleInputKey)
+
+    def test_config_fallback_and_live_override_each_change_the_key(self) -> None:
+        self.commit()
+        source = self.repo / "config/demo.conf"
+        record = self.config_evidence(source)
+        baseline = self.key(configs=record)
+        self.assertIsInstance(baseline, affected.ModuleInputKey)
+        self.write("config/demo.conf", "value=new fallback\n")
+        self.assertEqual(self.key(configs=record), baseline)
+        self.commit()
+        fallback = self.key(configs=self.config_evidence(source))
+        self.assertNotEqual(fallback, baseline)
+        live_source = self.config_dir / "demo.conf"
+        _ = live_source.write_text("value=live\n")
+        live_record = self.config_evidence(live_source)
+        live = self.key(configs=live_record)
+        self.assertIsInstance(live, affected.ModuleInputKey)
+        self.assertNotEqual(live, fallback)
+        self.write("config/demo.conf", "value=third fallback\n")
+        self.commit()
+        self.assertNotEqual(self.key(configs=live_record), live)
+
+    def test_live_config_digest_checks_the_stamp_before_reuse(self) -> None:
+        self.commit()
+        source = self.config_dir / "demo.conf"
+        _ = source.write_text("value=first\n")
+        record = self.config_evidence(source)
+        candidate = affected.ModuleInputTree.read(self.repo, "HEAD", self.config_dir)
+        assert isinstance(candidate, affected.ModuleInputTree)
+        with mock.patch.object(conf, "read_bytes", wraps=conf.read_bytes) as read_bytes:
+            before = self.key(configs=record, candidate=candidate)
+            self.assertIsInstance(before, affected.ModuleInputKey)
+            self.assertEqual(self.key(configs=record, candidate=candidate), before)
+            self.assertEqual(read_bytes.call_count, 1)
+            _ = source.write_text("value=second\n")
+            self.assertIs(self.key(configs=record, candidate=candidate), module_run.UnknownModuleInput.UNKNOWN)
+            after = self.key(configs=self.config_evidence(source, registry=True), candidate=candidate)
+            self.assertIsInstance(after, affected.ModuleInputKey)
+            self.assertNotEqual(after, before)
+            self.assertEqual(read_bytes.call_count, 2)
+
+    def test_tool_versions_host_kind_and_nix_profile_change_the_key(self) -> None:
+        self.commit()
+        versions = module_run.ModuleToolVersions("3.13.1", "2.51.0", "22.0.0", "141.0.0")
+        tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.NATEDEV, versions, python_launcher=self.launcher,
+                                             python_interpreter=self.interpreter)
+        original = self.key(profile=tools)
+        self.assertIsInstance(original, affected.ModuleInputKey)
+        for index, field in enumerate(versions._fields[:-1]):
+            with self.subTest(field=field):
+                changed = module_run.ModuleToolVersions(*(
+                    "changed" if position == index else value for position, value in enumerate(versions[:-1])))
+                self.assertNotEqual(self.key(profile=replace(tools, versions=changed)), original)
+        installed = replace(tools, versions=versions._replace(basedpyright="basedpyright 1.32.0"))
+        upgraded = replace(tools, versions=versions._replace(basedpyright="basedpyright 1.33.0"))
+        self.assertIsInstance(self.key(profile=installed), affected.ModuleInputKey)
+        self.assertNotEqual(self.key(profile=installed), self.key(profile=upgraded))
+        interpreter = replace(tools, python_interpreter=module_run.LauncherIdentity("/bin/python3", "e" * 64))
+        self.assertNotEqual(self.key(profile=interpreter), original)
+        self.assertIs(self.key(profile=replace(tools, python_interpreter=None)), module_run.UnknownModuleInput.UNKNOWN)
+        mac = replace(tools, host=module_run.ModuleHostKind.MAC_LINUX)
+        self.assertNotEqual(self.key(profile=mac), original)
+        aws = replace(tools, host=module_run.ModuleHostKind.AWS, controller=self.controller,
+                      nix_profile=("/nix/store/a-system", "/nix/store/b-tools/bin"))
+        aws_key = self.key(profile=aws)
+        self.assertIsInstance(aws_key, affected.ModuleInputKey)
+        self.assertNotEqual(aws_key, original)
+        self.assertNotEqual(self.key(profile=replace(aws, nix_profile=("/nix/store/a-system", "/nix/store/c-tools/bin"))),
+                            aws_key)
+        self.assertNotEqual(self.key(profile=replace(aws, controller=module_run.ControllerInputs("b" * 64, "d" * 64))),
+                            aws_key)
+
+    def test_unread_inputs_and_listing_contents_keep_the_key(self) -> None:
+        self.commit()
+        reads = ["data/read.txt", "data/listed/**"]
+        baseline = self.key(reads)
+        self.assertIsInstance(baseline, affected.ModuleInputKey)
+        self.write("data/unread.txt", "changed\n")
+        self.write("data/listed/first.txt", "changed\n")
+        self.write("config/demo.conf", "value=unread\n")
+        self.commit()
+        self.assertEqual(self.key(list(reversed(reads)) + reads), baseline)
+
+    def test_unknown_or_missing_inputs_give_no_key(self) -> None:
+        self.commit()
+        unknown = module_run.UnknownModuleInput.UNKNOWN
+        for reads in (None, "data/read.txt", [123], [""], ["data/missing"], ["missing/"],
+                      ["missing/**"], ["../outside"], ["data/read.txt/"], ["data//read.txt"]):
+            with self.subTest(reads=reads):
+                self.assertIs(self.key(reads), unknown)
+        for configs in (None, ["missing"], ["../demo"], ["demo.conf"]):
+            with self.subTest(configs=configs):
+                self.assertIs(self.key(configs=configs), unknown)
+        self.assertIs(affected.ModuleInputTree.read(self.repo, "missing-tree", self.config_dir), unknown)
+        bad_tools = module_run.ModuleToolVersions("3.13", "", "22", "141")
+        self.assertIs(self.key(profile=module_run.ModuleToolProfile(module_run.ModuleHostKind.NATEDEV, bad_tools)),
+                      unknown)
+        tools = module_run.ModuleToolVersions("3.13", "2.51", "22", "141")
+        self.assertIs(self.key(profile=module_run.ModuleToolProfile(module_run.ModuleHostKind.AWS, tools)),
+                      unknown)
+        (self.config_dir / "demo.conf").mkdir()
+        self.assertIs(self.key(configs=["demo"]), unknown)
+        (self.repo / self.module).unlink()
+        self.commit()
+        self.assertIs(self.key(), unknown)
 
 
 class AffectedModulesTests(unittest.TestCase):
