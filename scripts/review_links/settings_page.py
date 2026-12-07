@@ -1,9 +1,11 @@
-"""Render Settings and store the console's Undo time and theme."""
+"""Render Settings and store its choices and Undo receipts."""
 from __future__ import annotations
 
 import html
 import json
+import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -12,50 +14,143 @@ from pathlib import Path
 from math import ceil
 from typing import TypedDict, cast
 
-from scripts.lib import atomic_file, conf, file_lock, user_zone
+from scripts.lib import atomic_file, conf, file_lock, user_zone, zone
 from scripts.review_links import console_theme, console_tune, page_frame, record_table, send_hold, setting_controls, settings_zone
 from scripts.whoami import github_unlock
 
 PAGE_PATH = "/console/settings.html"
 SETTINGS_FILE = ".review-link-settings.json"
+ZONE_FILE = ".review-link-zone-undo.json"
 THEME_FILE = ".review-link-theme.json"
 STUDIO_CLOSED_FILE = ".review-link-studio-closed.json"
 
 
-@dataclass(frozen=True)
-class ConfigDefault:
-    """Use the Undo time from the config."""
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
-class SavedPick:
-    """Use the Undo time the user selected."""
-
-    seconds: int
-
-
-type UndoChoice = ConfigDefault | SavedPick
-
-
-@dataclass(frozen=True)
-class UndoReceipt:
+class UndoReceipt[Value]:
     """Keep the current choice and its previous choice until the Undo deadline."""
 
-    current: SavedPick
-    previous: UndoChoice
+    current: Value
+    previous: Value | None
     undo_id: str
     expires_ns: int
+    reason: str = ""
+
+    @staticmethod
+    def start[Pick](current: Pick, previous: Pick | None, seconds: int, reason: str = "") -> UndoReceipt[Pick]:
+        expires_ns = time.time_ns() + int((seconds + send_hold.RELEASE_GRACE_SECONDS) * 1_000_000_000)
+        return UndoReceipt(current, previous, send_hold.new_hold_id(), expires_ns, reason)
+
+    def remaining_seconds(self) -> float:
+        return max(0.0, (self.expires_ns - time.time_ns()) / 1_000_000_000 - send_hold.RELEASE_GRACE_SECONDS)
 
 
 @dataclass(frozen=True)
-class UndoneReceipt:
+class UndoneReceipt[Value]:
     """Keep the restored choice and confirm a repeated Undo."""
 
-    restored: UndoChoice
+    restored: Value | None
     undo_id: str
 
 
-type UndoPreference = UndoChoice | UndoReceipt | UndoneReceipt
+type UndoPreference[Value: int | str] = Value | None | UndoReceipt[Value] | UndoneReceipt[Value]
+
+
+def _current[Value: int | str](preference: UndoPreference[Value]) -> Value | None:
+    if isinstance(preference, UndoReceipt):
+        return preference.current
+    if isinstance(preference, UndoneReceipt):
+        return preference.restored
+    return preference
+
+
+class SettingsSyncUnconfirmed(OSError):
+    """The Settings change is visible, and the folder sync failed."""
+
+
+def _sync_folder(root: Path) -> None:
+    try:
+        atomic_file.sync_folder(root)
+    except OSError as error:
+        raise SettingsSyncUnconfirmed(str(error)) from error
+
+
+@dataclass(frozen=True)
+class UndoStore[Value: int | str]:
+    filename: str
+    key: str
+    decode: Callable[[object], Value | None]
+
+    def read(self, root: Path) -> UndoPreference[Value]:
+        try:
+            value = cast(object, json.loads((root / self.filename).read_text(encoding="utf-8")))
+        except (OSError, ValueError, RecursionError):
+            return None
+        if not isinstance(value, dict):
+            return None
+        fields = cast(dict[str, object], value)
+        current = self.decode(fields.get(self.key))
+        undo_id, expires_ns = fields.get("undo_id"), fields.get("expires_ns")
+        if isinstance(undo_id, str) and send_hold.valid_hold_id(undo_id):
+            if fields.get("undone") is True:
+                return UndoneReceipt(current, undo_id)
+            if current is not None and type(expires_ns) is int and expires_ns > 0:
+                reason = fields.get("reason")
+                return UndoReceipt(current, self.decode(fields.get("previous")), undo_id, expires_ns,
+                                   reason if isinstance(reason, str) else "")
+        return current
+
+    def write(self, root: Path, preference: UndoReceipt[Value] | UndoneReceipt[Value]) -> None:
+        fields: dict[str, object] = {self.key: _current(preference), "undo_id": preference.undo_id}
+        if isinstance(preference, UndoReceipt):
+            fields.update(previous=preference.previous, expires_ns=preference.expires_ns)
+            if preference.reason:
+                fields["reason"] = preference.reason
+        else:
+            fields["undone"] = True
+        try:
+            atomic_file.write_text_atomic(root / self.filename, json.dumps(fields) + "\n", new_file_mode=0o600)
+        except atomic_file.AtomicDurabilityUnconfirmed as error:
+            if self.read(root) != preference:
+                raise
+            raise SettingsSyncUnconfirmed(str(error)) from error
+
+    def lock_path(self, root: Path) -> Path:
+        return root / (self.filename + ".lock")
+
+    def undo(self, root: Path, undo_id: str, *,
+             restore: Callable[[UndoReceipt[Value]], None] | None = None) -> send_hold.UndoResult:
+        """Restore the previous choice if the receipt is still current."""
+        saved = self.read(root)
+        if not isinstance(saved, (UndoReceipt, UndoneReceipt)) or saved.undo_id != undo_id:
+            return send_hold.UndoResult.MISSING
+        with file_lock.exclusive(self.lock_path(root)):
+            saved = self.read(root)
+            if not isinstance(saved, (UndoReceipt, UndoneReceipt)) or saved.undo_id != undo_id:
+                return send_hold.UndoResult.MISSING
+            if isinstance(saved, UndoneReceipt):
+                _sync_folder(root)
+                return send_hold.UndoResult.UNDONE
+            if time.time_ns() >= saved.expires_ns:
+                return send_hold.UndoResult.ALREADY_SENT
+            if restore is not None:
+                restore(saved)
+            self.write(root, UndoneReceipt(saved.previous, undo_id))
+        return send_hold.UndoResult.UNDONE
+
+
+def _seconds(value: object) -> int | None:
+    return value if type(value) is int and 0 < value <= 60 else None
+
+
+def _zone_name(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+UNDO_TIME = UndoStore(SETTINGS_FILE, "seconds", _seconds)
+ZONE_UNDO = UndoStore(ZONE_FILE, "zone", _zone_name)
 
 
 class SavedUndoTime(TypedDict):
@@ -63,10 +158,6 @@ class SavedUndoTime(TypedDict):
     hold: str
     previous: int
     remaining_seconds: float
-
-
-class SettingsSyncUnconfirmed(OSError):
-    """The Settings change is visible, and the folder sync failed."""
 
 
 class SaveSyncUnconfirmed(SettingsSyncUnconfirmed):
@@ -89,7 +180,7 @@ class UndoRange:
 
 
 def undo_range(config: conf.ConfigRead) -> UndoRange:
-    """Read the slider range; the shortest time must be below the longest."""
+    """Read the range from the config."""
     shortest = config.origin("undo_seconds_slider_min", conf.positive_whole)
     longest = config.origin("undo_seconds_slider_max", conf.positive_whole)
     if (isinstance(shortest, conf.UsableLiveValue) and isinstance(longest, conf.UsableLiveValue)
@@ -98,89 +189,29 @@ def undo_range(config: conf.ConfigRead) -> UndoRange:
     raise conf.Unusable("The undo_seconds_slider_min or undo_seconds_slider_max setting is missing or invalid.")
 
 
-def _choice(value: object) -> UndoChoice:
-    return SavedPick(value) if type(value) is int and 0 < value <= 60 else ConfigDefault()
+def _effective_seconds(choice: int | None, config: conf.ConfigRead) -> int:
+    return choice if choice is not None else config.whole("undo_seconds")
 
 
-def _read(root: Path) -> UndoPreference:
-    try:
-        value = cast(object, json.loads((root / SETTINGS_FILE).read_text(encoding="utf-8")))
-    except (OSError, ValueError, RecursionError):
-        return ConfigDefault()
-    if not isinstance(value, dict):
-        return ConfigDefault()
-    fields = cast(dict[str, object], value)
-    current = _choice(fields.get("seconds"))
-    undo_id, expires_ns = fields.get("undo_id"), fields.get("expires_ns")
-    if isinstance(undo_id, str) and send_hold.valid_hold_id(undo_id):
-        if fields.get("undone") is True:
-            return UndoneReceipt(current, undo_id)
-        if isinstance(current, SavedPick) and type(expires_ns) is int and expires_ns > 0:
-            return UndoReceipt(current, _choice(fields.get("previous")), undo_id, expires_ns)
-    return current
-
-
-def _current(preference: UndoPreference) -> UndoChoice:
-    if isinstance(preference, UndoReceipt):
-        return preference.current
-    if isinstance(preference, UndoneReceipt):
-        return preference.restored
-    return preference
-
-
-def _effective_seconds(choice: UndoChoice, config: conf.ConfigRead) -> int:
-    return choice.seconds if isinstance(choice, SavedPick) else config.whole("undo_seconds")
-
-
-def _allowed_choice(choice: UndoChoice, bounds: UndoRange) -> UndoChoice:
-    if isinstance(choice, SavedPick) and bounds.holds(choice.seconds):
-        return choice
-    return ConfigDefault()
+def _allowed_choice(choice: int | None, bounds: UndoRange) -> int | None:
+    return choice if choice is not None and bounds.holds(choice) else None
 
 
 def undo_seconds(root: Path, config: conf.ConfigRead) -> int:
     """Read the saved time, or use the default from the config."""
-    choice = _current(_read(root))
-    if isinstance(choice, SavedPick):
+    choice = _current(UNDO_TIME.read(root))
+    if choice is not None:
         try:
             choice = _allowed_choice(choice, undo_range(config))
         except conf.Unusable:
-            choice = ConfigDefault()
+            choice = None
     return _effective_seconds(choice, config)
 
 
-def _write(root: Path, preference: UndoReceipt | UndoneReceipt) -> None:
-    current = _current(preference)
-    fields: dict[str, object] = {
-        "seconds": current.seconds if isinstance(current, SavedPick) else None,
-        "undo_id": preference.undo_id,
-    }
-    if isinstance(preference, UndoReceipt):
-        previous = preference.previous
-        fields.update(previous=previous.seconds if isinstance(previous, SavedPick) else None,
-                      expires_ns=preference.expires_ns)
-    else:
-        fields["undone"] = True
-    try:
-        atomic_file.write_text_atomic(root / SETTINGS_FILE, json.dumps(fields) + "\n", new_file_mode=0o600)
-    except atomic_file.AtomicDurabilityUnconfirmed as error:
-        if _read(root) != preference:
-            raise
-        raise SettingsSyncUnconfirmed(str(error)) from error
-
-
-def _sync_folder(root: Path) -> None:
-    try:
-        atomic_file.sync_folder(root)
-    except OSError as error:
-        raise SettingsSyncUnconfirmed(str(error)) from error
-
-
-def _saved_time(receipt: UndoReceipt, bounds: UndoRange, config: conf.ConfigRead) -> SavedUndoTime:
-    remaining = (receipt.expires_ns - time.time_ns()) / 1_000_000_000 - send_hold.RELEASE_GRACE_SECONDS
+def _saved_time(receipt: UndoReceipt[int], bounds: UndoRange, config: conf.ConfigRead) -> SavedUndoTime:
     previous = _effective_seconds(_allowed_choice(receipt.previous, bounds), config)
-    return {"seconds": receipt.current.seconds, "hold": receipt.undo_id, "previous": previous,
-            "remaining_seconds": max(0.0, remaining)}
+    return {"seconds": receipt.current, "hold": receipt.undo_id, "previous": previous,
+            "remaining_seconds": receipt.remaining_seconds()}
 
 
 def save(root: Path, config: conf.ConfigRead, value: str) -> SavedUndoTime:
@@ -189,9 +220,9 @@ def save(root: Path, config: conf.ConfigRead, value: str) -> SavedUndoTime:
     seconds = int(value) if value.isascii() and value.isdecimal() else 0
     if str(seconds) != value or not bounds.holds(seconds):
         raise ValueError(f"Choose an Undo time from {bounds.shortest} to {bounds.longest} seconds.")
-    with file_lock.exclusive(root / (SETTINGS_FILE + ".lock")):
-        saved = _read(root)
-        if isinstance(saved, UndoReceipt) and saved.current.seconds == seconds:
+    with file_lock.exclusive(UNDO_TIME.lock_path(root)):
+        saved = UNDO_TIME.read(root)
+        if isinstance(saved, UndoReceipt) and saved.current == seconds:
             receipt = saved
         else:
             previous = _allowed_choice(_current(saved), bounds)
@@ -204,33 +235,65 @@ def save(root: Path, config: conf.ConfigRead, value: str) -> SavedUndoTime:
                     except SettingsSyncUnconfirmed as error:
                         raise SaveSyncUnconfirmed(visible) from error
                 return visible
-            expires_ns = time.time_ns() + int((seconds + send_hold.RELEASE_GRACE_SECONDS) * 1_000_000_000)
-            receipt = UndoReceipt(SavedPick(seconds), previous, send_hold.new_hold_id(), expires_ns)
+            receipt = UndoReceipt.start(seconds, previous, seconds)
         try:
             if receipt is saved:
                 _sync_folder(root)
             else:
-                _write(root, receipt)
+                UNDO_TIME.write(root, receipt)
         except SettingsSyncUnconfirmed as error:
             raise SaveSyncUnconfirmed(_saved_time(receipt, bounds, config)) from error
         return _saved_time(receipt, bounds, config)
 
+
 def undo(root: Path, undo_id: str) -> send_hold.UndoResult:
-    """Restore the previous choice if this change is still current."""
-    saved = _read(root)
-    if not isinstance(saved, (UndoReceipt, UndoneReceipt)) or saved.undo_id != undo_id:
-        return send_hold.UndoResult.MISSING
-    with file_lock.exclusive(root / (SETTINGS_FILE + ".lock")):
-        saved = _read(root)
-        if not isinstance(saved, (UndoReceipt, UndoneReceipt)) or saved.undo_id != undo_id:
-            return send_hold.UndoResult.MISSING
-        if isinstance(saved, UndoneReceipt):
-            _sync_folder(root)
-            return send_hold.UndoResult.UNDONE
-        if time.time_ns() >= saved.expires_ns:
-            return send_hold.UndoResult.ALREADY_SENT
-        _write(root, UndoneReceipt(saved.previous, undo_id))
-    return send_hold.UndoResult.UNDONE
+    """Restore the previous Undo time."""
+    return UNDO_TIME.undo(root, undo_id)
+
+
+class SavedZone(TypedDict):
+    zone: str
+    previous: str
+    hold: str
+    remaining_seconds: float
+    reason: str
+
+
+def save_zone(root: Path, name: str, seconds: int) -> SavedZone:
+    """Apply the time zone and save the receipt for Undo."""
+    if name not in settings_zone.cities():
+        raise ValueError("Choose a city from the time zone menu.")
+    with file_lock.exclusive(ZONE_UNDO.lock_path(root)):
+        change = zone.change_zone(name, report=LOGGER.info)
+        reason = "" if change.delivered else "Saved. Some sessions did not receive the time zone update."
+        receipt = ZONE_UNDO.read(root)
+        if change.previous != change.current:
+            if seconds:
+                receipt = UndoReceipt.start(change.current, change.previous, seconds, reason)
+                ZONE_UNDO.write(root, receipt)
+            else:
+                (root / ZONE_FILE).unlink(missing_ok=True)
+                receipt = None
+        if isinstance(receipt, UndoReceipt) and receipt.current == change.current and receipt.previous is not None:
+            remaining = receipt.remaining_seconds()
+            if remaining > 0:
+                return {"zone": change.current, "previous": receipt.previous, "hold": receipt.undo_id,
+                        "remaining_seconds": remaining, "reason": receipt.reason}
+        return {"zone": change.current, "previous": change.previous, "hold": "",
+                "remaining_seconds": 0.0, "reason": reason}
+
+
+def undo_zone(root: Path, undo_id: str) -> send_hold.UndoResult:
+    """Restore the previous time zone if the active zone still matches."""
+    def restore(receipt: UndoReceipt[str]) -> None:
+        if receipt.previous is None:
+            raise zone.ZoneChanged("The previous time zone is missing.")
+        _ = zone.change_zone(receipt.previous, report=LOGGER.info, expected=receipt.current)
+
+    try:
+        return ZONE_UNDO.undo(root, undo_id, restore=restore)
+    except zone.ZoneChanged:
+        return send_hold.UndoResult.ALREADY_SENT
 
 
 class Theme(StrEnum):
@@ -388,7 +451,7 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
         bounds = undo_range(config)
     except conf.Unusable as error:
         return _document(f'<p class="action-failure" role="alert">{html.escape(str(error))}</p>')
-    selected = _effective_seconds(_allowed_choice(_current(_read(root)), bounds), config)
+    selected = _effective_seconds(_allowed_choice(_current(UNDO_TIME.read(root)), bounds), config)
     control = setting_controls.slider(
         "undo-seconds", "Undo time", minimum=Decimal(bounds.shortest), maximum=Decimal(bounds.longest),
         step=Decimal(1), value=Decimal(min(max(selected, bounds.shortest), bounds.longest)),

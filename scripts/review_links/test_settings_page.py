@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,9 +13,9 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from scripts.agents import remote
-from scripts.lib import conf
+from scripts.lib import conf, zone
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import console_theme, console_tune, settings_page
+from scripts.review_links import console_theme, console_tune, send_hold, settings_page
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.setting_controls_test_support import assert_shared_switches
 from scripts.whoami import github_unlock
@@ -129,6 +132,43 @@ class ThemeTests(TestCase):
             ':root[data-theme="contrast"] .x{color-scheme:dark;--a:3}'])
         self.assertIn(':root[data-theme="contrast"]{color-scheme:dark;--bg:#000000;', console_theme.TOKENS)
         self.assertIn(':root[data-theme="contrast"] a{color:var(--accent);text-decoration:underline}', console_theme.TOKENS)
+
+
+class TimeZoneUndoTests(TestCase):
+    def test_a_new_process_reads_the_receipt_and_enforces_its_deadline(self) -> None:
+        before, chosen = "America/New_York", "America/Los_Angeles"
+        saved_at = 10_000_000_000
+        seconds = 10
+        expires = saved_at + int((seconds + send_hold.RELEASE_GRACE_SECONDS) * 1_000_000_000)
+        command = """
+import sys
+import time
+from pathlib import Path
+from unittest.mock import ANY, patch
+from scripts.lib import zone
+from scripts.review_links import send_hold, settings_page
+
+folder, hold, now, before, chosen = sys.argv[1:]
+with patch.object(zone, 'change_zone') as change, patch.object(time, 'time_ns', return_value=int(now)):
+    result = settings_page.undo_zone(Path(folder), hold)
+    if result is send_hold.UndoResult.UNDONE:
+        change.assert_called_once_with(before, report=ANY, expected=chosen)
+    else:
+        change.assert_not_called()
+    print(result.value)
+"""
+        for now, expected in ((expires - 1, send_hold.UndoResult.UNDONE),
+                              (expires, send_hold.UndoResult.ALREADY_SENT)):
+            with self.subTest(now=now), TemporaryDirectory() as folder:
+                root = Path(folder)
+                with (patch.object(zone, "change_zone", return_value=zone.ZoneChange(chosen, before, True)),
+                      patch.object(time, "time_ns", return_value=saved_at)):
+                    saved = settings_page.save_zone(root, chosen, seconds)
+                self.assertTrue(saved["hold"])
+                result = subprocess.run([sys.executable, "-c", command, folder, saved["hold"], str(now), before, chosen],
+                                        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected.value)
 
 
 class TimeZoneMenuTests(TestCase):

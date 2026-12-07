@@ -52,7 +52,7 @@ from scripts.production import change_routing, change_review, investigation, rec
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, org_chart, settings_zone
+from scripts.review_links import for_you_page, org_chart
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -4254,7 +4254,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if set(fields) == {"zone"} and len(fields["zone"]) == 1:
                 try:
                     seconds = settings_page.undo_seconds(server.store_folder, conf.read("review_links"))
-                    choice = server.zone_settings.choose(fields["zone"][0], seconds)
+                    choice = settings_page.save_zone(server.store_folder, fields["zone"][0], seconds)
                 except zone.Refusal as error:
                     self.json_response(400, {"reason": str(error)})
                 except OSError as error:
@@ -4975,7 +4975,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     outcome = settings_page.undo(server.store_folder, hold_id)
                 if outcome is send_hold.UndoResult.MISSING:
                     try:
-                        outcome = server.zone_settings.undo(hold_id)
+                        outcome = settings_page.undo_zone(server.store_folder, hold_id)
                     except (zone.Refusal, OSError, ValueError) as error:
                         self.browser_failure(503, "The previous time zone could not be restored.", error)
                         return
@@ -5470,7 +5470,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
         self.new_item_token: str = secrets.token_urlsafe()
-        self.zone_settings: settings_zone.ZoneSettings = settings_zone.ZoneSettings()
         self.kill_actions: kill_action.KillActions = kill_action.KillActions(
             self.store_folder, memory_feed.live_outside_kill_targets)
         self.capture_slot: threading.BoundedSemaphore = threading.BoundedSemaphore()

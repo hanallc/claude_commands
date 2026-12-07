@@ -2,21 +2,15 @@
 from __future__ import annotations
 
 import html
-import logging
-import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cache
-from threading import Lock
-from typing import TypedDict
 from zoneinfo import ZoneInfo, available_timezones
 
-from scripts.lib import user_zone, zone
-from scripts.review_links import page_frame, record_table, send_hold
+from scripts.lib import user_zone
+from scripts.review_links import page_frame, record_table
 
 CITY_REGIONS = frozenset(("Africa", "America", "Antarctica", "Arctic", "Asia", "Atlantic",
                           "Australia", "Europe", "Indian", "Pacific"))
-LOGGER = logging.getLogger(__name__)
 
 
 def city(name: str) -> str:
@@ -28,68 +22,6 @@ def cities() -> tuple[str, ...]:
     """List the IANA city zones in city order."""
     return tuple(sorted((name for name in available_timezones() if name.partition("/")[0] in CITY_REGIONS),
                         key=lambda name: (city(name).casefold(), name)))
-
-
-class SavedZone(TypedDict):
-    zone: str
-    previous: str
-    hold: str
-    remaining_seconds: float
-    reason: str
-
-
-@dataclass(frozen=True)
-class ZoneUndo:
-    change: zone.ZoneChange
-    hold_id: str
-    visible_until: float
-    undone: bool = False
-
-
-class ZoneSettings:
-    """Keep the latest Undo receipt for this console process."""
-
-    def __init__(self) -> None:
-        self.lock: Lock = Lock()
-        self.receipt: ZoneUndo | None = None
-
-    def choose(self, name: str, seconds: int) -> SavedZone:
-        if name not in cities():
-            raise ValueError("Choose a city from the time zone menu.")
-        with self.lock:
-            change = zone.change_zone(name, report=LOGGER.info)
-            now = time.monotonic()
-            receipt = self.receipt
-            if change.previous != change.current:
-                receipt = ZoneUndo(change, send_hold.new_hold_id(), now + seconds) if seconds else None
-                self.receipt = receipt
-            if (receipt and not receipt.undone and receipt.change.current == change.current
-                    and receipt.visible_until > now):
-                change = receipt.change
-                hold = receipt.hold_id
-                remaining = receipt.visible_until - now
-            else:
-                hold, remaining = "", 0.0
-            reason = "" if change.delivered else "Saved. Some sessions did not receive the time zone update."
-            return {"zone": change.current, "previous": change.previous, "hold": hold,
-                    "remaining_seconds": remaining, "reason": reason}
-
-    def undo(self, hold_id: str) -> send_hold.UndoResult:
-        with self.lock:
-            receipt = self.receipt
-            if receipt is None or receipt.hold_id != hold_id:
-                return send_hold.UndoResult.MISSING
-            if receipt.undone:
-                return send_hold.UndoResult.UNDONE
-            if time.monotonic() >= receipt.visible_until + send_hold.RELEASE_GRACE_SECONDS:
-                return send_hold.UndoResult.ALREADY_SENT
-            change = receipt.change
-            try:
-                _ = zone.change_zone(change.previous, report=LOGGER.info, expected=change.current)
-            except zone.ZoneChanged:
-                return send_hold.UndoResult.ALREADY_SENT
-            self.receipt = ZoneUndo(change, hold_id, receipt.visible_until, undone=True)
-            return send_hold.UndoResult.UNDONE
 
 
 def _clock(name: str, instant: datetime) -> str:
