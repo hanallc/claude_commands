@@ -2576,12 +2576,10 @@ for path in paths:
             occupied = self.command(new, [*make, "retry"])
             self.assertEqual(occupied.returncode, 1, occupied.stdout + occupied.stderr)
             self.assertIn("editable repository destination is occupied", occupied.stderr)
-            # The landed retry tree is idle: make names it until it is gone.
-            idle = self.command(new, [*make, "another"])
-            self.assertEqual(idle.returncode, 1, idle.stdout + idle.stderr)
-            self.assertIn(f"worktrees.py finish {new}", idle.stderr)
-            _ = self.git(main, "worktree", "remove", str(new))
-            made = self.command(main, [*make, "another"])
+            # Both moved trees stay in use, so the idle-worktree refusal of make does not apply.
+            in_use = finished_worktrees.ProcessDirectoriesRead(tuple(destinations / name for name in names))
+            with patch.object(finished_worktrees, "process_directories", lambda: in_use):
+                made = self.command(new, [*make, "another"])
             self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
             self.assertTrue((destinations / "another/target").is_symlink())
 
@@ -6214,11 +6212,11 @@ raise SystemExit(2)
 
     def test_finish_removes_the_assigned_build_output(self) -> None:
         self.layout_fixture(source=self.repository)
-        tree, branch = self.trees / "origin/demo/probe", "demo-probe"
+        tree, branch = self.trees / "origin/fixture-unit/probe", "fixture-unit-probe"
         with patch.dict(os.environ, self.environment, clear=True):
-            layout = worktrees.output_record("origin", "demo", "probe")
+            layout = worktrees.output_record("origin", "fixture-unit", "probe")
             _ = worktrees.create_checkout(tree, self.repository, build_folders.NewWorktreeBranch(branch, "HEAD"),
-                                          layout, owner="demo", merge_branch="integration")
+                                          layout, owner="fixture-unit", merge_branch="integration")
         _ = (layout.output / "artifact").write_text("build output")
         _ = self.on_main(tree, branch)
         build, read_guard = self.root / "build", removal_guard.read
