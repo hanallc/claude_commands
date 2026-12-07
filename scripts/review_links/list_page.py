@@ -292,11 +292,13 @@ def item_reply(item: the_list.ListItem, *, parked: bool, unread_reply: bool,
     question_state = item.state if is_question(item) else the_list.NoQuestionItem.ORDINARY
     if not parked and the_list.answered_question_to_nate(item):
         question_state = the_list.NoQuestionItem.ORDINARY
+    open_followup = the_list.has_open_followup(item)
     state_reply = ListChip.CLOSED if item.state is the_list.ItemState.CLOSED else the_list.reply_chip(
-        open_question=open_question, parked=parked, open_ask=open_ask, question_to_nate=agent_question,
-        question_state=question_state,
+        open_question=open_question, open_followup=open_followup, parked=parked, open_ask=open_ask,
+        question_to_nate=agent_question, question_state=question_state,
     )
-    return ListReply(ListChip.ANSWERED if unread_reply else state_reply, reply_pill(item, state_reply))
+    answered = unread_reply and (parked or not open_followup)
+    return ListReply(ListChip.ANSWERED if answered else state_reply, reply_pill(item, state_reply))
 
 
 def reply_pill(item: the_list.ListItem, chip: the_list.ReplyChip) -> ListChip | None:
@@ -1111,11 +1113,28 @@ def unconfirmed_list_words(item: the_list.ListItem) -> Iterable[tuple[str, the_l
             yield notice.request, notice
 
 
+def unconfirmed_works_words(item: the_list.ListItem) -> Iterable[tuple[str, the_list.PageFeedback]]:
+    """Find undelivered words from Works on a bug."""
+    if the_list.item_type(item) is not the_list.ItemType.BUG:
+        return
+    works = {receipt.request for entry in item.log if isinstance(receipt := entry.what, the_list.PageRequest)
+             and receipt.action is the_list.ReportVerdict.WORKS and the_list.is_page_source(entry.source)}
+    if works:
+        yield from ((request, notice) for request, notice in unconfirmed_list_words(item) if request in works)
+
+
 def saved_words_retry_source(entry: ListRecord, secret: str) -> str:
-    """Allow an open card to look for saved words without reading Go records for every row."""
-    if any(ask.go_id for ask in entry.item.asks) or any(unconfirmed_list_words(entry.item)):
-        return '<template data-saved-words-retries>' + signed_form_fields(entry, secret) + '</template>'
-    return ''
+    """Let the card find saved words without reading Go records for every row."""
+    item = entry.item
+    restriction = ""
+    if item.state is the_list.ItemState.CLOSED:
+        requests = " ".join(request for request, _ in unconfirmed_works_words(item))
+        if not requests:
+            return ''
+        restriction = f' data-works-retry-requests="{html.escape(requests, quote=True)}"'
+    elif not any(ask.go_id for ask in item.asks) and not any(unconfirmed_list_words(item)):
+        return ''
+    return f'<template data-saved-words-retries{restriction}>' + signed_form_fields(entry, secret) + '</template>'
 
 
 REPEAT_CHOICES = (
@@ -1192,16 +1211,26 @@ def mark_read_button(suggestion: SuggestedAction, *, tooltip: str = '') -> str:
     return f'<button {tooltip}{highlight}name="action" value="read">Mark read</button>'
 
 
-def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired: bool,
-                   suggested: bool = False) -> str:
+def verdict_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, works_shown: bool,
+                    suggested: bool = False) -> str:
     works = (page_frame.verdict_button(page_frame.VerdictItemType.LIST_REPAIR, page_frame.VerdictAction.WORKS,
                                       receiver=page_frame.SendWithoutName.SAVE_ONLY, suggested=suggested)
-             if repaired else '')
-    receivers = " and ".join(dict.fromkeys((owner_name(members, entry.item.owner),
-                                          owner_name(members, entry.item.producer))))
+             if works_shown else '')
+    item = entry.item
+    producer = owner_name(members, item.producer)
+    if isinstance(item.owner, the_list.UnassignedOwner) and the_list.item_type(item) is the_list.ItemType.BUG:
+        receivers = producer
+    else:
+        receivers = " and ".join(dict.fromkeys((owner_name(members, item.owner), producer)))
     not_fixed = page_frame.verdict_button(page_frame.VerdictItemType.LIST_REPAIR, page_frame.VerdictAction.NOT_FIXED,
                                          receiver=page_frame.SendTo(receivers))
-    return f'<div class="list-actions list-repair-actions"{"" if repaired else " hidden"}>{works}{not_fixed}</div>'
+    return works + not_fixed
+
+
+def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired: bool,
+                   suggested: bool = False) -> str:
+    buttons = verdict_buttons(entry, members, works_shown=repaired, suggested=suggested)
+    return f'<div class="list-actions list-repair-actions"{"" if repaired else " hidden"}>{buttons}</div>'
 
 
 MARK_READ_CLOSES_QUESTION = "Mark read closes this question."
@@ -1272,8 +1301,10 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
                 + ask + mark_read_button(suggestion, tooltip=tooltip) + tell
                 + work_item_menu(entry.item.number) + '</div></div></div></form>')
+    bug = the_list.item_type(entry.item) is the_list.ItemType.BUG
     has_report = isinstance(entry.item.report, the_list.ListReport)
-    works_shown = has_report and entry.item.state is the_list.ItemState.DELIVERED
+    repaired = has_report and entry.item.state is the_list.ItemState.DELIVERED
+    works_shown = bug or repaired
     suggestion = suggested_action(entry.item.state, works_shown=works_shown, unread=unread and can_read)
     read = mark_read_button(suggestion) if can_read else ''
     top = top_button(mark)
@@ -1289,13 +1320,16 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     schedule_editor = ('' if question else '<template data-schedule-template>'
                        + schedule_fields(entry, schedule, members, key, zone) + '</template>')
     words_label = html.escape(f"Your words for {recipient_name} about this item", quote=True)
-    remove = ('<button name="action" value="remove">Close item</button>'
-              if entry.item.question_kind is the_list.NoQuestionItem.ORDINARY else '')
+    close = ''
+    if bug:
+        close = verdict_buttons(entry, members, works_shown=True, suggested=suggestion is SuggestedAction.WORKS)
+    elif entry.item.question_kind is the_list.NoQuestionItem.ORDINARY:
+        close = '<button name="action" value="remove">Close item</button>'
     repair = ''
-    if has_report:
-        if works_shown:
+    if has_report and not bug:
+        if repaired:
             words_label = "Your words about this repair"
-        repair = repair_buttons(entry, members, repaired=works_shown, suggested=suggestion is SuggestedAction.WORKS)
+        repair = repair_buttons(entry, members, repaired=repaired, suggested=suggestion is SuggestedAction.WORKS)
     ask = ''
     ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
     if not scheduled:
@@ -1317,11 +1351,12 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                                   'name="action" value="tell" disabled', show_receiver=True)
     studio_question = ' data-studio-question' if entry.item.question_kind is not the_list.NoQuestionItem.ORDINARY else ''
     read_receiver = f' data-read-receiver="{html.escape(recipient_name, quote=True)}"' if question else ''
+    bug_verdicts = ' data-bug-verdicts' if bug else ''
     # List 1088: the text box and every button of the item are one box; the buttons sit in its bottom bar.
-    return (FEEDBACK_FORM + studio_question + read_receiver + '>' + hidden + '<div class="list-composer">'
+    return (FEEDBACK_FORM + studio_question + read_receiver + bug_verdicts + '>' + hidden + '<div class="list-composer">'
             + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
-            + '<div class="list-composer-bar"><div class="list-actions">' + remove + read + top + unpause_button(entry.item)
+            + '<div class="list-composer-bar"><div class="list-actions">' + close + read + top + unpause_button(entry.item)
             + f'<div class="list-parking-actions"><p data-parked-detail{parked}>{note}</p>{start_now}'
             + f'<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
             + f'<div class="list-park"{" data-park-only" if question else ""}>' + record_table.park_control(
@@ -2616,7 +2651,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     asked = asked_words(item)
     latest_status = progress.latest_status
     status_time = progress.status_time if isinstance(progress.status_time, datetime) else None
-    if question and (not latest_status.strip() or repeats_question(latest_status, asked)):
+    followup_open = question and the_list.has_open_followup(item)
+    if question and not followup_open and (not latest_status.strip() or repeats_question(latest_status, asked)):
         latest_status = answer_state_text(item, names)
     delivered = the_list.delivered_status_lines(item)
     duplicate_status = bool(delivered) or (isinstance(item.report, the_list.ListReport)
@@ -2624,10 +2660,11 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     newest_card = max((card.time for card in shown_cards if card.time is not None), default=None)
     # Item 1087: a question that is newer than the status takes the first place alone.
     question_is_newest = newest_card is not None and (status_time is None or newest_card > status_time)
+    stale_status = followup_open and (status_time is None or question_is_newest)
     created = item_created_text(item.opened, today.tzinfo)
     created_line = f'<span class="list-created">{html.escape(created)}</span>' if created else ''
     status = ''
-    if latest_status and not duplicate_status and not (question_is_newest and not question):
+    if latest_status and not duplicate_status and not stale_status and not (question_is_newest and not question):
         stamp = " · " + time_html(status_time, today) if status_time is not None else ""
         status = ('<section class="list-field-latest_status list-lead"><div class="list-status-heading">'
                   + f'<h3>{FIELD_LABELS["latest_status"]}{stamp}</h3>' + created_line + '</div>'
@@ -2996,6 +3033,9 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
                                     show_unread=False)
         sections += waiting_feedback_form(entry, secret, "", names.members, unread=True,
                                           mark=TopPriorityMark.HIDDEN, change_read=replies.read_data())
+    elif the_list.item_type(item) is the_list.ItemType.BUG:
+        sections += '<p role="status" data-send-status hidden></p>'
+    sections += saved_words_retry_source(entry, secret)
     return detail_panel(entry, sections, today, names, replies, progress, linked_items=linked_items,
                         change_keys=change_keys, description=description_section(entry, secret, links), links=links,
                         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root)
@@ -3535,14 +3575,24 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
     return saved
 
 
-def _mark_seen_update_read(keeper: staff.StaffId, item: the_list.ListItem,
-                           update: the_list.UnreadUpdate | the_list.NoUnreadUpdate) -> None:
-    if (item.question_kind is the_list.NoQuestionItem.ORDINARY
-            and isinstance(update, the_list.UnreadUpdate) and update == the_list.unread_update(item)):
-        try:
-            _ = the_list.mark_read(keeper, item.id, source=the_list.PAGE_SOURCE, update=update)
-        except (OSError, the_list.ListError):
-            pass
+def _shown_item(keeper: staff.StaffId, identity: str,
+                update: the_list.UnreadUpdate | the_list.NoUnreadUpdate) -> the_list.ListItem | None:
+    """Load the item when the page showed its current unread update."""
+    try:
+        item = the_list.load(keeper, identity)
+    except (OSError, ValueError, the_list.ListError):
+        return None
+    return item if isinstance(update, the_list.UnreadUpdate) and the_list.unread_update(item) == update else None
+
+
+def _mark_read_after_action(keeper: staff.StaffId, identity: str,
+                            shown: the_list.ListItem | None) -> the_list.ListItem | None:
+    if shown is None:
+        return None
+    try:
+        return the_list.mark_read_after_action(keeper, identity, shown)
+    except (OSError, ValueError, the_list.ListError):
+        return None
 
 
 def _replay_ask(keeper: staff.StaffId, item: the_list.ListItem, receipt: the_list.QuestionRequestReceipt,
@@ -3748,7 +3798,9 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
     secret = form_secret(root)
     members = words_preview_members()
     retries: list[SavedWordsRetry] = []
-    for request, notice in dict(unconfirmed_list_words(item)).items():
+    closed = item.state is the_list.ItemState.CLOSED
+    pending = unconfirmed_works_words(item) if closed else unconfirmed_list_words(item)
+    for request, notice in dict(pending).items():
         try:
             prefix, _ = ListFormRequestPrefix.parse(request)
         except question_record.AnswerRefused:
@@ -3757,6 +3809,8 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
         kind = "priority" if isinstance(notice.priority, the_list.PriorityWordsRequest) else "list"
         retries.append(SavedWordsRetry(kind=kind, fields=dict(keeper=keeper, id=identity, request=request, token=token),
                                       preview=list_words_preview(keeper, notice, members)))
+    if closed:
+        return retries
     for ask in item.asks:
         if not ask.go_id:
             continue
@@ -3902,10 +3956,13 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if fields.keys() & _SCHEDULE_FORM_FIELDS:
             raise question_record.AnswerRefused("use the form on this page")
         submitted = SchedulePageAction(the_list.ScheduleScope.UNSPECIFIED, 0, "", KeepRepeat.UNCHANGED)
+    # Each page action except Mark read marks what nate saw as read. Mark read reads with its own checks.
+    shown = _shown_item(keeper, identity, prefix.seen_update) if action != "read" else None
+    delivery: ListActionSubmission
     if action == "delete-picture":
         delete_picture_from_sources(root, words, (f"{keeper}/{identity}", *fields.get(PICTURE_DELETE_SOURCE, ())))
-        return change_page.NoMessageDelivery(), None
-    if edits_tags:
+        delivery = change_page.NoMessageDelivery()
+    elif edits_tags:
         tag = the_list.Tag(fields["words"][0])
         if action == ListTagAction.ADD:
             changed_item = the_list.add_tag(keeper, identity, tag, source=the_list.PAGE_SOURCE)
@@ -3970,7 +4027,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
-    if not include_detail:
+    changed_item = _mark_read_after_action(keeper, identity, shown) or changed_item
+    if not include_detail or action == "delete-picture":
         return delivery, None
     try:
         item = changed_item if changed_item is not None else the_list.load(keeper, identity)
@@ -4023,10 +4081,12 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
     item = the_list.load(keeper, identity)
     if action in (the_list.ReportVerdict.WORKS, the_list.ReportVerdict.NOT_FIXED):
         verdict = the_list.ReportVerdict(action)
-        _ = the_list.check_report(keeper, identity, verdict, words, request=request, revision=prefix.repair)
+        if verdict is the_list.ReportVerdict.WORKS:
+            words = new_item_dialog.optional_feedback(words) if the_list.item_type(item) is the_list.ItemType.BUG else ""
+        changed = the_list.check_report(keeper, identity, verdict, words, request=request, revision=prefix.repair)
         if verdict is the_list.ReportVerdict.NOT_FIXED:
             return RepairFeedbackDelivery(keeper, identity, request)
-        return change_page.NoMessageDelivery()
+        return _with_action_words(keeper, changed, request, change_page.NoMessageDelivery(), words)
     if action == "question":
         if item.state is the_list.ItemState.SCHEDULED:
             raise question_record.AnswerRefused("Ask the question after the item starts.")
@@ -4034,7 +4094,6 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         question = _submit_ask(keeper, identity, the_list.PageRequest(request, "question", words), status,
                                prefix.ask_signature, prefix.seen_update)
         if isinstance(question, change_page.MessageDelivery):
-            _mark_seen_update_read(keeper, item, prefix.seen_update)
             return ListQuestionDelivery(question, status)
         return question
     if action == "remove":
@@ -4089,7 +4148,6 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         saved = the_list.save_feedback(keeper, identity, the_list.PageFeedback(
             request, words, read_update=prefix.seen_update, recipient=prefix.recipient,
             origin=the_list.PageNoticeOrigin.STUDIO))
-        _mark_seen_update_read(keeper, item, saved.read_update)
         return ListFeedbackDelivery(keeper, identity, request) if saved.state == "pending" else change_page.NoMessageDelivery()
     else:
         recipient = keeper if prefix.recipient is the_list.LegacyFeedbackRecipient.KEEPER else prefix.recipient
@@ -6769,7 +6827,8 @@ function hasUnreadReply(data){
 }
 function syncSuggestedAction(item,form){
  const data=item.dataset;
- const worksShown=Boolean(form.querySelector('.list-repair-actions:not([hidden]) [value="works"]:not([hidden])'));
+ const worksShown=Boolean(form.querySelector('[value="works"]:not([hidden])') &&
+  !form.querySelector('.list-repair-actions[hidden]'));
  const unread=Boolean(form.querySelector('[value="read"]')) && (data.unread==='true' || hasUnreadReply(data));
  const action=suggestedActions[data.state]?.[Number(worksShown)][Number(unread)];
  for(const button of form.querySelectorAll('button:is([value="read"],[value="works"])')){
@@ -6823,7 +6882,11 @@ function installListDetail(item,view=tableView){
   const form=detail.querySelector('[data-feedback-form]');
   const sequence=detail.querySelector('[data-sequence]');
   if(sequence) installSequenceHolds(sequence);
-  if(!form) bindActionWordsRetries(item,form);
+  if(!form){
+   bindActionWordsRetries(item,view);
+   const notice=detail.querySelector('[data-send-status]');
+   if(notice) showActionFailure(notice,view.actionNotice(item));
+  }
   void restoreSavedWordsRetries(item,detail.querySelector('[data-saved-words-retries]'));
   if(form && !form.retainDraft) bindFeedbackForm(form,view);
   for(const card of detail.querySelectorAll('[data-studio-question-card]')) if(!card.dataset.loaded) void loadStudioQuestion(item,card,view);
@@ -8027,6 +8090,7 @@ function bindFeedbackForm(form,view=tableView){
   const notFixed=form.querySelector('[value="not works"]');
   const repairReceiver=sendReceiver(notFixed);
   const works=form.querySelector('[value="works"]'),repairActions=form.querySelector('.list-repair-actions');
+  const bugVerdicts=form.hasAttribute('data-bug-verdicts');
   const syncTell=()=>{
    const closed=closedKeys.has(key);
    if(view===tableView && studioQuestionUpdateIsPending(item)){
@@ -8035,10 +8099,10 @@ function bindFeedbackForm(form,view=tableView){
    }
    const repaired=item.dataset.state==='Delivered';
    const retryRepair=repairRequests.get(key);
-   const canReject=Boolean(!closed && notFixed && (repaired || retryRepair));
+   const canReject=Boolean(!closed && notFixed && (bugVerdicts || repaired || retryRepair));
    if(repairActions) repairActions.hidden=!canReject;
    if(works){
-    const hidden=!repaired || Boolean(retryRepair);
+    const hidden=!(bugVerdicts ? !closed : repaired) || Boolean(retryRepair);
     if(works.hidden!==hidden){
      works.hidden=hidden;
      syncSuggestedAction(item,form);
@@ -8059,7 +8123,7 @@ function bindFeedbackForm(form,view=tableView){
    const askRetry=matching('question','');
    const askReceiver=askRetry ? askRetry.askReceiver : signed.askReceiver;
    const split=signed.showAskName && askReceiver && askReceiver!==name;
-   const wordsLabel=canReject ? 'Your words about this repair' :
+   const wordsLabel=canReject && !bugVerdicts ? 'Your words about this repair' :
     split ? 'Your words' : 'Your words for '+name+' about this item';
    tell.textContent=retry?.tellLabel ?? signed.tellLabel;
    tell.dataset.sendReceiver=name;
@@ -8131,7 +8195,7 @@ function bindFeedbackForm(form,view=tableView){
   };
   const retain=()=>{retainDraft();syncTell();};
   form.retainDraft=retainDraft;
-  bindActionWordsRetries(item,form);
+  bindActionWordsRetries(item,view);
   form.syncRepair=syncTell;
   form.applySavedState=applySavedState;
   if((closedKeys.has(key) && item.dataset.replyChip!=='answered') || clearsAwaitingSnapshot.has(key)) setCardSubmitting(form,true);
@@ -8281,13 +8345,15 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(action==='park' || (action==='schedule' && schedule.startChanged)) scheduleEditor?.retainDate();
    retainDraft();
-   const carriesActionWords=['read','park','unpark','unpause','unschedule','top'].includes(data.get('action')) && data.get('words').trim();
+   const bugWorks=bugVerdicts && action==='works';
+   const carriesActionWords=(bugWorks || ['read','park','unpark','unpause','unschedule','top'].includes(action)) &&
+    data.get('words').trim();
    const priorityWithWords=action==='top' && Boolean(carriesActionWords);
    if(priorityWithWords) rememberPriorityWords(data);
    const stampAtSubmit=draftStamp;
    const clearConfirmedDraft=()=>{
     const clearSchedule=scheduleWrite || Boolean(schedule?.scope);
-    const remove=action==='remove';
+    const remove=action==='remove' || bugWorks;
     if(!clearSchedule && !remove) return;
     unconfirmed.delete(attempt);
     const latest=drafts.get(key);
@@ -8370,8 +8436,10 @@ function bindFeedbackForm(form,view=tableView){
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
    let stateBeforeRepair;
    const hold=holdCard(item,(hidden,undoEnded)=>{
-    // The server saves Working when the Undo window ends, so the released row must not show Repaired again.
-    if(undoEnded && rejectsRepair){stateBeforeRepair=item.dataset.state;showListState(item,'Working');}
+    // Change a Delivered row to Working when the Undo window ends.
+    if(undoEnded && rejectsRepair && item.dataset.state==='Delivered'){
+     stateBeforeRepair=item.dataset.state;showListState(item,'Working');
+    }
     if(hidden || rejectsRepair) view.applyAction();
    },{releaseAtUndoEnd:rejectsRepair});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
@@ -8509,7 +8577,7 @@ function bindFeedbackForm(form,view=tableView){
       (response.status===409 && matches && result.priority_outcome==='not_saved');
      if(refused){
       forgetPriorityWords(key,data.get('request'));
-      bindActionWordsRetries(item,form);
+      bindActionWordsRetries(item,view);
       throw new Error(result.reason || 'The priority request did not save.');
      }
      if(response.status!==200 || !matches || result.priority_outcome!=='saved' || result.words_receipt!==true)
@@ -8831,15 +8899,20 @@ try{
      data.has('request') && data.has('token')) retainPriorityWords(data);
  }
 }catch(_){}
-function bindActionWordsRetries(item,form){
- const host=form ?? recordDetails(item)?.querySelector('[data-saved-words-retries]')?.parentElement;
+function bindActionWordsRetries(item,view){
+ const detail=recordDetails(item);
+ const source=detail?.querySelector('[data-saved-words-retries]');
+ const host=detail?.querySelector('[data-feedback-form]') ?? source?.parentElement;
  if(!host) return;
  host.querySelector('[data-action-words-retries]')?.remove();
  const records=unresolvedActionWords.get(item.dataset.key);
  if(!records?.size) return;
+ const works=source?.dataset.worksRetryRequests?.split(' ');
+ const closed=item.dataset.state==='Closed' || Boolean(works);
  const controls=document.createElement('ul');
  controls.dataset.actionWordsRetries='';
- for(const retry of records.values()){
+ for(const [request,retry] of records){
+  if(closed && !works?.includes(request)) continue;
   const row=document.createElement('li');
   row.dataset.wordsRetry='';
   const context=document.createElement('div');
@@ -8867,12 +8940,20 @@ function bindActionWordsRetries(item,form){
   button.setAttribute('aria-describedby',context.id);
   button.onclick=async()=>{
    button.disabled=true;
-   await checkActionWords(item,tableView.startAction(item),retry.data,{...retry,retry:true});
+   await checkActionWords(item,view.startAction(item),retry.data,{...retry,view,retry:true});
   };
   row.append(context,button);
   controls.append(row);
  }
+ if(!controls.childElementCount) return;
+ if(view!==tableView) nameOverlayFields(controls);
  host.append(controls);
+}
+function bindOpenActionWordsRetries(key){
+ for(const view of [tableView,activeListCard()?.view]){
+  const item=view?.openItem;
+  if(item?.dataset.key===key) bindActionWordsRetries(item,view);
+ }
 }
 async function restoreSavedWordsRetries(item,source){
  const key=item.dataset.key;
@@ -8900,13 +8981,12 @@ async function restoreSavedWordsRetries(item,source){
   }
   if(!records.size) return;
   unresolvedActionWords.set(key,records);
-  const active=tableView.openItem;
-  if(active?.dataset.key===key) bindActionWordsRetries(active,recordDetails(active)?.querySelector('[data-feedback-form]'));
+  bindOpenActionWordsRetries(key);
  }catch(_){}finally{
   readingSavedWords.delete(key);
  }
 }
-async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,
+async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,view=tableView,
  priority=data.get('action')==='top'}={}){
  const key=item.dataset.key,identity=data.get(go ? 'ask' : 'request');
  const latestKey=key+'\n'+identity,latest={};
@@ -8971,12 +9051,13 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  if(records.size) unresolvedActionWords.set(key,records);else unresolvedActionWords.delete(key);
  if(priorityRefused || priorityDelivered) forgetPriorityWords(key,identity);
  if(priority && (unknown || retry)) refreshAfterListSave(true);
- const active=tableView.openItem?.dataset.key===key ? tableView.openItem : item;
- bindActionWordsRetries(active,recordDetails(active)?.querySelector('[data-feedback-form]'));
+ const active=view.openItem?.dataset.key===key ? view.openItem : item;
+ bindOpenActionWordsRetries(key);
+ if(view.openItem!==active) bindActionWordsRetries(active,view);
  if(message.trim())
-  tableView.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:message.trim()});
+  view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:message.trim()});
  else if(retry && (!priority || priorityDelivered))
-  tableView.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'success',message:'Sent the saved words.'});
+  view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'success',message:'Sent the saved words.'});
 }
 
 // A Go form sends nate's Go or Approved for one ask; the server closes the ask.

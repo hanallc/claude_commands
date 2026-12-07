@@ -819,7 +819,7 @@ class AwsCombinedTableTests(PageCostFixture):
     check(!table().querySelector("[data-empty-result]") && table().tBodies[0].rows.length === 3,
           "Show all items restores the price rows");
     check(document.activeElement === document.querySelector("#geographies button"),
-          "Show all items focuses the first filter");
+          "Show all items focuses the first geography chip");
     check(localStorage.getItem("aws-prices-regions") === null, "Show all items clears the saved selection");
     const params = new URLSearchParams(location.search);
     check([...params.keys()].sort().join() === "runs,show,types", "The URL has no region selection");
@@ -1120,9 +1120,9 @@ class AwsCombinedTableTests(PageCostFixture):
     const cells = [...details.querySelector("tbody tr").cells].map(cell => cell.textContent);
     check(cells.join("|") === "c7a.4xlarge|us-west-2|—|1.2|—", "The unbilled row keeps its recorded hours");
     check(document.querySelector("#regions [data-region='us-west-2']"), "The filter includes the unbilled region");
-    const chips = id => [...document.querySelectorAll(`#${id} button:not(.all)`)].map(chip => chip.textContent);
-    check(chips("geographies").join() === "us,eu", "Geography follows the configured regions");
-    check(chips("regions").join() === "us-east-1,us-east-2,us-west-2,eu-north-1,eu-west-1",
+    const chips = id => [...document.querySelectorAll(`#${id} button`)].map(chip => chip.textContent);
+    check(chips("geographies").join() === "us,eu", "Geography shows only the configured geographies");
+    check(chips("regions").join() === "all,us-east-1,us-east-2,us-west-2,eu-north-1,eu-west-1,none",
           "The filter includes a configured region without a check and excludes an unconfigured region with a check");
 """, extra_regions=('us-west-2', 'eu-north-1'))
 

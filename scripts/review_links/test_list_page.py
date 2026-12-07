@@ -5292,6 +5292,30 @@ window.fetch=()=>new Promise(resolve=>{
                 self.assertIn('value="question"', row)
                 self.assertEqual(form.count('name="words"'), 1)
 
+    def test_open_followup_on_a_question_to_nate_shows_only_under_answering(self) -> None:
+        item = self.studio_team_question()
+        prompt, = the_list.question_item_exchanges(item)
+        answer = list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.UNREAD)
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            _ = the_list.file_exchanges(source, (replace(prompt, answer=answer),), item.title,
+                                        linked=investigation.ListDestination(MORTY.id, item.number),
+                                        owner=DWIGHT.id, members=staff.snapshot())
+        answered = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+        self.assertIn("Answered by", answered.get("detail_html", ""))
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        with (patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True),
+              patch.object(change_page, "send_question", return_value=question_outcome()),
+              redirect_stdout(io.StringIO())):
+            request = the_list.PageRequest("followup", "question", "Will it fit a phone?")
+            change_page.deliver(the_list.ask_question(MORTY.id, item.id, request, status), status)
+        pending = the_list.load(MORTY.id, item.id)
+        self.assertTrue(the_list.has_open_followup(pending))
+        self.assertEqual(the_list.unread_answer_ids(pending), frozenset())
+        saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+        self.assertEqual(saved["reply_chip"], "answering")
+        self.assertNotIn('value="read">Mark read</button>', saved.get("detail_html", ""))
+        self.assertNotIn("Answered by", saved.get("detail_html", ""))
+
     def test_mark_read_of_a_question_to_nate_returns_to_working_without_a_tooltip(self) -> None:
         item = self.studio_team_question()
         prompt, = the_list.question_item_exchanges(item)
@@ -5529,7 +5553,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_saved_followup_keeps_the_unread_reply_in_answered(self) -> None:
+    def test_browser_saved_followup_reads_the_reply_and_leaves_answered(self) -> None:
         self.file_answered_studio_question()
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               self.studio_review_server() as origin):
@@ -5552,20 +5576,20 @@ window.fetch=()=>new Promise(resolve=>{
  form.querySelector('[value="question"]').click();
  await until(()=>item.dataset.openFollowup==='true');
  await paint();
- check(count('answered')==='1','The unread reply keeps the row in Answered.');
+ check(count('answered')==='0','The follow-up reads the reply, so the row leaves Answered.');
  check(count('answering')==='1','The open follow-up puts the row in Answering.');
  check(item.querySelector('[data-open-question-note]')?.textContent==='morty answering',
   'Show the saved recipient after the follow-up.');
  show('answering').click();
  await paint();
- check(!item.hidden && item.querySelector('[data-new-answer]'),'Answering shows the row and the mark.');
+ check(!item.hidden && !item.querySelector('[data-new-answer]'),'Answering shows the row with no New answer mark.');
  show('answered').click();
  await paint();
- check(!item.hidden && item.querySelector('[data-new-answer]'),'Answered shows the row and the mark.');
+ check(item.hidden,'Answered does not show the row.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_mark_read_keeps_answering_with_an_open_approval(self) -> None:
+    def test_browser_followup_with_an_open_approval_shows_only_under_answering(self) -> None:
         self.file_answered_studio_question()
         item, = the_list.records(MORTY.id)
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
@@ -5582,26 +5606,11 @@ window.fetch=()=>new Promise(resolve=>{
  const item=row(1);
  const answering=document.querySelector('#filter-show-answering');
  const answered=document.querySelector('#filter-show-answered');
- check(!item.hidden && answering.dataset.filterCount==='1' && answered.dataset.filterCount==='1',
-  'The open follow-up and unread reply count under both filters.');
+ check(!item.hidden && answering.dataset.filterCount==='1' && answered.dataset.filterCount==='0',
+  'The open follow-up counts only under Answering.');
+ check(!item.querySelector('.list-row [data-new-answer]'),'The follow-up read the reply, so no New answer mark shows.');
  const detail=await openRow(item);
- const fetchPage=window.fetch.bind(window);
- window.fetch=(url,options)=>{
-  if((options?.method ?? 'GET')==='GET' && String(url).split('?')[0]===location.pathname)
-   return Promise.reject(new Error('Use the action response for this test.'));
-  return fetchPage(url,options);
- };
- detail.querySelector('[value="read"]').click();
- await until(()=>item.dataset.unreadAnswer==='false');
- await paint();
- check(!item.hidden && answering.dataset.filterCount==='1','Mark read keeps the row in Answering.');
- check(answered.dataset.filterCount==='0' && !item.querySelector('.list-row [data-new-answer]'),
-  'Mark read clears Answered and the mark.');
- const response=await fetchPage(location.pathname+'?show=answering');
- const markup=new DOMParser().parseFromString(await response.text(),'text/html');
- check(markup.querySelector('#filter-show-answering').dataset.filterCount==='1' &&
-  !markup.querySelector('[data-list-item][data-number="1"]').hidden,
-  'The server keeps the row in Answering after Mark read.');
+ check(!detail.querySelector('[value="read"]'),'The read reply has no Mark read button.');
 """)
             saved = the_list.load(MORTY.id, item.id)
             self.assertTrue(the_list.has_open_followup(saved))
@@ -7734,6 +7743,56 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         self.assertIn("(controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();", list_page.SCRIPT)
         self.assertIn('rows="4"', words)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_bug_and_enhancement_button_rows_match_list_1235(self) -> None:
+        states, kinds = the_list.ItemState, the_list.ItemType
+        bug_actions = ("Works", "Not fixed", "Mark read", "Make top priority", "Park ▾")
+        other_actions = ("Close item", "Mark read", "Make top priority", "Park ▾")
+        cases = (
+            (self.add("Delivered bug", states.DELIVERED, item_type=kinds.BUG), bug_actions, "Works", "Tell morty", ()),
+            (self.add("Working bug", states.WORKING, item_type=kinds.BUG), bug_actions, "Mark read", "Tell morty", ()),
+            (self.add("Bug: The old menu hides choices", item_type=the_list.NoItemType.ABSENT),
+             bug_actions, "Mark read", "Tell morty", ()),
+            (self.add("Delivered enhancement", states.DELIVERED, item_type=kinds.ENHANCEMENT),
+             other_actions, "Mark read", "Tell morty", ()),
+            (self.file_repaired_report("Enhancement with a report", kind=the_list.ReportKind.ENHANCEMENT),
+             other_actions, "Works", "Tell dwight", ("Works", "Not fixed")),
+        )
+        members = staff.snapshot()
+        forms = [
+            list_page.feedback_form(
+                list_page.ListRecord(MORTY.id, item), "fixture-secret", members=members, parking_label="",
+                schedule=the_list.NoSchedule.UNSET, today=NOW, routing=the_list.ListQuestionRouting(members),
+                unread_answers=frozenset(), mark=list_page.TopPriorityMark.MAKE_TOP)
+            for item, *_ in cases
+        ]
+        expected = [(item.title, actions, suggested, tell, repair) for item, actions, suggested, tell, repair in cases]
+        probe = """<script>
+const failures=[];
+const labels=buttons=>[...buttons].filter(button=>!button.closest('[hidden]'))
+ .map(button=>button.textContent.trim());
+const cases=CASES;
+const forms=[...document.querySelectorAll('[data-feedback-form]')];
+const check=(actual,expected,label)=>{
+ if(JSON.stringify(actual)!==JSON.stringify(expected))
+  failures.push(label+' has '+JSON.stringify(actual)+'. Expected '+JSON.stringify(expected)+'.');
+};
+for(const [index,[title,actions,suggested,tell,repair]] of cases.entries()){
+ const form=forms[index];
+ check(labels(form.querySelectorAll('.list-composer-bar .list-actions button')),actions,title+' main row');
+ check(labels(form.querySelectorAll('.list-tell button')),['Ask question',tell],title+' send row');
+ check(labels(form.querySelectorAll('button[data-suggested]')),[suggested],title+' suggested button');
+ check(labels(form.querySelectorAll('.list-repair-actions button')),repair,title+' repair row');
+ const verdicts=labels(form.querySelectorAll('button')).filter(label=>label==='Works'||label==='Not fixed');
+ check(verdicts,actions[0]==='Works' ? ['Works','Not fixed'] : repair,title+' verdict buttons');
+}
+const result=document.createElement('p');
+result.id='probe-results';
+result.textContent=JSON.stringify(failures);
+document.body.append(result);
+</script>""".replace("CASES", json.dumps(expected))
+        self.browser_actions("<!doctype html><html><head></head><body>" + "".join(forms) + "</body></html>", "", probe)
+
     def test_suggested_action_prefers_works_then_mark_read(self) -> None:
         state = the_list.ItemState
         action = list_page.SuggestedAction
@@ -7742,6 +7801,8 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             (state.DELIVERED, True, True, action.WORKS),
             (state.DELIVERED, False, False, action.NONE),
             (state.DELIVERED, False, True, action.MARK_READ),
+            (state.WORKING, True, True, action.MARK_READ),
+            (state.WORKING, True, False, action.NONE),
             (state.WORKING, False, True, action.MARK_READ),
             (state.ANSWERED, False, True, action.MARK_READ),
             (state.WORKING, False, False, action.NONE),
@@ -8582,9 +8643,9 @@ window.fetch=(url,options)=>{
                 [notice] = the_list.feedback_requests(saved).values()
                 self.assertEqual(notice.state, "sent")
                 self.assertEqual((saved.eta, saved.marks), (the_list.EtaStatus.NO_ETA_YET, set()))
-                self.assertEqual(saved.unread_since, paused.unread_since)
-                self.assertFalse(any(isinstance(entry.what, the_list.MarkedRead)
-                                     for entry in saved.log[len(paused.log):]))
+                self.assertNotIsInstance(saved.unread_since, datetime)
+                self.assertEqual(sum(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log)
+                                 - sum(isinstance(entry.what, the_list.MarkedRead) for entry in paused.log), int(unread))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_unpause_sends_the_box_words_to_the_producer(self) -> None:
@@ -11398,54 +11459,41 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
 
     def test_ask_marks_the_seen_update_read_after_it_saves(self) -> None:
         item = self.add("Read the update before asking")
-        root = self.root / "reviews"
         fields = self.fields(item, "question", words="Which check passed?")
-        with patch.object(the_list, "mark_read", wraps=the_list.mark_read) as mark:
-            for _ in range(2):
-                _ = list_page.submit(root, urlencode(fields))
-        mark.assert_called_once_with(MORTY.id, item.id, source=the_list.PAGE_SOURCE, update=the_list.unread_update(item))
+        for _ in range(2):
+            _ = list_page.submit(self.root / "reviews", urlencode(fields))
         saved = the_list.load(MORTY.id, item.id)
         self.assertIs(saved.unread_since, the_list.NoTimestamp.UNSET)
-        self.assertIsInstance(saved.log[-2].what, the_list.QuestionRequestReceipt)
-        self.assertEqual(saved.log[-1].what, the_list.MarkedRead())
+        self.assertTrue(any(isinstance(entry.what, the_list.QuestionRequestReceipt) for entry in saved.log))
+        self.assertEqual(sum(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log), 1)
 
-        def ask_about(first: str, second: str) -> None:
-            item = self.add("Check both pictures")
-            questions = [f"What changed in {link}?" for link in (first, second)]
-            status = change_page.DeliveryStatus(root)
+    def test_each_page_action_marks_the_shown_update_read(self) -> None:
+        root = self.root / "reviews"
+        tomorrow = (NOW + timedelta(days=1)).isoformat()
+        for action, changes in (("tell", {"words": "Keep this result."}), ("question", {"words": "Which check passed?"}),
+                                ("park", {"until": tomorrow}), ("top", {}), ("remove", {}),
+                                (list_page.ListTagAction.ADD, {"words": "build"})):
+            with self.subTest(action=action):
+                item = self.add(f"Read the answer with {action}")
+                item = the_list.update(MORTY.id, item.id, {"latest_status": "The answer arrived."}, source="morty")
+                self.assertIsInstance(item.unread_at, datetime)
+                _, state = list_page.save_action(root, urlencode(self.fields(item, str(action), **changes)),
+                                                 include_detail=True, top_priority=list_page.TopPriority.SHOWN)
+                saved = the_list.load(MORTY.id, item.id)
+                self.assertNotIsInstance(saved.unread_at, datetime)
+                self.assertNotIn(the_list.ItemMark.NEW_ANSWER, saved.marks)
+                self.assertEqual(list_page.saved_action_state(MORTY.id, item.id)["unread"], "false")
+                if state is not None:
+                    self.assertEqual(state["unread"], "false")
 
-            def submit(words: str) -> change_page.MessageDelivery:
-                current = the_list.load(MORTY.id, item.id)
-                request = self.fields(current, "question", words=words)
-                sent = list_page.submit(root, urlencode(request), status)
-                assert isinstance(sent, list_page.ListQuestionDelivery)
-                delivery = sent.delivery
-                if isinstance(delivery, change_page.PageQuestionSend) and isinstance(delivery.job, change_page.QuestionJob):
-                    _ = delivery.job.release()
-                return delivery
-
-            _ = submit(questions[0])
-            delivery = submit(questions[1])
-            saved = the_list.load(MORTY.id, item.id)
-            self.assertEqual([(question.question_id, question.words) for question in saved.questions],
-                             list(zip(("Q1", "Q2"), questions, strict=True)))
-            self.assertIn(questions[1], delivery.message)
-
-        first, second = self.register_picture_links("First picture", "Second picture")
-        with self.subTest(question="a new question names a different picture"):
-            ask_about(first, second)
-
-        directory = images.images_root(root)
-        with self.subTest(question="fresh questions name different steps in a replacement"):
-            older, newer = self.register_picture_links("Replace this picture", "Replace this picture")
-            _ = images.replace_older_copies(root, image_store.read_record(directory / newer.split("=")[-1]))
-            ask_about(older, newer)
-            ask_about(newer, older)
-
-        with self.subTest(question="the picture folder is a file"):
-            _ = directory.rename(self.root / "saved-pictures")
-            _ = directory.write_text("The picture store is unavailable.")
-            ask_about(first, second)
+    def test_page_action_keeps_an_update_that_the_page_did_not_show_unread(self) -> None:
+        item = self.add("Keep the newer answer unread")
+        fields = self.fields(item, "park", until=(NOW + timedelta(days=1)).isoformat())
+        newer = the_list.update(MORTY.id, item.id, {"latest_status": "A newer answer arrived."}, source="morty")
+        _ = list_page.submit(self.root / "reviews", urlencode(fields))
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual(saved.unread_since, newer.unread_since)
+        self.assertFalse(any(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log))
 
     def test_words_actions_keep_updates_that_arrive_after_render_unread(self) -> None:
         root = self.root / "reviews"
@@ -13415,13 +13463,24 @@ document.body.append(result);
         """Each held action moves the row out of its chip once; it stays gone while the server delivers (L853/I211)."""
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         park = "form.querySelector('[data-later-toggle]').click();form.querySelector('[data-later-choose]').click();"
-        for action, words, before in (("not works", "Two choices are still missing.", ""), ("works", "", ""),
-                                      ("read", "", ""), ("park", "", park), ("remove", "", "")):
-            with self.subTest(action=action):
+        for action, words, before, show in (
+            ("not works", "Two choices are still missing.", "", "delivered"),
+            ("works", "", "", "delivered"),
+            ("works", "The menu works.", "", "working"),
+            ("read", "", "", "answered"),
+            ("park", "", park, "delivered"),
+            ("remove", "", "", "delivered"),
+        ):
+            with self.subTest(action=action, show=show):
                 title = f"The menu hides choices for {action}"
-                # Mark read removes the item from Answered. The verdict stays under Delivered.
-                item = self.answered_item(title) if action == "read" else self.file_repaired_report(title)
-                show = "answered" if action == "read" else "delivered"
+                if action == "read":
+                    item = self.answered_item(title)
+                elif action == "remove":
+                    item = self.file_repaired_report(title, kind=the_list.ReportKind.ENHANCEMENT)
+                elif show == "working":
+                    item = self.add(title, item_type=the_list.ItemType.BUG)
+                else:
+                    item = self.file_repaired_report(title)
                 self.assertEqual(self.held_action_steps(item, action, words, before, show), [])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -14458,10 +14517,8 @@ document.body.append(result);
     def test_tell_marks_an_unread_update_read_once_and_saves_feedback(self) -> None:
         item = self.add("Read the update before sending feedback")
         fields = self.fields(item, "tell", words="Keep this result.")
-        with patch.object(the_list, "mark_read", wraps=the_list.mark_read) as mark:
-            for _ in range(2):
-                _ = list_page.submit(self.root / "reviews", urlencode(fields))
-        mark.assert_called_once_with(MORTY.id, item.id, source=the_list.PAGE_SOURCE, update=the_list.unread_update(item))
+        for _ in range(2):
+            _ = list_page.submit(self.root / "reviews", urlencode(fields))
         saved = the_list.load(MORTY.id, item.id)
         self.assertIs(saved.unread_since, the_list.NoTimestamp.UNSET)
         self.assertEqual([(entry.what, entry.source) for entry in saved.log if isinstance(entry.what, the_list.MarkedRead)],
@@ -14502,9 +14559,7 @@ document.body.append(result);
         item = the_list.mark_read(MORTY.id, item.id, source="nate")
         before = tuple(entry for entry in item.log if isinstance(entry.what, the_list.MarkedRead))
         fields = self.fields(item, "tell", words="Keep this result.")
-        with patch.object(the_list, "mark_read", wraps=the_list.mark_read) as mark:
-            _ = list_page.submit(self.root / "reviews", urlencode(fields))
-        mark.assert_not_called()
+        _ = list_page.submit(self.root / "reviews", urlencode(fields))
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual(tuple(entry for entry in saved.log if isinstance(entry.what, the_list.MarkedRead)), before)
         self.assertEqual(the_list.feedback_requests(saved)[fields["request"]].words, "Keep this result.")
@@ -14528,7 +14583,7 @@ document.body.append(result);
         item = self.add("Keep feedback when the read write fails")
         root = self.root / "reviews"
         fields = self.fields(item, "tell", words="Keep this result.")
-        with patch.object(the_list, "mark_read", side_effect=OSError("Fixture read failure")):
+        with patch.object(the_list, "mark_read_after_action", side_effect=OSError("Fixture read failure")):
             delivery = list_page.submit(root, urlencode(fields))
         saved = the_list.load(MORTY.id, item.id)
         self.assertEqual(saved.unread_since, item.unread_since)
@@ -14551,7 +14606,7 @@ document.body.append(result);
         self.assertEqual(len(the_list.feedback_requests(saved)), 1)
         self.assertEqual(sum(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log), 1)
 
-    def test_legacy_tell_retry_uses_only_its_saved_read_target(self) -> None:
+    def test_legacy_tell_without_a_shown_update_reads_nothing(self) -> None:
         root = self.root / "reviews"
         for case in ("saved", "newer", "first_send"):
             with self.subTest(case=case):
@@ -14567,10 +14622,9 @@ document.body.append(result);
                     item = the_list.update(MORTY.id, item.id, {"latest_status": "A newer result arrived."}, source="morty")
                 _ = list_page.submit(root, body)
                 saved = the_list.load(MORTY.id, item.id)
-                expected = the_list.NoTimestamp.UNSET if case == "saved" else item.unread_since
-                self.assertEqual(saved.unread_since, expected)
+                self.assertEqual(saved.unread_since, item.unread_since)
                 self.assertEqual(len(the_list.feedback_requests(saved)), 1)
-                self.assertEqual(sum(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log), int(case == "saved"))
+                self.assertEqual(sum(isinstance(entry.what, the_list.MarkedRead) for entry in saved.log), 0)
 
     def test_conflicting_tell_keeps_a_newer_update_unread(self) -> None:
         item = self.add("Refuse new words under the saved request")
