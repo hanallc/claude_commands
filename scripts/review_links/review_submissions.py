@@ -70,9 +70,20 @@ def is_draft_id(value: object) -> bool:
     return isinstance(value, str) and BROWSER_DRAFT_ID.fullmatch(value) is not None
 
 
+SUBMISSION_TITLE_CHARS = 120
+
+
 def submission_title(words: str) -> str:
-    """The title of a New item: its first line with words, at most 120 characters."""
-    return next(line.strip() for line in words.splitlines() if line.strip())[:120].rstrip()
+    """The title of a New item: its first line with words, at most 120 characters.
+
+    A longer line is cut at its last full word and ends with an ellipsis.
+    """
+    line = next(line.strip() for line in words.splitlines() if line.strip())
+    if len(line) <= SUBMISSION_TITLE_CHARS:
+        return line
+    room = SUBMISSION_TITLE_CHARS - 1  # One character is left for the ellipsis.
+    cut = line[:room] if line[room].isspace() else line[:room].rpartition(" ")[0] or line[:room]
+    return cut.rstrip(" ,;:-") + "…"
 
 
 @dataclass(frozen=True)

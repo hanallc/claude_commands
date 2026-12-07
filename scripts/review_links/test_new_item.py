@@ -986,12 +986,23 @@ class NewItemServerTests(unittest.TestCase):
                         filed = cast(dict[str, object], json.loads(response.body))
                     number = filed["list_number"]
                     item = the_list.load(keeper.id, f"L{number}")
-                    self.assertEqual(item.title, (prefix + title)[:120])
+                    self.assertEqual(item.title, review_submissions.submission_title(prefix + title))
                     _ = write_config_fixture(conf.path("the_list"), "max_chars.title=199\n")
                     replay = server.new_item_http(body, finished=True)
                     self.assertEqual(replay.status, 200, replay.body)
                     self.assertEqual(json.loads(replay.body)["list_number"], number)
                     _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+
+    def test_submission_title_cuts_a_long_line_at_its_last_full_word(self) -> None:
+        # morty, List 2495: a cut title never ends in a part of a word.
+        title = review_submissions.submission_title
+        self.assertEqual(title("Fix the page.\nMore."), "Fix the page.")
+        self.assertEqual(title("a" * 120), "a" * 120)
+        words = ("word " * 30).strip()
+        cut = title(words)
+        self.assertEqual(cut, ("word " * 24).strip() + "…")
+        self.assertLessEqual(len(cut), 120)
+        self.assertEqual(title("x" * 130), "x" * 119 + "…")
 
     def test_new_item_send_files_a_long_bug_or_enhancement_description(self) -> None:
         # List 2493: nate's words for a Bug or an Enhancement are the description, not a title.
@@ -1022,7 +1033,8 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual(response.status, 200, response.body)
                     number = cast(dict[str, object], json.loads(response.body))["list_number"]
                     item = the_list.load(keeper.id, f"L{number}")
-                    self.assertEqual(item.title, (prefix + first_line)[:120])
+                    # A long first line is cut at its last full word and ends with an ellipsis.
+                    self.assertEqual(item.title, prefix + "Show the next check…")
                     self.assertIn(first_line, the_list.item_description(item))
 
     def test_scheduled_send_checks_instruction_title_before_filing(self) -> None:
