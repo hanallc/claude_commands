@@ -8,12 +8,10 @@ except FileNotFoundError:
 
 
 import argparse
-import http.client
 import json
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack, chdir, closing, nullcontext
+from contextlib import ExitStack, chdir, nullcontext
 import os
-import re
 import shlex
 import subprocess
 import sys
@@ -30,7 +28,7 @@ from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import herdr
 from scripts.agents import member_launch, pane_record, remote
-from scripts.lib import autocompact, build_folders, git_exclude, git_files, models_registry, registry_rows
+from scripts.lib import autocompact, build_folders, codex_models_cache, git_exclude, git_files, models_registry, registry_rows
 from scripts.worktree import worktree_records, worktrees
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -903,52 +901,8 @@ def installed_pilot_commit(path: Path, intent: member_launch.UnitLaunchIntent,
         raise Refusal(f"{intent.name}: profile publication is pending: {error}") from error
 
 
-def pilot_catalog_connection() -> http.client.HTTPConnection:
-    """Use TLS to contact the Codex catalog without following redirects."""
-    return http.client.HTTPSConnection("chatgpt.com", timeout=10)
-
-
-def read_pilot_account_catalog(account: SelectableCodexAccount) -> list[object]:
-    """Read the account catalog without refreshing credentials or writing a cache."""
-    from scripts.whoami import agent_accounts
-
-    try:
-        version = subprocess.run([agent_accounts.executable("codex"), "--version"], capture_output=True,
-                                 text=True, check=True, timeout=5)
-        found = re.fullmatch(r"codex-cli (\d+\.\d+\.\d+(?:[-+][.\w-]+)?)", version.stdout.strip())
-        if found is None:
-            raise ValueError("the Codex client version is unavailable")
-        path = account.home / "auth.json"
-        saved = path.read_bytes()
-        login = agent_accounts.codex_email_on_disk(account.home)
-        if not login or login.casefold() != account.login.casefold() or path.read_bytes() != saved:
-            raise ValueError("the selected Codex login changed")
-        auth = cast(object, json.loads(saved))
-        tokens = cast(dict[str, object], auth).get("tokens") if isinstance(auth, dict) else None
-        fields = cast(dict[str, object], tokens) if isinstance(tokens, dict) else {}
-        token, account_id = fields.get("access_token"), fields.get("account_id")
-        if not isinstance(token, str) or not token or not isinstance(account_id, str) or not account_id:
-            raise ValueError("the selected Codex login has no catalog credentials")
-        with closing(pilot_catalog_connection()) as connection:
-            connection.request("GET", f"/backend-api/codex/models?client_version={found[1]}", headers={
-                "Authorization": f"Bearer {token}", "ChatGPT-Account-Id": account_id,
-                "originator": "codex_cli_rs", "Accept": "application/json",
-            })
-            with connection.getresponse() as response:
-                if response.status != 200:
-                    raise ValueError(f"the account catalog returned HTTP {response.status}")
-                catalog = cast(object, json.loads(response.read(16 * 1024 * 1024)))
-    except (OSError, subprocess.SubprocessError, http.client.HTTPException, ValueError):
-        # Transport and parse errors can include credentials or response data.
-        raise Refusal(f"{account.label}: cannot verify pilot model and effort for the selected login") from None
-    models = cast(dict[str, object], catalog).get("models") if isinstance(catalog, dict) else None
-    if not isinstance(models, list):
-        raise Refusal(f"{account.label}: the selected login returned no model catalog")
-    return cast(list[object], models)
-
-
 def check_pilot_codex_account(account: SelectableCodexAccount, settings: models_registry.LaunchSettings) -> None:
-    """Apply normal workers admission and check the selected login's model support."""
+    """Apply workers admission and check model support in the local cache."""
     from scripts.herdr import worker_panes
     from scripts.whoami import quota_state
 
@@ -956,7 +910,11 @@ def check_pilot_codex_account(account: SelectableCodexAccount, settings: models_
         raise Refusal(f"pilot start deferred: {quota_state.NO_WORKER_START}")
     if held := worker_panes.start_hold(lambda: "codex", worker_panes.DestinationWorkerAccount(account.label)):
         raise Refusal(f"pilot start deferred: {held.refusal()}")
-    for item in read_pilot_account_catalog(account):
+    try:
+        catalog = codex_models_cache.read_models_cache(account.home / "models_cache.json")
+    except codex_models_cache.ModelsCacheUnreadable as error:
+        raise Refusal(f"{account.label}: cannot verify pilot model and effort from the models cache") from error
+    for item in cast(list[object], catalog["models"]):
         if not isinstance(item, dict):
             continue
         model = cast(dict[str, object], item)
@@ -2211,7 +2169,10 @@ def _main(argv: list[str]) -> int:
                 raise Refusal(str(error)) from error
             with staff.slot_operation(claim, unit):
                 production = read_production(cast(str, args.production), record=staff.initial_snapshot())
-                unit_intent_path(production, unit).unlink(missing_ok=True)
+                path = unit_intent_path(production, unit)
+                if isinstance(read_pilot_approval(path), ConfirmedPilotPublication):
+                    raise Refusal(f"{unit}: cannot drop a launch intent with a confirmed pilot publication")
+                path.unlink(missing_ok=True)
             print(f"{unit}: launch intent cleared")
             return 0
         initial = staff.initial_snapshot()

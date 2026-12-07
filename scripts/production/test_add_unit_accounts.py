@@ -11,10 +11,7 @@ import unittest
 from contextlib import redirect_stderr
 from dataclasses import dataclass
 from datetime import datetime
-from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from threading import Thread
 from typing import cast, final, override
 from unittest.mock import patch
 from uuid import uuid4
@@ -28,6 +25,7 @@ from scripts.accounts import accounts, role_map, worker_names
 from scripts.herdr import herdr, pane_launch
 from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.message import sessions
+from scripts.whoami import agent_accounts
 from scripts.whoami.account_test_support import write_codex_auth
 
 
@@ -54,8 +52,6 @@ class PilotLaunchFixture:
     account_home: Path
     account_note: Path
     workers: Path
-    account_catalogs: dict[str, tuple[str, str]]
-    catalog_requests: list[tuple[str, str]]
 
 
 def prepare_pilot_launch(case: AddUnitTestCase) -> PilotLaunchFixture:
@@ -78,58 +74,19 @@ def prepare_pilot_launch(case: AddUnitTestCase) -> PilotLaunchFixture:
     _ = case.enterContext(patch.object(models_registry, "DEFAULT_PATH", model_file))
     _ = case.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
     codex, note, workers = write_pilot_account(case.env)
-    catalogs = {"pilot@example.invalid": ("gpt-6-astra", "xhigh")}
-    requests = serve_pilot_catalog(case, catalogs)
-    return PilotLaunchFixture(prefix + "-pilot", parent, model_file, registry.origin, codex, note, workers, catalogs, requests)
+    logins = {codex: "pilot@example.invalid", codex.with_name(".codex3"): "other@example.invalid"}
 
+    def pilot_login(home: Path | None = None) -> str | None:
+        return logins.get(home) if home is not None else None
 
-def serve_pilot_catalog(case: AddUnitTestCase, catalogs: dict[str, tuple[str, str]]) -> list[tuple[str, str]]:
-    requests: list[tuple[str, str]] = []
-
-    class AccountCatalogHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            login = self.headers.get("ChatGPT-Account-Id", "")
-            authorization = self.headers.get("Authorization", "")
-            requests.append((login, authorization))
-            if login not in catalogs or authorization != f"Bearer fixture-{login}":
-                self.send_error(401)
-                return
-            body = pilot_catalog(*catalogs[login]).encode()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            _ = self.wfile.write(body)
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server = case.enterContext(HTTPServer(("127.0.0.1", 0), AccountCatalogHandler))
-    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-    thread.start()
-    case.addCleanup(thread.join)
-    case.addCleanup(server.shutdown)
-    _ = case.enterContext(patch.object(add_unit, "pilot_catalog_connection",
-                                      side_effect=lambda: HTTPConnection("127.0.0.1", server.server_port, timeout=5)))
-    binary = case.bin / "codex"
-    _ = binary.write_text('#!/bin/sh\n[ "$1" = --version ] || exit 2\nprintf "codex-cli 0.170.0\\n"\n')
-    binary.chmod(0o755)
-    return requests
-
-
-def write_pilot_login(home: Path, login: str) -> None:
-    write_codex_auth(home, login)
-    auth = home / "auth.json"
-    fields = cast(dict[str, dict[str, str]], json.loads(auth.read_text()))
-    fields["tokens"].update(access_token=f"fixture-{login}", account_id=login)
-    _ = auth.write_text(json.dumps(fields))
+    _ = case.enterContext(patch.object(agent_accounts, "codex_email_on_disk", side_effect=pilot_login))
+    return PilotLaunchFixture(prefix + "-pilot", parent, model_file, registry.origin, codex, note, workers)
 
 
 def write_pilot_account(environment: dict[str, str]) -> tuple[Path, Path, Path]:
     home = Path(environment["HOME"])
     codex = home / ".codex2"
     codex.mkdir()
-    write_pilot_login(codex, "pilot@example.invalid")
     catalog_home = home / ".codex"
     catalog_home.mkdir(exist_ok=True)
     (codex / "models_cache.json").symlink_to(catalog_home / "models_cache.json")
@@ -144,13 +101,9 @@ def write_pilot_account(environment: dict[str, str]) -> tuple[Path, Path, Path]:
 
 
 def write_pilot_account_catalog(home: Path, model: str, effort: str) -> None:
-    _ = (home / "models_cache.json").write_text(pilot_catalog(model, effort))
-
-
-def pilot_catalog(model: str, effort: str) -> str:
-    return json.dumps({"models": [{
+    _ = (home / "models_cache.json").write_text(json.dumps({"models": [{
         "slug": model, "visibility": "list", "supported_reasoning_levels": [{"effort": effort}],
-    }]}) + "\n"
+    }]}) + "\n")
 
 
 def pilot_cli(case: AddUnitTestCase, name: str, *options: str, profile: str = PILOT_PROFILE) -> CompletedProcess[str]:
@@ -559,10 +512,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         pilot = prepare_pilot_launch(self)
         other = pilot.account_home.with_name(".codex3")
         other.mkdir()
-        write_pilot_login(other, "other@example.invalid")
         catalog = other / "models_cache.json"
-        catalog.symlink_to((pilot.account_home / "models_cache.json").resolve())
-        pilot.account_catalogs["other@example.invalid"] = ("gpt-6-astra", "xhigh")
         other_note = pilot.account_note.with_name("codex3.md")
         _ = other_note.write_text("---\nlogin: other@example.invalid\nsessions: 1\n---\n")
         with patch.dict(os.environ, self.env):
@@ -570,10 +520,10 @@ class AddUnitAccountsTests(AddUnitTestCase):
         intent_path = add_unit.unit_intent_path(production, pilot.name)
         quota = self.root / "state/quota_alert.json"
         quota.parent.mkdir(exist_ok=True)
-        account_files = (pilot.account_home / "auth.json", other / "auth.json", pilot.account_note, other_note,
-                         pilot.workers, pilot.account_home / "models_cache.json", catalog, quota)
+        account_files = (pilot.account_note, other_note, pilot.workers,
+                         pilot.account_home / "models_cache.json", catalog, quota)
         unsupported = "does not support gpt-6-astra at xhigh"
-        for label, login, model, effort, full, shared_support, problem in (
+        for label, login, model, effort, full, other_support, problem in (
             ("claude2", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, False, "not a numbered codex account"),
             ("codex3", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, False, "selected codex account is codex2"),
             ("codex2", "wrong@example.invalid", "gpt-6-astra", "xhigh", False, False, "logged in as pilot@example.invalid, not codex2"),
@@ -583,11 +533,11 @@ class AddUnitAccountsTests(AddUnitTestCase):
             ("codex2", "pilot@example.invalid", "gpt-6-sol", "xhigh", False, True, unsupported),
             ("codex2", "pilot@example.invalid", "gpt-6-astra", "high", False, True, unsupported),
         ):
-            with self.subTest(label=label, model=model, effort=effort, full=full, shared_support=shared_support):
+            with self.subTest(label=label, model=model, effort=effort, full=full, other_support=other_support):
                 _ = pilot.account_note.write_text(f"---\nlogin: {login}\nsessions: 1\n---\n")
-                pilot.account_catalogs["pilot@example.invalid"] = model, effort
-                shared = pilot.account_catalogs["other@example.invalid"] if shared_support else (model, effort)
-                write_pilot_account_catalog(other, *shared)
+                write_pilot_account_catalog(pilot.account_home, model, effort)
+                other_model, other_effort = ("gpt-6-astra", "xhigh") if other_support else (model, effort)
+                write_pilot_account_catalog(other, other_model, other_effort)
                 _ = quota.write_text(json.dumps({"no_worker_mode": full}))
                 before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in account_files}
                 account_homes = [sorted(home.iterdir()) for home in (pilot.account_home, other)]
@@ -596,7 +546,6 @@ class AddUnitAccountsTests(AddUnitTestCase):
                 repository = self.repository_state()
                 staff_before = self.staff.staff_file.read_bytes()
                 launches = self.herdr_calls()
-                pilot.catalog_requests.clear()
                 refused = pilot_cli(self, pilot.name, "--standby", "--account", label)
                 self.assertNotEqual(refused.returncode, 0, refused.stdout)
                 self.assertIn(problem, refused.stderr)
@@ -610,8 +559,6 @@ class AddUnitAccountsTests(AddUnitTestCase):
                 self.assertFalse(add_unit.opening_record(production, pilot.name).exists())
                 self.assertFalse(self.unit_tree(pilot.name).exists())
                 self.assertFalse(production.log.exists())
-                if shared_support:
-                    self.assertEqual(pilot.catalog_requests, [("pilot@example.invalid", "Bearer fixture-pilot@example.invalid")])
 
         _ = self.successful("fixture-claude-control", "--standby")
         self.assert_director_flags("opus", "high")

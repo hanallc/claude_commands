@@ -31,6 +31,7 @@ from scripts.production.production_doc import Refusal, read_production
 from scripts.production import staff, unit_config
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch, write_pilot_account
+from scripts.whoami import agent_accounts
 from scripts.worktree import worktree_records, worktrees
 
 
@@ -49,6 +50,11 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         assert parent is not None
         _ = staff.rename(parent.id, prefix + "-parent")
         home, _, _ = write_pilot_account(self.env)
+
+        def pilot_login(directory: Path | None = None) -> str | None:
+            return "pilot@example.invalid" if directory == home else None
+
+        _ = self.enterContext(patch.object(agent_accounts, "codex_email_on_disk", side_effect=pilot_login))
         self.env.update(config_environment(self.root / "config"))
         registry = write_registry(self.root / "pilot-models.conf", {
             "roles": {f"showrunner.{prefix}-{case}": PILOT_PROFILE for case in cases},
@@ -415,6 +421,20 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
         self.assertFalse(worktree.exists())
         self.assertEqual(self.herdr_calls(), [])
+
+        with self.subTest(operation="drop confirmed pilot intent"):
+            configuration = pilot.registry.read_bytes()
+            arguments = ["--production", pilot.parent.name, pilot.name, "--drop-launch-intent"]
+            refused = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
+                                 production_state=True)
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            self.assertIn("cannot drop a launch intent with a confirmed pilot publication", refused.stderr)
+            self.assertEqual(intent.read_bytes(), saved_intent)
+            self.assertEqual(pilot.registry.read_bytes(), configuration)
+            self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), commit)
+            self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
+            self.assertFalse(worktree.exists())
+            self.assertEqual(self.herdr_calls(), [])
 
         with main_push_lock.merge_lock(registry_checkout, "pilot-retry-test"):
             pending_publication = pilot_cli(self, pilot.name, *options)

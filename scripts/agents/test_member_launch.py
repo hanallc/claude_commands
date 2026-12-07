@@ -124,9 +124,6 @@ _NON_LAUNCH_LINES = {
         ('codex_model_arguments', 'arguments.extend(("-c", f"service_tier={json.dumps(settings.service_tier)}"))'),
         ('main', '_ = parser.add_argument("--family", choices=("codex", "claude"))'),
     },
-    "scripts/production/add_unit.py": {  # Pilot catalog client version probe.
-        ('read_pilot_account_catalog', 'version = subprocess.run([agent_accounts.executable("codex"), "--version"], capture_output=True,'),
-    },
     "scripts/production/unit_lookup.py": {  # Process lookup.
         ('_unproved_pane', 'agent = next((process for process in processes if process.command in ("codex", "node", "nodejs", "claude")), None)'),
     },
