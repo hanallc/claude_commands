@@ -1897,6 +1897,9 @@ class FollowMessage(Enum):
 FollowMessageField = str | int | tuple[str, ...] | Declaration | style_ledger.DeclarationGone | style_ledger.OutsideRenameNotProven
 
 
+_NO_OUTSIDE_EVIDENCE = style_ledger.NoOutsideEvidence()
+
+
 @dataclass(frozen=True)
 class FollowLine:
     finding_id: str
@@ -1905,7 +1908,7 @@ class FollowLine:
     line: int
 
     def render(self, message: FollowMessage, *,
-               outside: style_ledger.NoOutsideEvidence | style_ledger.OutsideRenameNotProven = style_ledger.NoOutsideEvidence(),
+               outside: style_ledger.NoOutsideEvidence | style_ledger.OutsideRenameNotProven = _NO_OUTSIDE_EVIDENCE,
                **fields: FollowMessageField) -> str:
         """Render one follow message with fields from either selection reader."""
         suffix = style_ledger.outside_evidence_suffix(outside) if isinstance(outside, style_ledger.OutsideRenameNotProven) else ""
