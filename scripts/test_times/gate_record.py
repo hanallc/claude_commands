@@ -531,7 +531,6 @@ def keep_failure_logs(record_id: str, host: str, epoch: float, modules: Sequence
     """Keep each failed attempt under the host that recorded the gate."""
     from scripts.buildlog import record
 
-    validate_attempts(modules, executions)
     for module, job in zip(modules, executions, strict=True):
         module["log"] = ""
         if job.stop_reason:

@@ -2115,6 +2115,7 @@ def import_record(folder: Path, row: dict[str, object]) -> None:
                 modules = restored
                 record['modules'] = modules
                 record['tests_run'] = sum(module['tests_run'] for module in modules)
+            gate_record.validate_attempts(modules, executions)
             gate_record.keep_failure_logs(record_id, store.CLOUD_GATE_PLACE, at, modules, executions)
             store.append_locked(handle, gate_record.row_with_kept_read_sets(record, destination.parent))
     from scripts.buildlog.record import keep_result
