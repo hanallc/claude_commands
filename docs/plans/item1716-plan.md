@@ -159,6 +159,8 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 8. Run `agents rename 'ops#1=on' 'ops=2#on'`. Verify the old encoded showrunner and child keys disappear on disk. Resolve the new keys in a fresh process. Keep a literal percent-escape namesake separate.
 9. Interrupt `transfer_unit.py apply GIVING UNIT RECEIVING` after registry publication and after the parent write. Retry through `apply` and `verify`. Require the new parent key, original triple, one live unit and one notice. Prove the next launch follows the destination row. Test a destination collision, a foreign namesake and the existing parent-only case.
 10. Demote a showrunner with no override and two eligible retired units with different qualified triples. Use the normal demotion command. In the restore case, fail the unit restart and run the printed restore command. In each direction, interrupt after registry publication and after the staff write, before receipt completion. Check pending reads before recovery. Retry twice. From a fresh process, resolve both children by staff ID. Require the expected parents, original triples and no stale keys. Preserve a foreign namesake and the workers’ parents. Reject a collision on the second child before moving either child.
+11. When a member retires, release its transcript lineage reference through `scripts/usage/transcript_retention.py` under the cleanup lock. Test that the retired member's predecessors become eligible for retention after release and that a continuing member's references stay.
+12. Limit an unreadable lineage reference to its own lineage: retention keeps that lineage and continues for every other lineage. Test one unreadable reference beside a readable one.
 
 **Files:**
 
@@ -170,6 +172,8 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 - `scripts/production/transfer_unit.py` — test owns transfer retry, notice and tab reconciliation.
 - `scripts/production/test_transfer_unit.py` — test owns interrupted transfer and next-launch regressions.
 - `scripts/production/demote_showrunner.py` — test owns conversion and restoration through the saved group receipt.
+- `scripts/usage/transcript_retention.py` — test owns the retirement release and the per-lineage limit.
+- `scripts/usage/test_transcript_retention.py` — test owns their regressions.
 - `scripts/production/test_demote_showrunner.py` — test owns interrupted demotion and restoration with retained children.
 
 **Workers:** 2 writers
