@@ -286,35 +286,18 @@ Phase 2 supplies the transfer claim and verified destination. It already include
 **Binds later work:** none beyond Phase 6.
 ### Phase 8 — Repair the phase 2 producer review  · status: done
 
-**Depends on:** Phase 2
+#### As-built
 
-brain did not approve checkpoint c9293566a5 (through familyplan, 15:11 and 15:12 EST Dec 7).
-
-#### Work Order
-
-**Goal:** Restore base behavior for live roles in the Phase 2 code and close brain's recovery findings.
-
-**Test roles.** `i1716-` test members and live-named controls in private fixtures.
-
-**Spec:**
-
-1. Live roles take main's path in `set_model.py` group scope, the `--account` CLI forms in `shutdown.py` and `set_model.py`, and the live hand-move pin except in `stop_resume.py`.
-2. Remove the pre-stop history read and the `profile-switch-<operation>.txt` file. The new session runs `catch_up.py --since-compaction` for the source itself, saves the output to one file in its session folder and reads it in parts. A missing transcript never stops or delays a switch.
-3. Rollback saves its journal before it acts and skips the destination account checks; a failed profile proof stops the destination and rolls back; the same command without a request ID resumes the member's open journal; rollback reverts the registry publish; correct the `moves.py:818` text.
-4. A live group move with one test member prints nothing new and makes no folder unless cleanup fails. A Clear never depends on the other host.
-5. Test roles: the continuation receipt waits within the start timeout; a non-idle move refuses after a failed pin, as base does; rollback or the resumed journal clears the switch fence.
+- Live roles take the 471fb46106 path in `set_model.py` group scope, the `--account` CLI forms and the live hand-move pin. A UUID selector always takes the base path with no staff read; test roles are named by their `i1716-` name.
+- No pre-stop history read and no `profile-switch-<operation>.txt` file. The destination prompt tells the new session to run `catch_up.py --since-compaction`, save the output to one file and read it in parts.
+- Rollback saves its journal before it fences the destination, uses the saved source home, skips account checks, reverts the registry publish and restores the exact saved profile row. A proved destination with the wrong model, effort, account home or permissions rolls back. The same named command without a request ID resumes the open journal.
+- Rollback clears the switch claim; Retry finishes a failed clearance from the terminal journal.
+- A live group move with one test member makes no folder or log unless cleanup fails. Clear catches `OSError` and `SubprocessError` from the peer lookup and continues.
+- Test roles: the pane continuation receipt waits within `start_seconds`; a failed pin check stops a non-idle move before the stop.
 
 **Files:**
 
-- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py`, `scripts/agents/restart.py`, `scripts/agents/shutdown.py`, `scripts/accounts/moves.py`, `scripts/accounts/accounts.py`, `scripts/accounts/pane_moves.py` — impl.
-- `scripts/agents/test_set_model.py`, `scripts/agents/test_shutdown_cli.py` — impl.
-- `scripts/accounts/test_moves.py`, `scripts/agents/test_stop_resume.py`, `scripts/accounts/test_stop_move.py` — test.
+- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py`, `scripts/agents/restart.py`, `scripts/agents/shutdown.py`, `scripts/accounts/moves.py`, `scripts/accounts/accounts.py`, `scripts/accounts/pane_moves.py` — the repairs.
+- `scripts/agents/test_set_model.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/accounts/test_moves.py`, `scripts/agents/test_stop_resume.py` — live controls, crash points, UUID and named Retry, rollback row tests.
 
-**Workers:** 2 writers
-
-- `impl` — hub: `scripts/agents/set_model.py`. Own the files marked impl.
-- `test` — opens as impl. Own the files marked test.
-
-**Constraints from prior phases:** Live members keep the exact base reads, writes, order and output. Add no check or refusal.
-
-**Acceptance gate:** Live controls for each Spec 1 and Spec 4 path match 471fb46106. Tests for each switch crash point, `pane_not_found`, a publish failure after proof, and the worker path. Run the Phase 2 nine modules and the affected gate.
+**Binds later work:** Phase 5 item 9 holds the three pass 3 minors.
