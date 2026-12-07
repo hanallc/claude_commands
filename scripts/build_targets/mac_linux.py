@@ -1288,6 +1288,13 @@ def guest_group_signal_command() -> str:
 
 def run_shell(settings: GuestSettings, source: CheckoutSource, bootstrap_bytes: int, armed: ArmedGuestAttempt) -> str:
     object_format = 'sha256' if len(source.commit) == 64 else 'sha1'
+    # Call both functions so an older runner cannot skip the placement check.
+    guest_entry = '''from pathlib import Path
+import sys
+from scripts.build_targets.mac_linux import check_guest_placement, run_guest
+
+request = Path(sys.argv[1])
+raise SystemExit(check_guest_placement(request) or run_guest(request))'''
     checkout = f'''set -euo pipefail
 if [ ! -f .git/mac-linux-owned ]; then
     if [ -n "$(find . -mindepth 1 -maxdepth 1 ! -name .git -print -quit)" ] ||
@@ -1379,7 +1386,7 @@ git reset --hard -q "$origin_main"
 check_guest_git_config
 git archive {shlex.quote(source.runner_commit)} scripts config | tar -xf - -C "$bootstrap"
 umask 022
-"$bootstrap/scripts/lib/py" "$bootstrap/{RUNNER_PATH}" "$bootstrap/request.json" --check-and-run'''
+VERIFY_PY_ENTRY="$bootstrap/{RUNNER_PATH}" "$bootstrap/scripts/lib/py" -c {shlex.quote(guest_entry)} "$bootstrap/request.json"'''
     lock = guest_attempt_command('lock', armed, RUN_LOCK_FD)
     start = guest_attempt_command('start', armed, RUN_LOCK_FD)
     locked_run = f'''set -euo pipefail
@@ -4418,7 +4425,4 @@ if __name__ == '__main__':
     elif sys.argv[2:3] == ['--check-placement']:
         raise SystemExit(check_guest_placement(Path(sys.argv[1])))
     else:
-        request_path = Path(sys.argv[1])
-        if sys.argv[2:3] == ['--check-and-run'] and (status := check_guest_placement(request_path)):
-            raise SystemExit(status)
-        raise SystemExit(run_guest(request_path))
+        raise SystemExit(run_guest(Path(sys.argv[1])))

@@ -6,21 +6,24 @@ from scripts.production import checkpoint_gate
 import argparse
 import json
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, redirect_stdout
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 import shlex
 import shutil
 import signal
 import subprocess
+from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import cast, final
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from scripts.production import merge_checkpoint
 from scripts.production import change_review
-from scripts.production import land_runs, staff, unit_lookup
+from scripts.production import land_runs, production_doc, staff, unit_lookup
 from scripts.lib import code_pin
 from scripts.production.cli_fixture import process_boundary
 from scripts.production.staff_test_support import isolated_staff_file
@@ -35,6 +38,32 @@ class Killed(BaseException):
 
 def setUpModule() -> None:
     configure_test_environment()
+
+
+class PublisherListTests(unittest.TestCase):
+    def test_publisher_resolves_the_list_after_the_document_is_removed(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        doc = root / "production.md"
+        review_list = root / "review list.md"
+        _ = doc.write_text(f"- **Change review:** `{review_list}` — review list\n", encoding="utf-8")
+        production = production_doc.ProductionDocument(doc, "test", "main", root, root / "log", ZoneInfo("UTC"))
+        read_text = Path.read_text
+
+        def read_and_remove(path: Path, *, encoding: str) -> str:
+            text = read_text(path, encoding=encoding)
+            path.unlink()
+            return text
+
+        output = StringIO()
+        with (patch.object(Path, "read_text", autospec=True, side_effect=read_and_remove) as read,
+              patch.object(change_review, "showrunner_of", side_effect=FileNotFoundError(doc)),
+              patch.object(change_review, "list_ready_rows", return_value=[]),
+              redirect_stdout(output)):
+            merge_checkpoint.record_publication_changes(production)
+
+        self.assertIn(f"0 row(s) added to {review_list}", output.getvalue())
+        self.assertFalse(doc.exists())
+        read.assert_called_once_with(doc, encoding="utf-8")
 
 
 @final

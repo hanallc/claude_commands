@@ -656,17 +656,19 @@ import scripts.aws_target
 
 os.chdir(sys.argv[1])
 socket.gethostname = lambda: 'nixos'
-sys.argv = sys.argv[2:]
+entry = sys.argv[2]
+sys.argv = sys.argv[3:]
+runner_path = entry or sys.argv[0]
 if os.environ['FIXTURE_GUEST_RESULT'] in ('disconnect-before-copy', 'interrupted-before-copy'):
     def pause_before_copy(frame, event, _arg):
-        if (event == 'call' and frame.f_code.co_filename == sys.argv[0]
+        if (event == 'call' and frame.f_code.co_filename == runner_path
                 and frame.f_code.co_name == 'run_guest'):
             sys.setprofile(None)
             print('fixture pause before take_copy', file=sys.stderr, flush=True)
             signal.pause()
 
     sys.setprofile(pause_before_copy)
-runner_root = Path(sys.argv[0]).parents[2]
+runner_root = Path(runner_path).parents[2]
 if '--run-copy' in sys.argv and os.environ['FIXTURE_GUEST_RESULT'] == 'candidate-rerun-limit':
     from scripts.production import gate as real_gate
 real_report = os.environ['FIXTURE_GUEST_RESULT'] in ('rerun-alone', 'rerun-red')
@@ -682,7 +684,12 @@ if '--run-copy' in sys.argv:
     if real_report:
         gate._gate_job_parent = lambda: Path(os.environ['TMPDIR'])
         os.environ['GATE_PYTHON'] = sys.executable
-runpy.run_path(sys.argv[0], run_name='__main__')
+if entry:
+    _, code, *arguments = sys.argv
+    sys.argv = ['-c', *arguments]
+    exec(compile(code, '<string>', 'exec'))
+else:
+    runpy.run_path(sys.argv[0], run_name='__main__')
 '''
 
 
@@ -1446,6 +1453,8 @@ class MacLinuxRouteTests(unittest.TestCase):
             python = shlex.quote(sys.executable)
             shim = """#!/usr/bin/env bash
 candidate="$PWD"
+entry="${VERIFY_PY_ENTRY:-}"
+unset VERIFY_PY_ENTRY
 options=()
 if [[ "$1" == "-X" ]]; then
     options=("$1" "$2")
@@ -1453,7 +1462,7 @@ if [[ "$1" == "-X" ]]; then
 fi
 """
             # Run module commands directly. Only the guest entry points need the fixture bootstrap.
-            shim += ('if [[ "$FIXTURE_GUEST_RESULT" == candidate-rerun-limit ]]; then\n'
+            shim += ('if [[ "$FIXTURE_GUEST_RESULT" == candidate-rerun-limit && -z "$entry" ]]; then\n'
                      + '    case "$1" in\n'
                      + f'        -c|*/scripts/test_times/module_run.py) exec {python} -B "$@" ;;\n'
                      + '    esac\n'
@@ -1464,7 +1473,7 @@ fi
                             + 'unset CLAUDE_DISABLE_DATACLASS_CODE_CACHE\n'
                             + f'export {DATACLASS_CODE_ROOT_ENV}={shlex.quote(str(cls.dataclass_cache))}\n'
                             + f'exec {python} -B "${{options[@]}}" -X {cache_option}'
-                            + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
+                            + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$entry" "$@"\n')
             _ = shutil.copyfile(Path(mac_linux.__file__), repo / mac_linux.RUNNER_PATH)
             # Each test writes its guest build roots, then commits the main checkout.
 
@@ -6111,6 +6120,20 @@ with (patch.object(conf, 'read', read_config),
         self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
         self.assertEqual((main / 'history.txt').read_text(), 'The incoming source.\n')
 
+        _ = config.write_bytes(original_config.replace(b'forms.build.mac-linux=per-repository',
+                                                       b'forms.build.mac-linux=per-unit'))
+        _ = self.git('commit', '-qam', 'configure an invalid guest folder form')
+        rejected_revision = self.git('rev-parse', 'HEAD')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', rejected_revision)
+
+        result = self.route()
+
+        reason = self.not_started(result)
+        self.assertIn('forms.build.mac-linux: the build folder form must be per-repository', reason)
+        self.assertNotIn('InvalidFolderForm:', reason)
+        self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD', 'origin/main').splitlines(), [rejected_revision] * 2)
+        self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
+
         _ = config.write_bytes(original_config)
         _ = (self.repo / 'history.txt').write_text('old source\n')
         _ = self.git('commit', '-qam', 'restore a valid guest build root')
@@ -6121,6 +6144,30 @@ with (patch.object(conf, 'read', read_config),
         self.assertEqual(self.git_at(main, 'rev-parse', 'HEAD'), revision)
         self.assertEqual((main / 'history.txt').read_text(), 'old source\n')
         self.assertFalse((main / mac_linux.BOOTSTRAP_DIR).exists())
+
+    def test_guest_checks_placement_with_an_older_archived_runner(self) -> None:
+        runner = self.runner_repo / mac_linux.RUNNER_PATH
+        source, dispatch, _ = runner.read_text(encoding='utf-8').partition("\nif __name__ == '__main__':\n")
+        self.assertTrue(dispatch)
+        # The older runner enters the allocator when the second argument has a new flag.
+        _ = runner.write_text(source + dispatch + """    if sys.argv[2:3] == ['--check-placement']:
+        raise SystemExit(check_guest_placement(Path(sys.argv[1])))
+    raise SystemExit(run_guest(Path(sys.argv[1])))
+""", encoding='utf-8')
+        _ = self.git_at(self.runner_repo, 'commit', '-qam', 'Use the older guest entry')
+        config = self.repo / 'config/build_folders.conf'
+        _ = config.write_bytes(config.read_bytes().replace(b'forms.build.mac-linux=per-repository',
+                                                           b'forms.build.mac-linux=per-unit'))
+        _ = self.git('commit', '-qam', 'configure an invalid guest folder form')
+        _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        result = self.route()
+
+        reason = self.not_started(result)
+        self.assertIn('forms.build.mac-linux: the build folder form must be per-repository', reason)
+        self.assertNotIn('InvalidFolderForm:', reason)
+        self.assertFalse((self.guest_home / 'build/claude/mac-linux').exists())
+        self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_rows_23_27_guest_checks_incoming_cargo_after_reset(self) -> None:
         self.assertIsInstance(self.route(), GateRun)

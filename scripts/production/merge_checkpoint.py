@@ -39,16 +39,30 @@ from typing import IO, NamedTuple, Never, cast, override
 from scripts.lib import step_report
 
 
+class ResolvedPublicationList(NamedTuple):
+    path: Path
+
+
+class NoPublicationList(NamedTuple):
+    pass
+
+
 def _publication_list(sources: Iterable[Path], record: staff.StaffSnapshot | None,
-                      report_unchanged: bool) -> Path | None:
+                      report_unchanged: bool) -> ResolvedPublicationList | NoPublicationList:
+    from scripts.production.production_doc import FieldAbsent, optional_field
+
     for source in sources:
+        lines = source.read_text(encoding="utf-8").splitlines()
+        if isinstance(optional_field(lines, "Change review"), FieldAbsent):
+            continue
+
         from scripts.production import change_review
 
-        if (path := change_review.list_path(source, record=record)) is not None:
-            return path
+        if (path := change_review.list_path_from_lines(source, lines, record=record)) is not None:
+            return ResolvedPublicationList(path)
     if report_unchanged:
         step_report.report("change review", "ok", "the production doc has no Change review line; no rows written")
-    return None
+    return NoPublicationList()
 
 
 def _write_publication_changes(repo: Path, production: Path, branch: str, doc: Path, report_unchanged: bool,
@@ -96,16 +110,13 @@ def _publish_review_command(arguments: list[str]) -> int:
     _ = parser.add_argument("--review-doc", action="append", type=Path, default=[])
     args = parser.parse_args(arguments)
     from scripts.production import staff
-    from scripts.production.production_doc import FieldPresent, optional_field
 
     payload = sys.stdin.read()
     record = replace(staff.StaffSnapshot.decode(payload), production=cast(bool, args.production_staff)) if payload else None
     production = cast(Path, args.production)
     report_unchanged = not cast(bool, args.quiet)
-    sources = (source for source in cast(list[Path], args.review_doc) or [production]
-               if isinstance(optional_field(source.read_text(encoding="utf-8").splitlines(), "Change review"), FieldPresent))
-    doc = _publication_list(sources, record, report_unchanged)
-    if doc is None:
+    review_list = _publication_list(cast(list[Path], args.review_doc) or [production], record, report_unchanged)
+    if isinstance(review_list, NoPublicationList):
         return 0
 
     from scripts.production import change_review
@@ -113,7 +124,7 @@ def _publish_review_command(arguments: list[str]) -> int:
     producer = cast(list[str] | None, args.producer)
     known = (change_review.KnownMergeProducer(producer[0], staff.StaffId(producer[1])) if producer
              else change_review.UNKNOWN_PRODUCER)
-    _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch), doc,
+    _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch), review_list.path,
                                report_unchanged, record, known)
     return 0
 
@@ -988,9 +999,9 @@ def record_publication_changes(production: ProductionDocument, *, report_unchang
                                review_docs: tuple[Path, ...] = (),
                                known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER) -> None:
     """Scan the destination branch after promotion and route rows by producer."""
-    doc = _publication_list(review_docs or (production.doc,), record, report_unchanged)
-    if doc is not None:
-        _write_publication_changes(production.checkout, production.doc, production.merge_branch, doc,
+    review_list = _publication_list(review_docs or (production.doc,), record, report_unchanged)
+    if isinstance(review_list, ResolvedPublicationList):
+        _write_publication_changes(production.checkout, production.doc, production.merge_branch, review_list.path,
                                    report_unchanged, record, known_producer)
 
 

@@ -576,12 +576,24 @@ def _line_value(doc: Path, *, sources: list[Path] | None = None,
 
 def list_path(doc: Path, *,
               record: staff.StaffSnapshot | None = None, sources: list[Path] | None = None) -> Path | None:
+    """Read the document and resolve its review list."""
+    try:
+        lines = doc.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        if sources is not None:
+            sources.append(doc)
+        raise
+    return list_path_from_lines(doc, lines, record=record, sources=sources)
+
+
+def list_path_from_lines(doc: Path, lines: list[str], *,
+                         record: staff.StaffSnapshot | None = None, sources: list[Path] | None = None) -> Path | None:
     """Return the root showrunner's list, or the document's path when its owner cannot be resolved.
 
     Return None when the document has no Change review line.
     Report a different path in that line.
     """
-    value = _line_value(doc, sources=sources)
+    value = _line_value(doc, sources=sources, lines=lines)
     if value is None:
         return None
     named = Path(value).expanduser() if value else None
