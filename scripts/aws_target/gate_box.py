@@ -16,6 +16,7 @@ import math
 import re
 import subprocess
 
+from scripts.lib.process_group import process_group_signal_source
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.production.gate_routes import GateJobKind, GateJobResult, GateRun, SuiteMode
 
@@ -527,7 +528,8 @@ CURRENT_FILES_GUEST_SOURCE = (
     + inspect.getsource(restore_current_files))
 
 
-_SOURCE_COPY_SUPERVISOR = r'''from contextlib import ExitStack, suppress
+_SOURCE_COPY_SUPERVISOR = process_group_signal_source() + r'''
+from contextlib import ExitStack, suppress
 import ctypes, os, pathlib, selectors, signal, subprocess, sys, tempfile
 from signal import signal as set_supervisor_handler
 
@@ -535,7 +537,7 @@ PR_SET_CHILD_SUBREAPER = 36
 
 def stop_group(process):
     with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
+        send_process_group(process.pid, signal.SIGKILL)
     status = process.wait()
     with suppress(ChildProcessError):
         while True:
