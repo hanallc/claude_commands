@@ -6831,8 +6831,13 @@ class PaneRunDeliveryTests(unittest.TestCase):
         parent = self.fixture.parent
         with worker_panes.worker_lock(parent.id, staff.WorkerName.parse(case.row.name)) as hold:
             assert isinstance(hold, worker_panes.WorkerLockHold)
-            self.assertEqual(turn_end.recover_completion(case.row, parent, self.run_dir, hold,
-                record=staff.snapshot(), pane=worker.KeepCompletedPane.KEEP), worker.CompletionRecovery.NO_PENDING_NOTICE)
+            self.assertEqual(
+                turn_end.recover_completion(
+                    case.row, parent, self.run_dir, hold,
+                    record=staff.snapshot(), pane=worker_panes.KeepCompletedPane.KEEP,
+                ),
+                worker.CompletionRecovery.NO_PENDING_NOTICE,
+            )
             self.assertEqual(self.saved_diagnostics(case.dispatch, case.diagnostics), {first_message: False})
         self.assertEqual(self.saved_diagnostics(case.dispatch, case.diagnostics), {first_message: True})
         self.assertEqual(case.agent.notices[1:], [later_message, first_message])
