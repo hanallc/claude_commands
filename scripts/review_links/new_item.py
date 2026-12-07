@@ -20,7 +20,7 @@ from datetime import UTC, datetime, time
 from enum import IntEnum, StrEnum
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from typing import Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -30,6 +30,10 @@ from scripts.lib.user_zone import user_zone
 from scripts.message import send_result
 from scripts.production import investigation, producer_map, record_store, repeat_rule, staff, the_list
 from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, review_items, review_page, review_submissions
+from scripts.console_text import check as console_text
+
+if TYPE_CHECKING:
+    from scripts.notify import review
 
 SOURCE = "nate via /new_item"
 OPTIONS_TARGET = f"{review_page.NEW_ITEM_PATH}?page=list"
@@ -602,6 +606,35 @@ def words_text(item_type: ItemType, description: str, extra: str) -> str:
     return first + (f"\n\n{extra.strip()}" if extra.strip() else "")
 
 
+def _review_draft(key: review.QuestionKey, kind: str, words: str, request_id: str) -> None:
+    """Give the model the title once and keep the original words for filing."""
+    title, _, body = words.lstrip().partition("\n")
+    original_title = title.removeprefix("Efficiency: ") if kind == ItemType.EFFICIENCY else title
+    console_text.require(original_title.strip(), "list field", refusal=record_store.SubmissionError)
+    draft = f"## {title.strip()}\n\n{body.lstrip()}" if body.strip() else f"## {title.strip()}"
+    try:
+        console_text.require(draft, cast(console_text.Kind, kind), identity=key, refusal=record_store.SubmissionError)
+    except record_store.SubmissionError as error:
+        raise record_store.SubmissionError(f"{error}\nRepeat with --draft-id {request_id}.") from error
+
+
+def require_submitted_title(words: str, kind: object) -> None:
+    """Check the title line of a New item submission."""
+    if title := new_item_dialog.submitted_title(words, kind):
+        the_list.require_title_limit(title)
+
+
+def has_filing_record(request_id: str, *, receipt_only: bool) -> bool:
+    """Check for a draft filing without taking its write lock."""
+    folder = review_submissions._request_folder(request_id)  # pyright: ignore[reportPrivateUsage]
+    index = review_submissions._draft_index(folder)  # pyright: ignore[reportPrivateUsage]
+    for location in (index, folder):
+        record = review_submissions._read_location_hint(location, receipt_only=receipt_only)  # pyright: ignore[reportPrivateUsage]
+        if isinstance(record, (review_submissions.NativeSubmissionDestination, review_submissions.ListItemDestination)):
+            return True
+    return False
+
+
 class FilingRefusal(StrEnum):
     INVALID_SCHEDULE = "invalid schedule"
     UNKNOWN_ASSIGNEE = "unknown assignee"
@@ -656,9 +689,20 @@ def file_bug(assignee: staff.StaffId, words: str, *, request_key: str) -> str:
 
 def _checked_schedule(words: str) -> Scheduled:
     try:
-        return read_schedule(words, now=the_list.now(), zone=user_zone())
+        schedule = read_schedule(words, now=the_list.now(), zone=user_zone())
     except (ValueError, OverflowError) as error:
         raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, str(error)) from error
+    try:
+        the_list.require_title_limit(scheduled_title(schedule))
+    except the_list.ListError as error:
+        raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, str(error)) from error
+    return schedule
+
+
+def scheduled_title(schedule: Scheduled) -> str:
+    """Use the proposed instruction as the title."""
+    run = schedule.first if isinstance(schedule, the_list.ScheduledSeries) else schedule
+    return " ".join(run.words.split())
 
 
 @dataclass(frozen=True)
@@ -672,8 +716,7 @@ class ScheduledFiling:
 
     @property
     def title(self) -> str:
-        run = self.schedule.first if isinstance(self.schedule, the_list.ScheduledSeries) else self.schedule
-        return " ".join(run.words.split())
+        return scheduled_title(self.schedule)
 
     def save(self, *, new_item_draft_id: review_submissions.ListDraftOrigin = review_submissions.NoNewItemDraft.ABSENT,
              assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy = the_list.NoScheduledAssigneeCopy.ABSENT,
@@ -686,10 +729,9 @@ class ScheduledFiling:
                             new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save)
 
 
-def prepare_scheduled(assignee: str | staff.StaffRow, words: str, members: staff.StaffSnapshot, *,
+def prepare_scheduled(assignee: str | staff.StaffRow, schedule: Scheduled, members: staff.StaffSnapshot, *,
                       producer: staff.StaffRow | None = None) -> ScheduledFiling:
     """Check the schedule, owner and producer before the List write."""
-    schedule = _checked_schedule(words)
     if isinstance(assignee, str):
         member, mapped = _assignment(assignee, members)
         try:
@@ -781,10 +823,19 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
     if request.producer_route:
         fields.extend(("producer", new_item_dialog.assignment_id(request.assignment)))
     digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+    schedule: Scheduled | record_store.SubmissionError
+    try:
+        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
+        schedule = _checked_schedule(words)
+    except record_store.SubmissionError as error:
+        if not has_filing_record(request.request_id.value, receipt_only=False):
+            raise
+        schedule = error
 
     @contextmanager
     def prepare() -> Generator[tuple[review_submissions.ListDraftClaim, review_submissions.ListDraftWriter]]:
-        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
+        if isinstance(schedule, record_store.SubmissionError):
+            raise schedule
         with investigation.recipient_locks(request.recipient_id):
             members = staff.snapshot()
             recipient = review_submissions.selected_recipient(request.recipient_id, members)
@@ -792,7 +843,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
                 raise record_store.SubmissionError("Pick a producer.")
             producer = recipient if request.producer_route else None
             owner = review_submissions.assigned_member(request.assignment, recipient, members)
-            filing = prepare_scheduled(owner, words, members, producer=producer)
+            filing = prepare_scheduled(owner, schedule, members, producer=producer)
             notices, warning = _assignment_notices(
                 filing.title, filing.producer, filing.keeper, owner, members,
                 producer_assigns=request.producer_route and isinstance(request.assignment, new_item_dialog.ProducerAssigns))
@@ -853,6 +904,7 @@ class Arguments(argparse.Namespace):
     extra: str = ""
     session: str = ""
     preview: bool = False
+    draft_id: str = ""
 
 
 class ResendArguments(argparse.Namespace):
@@ -911,21 +963,30 @@ def main(arguments: list[str] | None = None) -> int:
     _ = parser.add_argument("extra", nargs="?", default="")
     _ = parser.add_argument("--session", default=session, help=argparse.SUPPRESS)
     _ = parser.add_argument("--preview", action="store_true", help="read a Scheduled start and repeat without saving")
+    _ = parser.add_argument("--draft-id", help="Reuse the draft ID from the text review feedback.", default="")
     args = parser.parse_args(argv, namespace=Arguments())
     if not args.description.strip():
         parser.error("the description is empty")
     if args.preview and args.item_type != new_item_dialog.SCHEDULED_KIND:
         parser.error("--preview requires the scheduled type")
+    if args.draft_id and not re.fullmatch(r"r6-[0-9a-f]{32}", args.draft_id):
+        parser.error("--draft-id must start with r6- and end with 32 lowercase hexadecimal digits")
+    request_id = args.draft_id or "r6-" + secrets.token_hex(16)
     try:
         if args.item_type == new_item_dialog.SCHEDULED_KIND:
             words = f"{args.description} {args.extra}"
+            schedule = _checked_schedule(words)
             if args.preview:
-                _say_schedule(schedule_lines(_checked_schedule(words)))
+                _say_schedule(schedule_lines(schedule))
             else:
                 members = staff.snapshot()
-                filing = prepare_scheduled(args.assignee, words, members)
+                filing = prepare_scheduled(args.assignee, schedule, members)
+                run = filing.schedule.first if isinstance(filing.schedule, the_list.ScheduledSeries) else filing.schedule
+                key = console_text.draft_key("new-item", args.session, filing.member.id, args.item_type, request_id)
+                _review_draft(key, args.item_type, run.words, request_id)
                 _say_schedule(filing.readback)
                 saved = filing.save()
+                console_text.clear_refusal(key)
                 print(filing_receipt(filing.assignment, saved.id))
                 warning = scheduled_notice(saved, filing.keeper, members)
                 if warning:
@@ -948,13 +1009,28 @@ def main(arguments: list[str] | None = None) -> int:
             raise
         scope = draft_scope(address, args.session, item_type, words)
         reference = args.assignee if "/" in args.assignee else args.assignee.casefold()
+
+        def find_draft(assignee: staff.StaffRow | producer_map.UnknownMember
+                       ) -> tuple[Path, PendingListDraft | NoPendingListDraft]:
+            path, draft = _draft_for_reference(scope, reference, assignee)
+            if isinstance(draft, NoPendingListDraft):
+                return _legacy_draft(address, args.session, item_type, words, args.assignee, reference, assignee)
+            return path, draft
+
+        title_refusal: the_list.ListError | None = None
+        try:
+            require_submitted_title(words, FILED_KINDS[item_type])
+        except the_list.ListError as error:
+            if isinstance(find_draft(member)[1], NoPendingListDraft):
+                raise
+            title_refusal = error
         scope.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         producer_note = ""
         with exclusive(scope.with_suffix(".lock")):
-            path, draft = _draft_for_reference(scope, reference, member)
+            path, draft = find_draft(member)
             if isinstance(draft, NoPendingListDraft):
-                path, draft = _legacy_draft(address, args.session, item_type, words, args.assignee, reference, member)
-            if isinstance(draft, NoPendingListDraft):
+                if title_refusal is not None:
+                    raise title_refusal
                 if isinstance(member, producer_map.UnknownMember):
                     print(unknown_name(member, members))
                     return Outcome.UNKNOWN_NAME
@@ -967,7 +1043,9 @@ def main(arguments: list[str] | None = None) -> int:
                 if isinstance(recipient, Refusal):
                     print(f"new_item: {recipient.reason}", file=sys.stderr)
                     return Outcome.REFUSED
-                draft = PendingListDraft("r6-" + secrets.token_hex(16), recipient.id, new_item_dialog.PageRecipient.PRODUCER, member.id, reference)
+                key = console_text.draft_key("new-item", args.session, member.id, item_type, request_id)
+                _review_draft(key, item_type, words, request_id)
+                draft = PendingListDraft(request_id, recipient.id, new_item_dialog.PageRecipient.PRODUCER, member.id, reference)
                 path = scope / draft_path(address, args.session, member.id, item_type, words).with_suffix(".draft").name
                 scope.mkdir(mode=0o700, exist_ok=True)
                 atomic_file.write_text_atomic(
@@ -983,6 +1061,9 @@ def main(arguments: list[str] | None = None) -> int:
                 path.unlink()
                 if path.parent == scope and not any(scope.iterdir()):
                     scope.rmdir()
+            if reply.status == 200:
+                key = console_text.draft_key("new-item", args.session, draft.assignee, item_type, draft.request_id)
+                console_text.clear_refusal(key)
         if reply.status != 200:
             print(f"new_item: {_server_error(reply)}", file=sys.stderr)
             return Outcome.FAILED

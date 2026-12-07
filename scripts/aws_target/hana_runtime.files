@@ -22,6 +22,7 @@ scripts/agents/stop_results.py
 scripts/agents/worker_lifecycle.py
 scripts/alerts/__init__.py
 scripts/alerts/switch.py
+scripts/astra/astra_roles.py
 scripts/astra/astra_work.py
 scripts/astra/design_roles.py
 scripts/aws_target/__init__.py

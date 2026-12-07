@@ -1081,6 +1081,17 @@ Reconciliation and the expiry sweep retain their existing end times.
 Results include `kernel_boot_at` from `/proc/stat` and `user_data_started_at` from the first user data command.
 Each timestamp is a UTC epoch time from the box.
 Results include `instance_running_at` when a cached instance identity document supplies `pendingTime`.
+For a public clone, the result records the start and end of each source step that runs.
+The steps use the prefixes `source_clone`, `source_bundle_get`, `source_bundle_fetch`, `source_checkout`, and `source_tree_check`.
+The result also records `result_summary`, `log_collection`, and `log_put` start and end times for those steps.
+Each pair uses the suffixes `_started_at` and `_finished_at`.
+The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
+The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
+If this write fails, the controller completes the gate with the downloaded result.
+The controller reports the write error when stderr is available.
+The receipt time bounds the PUT completion time from above and includes polling and download time.
+A result omits timestamps for steps it did not measure.
+The controller accepts absent timestamps, including summary timestamps from an older candidate.
 The gate box gets `packages` from `config/cloud_gate.conf` at the deployment host's locked nixpkgs revision.
 The list includes bubblewrap, and the packages that the natedev tests need: noto-fonts and hack-font for the page width checks, imagemagick for `magick`, and firefox.
 The user approved these four packages on 2026-11-28: "add the fonts, the image tool and firefox to  the tools of the aws machine if it needs them".
@@ -1089,7 +1100,7 @@ The box has no fonts of its own, so the boot script writes `fonts.conf` with the
 The boot script links each pinned tool into the system profile `/run/current-system/sw/bin`, and that folder comes first on the `gate-trial` PATH.
 So tools and `sys.executable` have the natedev paths, as the test fixtures expect.
 The boot script also makes `/build` (root:users 1775) and `/session` (gate-trial:users 755), the natedev folder layout.
-Before `guest.py` starts, the boot script runs `bwrap --ro-bind / / true` as `gate-trial`.
+Before the guest checks tool versions, the boot script runs `bwrap --ro-bind / / true` as `gate-trial`.
 Success writes `stage=bwrap ready` to the boot log.
 Failure reports that bwrap or unprivileged user namespaces do not work for `gate-trial`.
 The boot log and the boot error record include this reason.
@@ -1099,7 +1110,20 @@ The handler requests poweroff and keeps the boot session exit status even if it 
 Cloud gates and paired trials use this boot script.
 GPU size trials use their own boot script and prepared system.
 The live `gate_box.GUEST` program contains the bootstrap code.
-The bootstrap downloads or clones the candidate and verifies its requested tree.
+For an ordinary public-clone gate, the pinned shell downloads the guest and request first.
+The guest starts the public clone and optional bundle download and fetch as `gate-trial` in the private box directory.
+The copy uses the pinned Git while the boot script links and binds the profile and checks `bwrap` and tool versions.
+The boot script checks the hash of the complete guest program before it runs the supervisor as root.
+A saved guest with a different hash uses the serial path.
+Large user data uses a compressed copy of the same boot script to keep the overlap within the EC2 limit.
+The boot supervisor stops and reaps the copy process group on boot failure or SIGTERM.
+A tool check error cancels the copy before the guest starts the failure uploads.
+A copy that exits before it writes a record reports its exit status.
+The guest joins the copy before it sets the base ref, checks out and verifies the tree, and sets the origin URL.
+It records `source ready` after these steps.
+When a timing file is available, the public-clone guest starts its download before it joins the source copy.
+The candidate reads and checks the downloaded JSON after the bootstrap verifies the source and finds the entry point.
+If the early download fails, the candidate uses the original timing URL.
 It prepares the environment and calls the candidate's `scripts.aws_target.gate_box.run_guest` entry point.
 The entry point accepts the box directory, links, and mutable result dictionary.
 The candidate supplies its own suite, timing, and record code.
@@ -1158,7 +1182,7 @@ It names each refused bucket and returns an error after it checks all regional b
 
 The guest reads the NixOS metadata cache or the cloud-init metadata cache without network requests.
 It omits `instance_running_at` when the cache is absent or invalid.
-The current source checkout occurs after `nix_ready_at`, so results omit `source_ready_at`.
+Results omit `source_ready_at`. The boot log records the `source ready` stage.
 All regions use one spend ledger and the existing caps.
 Gate costs use bill rates for the recorded region and UTC day.
 A day with its own completed bill keeps that day's rate when newer bills arrive.

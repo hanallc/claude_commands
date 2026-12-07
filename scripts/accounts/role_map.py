@@ -393,7 +393,8 @@ class _StdinOverride(TypedDict, total=False):
 
 
 def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
-                 lease: RequestChannelLease | NoRequestChannelLease = NoRequestChannelLease.INHERIT_STDIN) -> str:
+                 lease: RequestChannelLease | NoRequestChannelLease = NoRequestChannelLease.INHERIT_STDIN,
+                 record_timeout: bool = True) -> str:
     """Run an Accounts command on the other machine."""
     configured = timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
     command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
@@ -411,7 +412,7 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
         try:
             result = subprocess.run((*ssh, machine, command), capture_output=True, text=True, timeout=timeout, **stdin)
         except subprocess.TimeoutExpired:
-            if timeout == configured:
+            if record_timeout and timeout == configured:
                 from scripts.lib import limit_stops
                 limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), configured,
                                    f"accounts {arguments[0] if arguments else 'command'} on {machine}")
@@ -568,6 +569,16 @@ def _cached_role_map() -> tuple[RoleMap, datetime]:
     if stamp.tzinfo is None:
         raise ValueError("invalid cache time")
     return decode_role_map(json.dumps(saved["map"])), stamp
+
+
+def read_authoritative_role_map() -> RoleMap:
+    """Read the current role map in memory."""
+    try:
+        if is_role_map_host():
+            return _local_role_map()
+        return decode_role_map_strict(ssh_role_map(("role-map-read",), record_timeout=False))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        raise RoleMapUnavailable(f"accounts: cannot verify the role map from {ROLE_MAP_HOST}: {error}") from error
 
 
 def read_role_map(*, fresh: bool = False) -> RoleMap:

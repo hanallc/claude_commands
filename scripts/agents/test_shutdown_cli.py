@@ -284,7 +284,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             ("move", "usage: agents move [-h] [--dry-run] [--why WHY] SESSION_OR_GROUP ACCOUNT",
              "Move Claude sessions to <claudeN>.", ("default",)),
             ("set-model", "usage: agents set-model [-h] ROLE MODEL [EFFORT]",
-             "Example: agents set-model producers fable high", ()),
+             "Example: agents set-model producers fable high", ("--member", "--remove-override")),
         )
         for command, usage, guidance, forbidden_text in cases:
             # The script start is tested in test_help_option_prints_the_same_public_usage; this help runs in this process.
@@ -296,6 +296,19 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(lines[:2], [usage, guidance])
                 for forbidden in forbidden_text:
                     self.assertNotIn(forbidden, output)
+
+    def test_set_model_reports_usage_for_invalid_options(self) -> None:
+        for arguments, diagnostic in (
+            (["units", "sol", "--member=i1716-00e4a339-3-unit"],
+             "unrecognized arguments: --member=i1716-00e4a339-3-unit"),
+            (["units", "sol", "--remove-override"], "unrecognized arguments: --remove-override"),
+            (["producers", "fable", "high", "--account", "claude2"], "--account requires --dry-run"),
+        ):
+            with self.subTest(arguments=arguments):
+                status, output, errors = self.invoke(["set-model", *arguments])
+                self.assertEqual((status, output), (2, ""))
+                self.assertTrue(errors.startswith("usage: agents"))
+                self.assertIn(diagnostic, errors)
 
     def test_unknown_command_prints_usage_and_exits_two(self) -> None:
         status, output, errors = self.invoke(["unknown-command"])

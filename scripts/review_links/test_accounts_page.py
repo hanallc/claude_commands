@@ -28,6 +28,7 @@ from types import SimpleNamespace
 from typing import cast, override
 from unittest.mock import ANY, Mock, call, patch
 from urllib.parse import urlencode
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results, newer_script_reload_results
@@ -5012,6 +5013,16 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     settings = {"units": [configured_percent, "all-models", *saved]}
                     self.assertIn(html.escape(json.dumps(settings), quote=True), page)
 
+    def test_default_accounts_render_omits_private_move_markup(self) -> None:
+        with (patch.object(accounts, "read_status", return_value=sort_reading()),
+              staff.supplied_snapshot(staff.StaffSnapshot(()))):
+            markup = re.sub(r"<script\b[^>]*>.*?</script>", "", accounts_page.page().decode(), flags=re.S)
+        self.assertIn('<dialog class="move-dialog"', markup)
+        self.assertIsNone(re.search(r'<[^>]+\bclass="[^"]*\brole-profiles\b', markup))
+        for attribute in ("data-move-results", "data-move-add-override", "data-move-fields"):
+            with self.subTest(attribute=attribute):
+                self.assertIsNone(re.search(rf'<[a-z][^>]*\s{attribute}\b', markup))
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_dialog_edits_each_role_and_contains_the_keyboard_focus(self) -> None:
         rows = (replace(status_row("claude1"), selected_roles=("units",)),
@@ -5038,6 +5049,596 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         setup = MENU_SETUP.replace("FRESH_PAGE", json.dumps(initial).replace("</", "<\\/"))
         page = initial.replace("<script>", setup + "<script>", 1).replace("</body>", probe + "</body>").encode()
         self.assertEqual(firefox_probe_results(page), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_shared_move_form_previews_and_submits_accounts_and_profiles(self) -> None:
+        prefix = f"i1716-{uuid4().hex}-4"
+        registry = self.review_root.parent / "staff.json"
+        _ = registry.write_text(staff.StaffSnapshot(()).encode(), encoding="utf-8")
+        reading = accounts.StatusReading((
+            replace(status_row("claude1"), roles=("units", "producers"), selected_roles=("units", "producers"),
+                    role_counts=(accounts.RoleSessionCounts(18, 0, 0, 0), accounts.RoleSessionCounts(1, 0, 0, 0))),
+            status_row("claude2"),
+            replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",)),
+            replace(status_row("codex2"), tool="codex", roles=("spare",), role_counts=(accounts.NoRoleCount(),)),
+        ), (), (), timezone.utc, AT, first_next_moves=first_moves(
+            next_moves.ClaudeGroupMove(f"{prefix}-saved-move", "units", 4.5, 0, "claude2", AT)))
+        with (patch.dict(os.environ, {"STAFF_FILE": str(registry)}),
+              patch.object(accounts, "read_status", return_value=reading)):
+            rendered = accounts_page.page(profile_revision=1)
+            models = Path(os.environ["MODELS_CONFIG_FILE"])
+            defaults = models.read_text(encoding="utf-8")
+            _ = models.write_text(defaults + "\n[roles]\ndesigner=codex:astra:medium\n", encoding="utf-8")
+            saved_settings = accounts_page.page(profile_revision=2).decode()
+            _ = models.write_text(defaults, encoding="utf-8")
+            later_settings = accounts_page.page(profile_revision=3).decode()
+        initial = accounts_page.AccountsRender(rendered, 0.5, 200).with_recent_times((0.5,)).decode()
+        setup = MENU_SETUP.replace("FRESH_PAGE", json.dumps(initial).replace("</", "<\\/"))
+        adapter = r"""<script>
+const prefix=FIXTURE_PREFIX;
+const actual='claude:opus:high', desired='claude:fable:medium';
+const unitMembers=Array.from({length:18},(_,number)=>({
+ id:prefix+'-unit-id-'+number,name:prefix+'-unit-'+number,group:'units',
+ account:'claude1',profile:actual,source:'unit',override:false
+}));
+const worker={
+ id:prefix+'-worker-id',name:prefix+'-worker',group:'workers',
+ account:'codex1',profile:'codex:sol:medium',source:'worker.'+prefix+'-worker-id',override:true
+};
+const producer={
+ id:prefix+'-producer-id',name:prefix+'-producer',group:'producers',
+ account:'claude1',profile:actual,source:'producer',override:false
+};
+const designer={
+ id:prefix+'-design-id',name:prefix+'-design',group:'designer',profile_key:'designer',
+ account:'',profile:'codex:astra:xhigh',source:'design_roles.codex.designer',override:false
+};
+const previews=[], applies=[], receiptReads=[], receipts=new Map();
+let previewRows=[], resultRows=[];
+let applyReason='', applyError=null;
+const row=(member,profile,account,source,revision)=>({
+ member_id:member.id,name:member.name,actual_profile:member.profile,desired_profile:profile,
+ actual_account:member.account,desired_account:account,eligible:true,reason:'',source,revision
+});
+window.accountsMoveAdapter={
+ members:[...unitMembers,worker,producer,designer],
+ accounts:[{label:'claude1',family:'claude'},{label:'claude2',family:'claude'},
+  {label:'codex1',family:'codex'},{label:'codex2',family:'codex'}],
+ profiles:[actual,desired,worker.profile,'codex:sol:high','codex:astra:medium'],
+ async preview_move(request){
+  const preview_id=prefix+'-preview-'+previews.length;
+  previews.push({request,preview_id});
+  return {preview_id,members:previewRows};
+ },
+ async apply_move(request){
+  applies.push(request);
+  if(applyError) throw applyError;
+  return resultRows ? {members:resultRows,reason:applyReason} : {reason:applyReason};
+ },
+ async read_move(operation_id){
+  receiptReads.push(operation_id);
+  return receipts.get(operation_id);
+ }
+};
+</script>""".replace("FIXTURE_PREFIX", json.dumps(prefix))
+        probe = r"""<script>
+(async()=>{
+ const failures=[], check=(ok,message)=>{if(!ok) failures.push(message);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const dialog=document.querySelector('[data-move-dialog]');
+ const field=selector=>dialog.querySelector(selector);
+ const choose=(select,value)=>{
+  select.value=value;
+  select.dispatchEvent(new Event('change',{bubbles:true}));
+ };
+ const target=value=>field('[name="target"][value="'+value+'"]');
+ const submit=field('[data-move-submit]');
+ const preview=field('[data-move-preview]');
+ const member=()=>field('[data-move-member]');
+ const profile=()=>field('[data-move-profile]');
+ const entry=(action,group)=>document.querySelector(
+  '[data-move-profile-entry="'+action+'"][data-move-group="'+group+'"]');
+ const results=()=>document.querySelector('[data-move-results]').textContent;
+ const receipt=(member,state)=>document.querySelector(
+  '[data-move-results] [data-move-member-id="'+member.id+'"][data-move-state="'+state+'"]');
+ const profileMark=id=>document.querySelector('[data-move-member-mark="'+id+'"]')?.innerText;
+ const profileStatus=member=>profileMark(member.id)?.toLowerCase();
+ const addButtonsAligned=()=>{
+  const buttons=['units','producers','workers'].map(group=>entry('add',group));
+  return buttons.every(visible) && buttons.every(button=>
+   button.getBoundingClientRect().left===buttons[0].getBoundingClientRect().left);
+ };
+ const textIncludes=(text,...values)=>values.every(value=>text.includes(value));
+ const openUnits=()=>document.querySelector('[data-next-button][data-move-group="units"]').click();
+ const refresh=async()=>{document.dispatchEvent(new Event('visibilitychange'));await flush();};
+ const when=value=>field('[name="when"][value="'+value+'"]');
+ const cancel=()=>field('[data-move-cancel]').click();
+ const posted=()=>Object.fromEntries(new URLSearchParams(saves.at(-1)?.options.body));
+ const jobSetting=()=>document.querySelector('[data-job-profile="designer"] [data-job-setting]');
+ const visible=node=>Boolean(node?.getClientRects().length);
+ const luminance=color=>{
+  const channels=color.match(/[\d.]+/g).slice(0,3).map(value=>Number(value)/255)
+   .map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
+  return 0.2126*channels[0]+0.7152*channels[1]+0.0722*channels[2];
+ };
+ const assertApply=(sent,expected)=>check(
+  sent?.preview_id===expected.preview_id && sent?.request_id===expected.request.request_id,
+  'submit uses the preview ID and request ID');
+ try{
+  for(const width of [390,900]){
+   frameElement.style.width=width+'px';frameElement.style.height='600px';await flush();
+   check(addButtonsAligned(),'F018: Add override buttons align at '+width+' pixels');
+  }
+  const initialPage=freshPage;
+  const initialJob=jobSetting();
+  freshPage=SAVED_SETTINGS;
+  await refresh();
+  check(!initialJob.isConnected && jobSetting().textContent==='codex:astra:medium' &&
+   jobSetting().title==='roles.designer' && !receipt(designer,'saved'),
+   'F010: the refreshed server setting changes without a receipt');
+  freshPage=initialPage;await refresh();
+
+  previewRows=unitMembers.map(unit=>row(unit,actual,'claude2','unit','account-rev'));
+  const stale=previewRows[1], stopped=previewRows[2];
+  Object.assign(stale,{eligible:false,reason:'The peer is stale.'});
+  Object.assign(stopped,{eligible:false,reason:'The unit is stopped.'});
+  openUnits();when('now').click();await flush();
+  target('').click();await flush();
+  const clearsBefore=saves.length;
+  submit.click();
+  check(!when('now').checked && preview.hidden && saves.length===clearsBefore+1 &&
+   posted().group==='units' && posted().clear==='first',
+   'F001: No next move clears the saved move after Now');
+  if(saves.length>clearsBefore) saves.at(-1).resolve({ok:true,json:async()=>({state:'saved'})});
+  await flush();if(dialog.open) cancel();
+
+  for(const kind of ['click','input','submit']){
+   openUnits();when('now').click();await flush();
+   const count=saves.length, percent=field('[name="percent"]');
+   if(kind==='click') percent.click();
+   if(kind==='input') percent.dispatchEvent(new Event('input',{bubbles:true}));
+   if(kind==='submit'){
+    when('percent').checked=true;
+    submit.click();
+    check(saves.length===count,'F007: Submit refuses a stale Now preview');
+   }
+   await flush();
+   check(when('percent').checked && preview.hidden,'F007: '+kind+' removes the stale Now preview');
+   submit.click();
+   check(saves.length===count+1 && posted().to==='claude2' && posted().percent==='4.5',
+    'F007: '+kind+' permits the percent schedule after the Now preview clears');
+   for(const save of saves.slice(count)) save.resolve({ok:true,json:async()=>({state:'saved'})});
+   await flush();if(dialog.open) cancel();
+  }
+
+  frameElement.style.width='390px';frameElement.style.height='580px';await flush();
+  openUnits();
+  target('claude2').click();
+  field('[name="when"][value="now"]').click();
+  await flush();
+  const accountPreview=previews.at(-1);
+  check(dialog.open && !target('codex1'),'the account entry opens with same-family destinations');
+  check(accountPreview?.request.scope.group==='units' && !accountPreview.request.scope.member &&
+   accountPreview.request.target.account==='claude2' && !accountPreview.request.target.profile &&
+   Boolean(accountPreview.request.request_id),'preview sends the group, account and request ID');
+  check(textIncludes(preview.textContent,unitMembers[0].name,unitMembers.at(-1).name,
+   'claude1','claude2',actual,stale.reason,stopped.reason,'16 of 18 eligible'),
+   'preview shows the targets, eligibility count and refusal reasons');
+  check(visible(field('[data-move-add-override]')) && !visible(member()) && !visible(profile()) &&
+   !visible(field('[data-move-remove]')) && field('[data-move-hint]').innerText==='Move the units to claude2 now.' &&
+   submit.innerText==='Move','F012: the account preview hides the override fields and uses Move in the hint');
+  const priorTheme=document.documentElement.dataset.theme;
+  field('[data-move-cancel]').focus({preventScroll:true});
+  for(const name of ['light','dark','contrast']){
+   document.documentElement.dataset.theme=name;
+   const card=luminance(getComputedStyle(dialog).backgroundColor);
+   for(const button of [field('[data-move-add-override]'),submit]){
+    const style=getComputedStyle(button), edge=luminance(style.borderTopColor);
+    check(parseFloat(style.borderTopWidth)>0 && (Math.max(edge,card)+0.05)/(Math.min(edge,card)+0.05)>=3,
+     'F019: the unfocused '+button.innerText+' edge meets 3:1 contrast in the '+name+' theme');
+   }
+  }
+  if(priorTheme===undefined) delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme=priorTheme;
+  const scroll=[preview,...preview.querySelectorAll('*')].find(node=>
+   ['auto','scroll'].includes(getComputedStyle(node).overflowY) && node.scrollHeight>node.clientHeight);
+  check(Boolean(scroll),'the long preview scrolls');
+  if(scroll){
+   scroll.scrollTop=scroll.scrollHeight;
+   check(scroll.scrollTop>0,'the operator can scroll to the last member');
+  }
+  const mobileBox=dialog.getBoundingClientRect(), heading=field('#move-title').getBoundingClientRect();
+  const current=field('[data-move-current]'), cue=field('[data-move-scroll-cue]');
+  check(mobileBox.top>=0 && heading.top>=mobileBox.top && heading.bottom<innerHeight &&
+   current.getBoundingClientRect().bottom<=cue.getBoundingClientRect().top && current.innerText.includes('claude1') &&
+   visible(cue) && cue.innerText==='Scroll for more members' &&
+   scroll?.getBoundingClientRect().bottom<=submit.getBoundingClientRect().top &&
+   submit.getBoundingClientRect().bottom<=innerHeight,
+   'F011: on mobile the title and current account stay visible while the preview list scrolls');
+  frameElement.style.width='900px';frameElement.style.height='600px';await flush();
+  const first=previewRows[0], failed=previewRows[3];
+  const pending={...first,operation_id:prefix+'-account-op',state:'pending'};
+  const failedResult={...failed,operation_id:prefix+'-failed-op',state:'failed',reason:'The unit did not restart.'};
+  resultRows=[pending,failedResult];
+  receipts.set(pending.operation_id,pending);
+  receipts.set(failedResult.operation_id,failedResult);
+  submit.click();await flush();
+  assertApply(applies[0],accountPreview);
+  check(dialog.open && receipt(unitMembers[0],'pending') &&
+   receipt(unitMembers[3],'failed')?.textContent.includes(failedResult.reason),
+   'a failed member keeps the form open and shows both results');
+  const alert=field('[data-move-error]');
+  check(!alert.hidden && alert.textContent===failedResult.reason,'the alert shows the member failure reason');
+  const counts=()=>document.querySelector('[data-move-counts]').innerText;
+  const resultRowsFor=state=>[...document.querySelectorAll('[data-move-result-rows] > li')]
+   .filter(row=>row.querySelector('strong + span').innerText.trim()==='· '+state && visible(row));
+  check(counts()==='1 pending · 1 failed' && resultRowsFor('pending').length===1 && resultRowsFor('failed').length===1,
+   'F015: failed rows do not increase the pending count');
+  check(profileMark('units')===counts() && profileStatus(unitMembers[0])==='pending' &&
+   profileStatus(unitMembers[3])==='failed','F015: Role profiles shows the same pending and failed states as Move results');
+  check(addButtonsAligned(),'F018: group counts do not shift the Add override buttons');
+  const recovered={...failedResult,state:'proved',reason:'',
+   proof:{profile:failed.desired_profile,account:failed.desired_account,revision:failed.revision}};
+  const staleRetry={...pending,desired_account:first.actual_account,state:'proved',
+   proof:{profile:first.desired_profile,account:first.actual_account,revision:first.revision}};
+  resultRows=[staleRetry,recovered];
+  receipts.set(recovered.operation_id,recovered);
+  cancel();
+  const previewsBeforeRetry=previews.length;
+  openUnits();when('now').click();await flush();
+  submit.click();await flush();
+  assertApply(applies[1],accountPreview);
+  check(previews.length===previewsBeforeRetry &&
+   applies[1]?.preview_id===accountPreview.preview_id && applies[1]?.request_id===accountPreview.request.request_id,
+   'F006: reopening a retry uses both original IDs');
+  check(receipt(unitMembers[0],'pending')?.textContent.includes(first.desired_account) &&
+   !receipt(unitMembers[0],'proved'),'F002: retry proof for another target cannot replace the published target');
+  check(!dialog.open && receipt(unitMembers[3],'proved')?.textContent.includes(failedResult.operation_id),
+   'retry keeps the operation ID and updates the same result');
+  check(counts()==='1 pending · 1 proved' && resultRowsFor('pending').length===1 && resultRowsFor('proved').length===1,
+   'F015: the result count and rows use the same status words');
+  check(profileMark('units')===counts() && profileStatus(unitMembers[0])==='pending' &&
+   profileStatus(unitMembers[3])==='proved','F015: Role profiles shows the same pending and proved states as Move results');
+  const provedRow=receipt(unitMembers[3],'proved');
+  const resultDetails=provedRow?.querySelector('details');
+  check(resultDetails && !resultDetails.open && !provedRow.innerText.includes(failedResult.operation_id) &&
+   !provedRow.innerText.includes(failedResult.revision),'F016: the result hides the operation ID and revision');
+  resultDetails?.querySelector('summary').click();
+  check(resultDetails?.open && textIncludes(resultDetails.innerText,failedResult.operation_id,failedResult.revision),
+   'F016: the result exposes the operation ID and revision when its details open');
+
+  frameElement.style.width='390px';frameElement.style.height='580px';await flush();
+  const added=row(producer,desired,producer.account,'producer.'+producer.id,'add-rev');
+  previewRows=[added];
+  entry('add','producers').click();
+  choose(member(),producer.id);
+  choose(profile(),desired);
+  await flush();
+  const addPreview=previews.at(-1);
+  const bounds=dialog.getBoundingClientRect();
+  check(bounds.left>=0 && bounds.right<=innerWidth+1 && bounds.bottom<=innerHeight+1,
+   'the shared form fits the mobile viewport ('+[bounds.left,bounds.right,bounds.bottom,innerWidth,innerHeight]+')');
+  check(addPreview?.request.scope.member===producer.id && addPreview.request.target.profile===desired &&
+   !addPreview.request.target.account,'Add previews a profile for the selected producer');
+  check(textIncludes(preview.textContent,actual,desired,producer.name),'the profile preview shows actual and desired profiles');
+  const profileHeading=field('[data-move-fields] legend');
+  check(profileHeading.innerText==='Role profile' && getComputedStyle(profileHeading).textTransform==='none',
+   'F020: the profile heading uses sentence case');
+  const producerName=field('[data-move-member-text]');
+  for(const width of [390,900]){
+   frameElement.style.width=width+'px';await flush();
+   const picker=member().getBoundingClientRect(), text=document.createRange();
+   text.selectNodeContents(producerName ?? preview);
+   const lines=[...text.getClientRects()];
+   check(producerName?.innerText===producer.name+' · producer' && lines.length>0 && lines.every(line=>
+    line.left>=picker.left && line.right<=picker.right && line.top>=picker.top && line.bottom<=picker.bottom),
+    'F013: the member picker displays the full name and role at '+width+' pixels');
+  }
+  frameElement.style.width='390px';await flush();
+  const theme=document.documentElement.dataset.theme;
+  submit.focus();
+  for(const name of ['light','dark','contrast']){
+   document.documentElement.dataset.theme=name;
+   for(const control of [member(),profile()]){
+    const style=getComputedStyle(control), edge=luminance(style.borderTopColor), fill=luminance(style.backgroundColor);
+    check(parseFloat(style.borderTopWidth)>0 && (Math.max(edge,fill)+0.05)/(Math.min(edge,fill)+0.05)>=3,
+     'F017: the unfocused dropdown outline has at least 3:1 contrast in the '+name+' theme');
+   }
+  }
+  if(theme===undefined) delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme=theme;
+  const addDetails=preview.querySelector('details');
+  check(preview.innerText.includes('Member override') && !preview.innerText.includes(added.source) &&
+   !preview.innerText.includes(added.revision) && addDetails?.textContent.includes(added.revision),
+   'F016: the preview shows a plain source and puts the revision in details');
+  const producerPending={...added,operation_id:prefix+'-producer-op',state:'pending'};
+  resultRows=[producerPending];
+  receipts.set(producerPending.operation_id,producerPending);
+  submit.click();await flush();
+  assertApply(applies[2],addPreview);
+  check(addPreview.request.request_id!==accountPreview.request.request_id,
+   'a new target has a new request ID');
+  check(textIncludes(results(),pending.name,failedResult.name,producer.name),
+   'the profile move preserves earlier account results');
+
+  const proof={profile:first.desired_profile,account:first.desired_account,revision:first.revision};
+  for(const [field,value] of [['profile',desired],['account','claude1'],['revision','earlier-rev']]){
+   receipts.set(pending.operation_id,{...pending,state:'proved',proof:{...proof,[field]:value}});
+   await refresh();
+   check(receiptReads.includes(pending.operation_id) && receipt(unitMembers[0],'pending') && results().includes('2 pending'),
+    'a proof with a different '+field+' keeps the member pending');
+  }
+  receipts.set(pending.operation_id,{...pending,state:'proved',proof});
+  await refresh();
+  check(receipt(unitMembers[0],'proved') && textIncludes(results(),'1 pending',first.name,failedResult.name,producer.name),
+   'matching native proof clears one pending mark and keeps the results');
+  receipts.set(producerPending.operation_id,{...producerPending,state:'proved',
+   proof:{profile:added.desired_profile,account:added.desired_account,revision:added.revision}});
+  await refresh();
+  check(entry('change','producers')?.dataset.moveSelectedMember===producer.id &&
+   entry('remove','producers')?.dataset.moveSelectedMember===producer.id &&
+   entry('change','producers')?.parentElement.textContent.includes(added.desired_profile),
+   'F003: a proved Add shows the new profile with Change and Remove');
+
+  const unit=unitMembers[4], combined=row(unit,desired,'claude2','unit.'+unit.id,'combined-rev');
+  previewRows=[combined];
+  openUnits();
+  const addOverride=field('[data-move-add-override]');
+  addOverride?.click();
+  check(!visible(addOverride) && visible(member()) && visible(profile()),
+   'F012: Add override reveals the member and profile fields in the same form');
+  choose(member(),unit.id);
+  choose(profile(),desired);
+  target('claude2').click();
+  field('[name="when"][value="now"]').click();await flush();
+  const combinedPreview=previews.at(-1);
+  check(combinedPreview?.request.scope.member===unit.id && combinedPreview.request.target.profile===desired &&
+   combinedPreview.request.target.account==='claude2','the same preview sends both changes for one member');
+  const combinedPending={...combined,operation_id:prefix+'-combined-op',state:'pending'};
+  resultRows=[combinedPending];
+  receipts.set(combinedPending.operation_id,combinedPending);
+  submit.click();await flush();
+  assertApply(applies[3],combinedPreview);
+
+  const workerDefault='codex:sol:high';
+  const removed=row(worker,workerDefault,worker.account,'worker.review',10);
+  previewRows=[removed];
+  entry('change','workers').click();
+  check(member().value===worker.id,'Change selects the worker with the override');
+  target('codex2').click();
+  field('[data-move-remove]').click();await flush();
+  const removePreview=previews.at(-1);
+  check(removePreview?.request.scope.member===worker.id && removePreview.request.target.remove_override===true &&
+   Object.keys(removePreview.request.target).length===1,'Remove sends only removal for the same selected worker');
+  check(textIncludes(preview.textContent,removed.source,workerDefault),'removal names the inherited row and profile');
+  check(dialog.innerText.includes('Use inherited profile') && !dialog.innerText.includes('Keep current profile') &&
+   preview.innerText.includes('Reviewer default') && !preview.innerText.includes(removed.source),
+   'F014: removal shows the inherited profile and names the reviewer default');
+  frameElement.style.width='900px';await flush();
+  const remove=field('[data-move-remove]'), removeBounds=remove.closest('label').getBoundingClientRect();
+  const inheritedBounds=field('[data-move-inherited]').getBoundingClientRect();
+  check(remove.checked && inheritedBounds.left>=removeBounds.right && inheritedBounds.left-removeBounds.right<=16 &&
+   inheritedBounds.top<removeBounds.bottom && inheritedBounds.bottom>removeBounds.top,
+   'F021: Use inherited profile sits beside the checked Remove override control');
+  frameElement.style.width='390px';await flush();
+  const workerPending={...removed,operation_id:prefix+'-remove-op',state:'pending'};
+  resultRows=[workerPending];
+  receipts.set(workerPending.operation_id,workerPending);
+  submit.click();await flush();
+  assertApply(applies[4],removePreview);
+
+  receipts.set(workerPending.operation_id,{...workerPending,state:'proved',
+   proof:{profile:removed.desired_profile,account:removed.desired_account,revision:removed.revision}});
+  await refresh();
+  // The fixture publishes a new override before the second removal.
+  worker.revision=11;
+  await refresh();
+  const updatedDefault='codex:astra:medium';
+  previewRows=[{...removed,actual_profile:workerDefault,desired_profile:updatedDefault,revision:12}];
+  entry('change','workers').click();
+  if(!field('[data-move-remove]').checked) field('[data-move-remove]').click();
+  await flush();
+  check(textIncludes(preview.textContent,removed.source,updatedDefault) &&
+   previews.at(-1)?.request.scope.member===worker.id,'the next preview follows the new inherited default');
+  cancel();
+
+  const nextJob={...row(designer,updatedDefault,'','roles.designer',2),next_job:true};
+  previewRows=[nextJob];
+  document.querySelector('[data-move-profile-key="designer"]').click();
+  choose(profile(),updatedDefault);await flush();
+  const jobPreview=previews.at(-1);
+  check(jobPreview?.request.scope.profile_key==='designer' && jobPreview.request.target.profile===updatedDefault,
+   'the job entry previews the next profile for its exact key');
+  check(textIncludes(preview.textContent,'Next job',designer.profile,updatedDefault),
+   'the preview shows the current and next job profiles');
+  resultRows=[{...nextJob,operation_id:prefix+'-job-op',state:'saved'}];
+  submit.click();await flush();
+  assertApply(applies[5],jobPreview);
+  check(!dialog.open && receipt(designer,'saved') && jobSetting().textContent===updatedDefault &&
+   jobSetting().title===nextJob.source,'the saved profile fills the gap before the server revision arrives');
+  freshPage=SAVED_SETTINGS;await refresh();
+  check(jobSetting().textContent===updatedDefault && jobSetting().title===nextJob.source,
+   'the saved next job profile survives the refresh');
+  freshPage=LATER_SETTINGS;await refresh();
+  check(receipt(designer,'saved') && jobSetting().textContent===designer.profile &&
+   jobSetting().title===designer.source,'F008: a newer server setting supersedes the saved receipt');
+
+  const movedUnit=unitMembers[0];
+  movedUnit.account=first.desired_account;
+  const newMove={...row(movedUnit,desired,movedUnit.account,'unit.'+movedUnit.id,'new-rev'),
+   state:'pending',operation_id:prefix+'-second-account-op'};
+  previewRows=[newMove];resultRows=[newMove];receipts.set(newMove.operation_id,newMove);
+  openUnits();field('[data-move-add-override]').click();
+  choose(member(),movedUnit.id);choose(profile(),desired);await flush();
+  submit.click();await flush();
+  const currentRows=[...document.querySelectorAll('[data-move-result-rows] > li')]
+   .filter(row=>row.dataset.moveMemberId===movedUnit.id);
+  const earlierMove=receipt(movedUnit,'proved');
+  const history=earlierMove?.closest('details');
+  check(!dialog.open && currentRows.length===1 && currentRows[0].dataset.moveState===profileStatus(movedUnit) &&
+   profileStatus(movedUnit)==='pending' && history?.querySelector('summary').innerText==='Earlier moves for this member' &&
+   !history.open && !currentRows[0].innerText.includes('· proved'),
+   'F015: both views show one current status and keep the earlier result in history');
+  history?.querySelector('summary').click();
+  check(visible(earlierMove) && earlierMove.textContent.includes(pending.operation_id),
+   'F015: the earlier result keeps its original operation ID');
+
+  openUnits();when('now').click();await flush();
+  resultRows=null;
+  for(const [responseReason,rejection,expected] of [
+   ['The target has no capacity.',null,'The target has no capacity.'],
+   ['',null,''],
+   ['',new Error('The connection closed.'),''],
+   ['',{reason:'The preview expired.'},'The preview expired.']
+  ]){
+   applyReason=responseReason;applyError=rejection;
+   submit.click();await flush();
+   check(dialog.open && !submit.disabled && alert.textContent===expected && alert.hidden===!expected,
+    'the submit alert shows only the supplied reason for '+(responseReason || rejection?.message || rejection?.reason || 'an empty reply'));
+  }
+  cancel();
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""".replace("SAVED_SETTINGS", json.dumps(saved_settings).replace("</", "<\\/")).replace(
+            "LATER_SETTINGS", json.dumps(later_settings).replace("</", "<\\/"))
+        page = initial.replace("<script>", setup + adapter + "<script>", 1).replace("</body>", probe + "</body>")
+        results = firefox_probe_results(page.encode())
+        self.assertEqual(results, [[]], str(results))
+
+    def test_document_jobs_show_local_counts_and_names_independently_of_the_peer(self) -> None:
+        prefix = f"i1716-{uuid4().hex}-4"
+        showrunner = staff.StaffRow(staff.StaffId(str(uuid4())), "showrunner", f"{prefix}-showrunner", staff.StaffRoot(),
+                                    current_session=staff.StaffId(str(uuid4())))
+        director = staff.StaffRow(staff.StaffId(str(uuid4())), "unit", f"{prefix}-director", staff.ReportsTo(showrunner.id),
+                                  current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"))
+
+        second_director = replace(director, id=staff.StaffId(str(uuid4())), name=f"{prefix}-other-director",
+                                  current_session=staff.StaffId(str(uuid4())))
+
+        def worker(name: str, role: staff.WorkerRole, parent: staff.StaffRow = director) -> staff.StaffRow:
+            return staff.StaffRow(staff.StaffId(str(uuid4())), "worker", f"{prefix}-{name}",
+                                  staff.ReportsTo(parent.id), current_session=staff.StaffId(str(uuid4())),
+                                  role=staff.KnownWorkerRole(role))
+
+        designer = worker("pass", "astra-designer")
+        reviewer = worker("review-job", "astra-reviewer")
+        ordinary = worker("pass", "review", second_director)
+        peer = worker("peer-design", "astra-designer")
+        membership = staff.StaffSnapshot((showrunner, director, second_director, designer, reviewer, ordinary))
+        folder = self.review_root.parent / "codex1"
+
+        astra = accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")
+        sol = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
+        fixture = replace(status_row("codex1"), tool="codex", folder=str(folder), roles=("workers",),
+                          selected_roles=("workers",),
+                          role_counts=(accounts.RoleSessionCounts(2, 0, 1, 0),),
+                          sessions=(
+                              accounts.AccountSessionDocument(session=designer.current_session, state="busy"),
+                              accounts.AccountSessionDocument(session=reviewer.current_session, state="paused"),
+                              accounts.AccountSessionDocument(session=ordinary.current_session, state="busy"),
+                          ), named_sessions_by_role={"workers": (
+                              accounts.NamedSession(designer.name, "busy"),
+                              accounts.NamedSession(reviewer.name, "paused"),
+                              accounts.NamedSession(ordinary.name, "busy"),
+                          )}, models_by_role={"workers": Counter({astra: 2, sol: 1})},
+                          model_names_by_role={"workers": {
+                              astra: accounts.ModelSessionNames([designer.name, reviewer.name]),
+                              sol: accounts.ModelSessionNames([ordinary.name]),
+                          }})
+        observed = accounts.LocalRoleSessions(
+            counts={(folder, "workers"): {row["session"]: row["state"] for row in fixture.sessions}},
+            members={}, inputs=(), session_lines=(), continuation_lines=(), claude_registry_unreadable=False,
+            running_claude_sessions=frozenset(),
+            models={(folder, designer.current_session): astra, (folder, reviewer.current_session): astra,
+                    (folder, ordinary.current_session): sol},
+            model_session_names={(folder, member.current_session): member.name
+                                 for member in (designer, reviewer, ordinary)})
+        rows = (fixture, replace(status_row("codex2"), tool="codex", roles=("spare",),
+                                 role_counts=(accounts.NoRoleCount(),)))
+        peer_file = self.review_root.parent / "peer-counts.json"
+        _ = peer_file.write_text(json.dumps({"machine": "mac", "at": AT.isoformat(), "accounts": {
+            "codex2": {"spare": {"busy": 1, "idle": 0, "paused": 0, "exited": 0, "total": 1}}}}), encoding="utf-8")
+        machine_counts = cast(Callable[[tuple[accounts.StatusRow, ...], datetime], accounts.MachineRoleCounts],
+                              getattr(accounts, "_machine_role_counts"))
+        with (patch.object(remote, "other_machine", return_value="mac"),
+              patch.object(accounts, "_session_counts_cache", return_value=peer_file),
+              patch.object(accounts, "_start_session_counts_fetch", return_value=True)):
+            with_peer = machine_counts(rows, AT)
+            peer_file.unlink()
+            without_peer = machine_counts(rows, AT)
+        with self.subTest(finding="F009"):
+            self.assertEqual(with_peer.rows[1].role_counts_by_machine["mac"]["spare"]["total"], 1)
+            self.assertNotIn("mac", without_peer.rows[1].role_counts_by_machine)
+            self.assertIn("mac unavailable: counts are natedev only", without_peer.problems)
+
+        def render(counts: accounts.MachineRoleCounts, members: staff.StaffSnapshot, *, capacity: bool) -> str:
+            reading = accounts.StatusReading(counts.rows, counts.problems, (), timezone.utc, AT)
+            with (patch.object(accounts, "read_status", return_value=reading),
+                  patch.object(quota_state, "no_worker_mode", return_value=not capacity)):
+                return accounts_page.page(document_jobs=accounts_page.DocumentJobSessions(members, observed)).decode()
+
+        available = render(with_peer, replace(membership, rows=(*membership.rows, peer)), capacity=True)
+        unavailable = render(without_peer, membership, capacity=True)
+        no_capacity = render(without_peer, membership, capacity=False)
+        reading = accounts.StatusReading(without_peer.rows, without_peer.problems, (), timezone.utc, AT)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(quota_state, "no_worker_mode", return_value=False),
+              staff.supplied_snapshot(membership)):
+            live = accounts_page.page().decode()
+
+        for heading in ("Roles", "Models"):
+            table = re.compile(rf'<table\b[^>]* aria-label="{heading}">.*?</table>', re.S)
+            visible, = cast(list[str], table.findall(available))
+            self.assertEqual([visible], cast(list[str], table.findall(unavailable)))
+            self.assertNotIn(peer.name, visible)
+            live_table, = cast(list[str], table.findall(live))
+            self.assertNotIn(">designer<", live_table)
+            self.assertNotIn(">reviewer<", live_table)
+
+        incomplete_counts = (
+            ("missing worker count", replace(fixture, role_counts=(accounts.NoRoleCount(),))),
+            ("stale worker count", replace(fixture, role_counts=(accounts.RoleSessionCounts(1, 0, 0, 0),))),
+            ("existing designer row", replace(fixture, roles=("workers", "designer"),
+                role_counts=(*fixture.role_counts, accounts.RoleSessionCounts(0, 0, 0, 0)))),
+        )
+        for label, row in incomplete_counts:
+            with self.subTest(worker_reading=label):
+                partial = render(replace(without_peer, rows=(row, without_peer.rows[1])), membership, capacity=True)
+                for heading in ("Roles", "Models"):
+                    table = re.compile(rf'<table\b[^>]* aria-label="{heading}">.*?</table>', re.S)
+                    self.assertEqual(table.findall(partial), table.findall(unavailable))
+
+        no_worker_role = replace(fixture, roles=(), role_counts=(), selected_roles=())
+        partial = render(replace(without_peer, rows=(no_worker_role, without_peer.rows[1])), membership, capacity=True)
+        for role, member in (("designer", designer), ("reviewer", reviewer)):
+            with self.subTest(missing_worker_role=role):
+                cell = (f'id="model-count-{astra.model}-{astra.effort}-{role}" tabindex="0"'
+                        f' aria-label="1: {member.name}" data-model-sessions="{member.name}"')
+                self.assertTrue(cell in partial, f"The Models table omits {member.name} from {role}.")
+
+        models = re.search(r'<table aria-label="Models">.*?</table>', available, re.S)
+        assert models is not None
+        markup = models[0]
+        for role, member, model in (("designer", designer, astra), ("reviewer", reviewer, astra),
+                                    ("workers", ordinary, sol)):
+            with self.subTest(finding="F004", role=role):
+                self.assertIn(f'data-model-sort="{role}"', markup)
+                self.assertIn(f'id="model-count-{model.model}-{model.effort}-{role}" tabindex="0"'
+                              + f' aria-label="1: {member.name}" data-model-sessions="{member.name}"', markup)
+        self.assertNotIn("held", markup.casefold())
+        self.assertIn(f"1 paused ({reviewer.name})", available)
+        for role in ("designer", "reviewer"):
+            self.assertIn(f'<li data-job-profile="{role}"><strong>{role}</strong> '
+                          + f'<span data-job-setting title="design_roles.codex.{role}">codex:astra:xhigh</span>', available)
+        roles = no_capacity.split('aria-label="Roles"', 1)[1].split("</table>", 1)[0]
+        for role in ("workers", "designer", "reviewer"):
+            with self.subTest(finding="F005", role=role):
+                cells = roles.partition(f">{role}</span>")[2].partition("</tr>")[0]
+                self.assertIn("no capacity", cells)
+        total = roles.split("<tr data-summary>", 1)[1].split("</tr>", 1)[0]
+        self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", total)),
+                         ['<span class="default">0</span>'] * 3)
 
     def test_page_reads_stored_status_and_holds_the_refresh_root(self) -> None:
         reading = accounts.StatusReading((), (), (), timezone.utc, AT)

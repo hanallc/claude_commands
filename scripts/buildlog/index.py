@@ -35,7 +35,7 @@ from scripts.lib import conf
 if TYPE_CHECKING:
     from scripts.test_times.gate_record import ReadSetField
 
-SCHEMA_VERSION = 45
+SCHEMA_VERSION = 46
 
 
 # These indexes support repeated queries over the current schema.
@@ -330,7 +330,7 @@ CALL_COLUMNS: list[Column] = [
     ("copy_s", "REAL", "seconds Mac copies of this call held the Mac, every copy summed"),
     ("copy_count", "INTEGER", "Mac copies started for this call"),
     ("copy_natedev_s", "REAL", "seconds the natedev nextest step had run (from its first cargo line) when the result was decided"),
-    ("wall_s", "INTEGER", "seconds the run took"),
+    ("wall_s", "INTEGER", "reported wall time in seconds"),
     ("build_s", "INTEGER", "cargo's own build seconds, NULL when unmeasured"),
     ("saved_s", "INTEGER", "seconds a reused or replayed record saved"),
     ("mem_kills", "INTEGER", "memory-killed attempts during this verify.sh call"),
@@ -618,6 +618,13 @@ FROM steps GROUP BY day, host, repo, step, caller""",
        count(*) AS calls, sum(wall_s) AS wall_s, sum(saved_s) AS saved_s
 FROM calls GROUP BY day, host, repo, tool, verb, outcome""",
     ),
+    "call_times": (
+        "elapsed call time and total linked step time per call",
+        """SELECT c.id, c.tool, c.command, c.worktree_name, c.started_at, c.wall_s, c.outcome, c.saved_s, c.mac, c.target,
+       round(unixepoch(c.ended_at, 'subsec') - unixepoch(c.started_at, 'subsec'), 3) AS call_s,
+       (SELECT round(sum(coalesce(s.duration_s, 0)), 3) FROM steps s WHERE s.call_id = c.id) AS linked_step_s
+FROM calls c""",
+    ),
     "slow_tests": (
         "tests over 1 s or reported SLOW, per repo and test: runs, avg_s, max_s, slow_runs, last_at",
         """SELECT repo, binary, test, count(*) AS runs, round(avg(duration_s), 2) AS avg_s,
@@ -745,7 +752,7 @@ def schema_statements() -> list[str]:
     statements.append("CREATE INDEX gate_suites_suite ON gate_suites (suite, started_at)")
     statements.append("CREATE INDEX gate_modules_key ON gate_modules (suite, module, started_at)")
     statements.append("CREATE INDEX gate_tests_key ON gate_tests (suite, module, test, started_at)")
-    statements.append("CREATE INDEX calls_started ON calls (started_at)")
+    statements.append("CREATE INDEX calls_started ON calls (started_at, id)")
     statements.append("CREATE INDEX ci_jobs_run ON ci_jobs (run_id, attempt)")
     statements.append("CREATE INDEX samples_host_at ON samples (host, at)")
     statements.append("CREATE INDEX sccache_samples_host_at ON sccache_samples (host, at)")
@@ -822,6 +829,17 @@ def elapsed_seconds(start: object, end: object) -> float | None:
 def seconds_between(start: object, end: object) -> float | None:
     elapsed = elapsed_seconds(start, end)
     return round(elapsed, 3) if elapsed is not None else None
+
+
+def call_wait_and_run(call_s: object, linked_step_s: object) -> tuple[float | None, float | None]:
+    """Return the wait and run in seconds from the indexed call and step times."""
+    if not isinstance(linked_step_s, int | float):
+        return None, None
+    if not isinstance(call_s, int | float):
+        return None, float(linked_step_s)
+    if linked_step_s > call_s:
+        return None, None
+    return round(call_s - linked_step_s, 3), float(linked_step_s)
 
 
 def epoch_microseconds(value: object) -> int | None:

@@ -50,6 +50,7 @@ from scripts.production import stall_watch
 from scripts.production.session_pane import HerdrFailure, read_place, agent_status
 from scripts.hooks import context_usage
 from scripts.message import rca, sessions
+from scripts.notify import pushover
 from scripts.whoami import account, usage_store
 from scripts.whoami.agent_accounts import UsageReadOutcome
 from scripts.production.cli_fixture import invoke_cli
@@ -88,8 +89,12 @@ DELETE_CALL = {"command": f"rm -f {SAVED}/b1e4yc8b9.txt",
                "description": "Write the 212 enrolled state; confirm the prompt names the worktree"}
 
 DELETE_REQUEST = "delete its saved tool output b1e4yc8b9.txt, which is outside its allowed folders"
-# unit-one's prompt alert key in the showrunner production, and the retire that cancels its repeats.
-PROMPT_KEY = "stall-watch:prompt:" + fixture_runtime_id("stall-unit:unit-one")
+def host_prompt_key(member: str) -> str:
+    return f"stall-watch:prompt:{member}:host:{stall_watch.machine_name()}"
+
+
+# The unit alert and its retirement use the same host key.
+PROMPT_KEY = host_prompt_key(fixture_runtime_id("stall-unit:unit-one"))
 RETIRE = {"command": "retire", "to": "user", "from": "stall-watch", "key": PROMPT_KEY}
 
 
@@ -360,7 +365,7 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
         self.assertEqual(self.tick(START + 61).returncode, 0)
         self.assertTrue(any(item.get("to") == "user" for item in self.sent()))
 
-    def test_migration_retries_interrupted_alert_and_preserves_cancellation(self) -> None:
+    def test_migration_retries_interrupted_move_and_preserves_cancellation(self) -> None:
         row = unit_membership("showrunner", "unit-one")
         self.state.mkdir()
         digest = hashlib.sha256(b"showrunner\0unit-one").hexdigest()
@@ -371,24 +376,25 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
         prompt = stall_watch.PromptWait(session_id=unit_session("unit-one"), created=START,
             key=old_key, since=START - 90, alerted=True, tool="tool", retiring=False)
         stall_watch.save_prompt(source, prompt)
+        replace = Path.replace
+
+        def interrupt_prompt_move(path: Path, target: Path) -> Path:
+            if path == source:
+                raise OSError("interrupted")
+            return replace(path, target)
+
         with (mock.patch.multiple(stall_watch, STATE_DIR=self.state),
               mock.patch.object(subprocess, "run") as send):
-            send.side_effect = [subprocess.CompletedProcess([], 0), OSError("interrupted")]
-            with self.assertRaisesRegex(OSError, "interrupted"):
+            with (mock.patch.object(Path, "replace", interrupt_prompt_move),
+                  self.assertRaisesRegex(OSError, "interrupted")):
                 _ = stall_watch.migrate_staff_ids()
             target = self.state / f"{row.id}.prompt.json"
+            self.assertTrue(source.exists())
+            self.assertEqual(stall_watch.saved_prompt(source), prompt)
+            self.assertEqual(stall_watch.migrate_staff_ids(), 0)
             self.assertFalse(source.exists())
             self.assertEqual(stall_watch.saved_prompt(target), prompt)
-            send.reset_mock(side_effect=True)
-            self.assertEqual(stall_watch.migrate_staff_ids(), 0)
-            self.assertEqual(send.call_count, 2)
-            commands = [cast(list[str], call.args[0]) for call in send.call_args_list]
-            self.assertIn(old_key, commands[0])
-            self.assertIn(PROMPT_KEY, commands[1])
-            expected = {**prompt, "key": PROMPT_KEY}
-            self.assertEqual(stall_watch.saved_prompt(target), expected)
             before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in self.state.iterdir()}
-            send.reset_mock()
             self.assertEqual(stall_watch.migrate_staff_ids(), 0)
             send.assert_not_called()
             self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns)
@@ -398,7 +404,28 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
             self.assertIsNotNone(stall_watch.end_prompt(watch))
             retire = stall_watch.end_prompt(watch)
             assert retire is not None
-            self.assertIn(PROMPT_KEY, retire.command)
+            self.assertIn(old_key, retire.command)
+
+    def test_migration_preserves_a_current_unit_alert_under_its_old_key(self) -> None:
+        row = unit_membership("showrunner", "unit-one")
+        old_key = f"stall-watch:prompt:{row.id}"
+        self.environment["USER_ZONE"] = "America/Los_Angeles"
+        self.panes["unit-one"].update(pane=EDIT_PROMPT, agent_status="blocked")
+        with mock.patch.object(stall_watch, "prompt_key", return_value=old_key):
+            for offset in (0, 60):
+                result = self.tick(START + offset)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.prompt_state().read_bytes()
+        deliveries = self.sent()
+        values = self.last_alert_values()
+        self.assertEqual((values["request"], values["since"]), ("edit panes.py", "12:00 PDT"))
+        with (mock.patch.object(stall_watch, "STATE_DIR", self.state),
+              mock.patch.object(subprocess, "run") as send):
+            self.assertEqual(stall_watch.migrate_staff_ids(), 0)
+            send.assert_not_called()
+        self.assertEqual(self.prompt_state().read_bytes(), before)
+        self.assertEqual(self.sent(), deliveries)
+        self.assertEqual(self.prompt_followups()[0]["key"], old_key)
 
     def test_migration_lists_an_unmatched_file(self) -> None:
         self.state.mkdir()
@@ -409,6 +436,20 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
             self.assertEqual(stall_watch.migrate_staff_ids(), 1)
         self.assertIn(str(orphan), errors.getvalue())
         self.assertEqual(orphan.read_text(), "{}\n")
+
+    def test_migration_recognizes_a_current_showrunner_prompt_file(self) -> None:
+        row = self.showrunner_pane("builds")
+        self.state.mkdir()
+        path = self.state / f"{row.id}.prompt.json"
+        stall_watch.save_prompt(path, stall_watch.PromptWait(
+            session_id=row.current_session, created=START, key=host_prompt_key(row.id),
+            since=START, alerted=True, tool="", retiring=False))
+        before = path.read_bytes()
+        errors = io.StringIO()
+        with mock.patch.object(stall_watch, "STATE_DIR", self.state), redirect_stderr(errors):
+            self.assertEqual(stall_watch.migrate_staff_ids(), 0)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(path.read_bytes(), before)
 
     def test_store_keys_survive_a_rename_and_transfer(self) -> None:
         row = unit_membership("showrunner", "unit-one")
@@ -1556,6 +1597,59 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(list(self.state.glob("*.prompt.cancel.json")), [])
         self.assertEqual(len(self.prompt_notices()), 0)
 
+    def test_unconfirmed_unit_alert_keeps_its_old_key_until_retirement(self) -> None:
+        self.state.mkdir()
+        path = self.prompt_state()
+        row = unit_membership("showrunner", "unit-one")
+        old_key = f"stall-watch:prompt:{row.id}"
+        stall_watch.save_prompt(path, stall_watch.PromptWait(
+            session_id=row.current_session, created=START - 120, key=old_key, since=START - 120,
+            alerted=False, tool="", retiring=False, told=START - 60))
+        self.panes["unit-one"].update(pane=EDIT_PROMPT, agent_status="blocked")
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([item["key"] for item in self.prompt_followups()], [old_key])
+        saved = stall_watch.saved_prompt(path)
+        assert saved is not None
+        self.assertEqual(saved["key"], old_key)
+        self.assertTrue(saved["alerted"])
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        result = self.tick(START + 60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups()[1:], [{**RETIRE, "key": old_key}])
+        self.assertFalse(path.exists())
+        self.panes["unit-one"].update(pane=EDIT_PROMPT, agent_status="blocked")
+        for offset in (120, 180):
+            result = self.tick(START + offset)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([item["key"] for item in self.prompt_followups()], [old_key, old_key, PROMPT_KEY])
+
+    def test_unit_wait_saved_before_grace_alerts_once_under_its_old_key(self) -> None:
+        _ = self.watch_settings(prompt_grace_seconds="120")
+        row = unit_membership("showrunner", "unit-one")
+        old_key = f"stall-watch:prompt:{row.id}"
+        since = START - 90
+        self.state.mkdir()
+        stall_watch.save_prompt(self.prompt_state(), stall_watch.PromptWait(
+            session_id=row.current_session, created=since, key=old_key, since=since,
+            alerted=False, tool="", retiring=False, told=since + 60))
+        self.panes["unit-one"].update(pane=EDIT_PROMPT, agent_status="blocked")
+        result = self.tick(START + 89)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups(), [])
+        for offset in (90, 150):
+            result = self.tick(START + offset)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([item["key"] for item in self.prompt_followups()], [old_key])
+        case_path = self.root / "state/message/rca/261006-1.json"
+        case = cast(rca.Case, json.loads(case_path.read_text()))
+        self.assertEqual(case["alert_key"], old_key)
+        self.panes["unit-one"].update(pane=PANE, agent_status="idle")
+        result = self.tick(START + 210)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups()[1:], [{**RETIRE, "key": old_key}])
+        self.assertFalse(self.prompt_state().exists())
+
     def test_failed_atomic_prompt_or_cancel_replace_leaves_no_temporary_file(self) -> None:
         self.state.mkdir(exist_ok=True)
         path = self.prompt_state()
@@ -1753,6 +1847,175 @@ runpy.run_path(str(script), run_name='__main__')
 
     def prompt_state(self) -> Path:
         return self.watches["unit-one"].prompt_path
+
+    def showrunner_pane(self, name: str, *, parent: str = "") -> staff.StaffRow:
+        """Use the existing pane fixture with a showrunner staff row."""
+        self.states["unit-one"] = "run-finished"
+        _ = self.unit(name)
+        return fixture_member("showrunner", name=name, runtime_id=unit_session(name),
+                              parent=showrunner_relationship(parent).id if parent else staff.StaffRoot())
+
+    def check_showrunner_prompt(self, row: staff.StaffRow, *, parent_address: str = "") -> None:
+        _ = self.watch_settings(prompt_grace_seconds="120")
+        self.panes[row.name].update(agent_status="idle", pane=EDIT_PROMPT)
+        for offset in (0, 59, 60, 179, 180, 240):
+            with self.subTest(seconds=offset):
+                result = self.tick(START + offset)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"inspected showrunner {row.name}: permission prompt", result.stdout)
+                notices = self.prompt_notices()
+                self.assertEqual([item["to"] for item in notices],
+                                 [parent_address] if parent_address and offset >= 60 else [])
+                self.assertEqual([item["to"] for item in self.prompt_followups()],
+                                 ["user"] if offset >= 180 else [])
+        if parent_address:
+            self.assertIn(f"Showrunner {row.name} waits at a permission prompt", self.prompt_notices()[0]["text"])
+        self.assertEqual(self.last_alert_values()["unit"], row.name)
+        self.assertEqual(self.prompt_followups()[0]["key"], host_prompt_key(row.id))
+        case = cast(dict[str, object], json.loads((self.root / "state/message/rca/261006-1.json").read_text()))
+        self.assertEqual((case["session"], case["kind"], case["alert_key"]),
+                         (row.name, "prompt", host_prompt_key(row.id)))
+
+    def test_child_showrunner_prompt_tells_parent_and_alerts_user_after_grace(self) -> None:
+        row = self.showrunner_pane("builds", parent="showrunner")
+        parent = showrunner_relationship("showrunner")
+        self.check_showrunner_prompt(row, parent_address=f"session:{parent.current_session}")
+
+    def test_top_level_showrunner_prompt_alerts_user_after_grace(self) -> None:
+        row = self.showrunner_pane("builds")
+        self.check_showrunner_prompt(row)
+
+    def test_cleared_showrunner_prompt_retires_its_key(self) -> None:
+        row = self.showrunner_pane("builds")
+        self.panes[row.name]["pane"] = EDIT_PROMPT
+        for offset in (0, 60):
+            result = self.tick(START + offset)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        key = host_prompt_key(row.id)
+        path = self.state / f"{row.id}.prompt.json"
+        self.assertEqual([item["key"] for item in self.prompt_followups()], [key])
+        self.assertTrue(path.exists())
+        self.panes[row.name]["pane"] = PANE
+        result = self.tick(START + 120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups()[1:], [{**RETIRE, "key": key}])
+        self.assertFalse(path.exists())
+
+    def test_scrolled_showrunner_pane_keeps_its_alert_while_its_call_waits(self) -> None:
+        row = self.showrunner_pane("builds")
+        transcript = self.projects / "project" / f"{row.current_session}.jsonl"
+        call = tool_call("Bash", {"command": "pwd"}, START - 120)
+        _ = transcript.write_text(call)
+        self.panes[row.name]["pane"] = OUTSIDE_PROMPT
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        key = host_prompt_key(row.id)
+        self.assertEqual([item["key"] for item in self.prompt_followups()], [key])
+        self.panes[row.name].update(pane=SCROLLED_VIEW, agent_status="done")
+        result = self.tick(START + 60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"inspected showrunner {row.name}: permission prompt", result.stdout)
+        self.assertEqual([item["key"] for item in self.prompt_followups()], [key])
+        _ = transcript.write_text(call + tool_result())
+        result = self.tick(START + 120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups()[1:], [{**RETIRE, "key": key}])
+
+    def test_wrapped_showrunner_prompt_alerts_and_retires_when_it_clears(self) -> None:
+        row = self.showrunner_pane("builds")
+        _ = staff.set_doc(row.id, staff.WrappedDoc(local_machine(), self.root / "builds-wrapped.md"))
+        self.panes[row.name]["pane"] = EDIT_PROMPT
+        for offset in (0, 60):
+            result = self.tick(START + offset)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        key = host_prompt_key(row.id)
+        self.assertEqual([item["key"] for item in self.prompt_followups()], [key])
+        self.panes[row.name]["pane"] = PANE
+        result = self.tick(START + 120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prompt_followups()[1:], [{**RETIRE, "key": key}])
+        self.assertFalse((self.state / f"{row.id}.prompt.json").exists())
+
+    def test_showrunner_retirement_write_error_does_not_skip_unit_discovery(self) -> None:
+        row = fixture_member("showrunner", name="builds")
+        self.state.mkdir()
+        path = self.state / f"{row.id}.prompt.json"
+        stall_watch.save_prompt(path, stall_watch.PromptWait(
+            session_id=row.current_session, created=START - 60, key=host_prompt_key(row.id),
+            since=START - 60, alerted=True, tool="", retiring=False))
+        before = path.read_bytes()
+        save_prompt = stall_watch.save_prompt
+
+        def fail_showrunner_save(target: Path, prompt: stall_watch.PromptWait) -> None:
+            if target == path:
+                raise PermissionError("fixture cannot write the retirement")
+            save_prompt(target, prompt)
+
+        with mock.patch.object(stall_watch, "save_prompt", fail_showrunner_save):
+            result = self.tick(START)
+        self.assertIn("showrunner builds: retire prompt: fixture cannot write the retirement", result.stderr)
+        self.assertIn("inspected showrunner/unit-one: fresh", result.stdout)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_unit_and_showrunner_with_same_name_and_command_open_separate_cases(self) -> None:
+        showrunner = self.showrunner_pane("builds")
+        unit = unit_membership("showrunner", "unit-one")
+        _ = staff.rename(unit.id, showrunner.name)
+        self.states["unit-one"] = "running"
+        command = "cat note.txt"
+        for name in ("unit-one", showrunner.name):
+            self.panes[name]["pane"] = BASH_PROMPT
+            transcript = self.projects / "project" / f"{unit_session(name)}.jsonl"
+            _ = transcript.write_text(tool_call("Bash", {"command": command}, START - 60))
+        result = self.tick(START)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cases = [cast(dict[str, object], json.loads(path.read_text()))
+                 for path in (self.root / "state/message/rca").glob("*.json")]
+        self.assertCountEqual([(case["session"], case["commands"], case["alert_key"], case.get("showrunner_id"))
+                               for case in cases],
+                              [("builds", [command], host_prompt_key(unit.id), None),
+                               ("builds", [command], host_prompt_key(showrunner.id), showrunner.id)])
+
+    def test_delayed_retirement_on_one_host_preserves_the_other_hosts_alerts(self) -> None:
+        row = self.showrunner_pane("builds")
+        self.states["unit-one"] = "running"
+        for name in ("unit-one", row.name):
+            self.panes[name]["pane"] = EDIT_PROMPT
+        for host, offset in (("host-a", 0), ("host-b", 120)):
+            with (mock.patch.object(self, "state", self.root / host),
+                  mock.patch.object(stall_watch, "machine_name", return_value=host)):
+                for seconds in (offset, offset + 60):
+                    result = self.tick(START + seconds)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.prompt_followups()), 4)
+        host_b_tags = {pushover.push_tag(item["key"]) for item in self.prompt_followups()[2:]}
+        self.assertEqual(len(host_b_tags), 2)
+        for name in ("unit-one", row.name):
+            self.panes[name]["pane"] = PANE
+        with (mock.patch.object(self, "state", self.root / "host-a"),
+              mock.patch.object(stall_watch, "machine_name", return_value="host-a")):
+            result = self.tick(START + 240)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        active_tags: set[str] = set()
+        for item in self.prompt_followups():
+            tag = pushover.push_tag(item["key"])
+            if item.get("command") == "retire":
+                active_tags.discard(tag)
+            else:
+                active_tags.add(tag)
+        self.assertEqual(len(self.prompt_followups()), 6)
+        self.assertEqual(active_tags, host_b_tags)
+
+    def test_idle_showrunner_without_prompt_gets_no_alert_or_bump(self) -> None:
+        row = self.showrunner_pane("builds")
+        for offset in (0, 600):
+            with self.subTest(seconds=offset):
+                result = self.tick(START + offset)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"inspected showrunner {row.name}: no permission prompt", result.stdout)
+        self.assertEqual(self.sent(), [])
+        self.assertFalse((self.state / f"{row.id}.json").exists())
+        self.assertFalse((self.state / f"{row.id}.prompt.json").exists())
 
     def alerted_at_a_prompt(self) -> None:
         """A zero-grace fixture tells the owner and alerts at the same threshold."""
@@ -3443,7 +3706,7 @@ runpy.run_path(str(script), run_name='__main__')
         self.assertEqual(self.sent(), [])
 
     def test_a_failed_session_scan_ends_the_tick_and_the_next_tick_scans_again(self) -> None:
-        with (mock.patch.object(unit_lookup, "every_labeled_session", side_effect=OSError("fixture scan failed")) as scans,
+        with (mock.patch.object(unit_lookup, "observed_session_labels", side_effect=OSError("fixture scan failed")) as scans,
               mock.patch.object(showrunners, "registered_showrunners") as discovery):
             first = self.tick(START)
             second = self.tick(START + 60)

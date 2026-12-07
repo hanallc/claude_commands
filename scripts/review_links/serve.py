@@ -2865,18 +2865,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(400, {"error": "The New item request ID is invalid."})
             return
         try:
-            folder = review_submissions._request_folder(request_id)  # pyright: ignore[reportPrivateUsage]
-            index = review_submissions._draft_index(folder)  # pyright: ignore[reportPrivateUsage]
-            for location in (index, folder):
-                receipt = review_submissions._read_location_hint(location, receipt_only=True)  # pyright: ignore[reportPrivateUsage]
-                if isinstance(receipt, (review_submissions.NativeSubmissionDestination, review_submissions.ListItemDestination)):
-                    self.json_response(200, {"filed": True})
-                    return
+            filed = new_item.has_filing_record(request_id, receipt_only=True)
         except (OSError, ValueError) as error:
             print(f"review-links New item receipt: {error}", file=sys.stderr)
             self.json_response(503, {"error": "The New item receipt is unavailable."})
             return
-        self.json_response(200, {"filed": False})
+        self.json_response(200, {"filed": filed})
 
     def new_item_preview(self, capture_key: str) -> BinaryIO | None:
         tokens = self.headers.get_all("X-Review-Token", [])
@@ -2954,6 +2948,35 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         with ExitStack() as claims:
             self.review_item_post(server, fields, token, valid_token, claims, limits=limits, size=size)
 
+    def new_item_title_refusal(self, fields: dict[str, object], limits: new_item_dialog.NewItemLimits
+                               ) -> review_submissions.FreshTitleRefusal | None:
+        """Refuse a fresh title or let a pending draft recover its saved item."""
+        if "page_capture" in fields or "discard_capture" in fields:
+            return None
+        list_title = (new_item_dialog.is_list_submission_page(fields.get("page"))
+                      or fields.get("page_recipient") == new_item_dialog.PageRecipient.PRODUCER
+                      or fields.get("kind") in (new_item_dialog.SubmissionKind.BUG,
+                                                new_item_dialog.SubmissionKind.INVESTIGATION,
+                                                *new_item_dialog.LIST_KINDS))
+        if list_title and isinstance(words := fields.get("words"), str):
+            try:
+                new_item.require_submitted_title(words, fields.get("kind"))
+            except the_list.ListError as error:
+                draft = fields.get("request_id")
+                refusal = review_submissions.FreshTitleRefusal(str(error))
+                if (isinstance(draft, str) and review_submissions.is_draft_id(draft)
+                        and new_item.has_filing_record(draft, receipt_only=False)):
+                    return None if new_item.has_filing_record(draft, receipt_only=True) else refusal
+                try:
+                    request = new_item_dialog.read_request(fields, has_capture="capture_key" in fields, limits=limits)
+                    if (review_submissions.may_recover_legacy_draft(request, limits)
+                            or new_item.has_filing_record(request.request_id, receipt_only=True)):
+                        return refusal
+                except (ValueError, RecursionError):
+                    pass
+                raise refusal from error
+        return None
+
     def review_item_post(self, server: ReviewLinksServer, fields: dict[str, object], token: object,
                          valid_token: bool, claims: ExitStack, *, limits: new_item_dialog.NewItemLimits,
                          size: int) -> None:
@@ -2990,6 +3013,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server.page_captures.discard(new_item_dialog.read_capture_key(fields["discard_capture"]))
                 self.json_response(200, {})
                 return
+            title_refusal = self.new_item_title_refusal(fields, limits) if valid_token else None
             has_capture_metadata = "defer_capture" in fields
             deferred: new_item_dialog.SubmissionCaptureIntent = new_item_dialog.NoDeferredCapture.ABSENT
             request: new_item_dialog.NewItemRequest | new_item_dialog.UnverifiedDraftRetry | None = None
@@ -3010,6 +3034,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
             if not list_draft_id:
                 try:
+                    if title_refusal is not None and browser_draft:
+                        raise title_refusal
                     if not valid_token:
                         raise new_item_dialog.SubmissionScreenshotExpired()
                     check_live_body_size()
@@ -3033,7 +3059,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                     and review_submissions.DRAFT_ID.fullmatch(draft))
                             or not new_item_dialog.capture_key_matches_draft(key, draft)):
                         raise record_store.SubmissionError("The screenshot belongs to another draft.")
-                    if has_capture_metadata and isinstance(page, str) and page in page_frame.OWNER_PAGES:
+                    if (title_refusal is None and has_capture_metadata
+                            and isinstance(page, str) and page in page_frame.OWNER_PAGES):
                         deferred = new_item_dialog.DeferredCaptureIntent(
                             key, draft, server.stage_page_capture(key, page, fields["defer_capture"], limits=limits))
             except record_store.SubmissionError as error:
@@ -3095,8 +3122,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
                     preview = (review_submissions.RequestedListPreview(preview_key) if preview_key
                                else review_submissions.NoRequestedListPreview.ABSENT)
+
                     submission = review_submissions.ListDraftSend(
-                        list_draft_id, prepare_list_draft, check_first_send=check_live_body_size, preview=preview)
+                        list_draft_id, prepare_list_draft, check_first_send=check_live_body_size, preview=preview,
+                        title_refusal=title_refusal)
                     created = server.review_cache.create_submission(
                         submission, limits=limits, capture_intent=deferred, capture_target=capture_target,
                         initial_delivery=initial_delivery)
@@ -3112,7 +3141,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     with (review_submissions.browser_draft_token(authorization)
                           if authorization is not None else nullcontext()):
                         created = server.review_cache.create_submission(
-                            request, limits=limits, screenshot=screenshot, capture_requested=capture_requested, refusal=refusal,
+                            request, limits=limits, screenshot=screenshot, capture_requested=capture_requested,
+                            refusal=refusal or title_refusal,
                             capture_intent=deferred, capture_target=capture_target, initial_delivery=initial_delivery)
                 saved = created.saved
                 details = saved.details
@@ -4968,6 +4998,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except ValueError as error:
                 self.hold_admission_refusal(route.path, 400, str(error))
                 return
+        if route.path == review_page.NEW_ITEM_PATH and self.headers.get_content_type() == "application/json":
+            try:
+                payload = cast(object, json.loads(body.decode("utf-8")))
+            except (ValueError, RecursionError):
+                payload = None
+            if isinstance(payload, dict):
+                fields = cast(dict[str, object], payload)
+                if self.valid_request_token(fields.get("token")):
+                    try:
+                        _ = self.new_item_title_refusal(fields, limits)
+                    except record_store.SubmissionError as error:
+                        self.hold_admission_refusal(route.path, 400, str(error))
+                        return
+                    except OSError:
+                        self.hold_admission_refusal(route.path, 503, "The New item receipt is unavailable.")
+                        return
         original = body
 
         def list_body() -> str:

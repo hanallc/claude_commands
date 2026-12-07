@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Bump idle unit directors and notify their showrunners once per stretch.
 
-Notify the owner after prompt_alert_seconds at a permission prompt.
+Watch unit and showrunner panes for permission prompts.
+Notify the parent showrunner after prompt_alert_seconds.
 Send a phone alert after the grace period and open an RCA case.
 Retire the alert when the prompt ends. Staff ids identify files and alert keys.
 """
@@ -45,10 +46,12 @@ from scripts.message import session_send
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
+from scripts.lib.user_zone import user_zone
 
 from scripts.production import showrunners, staff, session_staff
 from scripts.production import unit_lookup
 from scripts.production.session_pane import HerdrFailure, agent_status, read_place
+from scripts.production.stall_watch_config import PROMPT_ALERT_SOURCE, finite_timestamp, stall_watch_state_dir
 from scripts.production.stall_watch_config import watch_config as watch_config
 from scripts.whoami import account, usage_store
 
@@ -64,7 +67,7 @@ from scripts.herdr import herdr, worker_panes  # noqa: E402
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator
 
-STATE_DIR = Path(os.environ.get("STALL_WATCH_STATE_DIR") or Path.home() / ".local/state/stall-watch")
+STATE_DIR = stall_watch_state_dir()
 PROJECTS_DIR = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / ".claude/projects")
 SESSIONS = Path(os.environ.get("STALL_WATCH_SESSIONS") or Path(__file__).resolve().parent.parent / "message/sessions.py")
 SEND = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
@@ -92,7 +95,7 @@ PROMPT_TEXT_ID = "stall_watch.permission_prompt"
 PROMPT_ALERT = 37
 IDLE_ALERT = 38
 # The prompt alert's sender, which its retire names too.
-SENDER = "stall-watch"
+SENDER = PROMPT_ALERT_SOURCE
 # The question of a Claude Code permission prompt: "Do you want to make this edit to panes.py?"
 PROMPT_QUESTION = re.compile(r"Do you want to (?P<ask>[^?\n]{1,160})\?")
 # The first answer under the question, with the cursor mark when it is selected: "❯ 1. Yes".
@@ -155,6 +158,11 @@ class PaneInspection(NamedTuple):
     unit: unit_lookup.LabeledSession
     claude: unit_lookup.LiveClaude | unit_lookup.ClaudeNotRunning
     row: staff.StaffRow
+
+
+class ShowrunnerPromptInspection(NamedTuple):
+    row: staff.StaffRow
+    place: unit_lookup.Place
 
 
 class PaneWorkersUnread(NamedTuple):
@@ -552,6 +560,11 @@ def own_call_waits(session_id: str) -> bool:
     return main is not None and transcript_pending(main) is not None
 
 
+def prompt_waits_offscreen(state: herdr.AgentStatus, session_id: str) -> bool:
+    """A scrolled pane can appear idle while its session waits at a tool call."""
+    return state == BLOCKED or (state in AT_REST and own_call_waits(session_id))
+
+
 def transcript_pending(transcript: Path) -> PendingTool | None:
     """The tool call that ends the transcript and has no result yet.
 
@@ -627,9 +640,30 @@ class WatchedUnit(NamedTuple):
     prompt_key: str
 
 
+class WatchedShowrunner(NamedTuple):
+    staff_id: staff.StaffId
+    production_name: str
+    name: str
+    prompt_path: Path
+    prompt_key: str
+
+
+class PromptRecipient(NamedTuple):
+    address: str
+
+
+class NoPromptRecipient(NamedTuple):
+    """No parent showrunner is available to receive the notice."""
+
+
+def prompt_key(member: staff.StaffId) -> str:
+    """Give each host a separate key for the same staff member."""
+    return f"stall-watch:prompt:{member}:host:{machine_name()}"
+
+
 def watched_staff_unit(production_name: str, unit: str, row: staff.StaffRow) -> WatchedUnit:
     path = STATE_DIR / f"{row.id}.json"
-    return WatchedUnit(production_name, unit, path, path.with_suffix(".prompt.json"), f"stall-watch:prompt:{row.id}")
+    return WatchedUnit(production_name, unit, path, path.with_suffix(".prompt.json"), prompt_key(row.id))
 
 
 def prompt_alert_seconds() -> float:
@@ -773,9 +807,16 @@ def sender_configuration() -> SenderConfiguration:
     return SenderConfiguration(SenderLimits(batch.value, cleanup.value), int(bool(recovered)))
 
 
-def inspection_order(work: list[PaneInspection]) -> list[PaneInspection]:
+def inspection_key(item: PaneInspection | ShowrunnerPromptInspection) -> tuple[str, str]:
+    # A slash cannot occur in a unit name. It marks the showrunner's turn in its production.
+    if isinstance(item, ShowrunnerPromptInspection):
+        return item.row.name, "/"
+    return item.production_name, item.name
+
+
+def inspection_order(work: list[PaneInspection | ShowrunnerPromptInspection]) -> list[PaneInspection | ShowrunnerPromptInspection]:
     """Start after the last pass's first attempt, even when that read exhausted its budget."""
-    work = sorted(work, key=lambda item: (item.production_name, item.name))
+    work = sorted(work, key=inspection_key)
     cursor = ("", "")
     try:
         value = cast(object, json.loads((STATE_DIR / "inspection.cursor").read_text(encoding="utf-8")))
@@ -790,7 +831,7 @@ def inspection_order(work: list[PaneInspection]) -> list[PaneInspection]:
         pass
     except (OSError, ValueError) as error:
         print(f"stall-watch: inspection cursor: {error}; starting at the first unit", file=sys.stderr)
-    first = next((index for index, item in enumerate(work) if (item.production_name, item.name) > cursor), 0)
+    first = next((index for index, item in enumerate(work) if inspection_key(item) > cursor), 0)
     return work[first:] + work[:first]
 
 
@@ -861,7 +902,7 @@ def retire_key(path: Path, key: str) -> Delivery:
     return Delivery(path, "retire", session_send.send_argv(*push_texts.user_retire_argv(SENDER, key)[2:], send_script=SEND))
 
 
-def end_prompt(watch: WatchedUnit) -> Delivery | None:
+def end_prompt(watch: WatchedUnit | WatchedShowrunner) -> Delivery | None:
     """Retire the alert or remove the prompt state when the prompt ends."""
     path = watch.prompt_path
     record = prompt_record(path)
@@ -879,16 +920,6 @@ def end_prompt(watch: WatchedUnit) -> Delivery | None:
 def forget(watch: WatchedUnit) -> Delivery | None:
     watch.stretch_path.unlink(missing_ok=True)
     return end_prompt(watch)
-
-
-def finite_timestamp(value: object) -> float:
-    """Accept JSON numbers only, with no boolean, overflow or non-finite clock values."""
-    if not isinstance(value, (float, int)) or isinstance(value, bool):
-        raise ValueError("expected a finite timestamp")
-    result = float(value)
-    if not math.isfinite(result):
-        raise ValueError("expected a finite timestamp")
-    return result
 
 
 def prompt_record(path: Path) -> CurrentPrompt | LegacyPrompt | InvalidPrompt | MissingPrompt:
@@ -934,6 +965,9 @@ def prompt_record(path: Path) -> CurrentPrompt | LegacyPrompt | InvalidPrompt | 
             names = ("session", "machine", "kind", "transcript", "production", "stopped", "waits", "source", "key")
             if any(not isinstance(fields.get(name), str) for name in names):
                 raise ValueError("expected string case_pending fields")
+            showrunner_id = fields.get("showrunner_id", "")
+            if not isinstance(showrunner_id, str):
+                raise ValueError("expected string case_pending showrunner_id")
             commands = fields.get("commands")
             if not isinstance(commands, list) or any(not isinstance(item, str) for item in cast(list[object], commands)):
                 raise ValueError("expected case_pending commands")
@@ -943,7 +977,8 @@ def prompt_record(path: Path) -> CurrentPrompt | LegacyPrompt | InvalidPrompt | 
                 session=str(fields["session"]), machine=str(fields["machine"]), kind=fields["kind"],
                 commands=tuple(cast(list[str], commands)), transcript=str(fields["transcript"]),
                 production=str(fields["production"]), stopped=str(fields["stopped"]), waits=str(fields["waits"]),
-                source=str(fields["source"]), key=str(fields["key"]))
+                source=str(fields["source"]), key=str(fields["key"]), showrunner_id=showrunner_id,
+                prompt_created=finite_timestamp(fields.get("prompt_created", 0)))
         if not session_id or not key or "created" not in old:
             prompt_warning(path, "legacy ownership; migrating identified state or retiring its known alert key")
             return LegacyPrompt(prompt)
@@ -984,18 +1019,18 @@ def reconcile_prompts() -> list[Delivery]:
 
 
 def read_prompt(path: Path, now: float, session_id: str, key: str, observed_at: float, pending: PendingTool | None = None) -> PromptWait:
-    """The wait at the prompt on screen now: the saved one while the unit stays blocked, else a new one.
+    """Read the saved wait for the current prompt or start a new wait.
 
-    A pending tool call in the transcript starts the wait when the session made the call, which can be
-    long before herdr first reports the pane blocked. A different pending call is a new prompt; when the
-    old one alerted, that alert is retired first, since both alerts have the unit's one key.
+    Use the time of a pending tool call when the transcript records it.
+    A different call starts a new prompt.
+    Retire the previous alert before starting a new wait.
     """
     saved = saved_prompt(path)
     if saved is not None:
         # Adopt older state during observation; cancellation itself never resolves missing ownership.
+        saved["key"] = saved["key"] or key
         if not saved["session_id"]:
             saved["session_id"] = session_id
-            saved["key"] = key
         if saved["session_id"] != session_id:
             if saved["alerted"]:
                 saved["retiring"] = True
@@ -1163,7 +1198,7 @@ def machine_name() -> str:
     return gethostname().split(".", 1)[0]
 
 
-def prompt_report(watch: WatchedUnit, session_id: str, pending: PendingTool | None, since: float) -> rca.Report:
+def prompt_report(watch: WatchedUnit | WatchedShowrunner, prompt: PromptWait, pending: PendingTool | None) -> rca.Report:
     """Record the prompt request, wait time, sender, and key for the RCA case."""
     command = pending.input.get("command") if pending is not None else None
     if pending is None:
@@ -1171,31 +1206,56 @@ def prompt_report(watch: WatchedUnit, session_id: str, pending: PendingTool | No
     else:
         commands = (command,) if pending.name == "Bash" and isinstance(command, str) else (pending.name,)
     try:
-        transcript = sessions.latest_transcript(session_id, PROJECTS_DIR)
+        transcript = sessions.latest_transcript(prompt["session_id"], PROJECTS_DIR)
     except OSError:
         transcript = None
     return rca.Report(watch.name, machine_name(), "prompt", commands, str(transcript or ""), watch.production_name,
-                      stopped=datetime.fromtimestamp(since, ZoneInfo("UTC")).isoformat(), source=SENDER,
-                      key=watch.prompt_key)
+                      stopped=datetime.fromtimestamp(prompt["since"], ZoneInfo("UTC")).isoformat(), source=SENDER,
+                      key=prompt["key"], showrunner_id=watch.staff_id if isinstance(watch, WatchedShowrunner) else "",
+                      prompt_created=prompt["created"])
 
 
-def prompt_alert(watch: WatchedUnit, pane: str, since: float, zone: ZoneInfo,
-                 pending: PendingTool | None = None, report: rca.Report | None = None) -> Delivery:
+def prompt_alert(watch: WatchedUnit | WatchedShowrunner, pane: str, prompt: PromptWait, zone: ZoneInfo,
+                 pending: PendingTool | None) -> Delivery:
     rendered = push_texts.render(PROMPT_TEXT_ID, unit=watch.name, machine=machine_name(),
-                                 since=datetime.fromtimestamp(since, zone).strftime("%H:%M %Z"),
+                                 since=datetime.fromtimestamp(prompt["since"], zone).strftime("%H:%M %Z"),
                                  request=prompt_request(pane, pending))
     # end_prompt() retires the alert when its prompt is gone.
-    command = push_texts.user_send_argv(rendered, sender=SENDER, key=watch.prompt_key, self_clearing=True,
+    command = push_texts.user_send_argv(rendered, sender=SENDER, key=prompt["key"], self_clearing=True,
                                        send_script=SEND)
-    return Delivery(watch.prompt_path, "alert", command, report)
+    return Delivery(watch.prompt_path, "alert", command, prompt_report(watch, prompt, pending))
 
 
-def prompt_owner(watch: WatchedUnit, socket: str, pane: str, prompt: PromptWait,
+def prompt_owner(watch: WatchedUnit | WatchedShowrunner, recipient: PromptRecipient, pane: str, prompt: PromptWait,
                  pending: PendingTool | None) -> Delivery:
     """Tell the owner which prompt needs a response."""
-    text = f"{watch.name} on {machine_name()} waits at a permission prompt: {prompt_request(pane, pending)}."
+    request = prompt_request(pane, pending)
+    if isinstance(watch, WatchedShowrunner):
+        text = f"Showrunner {watch.name} waits at a permission prompt on {machine_name()}. It asks to {request}."
+    else:
+        text = f"{watch.name} on {machine_name()} waits at a permission prompt: {request}."
     key = f"{watch.prompt_key}:owner:{prompt['tool'] or prompt['since']}"
-    return delivery(watch.prompt_path, "prompt-owner", socket, key, text)
+    return Delivery(watch.prompt_path, "prompt-owner", session_send.send_argv(
+        "--to", recipient.address, "--from", SENDER, "--key", key, "--text", text, send_script=SEND))
+
+
+def queue_prompt(watch: WatchedUnit | WatchedShowrunner, recipient: PromptRecipient | NoPromptRecipient,
+                 pane: str, session_id: str, observed_at: float, now: float, zone: ZoneInfo,
+                 alert_seconds: float, grace: float, pending: list[Delivery]) -> None:
+    if auto_denied(pane):
+        if (retire := end_prompt(watch)) is not None:
+            pending.append(retire)
+        return
+    call = pending_tool(session_id)
+    prompt = read_prompt(watch.prompt_path, now, session_id, watch.prompt_key, observed_at, call)
+    save_prompt(watch.prompt_path, prompt)
+    if prompt["retiring"]:
+        pending.append(retire_key(watch.prompt_path, prompt["key"]))
+    elif now - prompt["since"] >= alert_seconds and switch.allowed(PROMPT_ALERT):
+        if isinstance(recipient, PromptRecipient) and "told" not in prompt:
+            pending.append(prompt_owner(watch, recipient, pane, prompt, call))
+        if not prompt["alerted"] and now - prompt["since"] >= alert_seconds + grace:
+            pending.append(prompt_alert(watch, pane, prompt, zone, call))
 
 
 def saved_stretch(path: Path) -> Stretch:
@@ -1328,6 +1388,63 @@ def inspection_report(production_name: str, name: str) -> Generator[InspectionRe
         print(f"inspected {production_name}/{name}: {report.decision}")
 
 
+def watched_showrunner(row: staff.StaffRow, record: staff.StaffSnapshot) -> WatchedShowrunner:
+    parent = record.parent_of(row)
+    return WatchedShowrunner(row.id, parent.name if parent is not None else row.name, row.name,
+                             STATE_DIR / f"{row.id}.prompt.json", prompt_key(row.id))
+
+
+def showrunner_prompt_work(record: staff.StaffSnapshot, observed: session_staff.SessionLabelObservations,
+                           pending: list[Delivery], deadline: float) -> list[ShowrunnerPromptInspection]:
+    work: list[ShowrunnerPromptInspection] = []
+    for row in record.find(kind="showrunner"):
+        owner = observed.checked_conversation(row.current_session)
+        if isinstance(owner, session_staff.ProvedLiveUnit) and isinstance(owner.owner, session_staff.LabeledSession):
+            work.append(ShowrunnerPromptInspection(row, owner.owner.place))
+        elif not isinstance(owner, session_staff.UnknownUnit) and time.monotonic() < deadline:
+            watch = watched_showrunner(row, record)
+            try:
+                if watch.prompt_path.exists() and not any(item.state_path == watch.prompt_path for item in pending):
+                    if (retire := end_prompt(watch)) is not None:
+                        pending.append(retire)
+            except OSError as error:
+                print(f"stall-watch: showrunner {row.name}: retire prompt: {error}", file=sys.stderr)
+    return work
+
+
+def watch_showrunner_prompt(inspection: ShowrunnerPromptInspection, watch: WatchedShowrunner,
+                            record: staff.StaffSnapshot, now: float, deadline: float,
+                            alert_seconds: float, grace: float, pending: list[Delivery]) -> None:
+    row = inspection.row
+    observed_at = time.time()
+    try:
+        pane = read_place(inspection.place, 400, joined=True, deadline=deadline).strip()
+        if not pane_budget_left(row.name, deadline):
+            return
+        state = BLOCKED if prompt_on_screen(pane) else agent_status(inspection.place, deadline=deadline)
+    except (OSError, HerdrFailure) as error:
+        print(f"stall-watch: {row.name}: {error}", file=sys.stderr)
+        return
+    blocked = prompt_waits_offscreen(state, row.current_session)
+    if not pane_budget_left(row.name, deadline):
+        return
+    if not blocked:
+        print(f"inspected showrunner {row.name}: no permission prompt")
+        if state != herdr.AgentStatus.UNKNOWN and (retire := end_prompt(watch)) is not None:
+            pending.append(retire)
+        return
+    print(f"inspected showrunner {row.name}: permission prompt")
+    try:
+        zone = user_zone()
+    except (OSError, ValueError) as error:
+        print(f"stall-watch: {row.name}: {error}", file=sys.stderr)
+        return
+    parent = record.parent_of(row)
+    recipient = (PromptRecipient(f"session:{parent.current_session}")
+                 if parent is not None and parent.kind == "showrunner" else NoPromptRecipient())
+    queue_prompt(watch, recipient, pane, row.current_session, observed_at, now, zone, alert_seconds, grace, pending)
+
+
 def tick(now: float, *, deadline: float = math.inf) -> int:
     with herdr.pane_snapshot() as read_panes:
         return watch_pass(now, deadline=deadline, read_panes=read_panes)
@@ -1354,10 +1471,13 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
         print(f"stall-watch: process snapshot: {rows.reason}", file=sys.stderr)
     runners = showrunners.ShowrunnerDiscovery()
     record = staff.StaffSnapshot(())
-    work: list[PaneInspection] = []
+    work: list[PaneInspection | ShowrunnerPromptInspection] = []
     try:
         record = staff.snapshot()
-        sessions = unit_lookup.every_labeled_session(record=record)
+        observed = unit_lookup.observed_session_labels(record=record)
+        if not snapshot_failed:
+            work.extend(showrunner_prompt_work(record, observed, pending, inspection_deadline))
+        sessions = session_staff.group_labeled_sessions(observed, record=record)
     except (OSError, UnicodeError) as error:
         print(f"stall-watch: units: their run state is unknown: {error}", file=sys.stderr)
     else:
@@ -1407,14 +1527,32 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 print(f"stall-watch: {configured['name']}: its units are not watched: {error}", file=sys.stderr)
                 continue
     runs = unit_lookup.HeldRunLookup(record=record)
-    pane_worker_parents = tuple(item.row for item in work)
+    pane_worker_parents = tuple(item.row for item in work if isinstance(item, PaneInspection))
     busy_pane_workers: PaneWorkersUnread | BusyPaneWorkerParents = PaneWorkersUnread()
     inspection_started = False
     labels_by_session: dict[str, dict[str, str]] = {}
-    build_holds = read_build_holds() if work else BuildHolds(frozenset(), frozenset())
-    for production_name, configured, zone, peers, name, unit, claude, row in inspection_order(work):
+    build_holds = read_build_holds() if pane_worker_parents else BuildHolds(frozenset(), frozenset())
+    for inspection in inspection_order(work):
         if isinstance(rows, ProcessSnapshotFailure):
             continue
+        if isinstance(inspection, ShowrunnerPromptInspection):
+            watch = watched_showrunner(inspection.row, record)
+            if any(item.state_path == watch.prompt_path for item in pending):
+                continue
+            if isinstance(prompt_record(watch.prompt_path), InvalidPrompt):
+                continue
+            if not pane_budget_left(watch.name, inspection_deadline):
+                continue
+            if not inspection_started:
+                production, slot = inspection_key(inspection)
+                write_text_atomic(STATE_DIR / "inspection.cursor", json.dumps({"name": production, "unit": slot}) + "\n")
+                inspection_started = True
+            try:
+                watch_showrunner_prompt(inspection, watch, record, now, inspection_deadline, alert_seconds, grace, pending)
+            except OSError as error:
+                print(f"stall-watch: showrunner {watch.name}: prompt state: {error}", file=sys.stderr)
+            continue
+        production_name, configured, zone, peers, name, unit, claude, row = inspection
         showrunner_socket = configured["socket"]
         watch = watched_staff_unit(production_name, name, row)
         if any(item.state_path == watch.prompt_path for item in pending):
@@ -1460,27 +1598,17 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 print(f"stall-watch: {name}: {error}", file=sys.stderr)
                 continue
             pid, session_id, socket = claude.pid, claude.session_id, claude.socket
-            waiting = watch.prompt_path
-            # None: herdr cannot say, so the unit is watched as not blocked, and its prompt is not ended.
-            blocked: bool | None
             if not pane_budget_left(name, inspection_deadline):
                 continue
             state = herdr.AgentStatus.UNKNOWN
             try:
                 state = agent_status(unit.place, deadline=inspection_deadline)
-                blocked = None if state == herdr.AgentStatus.UNKNOWN else state == BLOCKED
             except (OSError, HerdrFailure) as error:
                 print(f"stall-watch: {name}: its herdr state is unknown: {error}", file=sys.stderr)
                 if time.monotonic() >= inspection_deadline:
                     continue
-                blocked = None
             # herdr's state can miss a prompt for hours while the pane shows it: the screen decides too.
-            if prompt_on_screen(pane):
-                blocked = True
-            # A full-screen view that is scrolled up hides the dialog from the screen, and herdr reads
-            # the pane idle. An idle session whose own last tool call has no result waits at the dialog.
-            elif state in AT_REST and own_call_waits(session_id):
-                blocked = True
+            blocked = prompt_on_screen(pane) or prompt_waits_offscreen(state, session_id)
             if not pane_budget_left(name, inspection_deadline):
                 continue
             if blocked:
@@ -1488,24 +1616,10 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 # It waits on the user, not on itself: the idle clock starts again after the prompt.
                 save_stretch(path, Stretch(pane_hash=hashlib.sha256(pane.encode()).hexdigest(), since=now,
                                            bump_sent=False, tell_sent=False, reported_status=""))
-                # Claude Code denies a prompt with the auto-deny banner by itself: the user gets no alert.
-                if auto_denied(pane):
-                    if (retire := end_prompt(watch)) is not None:
-                        pending.append(retire)
-                    continue
-                call = pending_tool(session_id)
-                prompt = read_prompt(waiting, now, session_id, watch.prompt_key, observed_at, call)
-                save_prompt(waiting, prompt)
-                if prompt["retiring"]:
-                    pending.append(retire_key(waiting, prompt["key"]))
-                elif not prompt["retiring"] and now - prompt["since"] >= alert_seconds and switch.allowed(PROMPT_ALERT):
-                    if "told" not in prompt:
-                        pending.append(prompt_owner(watch, showrunner_socket, pane, prompt, call))
-                    if not prompt["alerted"] and now - prompt["since"] >= alert_seconds + grace:
-                        pending.append(prompt_alert(watch, pane, prompt["since"], zone, call,
-                                                    prompt_report(watch, session_id, call, prompt["since"])))
+                queue_prompt(watch, PromptRecipient(f"uds:{showrunner_socket}"), pane, session_id, observed_at,
+                             now, zone, alert_seconds, grace, pending)
                 continue
-            if blocked is not None and (retire := end_prompt(watch)) is not None:
+            if state != herdr.AgentStatus.UNKNOWN and (retire := end_prompt(watch)) is not None:
                 pending.append(retire)
             pane_hash = hashlib.sha256(pane.encode()).hexdigest()
             stretch = read_stretch(path, pane_hash, now)
@@ -1599,50 +1713,39 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
 
 
 def migrate_staff_ids() -> int:
-    """Move known files and replace alert keys without changing their elapsed time."""
+    """Move known files to their staff ID paths and preserve saved alert keys."""
     record = staff.snapshot()
-    targets: dict[str, tuple[staff.StaffRow, str]] = {}
+    targets: dict[str, Path] = {}
     for row in record.find(kind="unit"):
         parent = record.by_id(row.parent.id) if isinstance(row.parent, staff.ReportsTo) else None
         if parent is None:
             continue
-        targets[str(row.id)] = (row, parent.name)
+        watch = watched_staff_unit(parent.name, row.name, row)
         digest = hashlib.sha256(f"{parent.name}\0{row.name}".encode()).hexdigest()
-        targets[digest] = (row, parent.name)
+        targets.update({
+            watch.stretch_path.name: watch.stretch_path,
+            f"{digest}.json": watch.stretch_path,
+            watch.prompt_path.name: watch.prompt_path,
+            f"{digest}.prompt.json": watch.prompt_path,
+        })
+    for row in record.find(kind="showrunner"):
+        watch = watched_showrunner(row, record)
+        targets[watch.prompt_path.name] = watch.prompt_path
     result = 0
     for source in sorted(STATE_DIR.glob("*.json")):
         if source.name.endswith(".case.json"):
             continue
-        stem = source.name.removesuffix(".json").removesuffix(".prompt")
-        if stem not in targets:
+        target = targets.get(source.name)
+        if target is None:
             print(f"stall-watch: unmatched file: {source}", file=sys.stderr)
             result = 1
             continue
-        row, production_name = targets[stem]
-        suffix = ".prompt.json" if source.name.endswith(".prompt.json") else ".json"
-        target = STATE_DIR / f"{row.id}{suffix}"
         if source != target:
             if target.exists():
                 raise ValueError(f"{source}: destination exists: {target}")
             _ = source.replace(target)
-        if suffix == ".json":
-            continue
-        prompt = saved_prompt(target)
-        if prompt is None:
+        if target.name.endswith(".prompt.json") and saved_prompt(target) is None:
             raise ValueError(f"{target}: no prompt record")
-        key = f"stall-watch:prompt:{row.id}"
-        if prompt["key"] == key:
-            continue
-        if prompt["alerted"]:
-            retire = retire_key(target, prompt["key"])
-            _ = subprocess.run(retire.command, check=True, timeout=30)
-            if not prompt["retiring"]:
-                alert = prompt_alert(watched_staff_unit(production_name, row.name, row), "", prompt["since"], ZoneInfo("UTC"))
-                _ = subprocess.run(alert.command, check=True, timeout=30)
-        prompt["key"] = key
-        if "case_pending" in prompt:
-            prompt["case_pending"] = prompt["case_pending"]._replace(key=key)
-        save_prompt(target, prompt)
     return result
 
 

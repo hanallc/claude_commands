@@ -5,7 +5,48 @@ import os
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple, cast, get_args
+from urllib.parse import unquote_to_bytes
+
+
+RoleKind = Literal["producer", "showrunner", "unit", "worker", "designer", "reviewer"]
+_ROLE_KINDS = cast(tuple[RoleKind, ...], get_args(RoleKind))
+
+
+class RoleKey(NamedTuple):
+    role: RoleKind
+    components: tuple[str, ...]
+
+    def encoded(self) -> str:
+        if not self.components:
+            return self.role
+        return self.role + "." + "/".join(encode_component(name) for name in self.components)
+
+
+def encode_component(name: str) -> str:
+    """Encode one profile name component as UTF-8 bytes."""
+    if not name:
+        raise ValueError("a role key component must have a name")
+    return "".join(chr(byte) if byte in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                   else f"%{byte:02X}" for byte in name.encode("utf-8"))
+
+
+def decode_component(encoded: str) -> str:
+    """Decode one canonical profile name component."""
+    name = unquote_to_bytes(encoded).decode("utf-8")
+    if encode_component(name) != encoded:
+        raise ValueError(f"noncanonical role key component {encoded!r}")
+    return name
+
+
+def parse_role_key(key: str) -> RoleKey:
+    prefix, separator, suffix = key.partition(".")
+    if prefix not in _ROLE_KINDS:
+        raise ValueError(f"unknown role key {key!r}")
+    components = tuple(decode_component(part) for part in suffix.split("/")) if separator else ()
+    if len(components) > (2 if prefix == "unit" else 1):
+        raise ValueError(f"invalid role key {key!r}")
+    return RoleKey(prefix, components)
 
 
 def registry_path(environment: Mapping[str, str] | None = None) -> Path:
@@ -50,6 +91,18 @@ def records(text: str) -> list[RegistryRow]:
     return [row for _, row in _indexed_records(text.splitlines())]
 
 
+def configuration_rows(text: str) -> tuple[RegistryRow, ...]:
+    """Validate every profile and role tier key."""
+    section_rows = tuple(records(text))
+    for row in section_rows:
+        if row.section not in ("roles", "role_service_tiers") or row.line.lstrip().startswith("[") and not row.key:
+            continue
+        _ = parse_role_key(row.key)
+        if "=" not in row.line.partition("#")[0]:
+            raise ValueError(f"missing value separator for role key {row.key!r}")
+    return section_rows
+
+
 def parse_registry(text: str) -> dict[str, dict[str, str]]:
     """Parse sections and rows from registry text, including empty sections."""
     sections: dict[str, dict[str, str]] = {}
@@ -81,6 +134,23 @@ def changes(before: str, after: str) -> list[RowChange]:
 
 def values(text: str) -> dict[tuple[str, str], str]:
     return {address: row.value for address, row in rows(text).items()}
+
+
+def move_role_rows(text: str, old: RoleKey, new: RoleKey) -> list[RowChange]:
+    """Move a profile and its tier to the selected address."""
+    source, destination = old.encoded(), new.encoded()
+    if source == destination:
+        return []
+    current = values(text)
+    edits: list[RowChange] = []
+    for section in ("roles", "role_service_tiers"):
+        if (section, source) not in current:
+            continue
+        value = current[section, source]
+        if current.get((section, destination), value) != value:
+            raise ValueError(f"cannot move {source}: {destination} already has a different [{section}] row")
+        edits.extend((RowChange(section, source, ""), RowChange(section, destination, f"{destination}={value}")))
+    return edits
 
 
 def catalog_text(before: str, after: str) -> str:

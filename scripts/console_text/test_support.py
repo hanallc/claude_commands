@@ -1,8 +1,11 @@
 """Use a fixed Console text verdict in filing tests."""
 from collections.abc import Generator
 from contextlib import contextmanager
+import os
+from pathlib import Path
 import runpy
 import sys
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from scripts.notify import review
@@ -18,8 +21,13 @@ def _accept(_key: review.QuestionKey, words: str, *_args: object, **_options: ob
 @contextmanager
 def accepting_console_text() -> Generator[None]:
     """Accept model requests and keep the fast checks active."""
-    with patch.object(review, "review_question", new=_accept):
-        yield
+    with TemporaryDirectory(prefix="console-text-test-") as folder:
+        def state_path() -> Path:
+            return Path(os.environ.get("NOTIFY_STATE_DIR", folder))
+
+        with (patch.object(review, "state_path", new=state_path),
+              patch.object(review, "review_question", new=_accept)):
+            yield
 
 
 if __name__ == "__main__":

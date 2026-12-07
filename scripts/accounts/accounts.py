@@ -2032,6 +2032,34 @@ def read_role_map(*, fresh: bool = False) -> RoleMap:
         raise AccountsError(str(error)) from error
 
 
+def read_authoritative_role_map() -> RoleMap:
+    """Read the account selection for a preview or a new launch."""
+    try:
+        return role_map.read_authoritative_role_map()
+    except role_map.RoleMapUnavailable as error:
+        raise AccountsError(str(error)) from error
+
+
+def profile_preview_account(routes: RoleMap, family: member_launch.Family, group: ClaudeGroup, *,
+                            requested: str = "", claude_worker: bool = False) -> note_file.NumberedAccountLabel:
+    """Select a numbered account from the supplied authority response."""
+    if family == "codex":
+        label = routes.workers
+    elif (claude_worker and isinstance(routes.workers_claude, role_map.NamedWorkersClaudeAccount)
+          and datetime.now(timezone.utc) < routes.workers_claude.until):
+        label = routes.workers_claude.label
+    else:
+        selected = group_label(_group_accounts(routes.groups), group)
+        label = selected if isinstance(selected, str) else ""
+    account = note_file.parse_account_label(label)
+    if not isinstance(account, note_file.NumberedAccountLabel) or account.tool != family:
+        source = "workers" if family == "codex" else group
+        raise AccountsError(f"{source}: no numbered {family} account")
+    if requested and note_file.parse_account_label(requested) != account:
+        raise AccountsError(f"{requested}: the selected {family} account is {account.label}")
+    return account
+
+
 def write_role_map(change: RoleMapChange | role_map.WorkersClaudeRouteChange, *, completion: bool = False) -> None:
     try:
         if isinstance(change, RoleMapChange) and change.role != "workers" and role_map.is_role_map_host():
@@ -3277,16 +3305,34 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
     except (OSError, ValueError):
         return frozenset()
     known = refusals.registry_families(sections)
-    if group != "producers":
-        role = "director" if group == "units" else "showrunner"
-        model = sections.get("production.claude", {}).get(role, "").partition(":")[0]
-        return frozenset({refusals.model_family(model, known)})
-    section, key = models_registry.PRODUCER_PROFILE_ROW
-    try:
-        profile = models_registry.parse_producer_profile(sections.get(section, {}).get(key, ""))
-    except ValueError:
-        return frozenset({refusals.UNKNOWN_FAMILY})
-    return frozenset({refusals.model_family(profile.model, known)} if profile.family == "claude" else ())
+    role = {"units": "unit", "showrunners": "showrunner", "producers": "producer"}[group]
+    roles = sections.get("roles", {})
+    families: set[refusals.ModelFamily | refusals.UnknownFamily] = set()
+    for key, value in roles.items():
+        if key.partition(".")[0] != role:
+            continue
+        try:
+            profile = models_registry.parse_role_profile(value)
+        except ValueError:
+            families.add(refusals.UNKNOWN_FAMILY)
+        else:
+            if profile.family == "claude":
+                families.add(refusals.model_family(profile.model, known))
+    if role not in roles:
+        if group == "producers":
+            section, key = models_registry.PRODUCER_PROFILE_ROW
+            try:
+                profile = models_registry.parse_producer_profile(sections.get(section, {}).get(key, ""))
+            except ValueError:
+                families.add(refusals.UNKNOWN_FAMILY)
+            else:
+                if profile.family == "claude":
+                    families.add(refusals.model_family(profile.model, known))
+        else:
+            key = "director" if group == "units" else "showrunner"
+            model = sections.get("production.claude", {}).get(key, "").partition(":")[0]
+            families.add(refusals.model_family(model, known))
+    return frozenset(families)
 
 
 def group_label(groups: GroupAccounts, group: ClaudeGroup) -> str | GroupNotConfigured:
