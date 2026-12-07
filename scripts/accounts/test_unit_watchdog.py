@@ -85,6 +85,14 @@ class QualifiedRecoveryTests(StaffTestCase):
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
                                  "# range: 1..\ndelivery_receipt_days=7\n")
 
+    def fence_fixture_owner(self, owner: staff.StaffOwner) -> staff.StaffRow:
+        record = staff.snapshot()
+        assert isinstance(owner.row.ownership, staff.RecordedOwnership)
+        fenced = replace(owner.row, ownership=replace(owner.row.ownership, fenced=True))
+        write_text_atomic(self.staff_file, replace(
+            record, rows=tuple(fenced if row.id == fenced.id else row for row in record.rows)).encode())
+        return fenced
+
     def test_queued_recovery_leaves_the_successor_alone(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
@@ -96,7 +104,7 @@ class QualifiedRecoveryTests(StaffTestCase):
         with (patch.object(unit_watchdog, "local_machine", return_value="natedev"),
               patch.object(stop_resume, "resume") as resume,
               patch.object(sessions, "session_liveness") as live):
-            fenced = staff.fence_owner(owner)
+            fenced = self.fence_fixture_owner(owner)
             reason = unit_watchdog._restart("claude4", first.id, first.id, owner.generation)  # pyright: ignore[reportPrivateUsage]
             self.assertIn("owner transfer is fenced", reason)
             _ = staff.publish_owner(fenced, successor, "codex", "mac", started_at=NOW + timedelta(minutes=1))
@@ -141,13 +149,8 @@ class QualifiedRecoveryTests(StaffTestCase):
 
     def test_mac_recovery_timeout_publishes_the_failure_for_the_next_pass(self) -> None:
         result_path = self.root / "mac-result.json"
-        run = process_supervisor.run
-
-        def run_hung_child(_command: list[str], *, timeout: float, stdin: int) -> subprocess.CompletedProcess[str]:
-            return run([sys.executable, "-c", "import signal; signal.pause()"], timeout=timeout, stdin=stdin)
-
-        with (patch.object(unit_watchdog, "_recovery_seconds", return_value=0.2),
-              patch.object(process_supervisor, "run", side_effect=run_hung_child)):
+        with (patch.object(unit_watchdog, "_recovery_seconds", return_value=60),
+              patch.object(process_supervisor, "run", side_effect=subprocess.TimeoutExpired("fixture recovery", 60))):
             _ = unit_watchdog._supervise_mac_recovery(["fixture", "session", str(result_path), "source", "1"])  # pyright: ignore[reportPrivateUsage]
         job = unit_watchdog.RecoveryJob(result=str(result_path), started=NOW.isoformat())
         outcome = unit_watchdog._recovery_result(job, NOW)  # pyright: ignore[reportPrivateUsage]
@@ -185,6 +188,8 @@ class QualifiedRecoveryTests(StaffTestCase):
             self.assertEqual(peer.socket, self.root / "codex.sock")
             self.assertIn("Fixture notice", text)
             self.assertGreater(cast(float, options["timeout"]), 0)
+            if "unavailable before the first request" in text:
+                return codex_daemon.QueueFailed("fixture could not connect")
             cast(Callable[[], None], options["before_request"])()
             if thread == first.current_session:
                 if "rejected on the first host" in text:
@@ -220,6 +225,14 @@ class QualifiedRecoveryTests(StaffTestCase):
               patch.object(send, "run", side_effect=transport)):
             self.assertEqual(send.send(options).outcome, "sent")
             self.assertTrue(staff.delivery_recorded(director.id, first_delivery))
+            for detail, result_type in (("unavailable before the first request", send.RecipientNotReached),
+                                        ("rejected on the first host", send.Result)):
+                with self.subTest(queue_failure=detail):
+                    failure = options._replace(delivery_id=f"{prefix}-{detail.split()[0]}",
+                                               text=f"Fixture notice {detail}")
+                    result = send.send(failure)
+                    self.assertEqual((type(result), result.outcome), (result_type, "failed"))
+                    self.assertFalse(staff.delivery_recorded(director.id, failure.delivery_id))
             interrupted = options._replace(delivery_id=f"{prefix}-accepted")
             with patch.object(staff, "confirm_delivery", side_effect=OSError("receipt write interrupted")):
                 with self.assertRaisesRegex(OSError, "receipt write interrupted"):
@@ -249,19 +262,21 @@ class QualifiedRecoveryTests(StaffTestCase):
             owner = staff.resolve_owner(staff.snapshot(), director.id)
             assert isinstance(owner, staff.StaffOwner)
             replaced = options._replace(delivery_id=f"{prefix}-replaced-before-input")
-            record_prompt = script_prompts.record
+            start_delivery = staff.start_delivery
 
-            def replace_reservation(pane: str, text: str) -> None:
-                record_prompt(pane, text)
-                reservation = staff.reserve_delivery(owner, replaced.delivery_id)
-                self.assertIsInstance(reservation, staff.DeliveryReservation)
+            def replace_reservation(attempt: staff.DeliveryReservation) -> bool:
+                updated = staff.reserve_delivery(owner, attempt.delivery_id)
+                self.assertIsInstance(updated, staff.DeliveryReservation)
+                return start_delivery(attempt)
 
             with (patch.object(roster, "roster", return_value=visible(first.current_session, "natedev", pane="w1:p1")),
-                  patch.object(script_prompts, "record", side_effect=replace_reservation)):
+                  patch.object(staff, "start_delivery", side_effect=replace_reservation),
+                  patch.object(script_prompts, "record", wraps=script_prompts.record) as record_prompt):
                 self.assertEqual(send.send(replaced).outcome, "retry")
+            record_prompt.assert_not_called()
             self.assertFalse(any(command[:2] == ("agent", "prompt") for command in world.commands))
             self.assertFalse(send.read_key_states().get(replaced.delivery_id, {"last": {}}).get("pending"))
-            fenced = staff.fence_owner(owner)
+            fenced = self.fence_fixture_owner(owner)
             replacement = staff.publish_owner(fenced, successor, "codex", "mac", started_at=NOW + timedelta(minutes=1))
             world.add(replacement, "w1:p2", family="codex")
             self.assertEqual(send.send(options).outcome, "skipped")
@@ -1644,7 +1659,8 @@ class UnitWatchdogTests(unittest.TestCase):
         lines = self.pass_at(2, dry_run=True)
         self.assertIn("would restart alpha from claude4's pane launch", "\n".join(lines))
         self.assertEqual(self.fixture.snapshot(), before)
-        with patch.object(role_map, "is_role_map_host", return_value=False):
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(staff, "initial_snapshot", side_effect=AssertionError("off-host watchdog read staff"))):
             self.assertEqual(self.pass_at(2), [])
         self.assertEqual(self.commands, [])
 

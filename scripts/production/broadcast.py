@@ -35,9 +35,11 @@ from scripts.lib import names as display_names  # noqa: E402
 from scripts.message import send_result, session_send, sessions
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import staff
+from scripts.production.development_roles import is_test_role
 
 SEND = Path(os.environ.get("BROADCAST_SEND") or session_send.SEND_SCRIPT)
 RETRY_LINE = "Retry with: "
+PEER_RETRY_PROOF = "BROADCAST_RETRYABLE="
 USAGE = ("usage: broadcast.py [--here] [--announcement] --from <your session> (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT"
          + " | --agents TEXT | [--of UNIT] --workers TEXT | --top-level TEXT)...")
 # One relay peaked at 272 MB when measured (2026-10-07), so this many together hold about 6.5 GB.
@@ -109,12 +111,14 @@ FLAGS: dict[str, BroadcastGroup] = {
 class Recipient(NamedTuple):
     session: str
     address: str = ""
+    delivery_id: str = ""
 
 
 @dataclass(frozen=True)
 class PeerOutput:
     host: str
     line: str
+    retryable: bool = False
 
 
 @dataclass(frozen=True)
@@ -266,20 +270,26 @@ def _unreachable(entry: roster.RosterEntry, reach: roster.CannotReceiveMessages)
 def _broadcast(
     sender: str, texts: Mapping[BroadcastGroup, str], entries: Sequence[roster.RosterEntry],
     scope: roster.RosterScope, producer_names: Mapping[str, str], message_kind: SessionMessageKind, delivery_id: str,
+    *, retry_only: bool = False,
 ) -> list[Delivery]:
     if not texts:
         return []
     last = ending(texts, scope)
     announcement = message_kind is SessionMessageKind.USER_ANNOUNCEMENT
-    chosen: list[tuple[roster.RosterEntry, str, bool]] = []
+    chosen: list[tuple[roster.RosterEntry, str, bool, str]] = []
     producer_addresses: set[str] = set()
     staff_recipients: set[str] = set()
     for entry in entries:
+        recorded_test = bool(entry.staff_address) and is_test_role(entry.name)
+        if retry_only and not recorded_test:
+            continue
+        if entry.staff_address and not recorded_test:
+            entry = replace(entry, staff_address="")
         groups = [group for group in texts if selects(group, entry, producer_names)]
         if not groups:
             continue
         is_producer = Producers() in groups
-        if entry.staff_address:
+        if recorded_test:
             if entry.staff_address in staff_recipients:
                 continue
             staff_recipients.add(entry.staff_address)
@@ -287,27 +297,28 @@ def _broadcast(
             if entry.reach.address in producer_addresses:
                 continue
             producer_addresses.add(entry.reach.address)
-        chosen.append((entry, texts[groups[-1]], is_producer))
+        receipt = f"broadcast:{delivery_id}:{entry.staff_address}" if recorded_test else ""
+        chosen.append((entry, texts[groups[-1]], is_producer, receipt))
 
-    def deliver(chosen_entry: tuple[roster.RosterEntry, str, bool]) -> Delivery:
-        entry, text, is_producer = chosen_entry
+    def deliver(chosen_entry: tuple[roster.RosterEntry, str, bool, str]) -> Delivery:
+        entry, text, is_producer, receipt = chosen_entry
         shown = roster.shown_name(entry)
-        recipient = Recipient(shown.render(), shown.address)
+        recipient = Recipient(shown.render(), shown.address, receipt)
         match entry.reach:
             case roster.CannotReceiveMessages():
                 if announcement and (
                     isinstance(entry.session, roster.ClaudeSession) or not isinstance(entry.pane, roster.NoHerdrPane)
                 ):
                     return Delivery(recipient, "not reached", " ".join(entry.reach.reason.split()))
-                if entry.staff_address:
+                if receipt:
                     return Delivery(recipient, "NOT sent", _unreachable(entry, entry.reach))
                 return Delivery(recipient, "no live session", _unreachable(entry, entry.reach))
             case roster.Messageable(address):
                 try:
                     options = ("--here",)
-                    if entry.staff_address:
+                    if receipt:
                         address = entry.staff_address
-                        options = ("--delivery-id", f"broadcast:{delivery_id}:{address}")
+                        options = ("--delivery-id", receipt)
                         if isinstance(scope, roster.ThisMachine) and not os.environ.get("BROADCAST_CLOSING_MACHINES"):
                             options = (*options, "--here")
                     outcome, detail = _send(address, sender, f"{text}\n\n{last}", message_kind, *options)
@@ -316,7 +327,7 @@ def _broadcast(
                         return Delivery(recipient, "not reached", " ".join(str(error).split()))
                     return Delivery(recipient, "NOT sent", str(error))
                 if outcome == "kept" and is_producer:
-                    return Delivery(Recipient(producer_names[_native_id(entry)], address), "held", detail)
+                    return Delivery(Recipient(producer_names[_native_id(entry)], address, receipt), "held", detail)
                 return Delivery(recipient, outcome, detail)
 
     with ThreadPoolExecutor(max_workers=AT_ONCE) as pool:
@@ -352,6 +363,19 @@ def report(deliveries: list[Delivery]) -> bool:
     if not_reached:
         print(NOT_REACHED_SUMMARY + " | ".join(not_reached))
     return not not_reached and all(delivery.outcome != "NOT sent" for delivery in deliveries)
+
+
+def _all_unreached_retryable(deliveries: list[Delivery]) -> bool:
+    unreached = [delivery for delivery in deliveries
+                 if delivery.outcome in ("NOT sent", "not reached")
+                 or (delivery.outcome == "no live session"
+                     and (isinstance(delivery.recipient, Recipient)
+                          or isinstance(delivery.recipient, PeerOutput)
+                          and " - no live session:" in delivery.recipient.line))]
+    return bool(unreached) and all(
+        isinstance(delivery.recipient, Recipient) and bool(delivery.recipient.delivery_id)
+        or isinstance(delivery.recipient, PeerOutput) and delivery.recipient.retryable
+        for delivery in unreached)
 
 
 def _unit_group(target: str, entries: Sequence[roster.RosterEntry]) -> WorkersOfUnit:
@@ -460,10 +484,12 @@ def _peer_outcome(line: str) -> Outcome:
 
 
 def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_kind: SessionMessageKind,
-                      delivery_id: str) -> list[Delivery]:
+                      delivery_id: str, *, retry_only: bool = False) -> list[Delivery]:
     host = roster.remote.other_machine()
     environment = ["env", "-u", "CODEX_THREAD_ID", "-u", "CLAUDE_CODE_SESSION_ID"]
     environment.append(f"BROADCAST_DELIVERY_ID={delivery_id}")
+    if retry_only:
+        environment.append("BROADCAST_RETRY_ONLY=1")
     if "BROADCAST_SEND" in os.environ:
         environment.append(f"BROADCAST_SEND={os.environ['BROADCAST_SEND']}")
     environment.append(
@@ -482,17 +508,21 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         why = (done.stderr or done.stdout or "not reached").strip().splitlines()[0]
         return [_machine_not_sent(host, why, message_kind)]
     deliveries: list[Delivery] = []
+    proof = PEER_RETRY_PROOF + delivery_id
+    retryable = proof in done.stderr.splitlines()
     for line in done.stdout.splitlines():
         if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
             if line.startswith(NOT_REACHED_SUMMARY):
                 continue
             label, separator, reason = line.partition(NOT_REACHED_STATUS)
             if separator:
-                deliveries.append(Delivery(Recipient(f"{host}: {label}"), "not reached", reason))
+                deliveries.append(Delivery(Recipient(f"{host}: {label}", delivery_id=delivery_id if retryable else ""),
+                                           "not reached", reason))
                 continue
-        deliveries.append(Delivery(PeerOutput(host, line), _peer_outcome(line), ""))
+        deliveries.append(Delivery(PeerOutput(host, line, retryable), _peer_outcome(line), ""))
     for line in done.stderr.splitlines():
-        deliveries.append(Delivery(PeerOutput(host, line), "no live session", ""))
+        if line != proof:
+            deliveries.append(Delivery(PeerOutput(host, line), "no live session", ""))
     if done.returncode != 0 and not any(delivery.outcome in ("NOT sent", "not reached") for delivery in deliveries):
         deliveries.append(_machine_not_sent(host, f"exit {done.returncode}", message_kind))
     return deliveries
@@ -513,6 +543,7 @@ def _orchestrate(
     sender: str, texts: Mapping[BroadcastGroup, str], entries: Sequence[roster.RosterEntry],
     identity: roster.SenderIdentity, scope: roster.RosterScope,
     membership: staff.StaffSnapshot | staff.StaffUnreadable | None, message_kind: SessionMessageKind, delivery_id: str,
+    *, retry_only: bool = False,
 ) -> list[Delivery]:
     if not texts:
         return []
@@ -526,14 +557,15 @@ def _orchestrate(
     deliveries: list[Delivery] = []
     producer_names: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=2) as pool:
-        peer = (pool.submit(_remote_broadcast, sender, peer_texts, message_kind, delivery_id)
+        peer = (pool.submit(_remote_broadcast, sender, peer_texts, message_kind, delivery_id, retry_only=retry_only)
                 if isinstance(scope, roster.AllMachines) and peer_texts else None)
         if isinstance(membership, staff.StaffUnreadable):
             deliveries.append(_producer_failure(membership))
             del here_texts[Producers()]
         elif membership is not None:
             producer_names = {row.current_session: row.name for row in membership.find(kind="producer")}
-        deliveries.extend(_broadcast(sender, here_texts, candidates, scope, producer_names, message_kind, delivery_id))
+        deliveries.extend(_broadcast(sender, here_texts, candidates, scope, producer_names, message_kind, delivery_id,
+                                     retry_only=retry_only))
         for group in here_texts:
             if not any(selects(group, entry, producer_names) for entry in candidates):
                 deliveries.append(Delivery(GroupWithoutMembers(group), "no live session", ""))
@@ -634,14 +666,20 @@ def main(arguments: list[str]) -> int:
     except ValueError as error:
         print(f"broadcast: {error}", file=sys.stderr)
         return 2
-    delivery_id = os.environ.get("BROADCAST_DELIVERY_ID") or uuid4().hex
-    deliveries = _orchestrate(sender, texts, entries, identity, scope, membership, message_kind, delivery_id)
+    supplied_id = os.environ.get("BROADCAST_DELIVERY_ID")
+    peer = bool(os.environ.get("BROADCAST_CLOSING_MACHINES"))
+    retry_only = bool(supplied_id) and (not peer or os.environ.get("BROADCAST_RETRY_ONLY") == "1")
+    delivery_id = supplied_id or uuid4().hex
+    deliveries = _orchestrate(sender, texts, entries, identity, scope, membership, message_kind, delivery_id,
+                              retry_only=retry_only)
     every = report(deliveries)
-    if (not every and not os.environ.get("BROADCAST_CLOSING_MACHINES")
-            and any(delivery.outcome in ("sent", "skipped", "kept", "held") for delivery in deliveries)):
-        command = ["env", f"BROADCAST_DELIVERY_ID={delivery_id}", str(session_send.PYTHON_LAUNCHER),
-                   str(Path(__file__).resolve()), *arguments]
-        print(RETRY_LINE + shlex.join(command))
+    if not every and _all_unreached_retryable(deliveries):
+        if peer:
+            print(PEER_RETRY_PROOF + delivery_id, file=sys.stderr)
+        else:
+            command = ["env", f"BROADCAST_DELIVERY_ID={delivery_id}", str(session_send.PYTHON_LAUNCHER),
+                       str(Path(__file__).resolve()), *arguments]
+            print(RETRY_LINE + shlex.join(command))
     print(f"{sum(delivery.outcome == 'sent' for delivery in deliveries)} sent in {time.monotonic() - started:.0f} s")
     print(ending(texts, scope))
     return 0 if every else 1

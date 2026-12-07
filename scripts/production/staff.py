@@ -803,18 +803,26 @@ class UndatedDeliveryProof:
 
 
 @dataclass(frozen=True)
+class UndatedDeliveryStart:
+    """The attempt has no saved start time."""
+
+
+@dataclass(frozen=True)
 class PendingDelivery:
     token: str
     generation: int
     phase: DeliveryPhase
     proof: DeliveryProof | Literal["unproved"] = "unproved"
     proof_at: datetime | UndatedDeliveryProof = UndatedDeliveryProof()
+    started_at: datetime | UndatedDeliveryStart = field(default_factory=UndatedDeliveryStart, kw_only=True)
 
     def to_json(self) -> dict[str, str | int]:
         fields: dict[str, str | int] = {
             "token": self.token, "owner_generation": self.generation, "phase": self.phase, "proof": self.proof}
         if not isinstance(self.proof_at, UndatedDeliveryProof):
             fields["proof_at"] = self.proof_at.isoformat()
+        if not isinstance(self.started_at, UndatedDeliveryStart):
+            fields["started_at"] = self.started_at.isoformat()
         return fields
 
     def matches(self, other: PendingDelivery) -> bool:
@@ -834,14 +842,22 @@ class PendingDelivery:
                 or (phase == DeliveryPhase.PREPARED and proof != "unproved")):
             raise StaffUnreadable("invalid pending delivery")
         proof_at = fields.get("proof_at")
+        started_at = fields.get("started_at")
+        start: datetime | UndatedDeliveryStart = UndatedDeliveryStart()
+        if started_at is not None:
+            if not isinstance(started_at, str) or phase != DeliveryPhase.STARTED:
+                raise StaffUnreadable("invalid pending delivery start time")
+            start = datetime.fromisoformat(started_at)
+            if start.utcoffset() is None:
+                raise StaffUnreadable("invalid pending delivery start time")
         if proof_at is None:
-            return cls(token, generation, DeliveryPhase(phase), proof)
+            return cls(token, generation, DeliveryPhase(phase), proof, started_at=start)
         if not isinstance(proof_at, str) or proof == "unproved":
             raise StaffUnreadable("invalid pending delivery proof time")
         stamp = datetime.fromisoformat(proof_at)
         if stamp.utcoffset() is None:
             raise StaffUnreadable("invalid pending delivery proof time")
-        return cls(token, generation, DeliveryPhase(phase), proof, stamp)
+        return cls(token, generation, DeliveryPhase(phase), proof, stamp, started_at=start)
 
 
 @dataclass(frozen=True)
@@ -1645,6 +1661,9 @@ def _row_lock(key: str) -> tuple[Path, str]:
     return _file().parent / "rows" / f"{key}.lock", "STAFF_ROW_FD_" + key
 
 
+_row_in_operation: ContextVar[StaffRow] = ContextVar("_row_in_operation")
+
+
 @contextmanager
 def row_operation(reference: str) -> Generator[None]:
     """Lock one staff row across lifecycle commands and inherited children."""
@@ -1660,7 +1679,11 @@ def row_operation(reference: str) -> Generator[None]:
         yield
         return
     with slot_operation(str(row.id), row.name):
-        yield
+        observation = _row_in_operation.set(row)
+        try:
+            yield
+        finally:
+            _row_in_operation.reset(observation)
 
 
 def _holder_fields() -> dict[str, object]:
@@ -3155,8 +3178,13 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
     """Admit the identity and its location in the same owner transaction."""
     if kind == "session":
         raise StaffRefused("use create-session to admit a session")
-    if kind == "producer" and runtime_id and producer_start == "probe":
-        producer_start = _producer_start(runtime_id)
+    test_producer = False
+    if kind == "producer":
+        from scripts.production.development_roles import is_test_role
+
+        test_producer = is_test_role(name)
+        if test_producer and runtime_id and producer_start == "probe":
+            producer_start = _producer_start(runtime_id)
     if not is_owner():
         arguments = ["ensure", kind, f"--name={name}", f"--runtime-id={runtime_id}"]
         if unit_type is not None:
@@ -3170,7 +3198,7 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
             arguments.extend(("--doc", doc.machine, str(doc.path), "live" if isinstance(doc, LiveDoc) else "wrapped"))
         if isinstance(showrunner_log, ShowrunnerLog):
             arguments.append(f"--showrunner-log={showrunner_log.path.as_posix()}")
-        if kind == "producer":
+        if test_producer:
             proof = producer_start.encode() if isinstance(producer_start, NativeOwnerStart) else ""
             arguments.append(f"--producer-start={proof}")
         if recover_committed:
@@ -3210,18 +3238,24 @@ def create_session(name: str, identity: str, folder: SessionLaunchFolder, home: 
 def remote_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
                           home: SessionHome) -> StaffRow:
     """Ask the staff owner to admit a producer clone."""
-    started = _producer_start(identity)
+    from scripts.production.development_roles import is_test_role
+
+    started = _producer_start(identity) if is_test_role(name) else UNPROVED_NATIVE_START
     proof = started.encode() if isinstance(started, NativeOwnerStart) else ""
     return _remote_row(["create-producer-clone", identity, f"--name={name}", "--clone-of", clone_of.source,
                         "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path),
-                        f"--producer-start={proof}"])
+                        *([f"--producer-start={proof}"] if proof else [])])
 
 
 def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
                          home: SessionHome) -> StaffRow:
     """Admit a producer clone in one staff write."""
+    from scripts.production.development_roles import is_test_role
+
     start = _clone_start.get()
-    if start == "probe":
+    if not is_test_role(name):
+        start = UNPROVED_NATIVE_START
+    elif start == "probe":
         start = _producer_start(identity)
 
     def edit(rows: list[StaffRow]) -> StaffRow:
@@ -3355,6 +3389,9 @@ def _check_owner_version(row: StaffRow, expected: StaffRow) -> None:
 
 
 def _check_handoff_owner(row: StaffRow, expected: StaffRow | None) -> None:
+    if (expected is None and isinstance(row.ownership, LegacyOwnership)
+            and not any(key in row.unknown_fields for key in OWNERSHIP_FIELDS)):
+        return
     current = _resolve_owner(row, row.id)
     if isinstance(current, OwnerUnproved):
         raise StaffRefused(current.reason)
@@ -3390,7 +3427,11 @@ def require_current_owner(owner: StaffOwner) -> None:
 def delivery_recorded(staff_id: StaffId, delivery_id: str) -> bool:
     """Check a delivery ID before trying any owner of the same staff member."""
     row = authority_snapshot().by_id(staff_id)
-    return row is not None and delivery_id in row.delivery_receipts
+    if row is None:
+        return False
+    receipt = row.delivery_receipts.get(delivery_id)
+    return (receipt is not None and not isinstance(receipt, UndatedDeliveryReceipt)
+            and receipt >= _delivery_cutoff(datetime.now(timezone.utc)))
 
 
 def _remote_owner_write(action: str, row: StaffRow, fields: dict[str, object]) -> object:
@@ -3441,7 +3482,15 @@ def reserve_delivery(owner: StaffOwner, delivery_id: str) -> DeliveryReservation
         return DeliveryPending(reservation) if reservation.attempt.phase == DeliveryPhase.STARTED else reservation
 
     def edit(rows: list[StaffRow]) -> DeliveryReservation | DeliveryPending | DeliveryRecorded:
+        from scripts.production.development_roles import is_test_role
+
         row = _required(rows, owner.staff_id)
+        if not is_test_role(row.name):
+            raise StaffRefused(f"{row.id}: no active owner proof")
+        position = rows.index(row)
+        if row.delivery_receipts or row.pending_deliveries:
+            row = _retain_deliveries(row, datetime.now(timezone.utc))
+            rows[position] = row
         if delivery_id in row.delivery_receipts:
             return DeliveryRecorded()
         previous = row.pending_deliveries.get(delivery_id)
@@ -3449,7 +3498,7 @@ def reserve_delivery(owner: StaffOwner, delivery_id: str) -> DeliveryReservation
             return DeliveryPending(DeliveryReservation(row.id, delivery_id, previous))
         _check_current_owner(row, owner)
         attempt = PendingDelivery(uuid4().hex, owner.generation, DeliveryPhase.PREPARED)
-        rows[rows.index(row)] = replace(row, pending_deliveries={**row.pending_deliveries, delivery_id: attempt})
+        rows[position] = replace(row, pending_deliveries={**row.pending_deliveries, delivery_id: attempt})
         return DeliveryReservation(row.id, delivery_id, attempt)
 
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
@@ -3468,7 +3517,7 @@ def start_delivery(reservation: DeliveryReservation) -> bool:
         if (attempt is None or attempt.phase != DeliveryPhase.PREPARED or attempt != reservation.attempt
                 or not isinstance(owner, StaffOwner) or owner.generation != attempt.generation):
             return False
-        started = replace(attempt, phase=DeliveryPhase.STARTED)
+        started = replace(attempt, phase=DeliveryPhase.STARTED, started_at=datetime.now(timezone.utc))
         rows[rows.index(row)] = replace(row, pending_deliveries={**row.pending_deliveries, delivery_id: started})
         return True
 
@@ -3499,19 +3548,28 @@ def mark_delivery_proof(reservation: DeliveryReservation, proof: DeliveryProof) 
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
 
 
-def _accept_delivery(row: StaffRow, delivery_id: str, proof_at: datetime | UndatedDeliveryProof) -> StaffRow:
+def _delivery_cutoff(now: datetime) -> datetime:
     from scripts.lib import conf
 
     days = conf.read("staff").number("delivery_receipt_days")
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(days=days)
+    return now - timedelta(days=days)
+
+
+def _retain_deliveries(row: StaffRow, now: datetime) -> StaffRow:
+    cutoff = _delivery_cutoff(now)
     receipts = {
-        key: now if isinstance(date, UndatedDeliveryReceipt) else date
+        key: date
         for key, date in row.delivery_receipts.items()
-        if isinstance(date, UndatedDeliveryReceipt) or date >= cutoff
+        if not isinstance(date, UndatedDeliveryReceipt) and date >= cutoff
     }
-    receipts[delivery_id] = now if isinstance(proof_at, UndatedDeliveryProof) else proof_at
-    return replace(row, delivery_receipts=receipts)
+    pending = dict(row.pending_deliveries)
+    for key, attempt in row.pending_deliveries.items():
+        if attempt.phase == DeliveryPhase.STARTED and attempt.proof == "unproved":
+            if isinstance(attempt.started_at, UndatedDeliveryStart):
+                pending[key] = replace(attempt, started_at=now)
+            elif attempt.started_at < cutoff:
+                del pending[key]
+    return replace(row, delivery_receipts=receipts, pending_deliveries=pending)
 
 
 def _settle_delivery(reservation: DeliveryReservation, *, accepted: bool) -> bool:
@@ -3531,8 +3589,13 @@ def _settle_delivery(reservation: DeliveryReservation, *, accepted: bool) -> boo
             return False
         pending = dict(row.pending_deliveries)
         del pending[delivery_id]
-        updated = _accept_delivery(row, delivery_id, attempt.proof_at) if accepted else row
-        rows[rows.index(row)] = replace(updated, pending_deliveries=pending)
+        updated = replace(row, pending_deliveries=pending)
+        if accepted:
+            now = datetime.now(timezone.utc)
+            receipt = now if isinstance(attempt.proof_at, UndatedDeliveryProof) else attempt.proof_at
+            updated = _retain_deliveries(replace(updated, delivery_receipts={**row.delivery_receipts,
+                                                                          delivery_id: receipt}), now)
+        rows[rows.index(row)] = updated
         return True
 
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
@@ -3548,30 +3611,11 @@ def release_delivery(reservation: DeliveryReservation) -> bool:
     return _settle_delivery(reservation, accepted=False)
 
 
-def record_delivery(owner: StaffOwner, delivery_id: str) -> bool:
-    """Record confirmed acceptance even if a handoff has changed the route."""
-    if not is_owner():
-        return _remote_owner_write("delivery", owner.row, {"delivery_id": delivery_id}) is True
-
-    def edit(rows: list[StaffRow]) -> bool:
-        row = _required(rows, owner.staff_id)
-        if delivery_id in row.delivery_receipts or delivery_id in row.pending_deliveries:
-            return False
-        accepted = owner.row.ownership
-        current = row.ownership
-        if (accepted != RecordedOwnership(owner.generation, owner.family, owner.host)
-                or not isinstance(current, RecordedOwnership) or current.generation < owner.generation
-                or (current.generation == owner.generation
-                    and (row.current_session, current.family, current.host)
-                    != (owner.native_session, owner.family, owner.host))):
-            raise StaffRefused(f"{row.id}: delivery acceptance has no matching owner generation")
-        rows[rows.index(row)] = _accept_delivery(row, delivery_id, datetime.now(timezone.utc))
-        return True
-
-    return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
-
-
 def _with_owner_receipt(row: StaffRow, family: NativeFamily, host: str, started_at: datetime) -> StaffRow:
+    from scripts.production.development_roles import is_test_role
+
+    if not is_test_role(row.name):
+        return row
     receipt = OwnerReceipt(row.id, row.current_session, family, host, started_at)
     if receipt in row.owner_receipts:
         return row
@@ -3655,53 +3699,6 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
     return _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
 
 
-def fence_owner(owner: StaffOwner | OwnerStopped) -> StaffRow:
-    """Fence the expected owner before a transfer."""
-    from scripts.agents import remote
-
-    if isinstance(owner, OwnerStopped):
-        owner = owner.owner
-    if worktree_host(owner.host) != worktree_host(remote.local_machine()):
-        raise StaffRefused(f"{owner.staff_id}: fence the owner on {owner.host}")
-    if not is_owner():
-        return StaffRow.from_json(_remote_owner_write("fence", owner.row, {}))
-    return _write_owner_fence(owner)
-
-
-def _write_owner_fence(owner: StaffOwner) -> StaffRow:
-    def edit(rows: list[StaffRow]) -> StaffRow:
-        row = _required(rows, owner.staff_id)
-        if isinstance(owner.row.exited, Exited) and isinstance(_resolve_owner(row, row.id), OwnerStopped):
-            _check_owner_version(row, owner.row)
-        else:
-            _check_current_owner(row, owner)
-        assert isinstance(row.ownership, RecordedOwnership)
-        changed = replace(row, ownership=replace(row.ownership, fenced=True))
-        rows[rows.index(row)] = changed
-        return changed
-
-    return _transaction(edit)
-
-
-def bind_document_job(owner: StaffOwner, job_id: str, role: DocumentJobRole) -> ActiveDocumentJob:
-    """Save a document job under the worker's proved owner generation."""
-    binding = DocumentJobBinding.from_json({"job_id": job_id, "role": role, "owner_generation": owner.generation})
-    if not is_owner():
-        row = StaffRow.from_json(_remote_owner_write("bind", owner.row, binding.to_json()))
-    else:
-        def edit(rows: list[StaffRow]) -> StaffRow:
-            current = _required(rows, owner.staff_id)
-            _check_current_owner(current, owner)
-            if current.kind != "worker":
-                raise StaffRefused(f"{current.id}: a document job requires a worker")
-            changed = replace(current, job_binding=binding)
-            rows[rows.index(current)] = changed
-            return changed
-
-        row = _record_transaction(lambda rows, pending, cleanup: edit(rows), report_unchanged=False)
-    return ActiveDocumentJob(binding, replace(owner, row=row))
-
-
 def update_current_session(old_session: StaffId, new_session: StaffId, *,
                            home: SessionHome | HomeUnknown = _KEEP_SESSION_HOME,
                            expected_owner: StaffRow | None = None,
@@ -3755,13 +3752,18 @@ def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, fo
                       producer_start: NativeOwnerStart | UnprovedNativeStart | Literal["probe"] = "probe",
                       expected_owner: StaffRow | None = None) -> StaffRow:
     """Give a producer row to a proved conversation: its session, account home and launch folder."""
+    from scripts.production.development_roles import is_test_role
+
     _ = native_id(session)
-    if producer_start == "probe":
-        producer_start = _producer_start(session)
     if not is_owner():
+        if producer_start == "probe":
+            observed = expected_owner if expected_owner is not None else _row_in_operation.get(None)
+            if observed is not None and observed.id == identity and is_test_role(observed.name):
+                producer_start = _producer_start(session)
         proof = producer_start.encode() if isinstance(producer_start, NativeOwnerStart) else ""
         return _remote_handoff(["transfer-producer", identity, session, "--home", str(home.path),
-                                "--machine", folder.machine, "--path", str(folder.path), f"--producer-start={proof}"],
+                                "--machine", folder.machine, "--path", str(folder.path),
+                                *([f"--producer-start={proof}"] if proof else [])],
                                expected_owner)
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
@@ -3770,16 +3772,22 @@ def transfer_producer(identity: StaffId, session: StaffId, home: SessionHome, fo
         _check_handoff_owner(row, expected_owner)
         if any(session in (other.id, other.current_session) for other in rows if other.id != row.id):
             raise StaffRefused(f"{session}: runtime identity already belongs to another member")
+        start = producer_start
+        if start == "probe":
+            start = _producer_start(session) if is_test_role(row.name) else UNPROVED_NATIVE_START
         if (isinstance(row.ownership, RecordedOwnership)
                 and worktree_host(row.ownership.host) != worktree_host(folder.machine)
-                and (not isinstance(producer_start, NativeOwnerStart)
-                     or worktree_host(producer_start.host) != worktree_host(folder.machine))):
+                and (not isinstance(start, NativeOwnerStart)
+                     or worktree_host(start.host) != worktree_host(folder.machine))):
             raise StaffRefused(f"{row.id}: the new owner has no native proof on {folder.machine}")
-        changed = replace(_changed_native_session(row, session, producer_start), home=home,
+        changed = replace(_changed_native_session(row, session, start), home=home,
                           worktree=_keep_location_fields(folder, row.worktree))
-        if (isinstance(row.ownership, LegacyOwnership) and isinstance(producer_start, NativeOwnerStart)
-                and row.current_session != session):
-            changed = _with_owner_receipt(changed, producer_start.family, producer_start.host, producer_start.started_at)
+        if isinstance(row.ownership, LegacyOwnership) and isinstance(start, NativeOwnerStart):
+            has_receipt = row.current_session == session and any(
+                (receipt.native_session, receipt.family, receipt.host) == (session, start.family, start.host)
+                for receipt in row.owner_receipts)
+            if not has_receipt:
+                changed = _with_owner_receipt(changed, start.family, start.host, start.started_at)
         rows[rows.index(row)] = changed
         return changed
     with row_operation(identity):
@@ -3913,6 +3921,11 @@ def rename(staff_id: StaffId, new_name: str, *,
                 require_available_name(new_name, others)
             renamed = replace(row, name=new_name, former_names=former_names, showrunner_log=showrunner_log
                               if isinstance(showrunner_log, ShowrunnerLog) else row.showrunner_log)
+            if row.pending_deliveries:
+                from scripts.production.development_roles import is_test_role
+
+                if not is_test_role(new_name):
+                    renamed = replace(renamed, pending_deliveries={})
             rows[rows.index(row)] = renamed
             return renamed
 
@@ -4140,25 +4153,28 @@ def _record_session_start(identity: StaffId, session: StaffId, started_at: datet
 
 def record_start(proof: ProvedSessionStart) -> None:
     """Record a proved producer start or clear an exit that precedes the start."""
-    from scripts.agents import remote
     from scripts.message import session_records as sessions
 
     with slot_operation(proof.staff_id, str(proof.staff_id)):
         process = proof.process_generation
         if process.start and sessions.process_start(process.pid) == process.start:
             started_at = _session_started_at(process.start)
+            if proof.producer_family == "unproved":
+                _record_session_start(proof.staff_id, proof.native_id, started_at)
+                return
+
+            from scripts.agents import remote
+            from scripts.production.development_roles import is_test_role
+
             row = local_snapshot().by_id(proof.staff_id)
             producer_start = UNPROVED_NATIVE_START
-            if row is not None and row.kind == "producer":
-                if proof.producer_family == "unproved":
-                    producer_start = _producer_start(proof.native_id)
-                else:
-                    producer_start = _producer_start(proof.native_id, process=process)
-                    if isinstance(producer_start, UnprovedNativeStart) or producer_start.family != proof.producer_family:
-                        # Use whole seconds for repeat hooks from this process.
-                        date = started_at.replace(microsecond=0)
-                        producer_start = NativeOwnerStart(proof.producer_family, remote.local_machine(), date)
-                if (isinstance(row.exited, Active) and isinstance(producer_start, NativeOwnerStart)
+            if row is not None and row.kind == "producer" and is_test_role(row.name):
+                producer_start = _producer_start(proof.native_id, process=process)
+                if isinstance(producer_start, UnprovedNativeStart) or producer_start.family != proof.producer_family:
+                    # Use whole seconds for repeat hooks from this process.
+                    date = started_at.replace(microsecond=0)
+                    producer_start = NativeOwnerStart(proof.producer_family, remote.local_machine(), date)
+                if (isinstance(row.exited, Active)
                         and OwnerReceipt(row.id, proof.native_id, producer_start.family,
                                          producer_start.host, producer_start.started_at) in row.owner_receipts):
                     return
@@ -5234,8 +5250,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = hold.add_argument("--hold-write", choices=tuple(HoldWrite), help=argparse.SUPPRESS)
     _ = hold.add_argument("--json", action="store_true")
     owner_write = verbs.add_parser("owner-write", help=argparse.SUPPRESS)
-    _ = owner_write.add_argument("value", choices=("publish", "fence", "bind", "delivery",
-                                                   "reserve-delivery", "start-delivery", "prove-delivery",
+    _ = owner_write.add_argument("value", choices=("publish", "reserve-delivery", "start-delivery", "prove-delivery",
                                                    "confirm-delivery", "release-delivery"))
     _ = owner_write.add_argument("--json", action="store_true")
     start = verbs.add_parser("record-start", help=argparse.SUPPRESS)
@@ -5469,7 +5484,7 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         # The clone admission reads the creation marker, so its code sits above staff.
         admit_clone = cast(Callable[[str, str, ProducerClone, PresentWorktree, SessionHome], StaffRow],
                            import_module("scripts.agents.producer_creation").admit_clone)
-        proof = _clone_start.set(_producer_start_argument(arguments.producer_start))
+        proof = _clone_start.set(_producer_start_argument(arguments.producer_start or ""))
         try:
             return admit_clone(arguments.name, arguments.target, ProducerClone(StaffId(arguments.clone_of)),
                                PresentWorktree(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)))
@@ -5502,7 +5517,7 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return transfer_producer(StaffId(arguments.target), native_id(arguments.new_id),
                                  SessionHome(Path(arguments.home).absolute()),
                                  PresentWorktree(arguments.machine, Path(arguments.path)),
-                                 producer_start=_producer_start_argument(arguments.producer_start),
+                                 producer_start=_producer_start_argument(arguments.producer_start or ""),
                                  expected_owner=StaffRow.from_json(_decode(seed_text))
                                  if arguments.expected_owner_stdin else None)
     if arguments.verb == "set-worktree":
@@ -5608,21 +5623,14 @@ def _owner_write(action: str, value: object) -> StaffRow | bool | str | dict[str
             raise StaffRefused("incomplete native owner proof")
         return publish_owner(expected, native_id(session), family, host, started_at=datetime.fromisoformat(started_at))
     owner = _resolve_owner(expected, expected.id)
-    if action == "fence" and isinstance(owner, (StaffOwner, OwnerStopped)):
-        return _write_owner_fence(owner.owner if isinstance(owner, OwnerStopped) else owner)
     if not isinstance(owner, StaffOwner):
         raise StaffRefused(f"{expected.id}: no active owner proof")
-    if action == "bind":
-        binding = DocumentJobBinding.from_json(fields)
-        return bind_document_job(owner, binding.job_id, binding.role).owner.row
-    if action == "reserve-delivery":
-        result = reserve_delivery(owner, cast(str, fields["delivery_id"]))
-        if isinstance(result, DeliveryPending):
-            return result.reservation.to_json()
-        if isinstance(result, DeliveryRecorded):
-            return "recorded"
-        return result.to_json()
-    return record_delivery(owner, cast(str, fields["delivery_id"]))
+    result = reserve_delivery(owner, cast(str, fields["delivery_id"]))
+    if isinstance(result, DeliveryPending):
+        return result.reservation.to_json()
+    if isinstance(result, DeliveryRecorded):
+        return "recorded"
+    return result.to_json()
 
 
 def _main(arguments: _Arguments) -> int:

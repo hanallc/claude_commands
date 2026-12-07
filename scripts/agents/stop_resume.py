@@ -206,23 +206,29 @@ def code_mode_opening(row: StaffRow, record: StaffSnapshot, folder: Path, home: 
     path = _director_opening_path(row)
 
     def publish(transcript: herdr.SessionTranscript) -> None:
+        from scripts.production.development_roles import is_test_role
+
         identity = staff.native_id(transcript.session_id)
         if identity == row.current_session:
             raise ValueError("Claude returned the old conversation ID")
         fields: dict[str, object] = {"session": identity, "source": row.current_session,
                                      "home": str(transcript.config_dir), "text": text, "since": since.isoformat()}
-        destination = staff.NativeOwnerStart("claude", remote.local_machine(), since)
-        if isinstance(row.ownership, staff.RecordedOwnership):
+        destination = (staff.NativeOwnerStart("claude", remote.local_machine(), since)
+                       if isinstance(row.ownership, staff.RecordedOwnership) and is_test_role(row.name)
+                       else staff.UNPROVED_NATIVE_START)
+        if isinstance(destination, staff.NativeOwnerStart):
             fields["source_owner"] = row.to_json()
             fields["destination_host"] = destination.host
         if isinstance(source_pane, code_mode.TakeoverSourcePane):
             fields["source_pane"] = asdict(source_pane)
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(path, json.dumps(fields) + "\n", new_file_mode=0o600)
-        admitted = staff.update_current_session(row.current_session, identity,
-                                                home=staff.SessionHome(transcript.config_dir.absolute()),
-                                                expected_owner=row if isinstance(row.ownership, staff.RecordedOwnership)
-                                                else None, owner_start=destination)
+        destination_home = staff.SessionHome(transcript.config_dir.absolute())
+        if isinstance(destination, staff.NativeOwnerStart):
+            admitted = staff.update_current_session(row.current_session, identity, home=destination_home,
+                expected_owner=row, owner_start=destination)
+        else:
+            admitted = staff.update_current_session(row.current_session, identity, home=destination_home)
         _ = pane_launch.staff_admitted(admitted)
 
     return herdr.OpeningPrompt(text, herdr.SessionTranscript(home, ""), publish)
@@ -237,11 +243,14 @@ class DirectorTakeoverCursor(herdr.TranscriptCursor):
 def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOpening, live: herdr.LiveConversation,
                              client: herdr.Herdr) -> str:
     """Prove takeover delivery in the new session's pane."""
+    from scripts.production.development_roles import is_test_role
+
     for pid in live.pids:
         place = herdr.herdr_place_of(pid)
         if not isinstance(place, herdr.HerdrPlace) or place.session != client.session:
             continue
-        if isinstance(pending, RecordedDirectorOpening):
+        test_role = is_test_role(row.name)
+        if test_role and isinstance(pending, RecordedDirectorOpening):
             if (pending.source_owner.id != row.id
                     or staff.worktree_host(pending.destination_host) != staff.worktree_host(remote.local_machine())):
                 raise staff.StaffRefused(f"{row.id}: owner changed")
@@ -249,13 +258,15 @@ def confirm_director_opening(row: StaffRow, pending: code_mode.PendingDirectorOp
                 home=staff.SessionHome(pending.home.absolute()), expected_owner=pending.source_owner,
                 owner_start=staff.NativeOwnerStart("claude", pending.destination_host, pending.since),
                 recover_committed=True)
+            if row.current_session != pending.session:
+                _ = pane_launch.staff_admitted(admitted)
         else:
-            if not isinstance(staff.resolve_owner(staff.StaffSnapshot((row,)), row.id), staff.LegacyOwner):
+            if test_role and not isinstance(staff.resolve_owner(staff.StaffSnapshot((row,)), row.id), staff.LegacyOwner):
                 raise staff.StaffRefused(f"{row.id}: owner observation was not supplied")
-            admitted = staff.update_current_session(row.current_session, pending.session,
-                home=staff.SessionHome(pending.home.absolute()))
-        if row.current_session != pending.session:
-            _ = pane_launch.staff_admitted(admitted)
+            if row.current_session != pending.session:
+                admitted = staff.update_current_session(row.current_session, pending.session,
+                    home=staff.SessionHome(pending.home.absolute()))
+                _ = pane_launch.staff_admitted(admitted)
         transcript = herdr.SessionTranscript(pending.home, pending.session)
         cursor = DirectorTakeoverCursor(transcript, pending.since)
         text = script_prompt(pending.text)

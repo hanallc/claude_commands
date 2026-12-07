@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import IO, cast, final, override
 from unittest import mock
 from zoneinfo import ZoneInfo
+from uuid import uuid4
 
 from scripts.production import session_staff, staff, showrunners
 from scripts.production.production_doc import read_production
@@ -382,16 +383,26 @@ class RegistrationTests(RegistrationFixture):
         owner = staff.snapshot().by_id(self.owner_id)
         assert owner is not None
         environment = {key: value for key, value in self.env.items() if key != "CLAUDE_CODE_SESSION_ID"}
-        result = self.run_command("register", env={**environment, "CODEX_THREAD_ID": owner.current_session})
-
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        current = staff.resolve_owner(staff.snapshot(), owner.id)
-        assert isinstance(current, staff.StaffOwner)
-        self.assertEqual(current.native_address, f"codex:{owner.current_session}")
-        self.assertEqual(current.host, remote.local_machine())
-        updates = next(call for call in self.notifier_calls() if call[:2] == ["new", f"showrunner-{owner.id}"])
-        self.assertEqual(updates[updates.index("--to") + 1], f"session:{owner.id}")
-        self.assertIn(["stop", f"showrunner-{owner.id}"], self.notifier_calls())
+        for test_role in (False, True):
+            with self.subTest(test_role=test_role):
+                if test_role:
+                    owner = staff.rename(owner.id, f"i1716-{uuid4().hex[:8]}-1-showrunner")
+                first_call = len(self.notifier_calls())
+                result = self.run_command("register", env={**environment, "CODEX_THREAD_ID": owner.current_session})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                current = staff.resolve_owner(staff.snapshot(), owner.id)
+                calls = self.notifier_calls()[first_call:]
+                updates = next(call for call in calls if call[:2] == ["new", f"showrunner-{owner.id}"])
+                self.assertEqual(updates[updates.index("--to") + 1], f"session:{owner.id}")
+                self.assertIn(["stop", f"showrunner-{owner.id}"], calls)
+                if test_role:
+                    assert isinstance(current, staff.StaffOwner)
+                    self.assertEqual(current.native_address, f"codex:{owner.current_session}")
+                    self.assertEqual(current.host, remote.local_machine())
+                    self.assertEqual(updates[updates.index("--test-role") + 1], owner.name)
+                else:
+                    self.assertEqual(current, staff.LegacyOwner(owner))
+                    self.assertNotIn("--test-role", updates)
 
     def test_register_refuses_dirty_production_doc_without_side_effects(self) -> None:
         with self.doc.open("a", encoding="utf-8") as output:

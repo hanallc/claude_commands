@@ -20,7 +20,7 @@
 
 **Test isolation for every phase.** Give each test member a fresh name and staff ID. Use a distinct `i1716-<run>-<phase>-<name>` prefix. Create its own staff row, private registry, configuration, account state, checkout and work queue. Use test parents and fixture transports on both hosts. Use a private console, List store, timers and message destinations. Refuse a group action, send, stop or write if any target falls outside the test IDs or private paths. Generate histories and pending work from test tasks. Real staff never serve as targets or controls.
 
-**Live access.** These phases use installed services or files: Phase 4; wednesday phases 3 and 4; morticia phases 6, 7 and 8. Phase 4 closes old admissions, retires drained roles and verifies the owner’s live guide. morticia phase 6 verifies both installed decoders before either host publishes new role keys. Other phases use private copies, including their native clients. Limit new role switches and pilot jobs to test IDs.
+**Live access.** These phases use installed services or files: Phase 5; wednesday phases 3 and 4; morticia phases 6, 7 and 8. Phase 5 closes old admissions, retires drained roles and verifies the owner’s live guide. morticia phase 6 verifies both installed decoders before either host publishes new role keys. Other phases use private copies, including their native clients. Limit new role switches and pilot jobs to test IDs.
 
 **Configuration.** List 2399 approves one section for role assignments. The following named members illustrate the syntax. Migration preserves the operator’s actual values.
 
@@ -111,9 +111,72 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 **Ruled out:**
 - Four rare delivery cases (F006, F022, F032, F034) are not fixed here, under the three-round rule; `docs/plans/item1716-plan-pugsley-next.md` holds them.
 
-### Phase 2 — Restore assignments and review artifacts  · status: todo
+### Phase 2 — Keep live roles on the base route  · status: done
 
-**Depends on:** none
+**Depends on:** Phase 1
+
+brain's review of Phase 1 (Dec 7 00:39 EST, shape approved 00:42) found live paths that changed for the roles of today. gomez's `is_test_role` (`scripts/production/development_roles.py`, from gomez `e67b4fc035`) is the one gate.
+
+#### Work Order
+
+**Goal:** Every live role behaves exactly as on the base; the new staff route runs only for test roles.
+
+**Test roles.** A legacy producer, showrunner, unit director and worker beside an `i1716-` test producer, showrunner, unit director and worker, on fixture hosts.
+
+**Spec:**
+
+1. Add `scripts/production/development_roles.py` byte for byte from gomez `e67b4fc035`. `update_registration.py` publishes recorded ownership only when `is_test_role(name)`. A real Codex showrunner registers with `LegacyOwnership`.
+2. `broadcast.py`: print the retry line only when every unreached recipient is a recorded test row with a delivery ID. A legacy recipient gets the base output and one send.
+3. `scripts/hooks/staff_start.py`: the process walk, slot lock, staff reload and `record_start` run only for kind producer and `is_test_role(row.name)`. A live producer Stop hook returns at once, writes nothing and gets no `owner_receipts`.
+4. `herdr.py` `Herdr.prompt`: call `on_submission` before `_prepare_prompt`, as on the base. A refused submission leaves no evidence record.
+5. `send.py` `deliver_codex`: return `Result("failed", queued.reason)` for `QueueFailed`, as on the base. Return `RecipientNotReached` only for a test-role staff delivery that never wrote its request. A Codex account move then queues no second resume message.
+6. `stop_resume.confirm_director_opening`: keep the base condition. Call `update_current_session` and the owner observation only for a test role. A live account move adds no ssh, lock or refusal.
+7. `unit_watchdog.run`: the base early return comes first. Read the staff snapshot after it, and only for test rows.
+8. `notifier.sh`: a legacy timer fire uses the base route and starts no extra process. A test-row owner lookup reads stdout only; stderr is never a target.
+9. `staff.py` `remote_producer_clone` and `transfer_producer`: pass `--producer-start` only when it has a value.
+10. Remove `staff.fence_owner`, `bind_document_job`, `record_delivery`, their `owner-write` subcommands and the unused document-job paths in `turn_end.py` and `notifier.sh`. Phase 5 adds them back with its consumer. Keep the verified address, owner generation and the `staff.py` API that wednesday 5 and morticia 2 use; report any change to the showrunner at once.
+11. A live row never gets a `pending_deliveries` entry, by code. Retention removes accepted receipts and `started`/`unproved` entries older than `delivery_receipt_days`; the next send then goes. Keep the key only if a reader still needs it.
+12. `stall_watch.py`: a new generation's stretch file removes the older generation files of that row.
+13. `update_current_session` accepts a row that awaits legacy removal, as on the base. A forwarded `worker-completion:` notice with no director row goes to the native session, as on the base.
+14. Make `test_mac_recovery_timeout_publishes_the_failure_for_the_next_pass` stable: no 0.2 s limit against a real child.
+15. Fix the docs to match: `docs/as-built/accounts.md`, `docs/as-built/session-notifier.md`, `docs/as-built/staff-accessors.md` and its writer table, `docs/as-built/agent-registry.md`, `commands/showrunner/produce.md:490`. Name each test-role gate this phase adds (file and function) in `docs/as-built/staff-accessors.md`, so gomez phase 5 removes each one.
+
+**Files:**
+
+- `scripts/production/development_roles.py` — impl owns the copied test-role predicate.
+- `scripts/production/update_registration.py` — impl owns the registration gate.
+- `scripts/hooks/staff_start.py` — impl owns the producer Stop hook gate.
+- `scripts/production/staff.py` — impl owns removal of unused writers, producer-start arguments, retention and the legacy removal rule.
+- `scripts/agents/stop_resume.py` — impl owns the director opening condition.
+- `scripts/herdr/herdr.py` — impl owns the base prompt order.
+- `scripts/production/test_session_staff.py` — impl owns staff and Stop hook regression coverage.
+- `docs/as-built/staff-accessors.md` — impl owns the gate list and writer table.
+- `docs/as-built/accounts.md` — impl owns the account move text.
+- `docs/as-built/agent-registry.md` — impl owns the registry text.
+- `commands/showrunner/produce.md` — impl owns the staff address line.
+- `scripts/message/send.py` — test owns the Codex failure result and forwarded completion route.
+- `scripts/production/broadcast.py` — test owns the retry line.
+- `scripts/message/notifier.sh` — test owns the legacy timer route.
+- `scripts/accounts/unit_watchdog.py` — test owns the early return.
+- `scripts/production/stall_watch.py` — test owns stretch file removal.
+- `scripts/herdr/turn_end.py` — test owns removal of the unused document-job path.
+- `docs/as-built/session-notifier.md` — test owns the notifier text.
+- `scripts/message/test_send.py` — test owns send regression coverage.
+- `scripts/production/test_broadcast.py` — test owns the legacy retry test.
+- `scripts/accounts/test_unit_watchdog.py` — test owns watchdog regression coverage.
+
+**Workers:** 2 writers
+
+- `impl` — hub: `scripts/production/staff.py`. Own the files marked impl for the gate, staff writers, hooks and docs.
+- `test` — opens as impl. Own the files marked test for delivery, broadcast, timers and recovery.
+
+**Constraints from prior phases:** Phase 1 shipped recorded ownership, owner receipts and delivery reservations. A legacy row routes as on the base. Keep new imports in the `detached_runs`, `progress_history` and `worker_admission` chains inside functions.
+
+**Acceptance gate:** For each legacy role, prove the base behavior: a partial broadcast with a legacy recipient prints no retry and sends once; a live producer Stop hook run twice writes nothing; a refused `on_submission` leaves no evidence record; `QueueFailed` after a written request in the move prompt gives zero queue copies; `confirm_director_opening` with the session already admitted writes no staff; `unit_watchdog.run` on the other host with the owner not reached returns `[]` at once; a legacy timer fire starts no extra `send.py`; a real-named Codex register keeps `LegacyOwnership`; a live row never gets a `pending_deliveries` entry. Repeat each for a test role and require the Phase 1 behavior. Run the affected gate.
+
+### Phase 3 — Restore assignments and review artifacts  · status: todo
+
+**Depends on:** Phase 2
 **Waits for:** gomez phase 2 on `familyplan-worktree`.
 
 gomez phase 2 supplies the admitted operation, frozen profile and ownership fence.
@@ -157,9 +220,9 @@ gomez phase 2 supplies the admitted operation, frozen profile and ownership fenc
 
 **Acceptance gate:** Restore both native families through assign.sh after removing the original phase directory from the fixture. Use distinct partial and final diffs. Have the ordinary review worker read the delivered path. Verify the final bytes, digest and unique line. Repeat import with the watchdog active. Require original IDs, one pending send, zero accepted-stage sends and zero sends for missing or changed bytes. Restore one delivery in each state and import it again. Require that newer evidence survives, accepted skips, prepared and rejected retry, and started without proof stays pending with zero sends. Check that the restored context holds the summary, where one exists, and the later turns. Put an older fixture marker before the last compaction. Require that the marker is absent from the restored context and the backup payload. Run `./scripts/lib/py -m unittest scripts.backup.test_state_backup scripts.herdr.test_turn_end scripts.direct.test_verify_python_starts scripts.direct.test_verify_wait_holder` and the affected gate.
 
-### Phase 3 — Resolve console owners and attribute usage  · status: todo
+### Phase 4 — Resolve console owners and attribute usage  · status: todo
 
-**Depends on:** Phase 1
+**Depends on:** Phase 1, Phase 2
 
 Phase 1 supplies current staff reach, delivery identity and owner generations.
 
@@ -208,16 +271,16 @@ Phase 1 supplies current staff reach, delivery identity and owner generations.
 - `impl` — hub: `scripts/review_links/change_page.py`. Own the files marked impl for console routes, shared controls and their tests.
 - `test` — opens as impl. Own the files marked test for usage receipts, collection, reporting and their tests.
 
-**Constraints from prior phases:** Phase 1 resolves family, host, native reach and owner generation by staff ID. Keep native addresses scoped to their sessions. Use private numeric receipts to test the writer and both readers before Phase 4 integrates them.
+**Constraints from prior phases:** Phase 1 resolves family, host, native reach and owner generation by staff ID. Keep native addresses scoped to their sessions. Use private numeric receipts to test the writer and both readers before Phase 5 integrates them.
 
 **Acceptance gate:** Deliver and retry one staff action after a switch. File once from a Codex thread on the Mac. Verify one item, original author and current assignee. Check each inventory route, shared control and historical total on desktop and mobile. Verify the Change page reaches the current owner and reopened cards use the new assignee. Verify measured producer, designer and reviewer totals through the reporting command on both hosts. Seal fixture job usage, remove its native store, and collect again after restart. Compare every provider category by job and role with the original measurements. Include an overlapping native scan and peer replay. Require each turn once. Lose the reply of a console action after a switch. Require one delivery and an accurate pending or accepted result with no raw generation shown. Show the result for a fenced, stopped and unproved owner. Import a producer start receipt older than seven days late through both collectors. Require the original role, family and host totals in the reporting command. Run `./scripts/lib/py -m unittest scripts.review_links.test_change_page scripts.review_links.test_new_item scripts.review_links.test_org_chart scripts.review_links.test_serve scripts.review_links.test_list_page_delivery scripts.review_links.test_review_submissions scripts.review_links.test_studio_page scripts.usage.test_usage_report scripts.usage.test_agents_log scripts.usage.test_collect scripts.usage.test_collect_mac` and the affected gate.
 
-### Phase 4 — Replace persistent design sessions with ad hoc jobs  · status: todo
+### Phase 5 — Replace persistent design sessions with ad hoc jobs  · status: todo
 
-**Depends on:** Phase 2, Phase 3
+**Depends on:** Phase 3, Phase 4
 **Waits for:** wednesday phases 5 and 6 on `familyplan-worktree`.
 
-Phase 2 finishes the shared dispatcher, worker, pass recorder and turn-end hook. Its prerequisites supply profile resolution, native launch, permissions and staff publication. Phase 3 supplies the usage receipt writer for both native clients.
+Phase 3 finishes the shared dispatcher, worker, pass recorder and turn-end hook. Its prerequisites supply profile resolution, native launch, permissions and staff publication. Phase 4 supplies the usage receipt writer for both native clients.
 
 #### Work Order
 
@@ -234,9 +297,9 @@ Phase 2 finishes the shared dispatcher, worker, pass recorder and turn-end hook.
 5. Route generic jobs through the configured family, model and effort. Preserve the explicit `/astra_review` requirement for Codex, literal `gpt-6-astra` and `xhigh`. Verify all three before delivery. Exercise both managed and standalone review, including the behavior-review caller. Use the job receipt for completion.
    For standalone consultation, use the private run folder that `/astra_review` creates. See `scripts/astra/astra_review.py:84–88,147–155,249–256`. Reserve a unique folder before dispatch and return its path as the retry handle. Use the host and canonical folder as the consultation request identity. Persist the brief digest and job ID there before native launch. Use `/astra_review --retry RUN` to reopen that folder and reconcile its receipt. Keep `--read` read-only. A new consultation gets a new folder. Reject retry paths outside the runner’s consultation root. This route permits only explicit read-only Astra review.
 6. Before launch, atomically bind the request identity to one job ID. Staff requests use the caller’s staff ID and request ID. Standalone requests use the consultation identity. Save the role, raw profile name, requested paths, input digest, effective profile and launch state. The current launcher allocates a pass ID at `scripts/direct/assign.py:832–834`. Find the saved native launch or its receipt by job ID before any retry. Permit a start only when the journal proves no start occurred. A retry returns its running state or saved result. Refuse changed inputs under either saved identity. Keep the request pending when native state is uncertain. Test concurrent retries and lost launch and completion acknowledgments. Require one job, one native start and one accepted reply.
-7. Start each distinct request from its documents. Record the host, account, checkout, native ID and actual session-store path in the launch receipt. Verify the path selected by the running client. Record any disposable root and any native option that disables persistence. Publish Phase 1’s verified job binding before delivering the prompt. Reuse `bind_document_job` at `scripts/production/staff.py:3686–3702`. For a fresh job, publish its native owner before binding it. For a recorded session change, pass the observed `expected_owner` and an explicit `NativeOwnerStart`. A legacy caller keeps its existing route. Retain its dated role for usage. Retire the active binding with the temporary row. Keep private stores outside ordinary worker history and backups. Capture usage in a separate, nonresumable receipt through Phase 3’s writer. Capture native usage events during the job when the client has no persistent log. On completion or interruption, stop the writer of native session data. Flush final usage under the job ID before removing session data. Remove only job-owned session data and retire the temporary row. Keep the caller’s documents, outcome and usage receipt. Recover unfinished capture and cleanup by job ID after a crash. Publish final cleanup only after usage and store checks agree.
+7. Start each distinct request from its documents. Record the host, account, checkout, native ID and actual session-store path in the launch receipt. Verify the path selected by the running client. Record any disposable root and any native option that disables persistence. Publish Phase 1’s verified job binding before delivering the prompt. Reuse `bind_document_job` at `scripts/production/staff.py:3686–3702`. For a fresh job, publish its native owner before binding it. For a recorded session change, pass the observed `expected_owner` and an explicit `NativeOwnerStart`. A legacy caller keeps its existing route. Retain its dated role for usage. Retire the active binding with the temporary row. Keep private stores outside ordinary worker history and backups. Capture usage in a separate, nonresumable receipt through Phase 4’s writer. Capture native usage events during the job when the client has no persistent log. On completion or interruption, stop the writer of native session data. Flush final usage under the job ID before removing session data. Remove only job-owned session data and retire the temporary row. Keep the caller’s documents, outcome and usage receipt. Recover unfinished capture and cleanup by job ID after a crash. Publish final cleanup only after usage and store checks agree.
 8. On interruption, record the outcome under the same request and job IDs. Record one notice ID for the original caller. Reuse the caller notice at `scripts/herdr/turn_end.py:1592–1615`. Save the reply or interruption outcome durably where the caller can read it. Keep the notice pending until the matching staff receipt proves acceptance. Today `turn_end.py:1556–1578` deletes the notice after a reported acceptance, and `scripts/message/send.py:7126–7129` can return a local skip before staff settlement. A retry returns the saved outcome without a second job or notice. Retry delivery with that ID until the caller acknowledges it. Reconcile that receipt after host or acknowledgment loss. Test interruption and duplicate hook delivery on both native clients. Require one notice, zero automatic replacement jobs and no resumable session. A caller can authorize a new request using the saved documents. Finalize cleanup from the stored launch paths on both completion and interruption. A repeated cleanup preserves the same usage totals.
-9. Close the four delivery cases in `docs/plans/item1716-plan-pugsley-next.md` as that file states them: F006, F032, and F022 with F034. Pass the private job and delivery gates before any live step. Then rehearse the Phase 4 live cutover with private old rows, active jobs and queued messages on both hosts. Stage the new revision separately. Exercise the old edit guard at `scripts/hooks/pre-tool-use-berth.py:89–97` and completion after pane closure at `scripts/herdr/turn_end.py:617–622`. Simulate a host loss and a lost acknowledgment during the drain.
+9. Close the four delivery cases in `docs/plans/item1716-plan-pugsley-next.md` as that file states them: F006, F032, and F022 with F034. Pass the private job and delivery gates before any live step. Then rehearse the Phase 5 live cutover with private old rows, active jobs and queued messages on both hosts. Stage the new revision separately. Exercise the old edit guard at `scripts/hooks/pre-tool-use-berth.py:89–97` and completion after pane closure at `scripts/herdr/turn_end.py:617–622`. Simulate a host loss and a lost acknowledgment during the drain.
 10. Close new legacy admissions on natedev and the Mac under one cutover ID. Fence opens, adoptions, dispatch to existing seats and new queue writes at their authority. The existing `new_open` switch guards new opens at `scripts/astra/design_roles.py:1032–1045`. Confirm both fences before taking the final inventory. Direct new notes to the owning caller. Keep the entire old runtime reachable on both hosts. Bind admitted jobs to its launcher, hooks, imported modules, edit checks, completion, routing and configuration throughout the drain. Preserve their pending records.
 11. Let admitted jobs finish under their old permissions. Reconcile each job, reply, final hook and reservation with its holder. For each queued message ID, verify accepted delivery or a durable handoff acknowledged by the owning caller. Preserve its source, text and disposition. Follow the recorded destination for transferred ownership. Keep both fences and the old runtime if any job, note or host receipt is unresolved.
 12. Require matching cutover receipts from both hosts before activating the replacement or retiring old rows. Each receipt identifies the cutover, revision, closed admissions, completed job IDs and message dispositions. Repeat the inventory under the fence after a restart. Archive briefs, replies, decisions and dispositions with their callers. Retire each drained row by its recorded ID and generation. Enable fresh test jobs first. Keep production staff outside all test cohorts.
@@ -370,7 +433,7 @@ Phase 2 finishes the shared dispatcher, worker, pass recorder and turn-end hook.
 - `impl` — hub: `scripts/direct/assign.py`. Own launch, staff publication, completion, messaging, runtime configuration, the package manifest and the designer brief.
 - `test` — opens as impl. Own fixtures, test modules, tracked commands, guides and generated instruction sources. The verified SDLC owner edits the live guide.
 
-**Constraints from prior phases:** Use wednesday phase 6’s published keys for both roles. Use wednesday phase 5’s native launch and pane publication APIs. Keep the compatible reader available until final cleanup. Use the ordinary dispatch receipt from Phase 2. Use Phase 3’s numeric usage receipt. Give the new roles only their job documents. These are on `familyplan-worktree` before this phase starts: wednesday phases 5 and 6. `worker_admission.py` is in the verify helper import chain. Keep each new import there inside the function that needs it. Keep raw generations and reservation tokens internal. The broadcast sender sees a retry command only when a replay is safe.
+**Constraints from prior phases:** Use wednesday phase 6’s published keys for both roles. Use wednesday phase 5’s native launch and pane publication APIs. Keep the compatible reader available until final cleanup. Use the ordinary dispatch receipt from Phase 3. Use Phase 4’s numeric usage receipt. Give the new roles only their job documents. These are on `familyplan-worktree` before this phase starts: wednesday phases 5 and 6. `worker_admission.py` is in the verify helper import chain. Keep each new import there inside the function that needs it. Keep raw generations and reservation tokens internal. The broadcast sender sees a retry command only when a replay is safe.
 
 **Acceptance gate:** Start each role from each parent on both families. Test the default, `'layout #1'`, and concurrent requests for that name. Verify a later job cannot read a private marker from the first. Retry the unregistered fixture at `scripts/astra/test_astra_review.py:88` from its original folder after a lost acknowledgment. Require one read-only native launch and one saved reply without a caller staff row. Verify a separate folder starts a separate job.
 

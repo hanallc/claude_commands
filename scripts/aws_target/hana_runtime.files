@@ -205,6 +205,7 @@ scripts/message/session_send.py
 scripts/message/sessions.py
 scripts/production/behavior_check.py
 scripts/production/codex_hard_stop.py
+scripts/production/development_roles.py
 scripts/production/gate_modules.py
 scripts/production/hold_registry.py
 scripts/production/production_doc.py

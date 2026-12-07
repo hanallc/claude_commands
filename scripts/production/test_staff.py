@@ -2226,6 +2226,14 @@ class StaffTests(StaffCommandTestCase):
         self.assertIsNone(staff.snapshot().by_worktree("natedev", path))
 
     def test_a_producer_transfer_sets_the_session_home_and_launch_folder_in_one_write(self) -> None:
+        def fence_fixture(row: staff.StaffRow) -> staff.StaffRow:
+            assert isinstance(row.ownership, staff.RecordedOwnership)
+            snapshot = staff.snapshot()
+            fenced = replace(row, ownership=replace(row.ownership, fenced=True))
+            atomic_file.write_text_atomic(self.staff_file, replace(
+                snapshot, rows=tuple(fenced if member.id == row.id else member for member in snapshot.rows)).encode())
+            return fenced
+
         _, unit, _ = self.tree()
         morty = fixture_member("producer", name="morty", doc=staff.LiveDoc("natedev", self.root / "morty/current.md"))
         brain = fixture_member("producer", name="brain")
@@ -2258,7 +2266,7 @@ class StaffTests(StaffCommandTestCase):
             _ = staff.transfer_producer(producer.id, successor, home, destination, producer_start=mac_start,
                                         expected_owner=original)
         self.assertEqual(staff.by_id(producer.id), original)
-        fenced = staff.fence_owner(owner)
+        fenced = fence_fixture(original)
         with self.machine("mac"):
             with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
                 _ = staff.transfer_producer(producer.id, successor, home, destination, producer_start=mac_start,
@@ -2292,9 +2300,7 @@ class StaffTests(StaffCommandTestCase):
         retried = staff.native_id(fixture_runtime_id(f"{prefix}-retry"))
         codex_retry = replace(mac_start, started_at=started + timedelta(minutes=3))
         with self.machine("mac"):
-            active = staff.resolve_owner(staff.StaffSnapshot((resumed,)), resumed.id)
-            assert isinstance(active, staff.StaffOwner)
-            fenced = staff.fence_owner(active)
+            fenced = fence_fixture(resumed)
             with self.assertRaisesRegex(staff.StaffRefused, "owner changed"):
                 _ = staff.ensure("producer", name=producer.name, runtime_id=retried, producer_start=codex_retry,
                                  expected_owner=resumed)
@@ -2313,6 +2319,32 @@ class StaffTests(StaffCommandTestCase):
             with self.assertRaisesRegex(staff.StaffRefused, "incomplete owner proof"):
                 _ = write()
             self.assertEqual(self.staff_file.read_bytes(), before)
+
+    def test_test_producer_transfer_records_a_proved_start_even_on_retry(self) -> None:
+        for host in ("natedev", "mac"):
+            for retry in (False, True):
+                with self.subTest(host=host, retry=retry):
+                    prefix = f"i1716-{uuid4().hex[:8]}-1"
+                    producer = fixture_member("producer", name=f"{prefix}-producer")
+                    started = datetime(2026, 12, 6, tzinfo=timezone.utc)
+                    folder = staff.PresentWorktree(host, self.root / prefix)
+                    home = staff.SessionHome(self.root / ".codex4")
+                    native = staff.native_id(fixture_runtime_id(f"{prefix}-destination"))
+                    with self.machine(host), staff.row_operation(producer.id):
+                        if retry:
+                            _ = staff.transfer_producer(producer.id, native, home, folder,
+                                                        producer_start=staff.UNPROVED_NATIVE_START)
+                            proof = staff.NativeOwnerStart("codex", host, started)
+                        else:
+                            launch = pane_record.launch("w1:p1", native, str(folder.path), {}, ["codex"], kind="codex")
+                            launch["written_at"] = started.isoformat()
+                            pane_record.write("agents", launch)
+                            proof = "probe"
+                        moved = staff.transfer_producer(producer.id, native, home, folder, producer_start=proof)
+                        self.assertEqual(moved.owner_receipts, (staff.OwnerReceipt(producer.id, native, "codex", host, started),))
+                        later_proof = staff.NativeOwnerStart("codex", host, started + timedelta(minutes=1))
+                        self.assertEqual(staff.transfer_producer(producer.id, native, home, folder,
+                                                                producer_start=later_proof), moved)
 
     def test_delivery_receipts_keep_unexpired_ids_after_reload(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf",
@@ -2336,14 +2368,21 @@ class StaffTests(StaffCommandTestCase):
             def now(cls, tz: tzinfo | None = None) -> datetime:
                 return cls.current.astimezone(tz) if tz is not None else cls.current.replace(tzinfo=None)
 
+        def accept(delivery_id: str) -> None:
+            reservation = staff.reserve_delivery(owner, delivery_id)
+            assert isinstance(reservation, staff.DeliveryReservation)
+            self.assertTrue(staff.start_delivery(reservation))
+            self.assertTrue(staff.mark_delivery_proof(reservation, "accepted"))
+            self.assertTrue(staff.confirm_delivery(reservation))
+
         with mock.patch.object(staff, "datetime", ReceiptClock):
-            self.assertTrue(staff.record_delivery(owner, expired))
+            accept(expired)
             old_attempt = staff.reserve_delivery(owner, expired_delayed)
             assert isinstance(old_attempt, staff.DeliveryReservation)
             self.assertTrue(staff.start_delivery(old_attempt))
             self.assertTrue(staff.mark_delivery_proof(old_attempt, "accepted"))
             ReceiptClock.current = recent_at
-            self.assertTrue(staff.record_delivery(owner, recent))
+            accept(recent)
             attempt = staff.reserve_delivery(owner, delayed)
             assert isinstance(attempt, staff.DeliveryReservation)
             self.assertTrue(staff.start_delivery(attempt))
@@ -2353,12 +2392,12 @@ class StaffTests(StaffCommandTestCase):
             self.assertTrue(staff.confirm_delivery(old_attempt))
             self.assertTrue(staff.confirm_delivery(attempt))
             for delivery_id in later_ids:
-                self.assertTrue(staff.record_delivery(owner, delivery_id))
-        saved = staff.by_id(producer.id)
-        assert saved is not None
-        self.assertEqual(saved.delivery_receipts, {recent: recent_at, delayed: recent_at, **dict.fromkeys(later_ids, now)})
-        self.assertFalse(staff.delivery_recorded(producer.id, expired))
-        self.assertTrue(staff.delivery_recorded(producer.id, recent))
+                accept(delivery_id)
+            saved = staff.by_id(producer.id)
+            assert saved is not None
+            self.assertEqual(saved.delivery_receipts, {recent: recent_at, delayed: recent_at, **dict.fromkeys(later_ids, now)})
+            self.assertFalse(staff.delivery_recorded(producer.id, expired))
+            self.assertTrue(staff.delivery_recorded(producer.id, recent))
 
     def test_remote_producer_clone_records_the_source_and_launch_in_one_write(self) -> None:
         started = datetime(2026, 12, 6, tzinfo=timezone.utc)

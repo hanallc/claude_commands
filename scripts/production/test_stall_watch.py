@@ -478,21 +478,44 @@ with open(os.environ['STALL_TEST_RCA_LOG'], 'a') as log:
         row = fixture_member("unit", name=f"{prefix}-unit", parent=parent.id)
         before = datetime.fromtimestamp(START, ZoneInfo("UTC"))
         row = staff.publish_owner(row, row.current_session, "claude", local_machine(), started_at=before)
-        owner = staff.resolve_owner(staff.snapshot(), row.id)
-        assert isinstance(owner, staff.StaffOwner)
         self.state.mkdir(exist_ok=True)
         with mock.patch.object(stall_watch, "STATE_DIR", self.state):
             watch = stall_watch.watched_staff_unit(parent.name, row.name, row)
             stall_watch.save_stretch(watch.stretch_path, stall_watch.Stretch(
                 pane_hash="unchanged", since=START, bump_sent=True, tell_sent=True, reported_status="idle"))
-            fenced = staff.fence_owner(owner)
-            successor = staff.publish_owner(fenced, staff.native_id(fixture_runtime_id(f"{prefix}-successor")),
+            successor = staff.publish_owner(row, staff.native_id(fixture_runtime_id(f"{prefix}-successor")),
                                             "codex", local_machine(), started_at=before)
             next_watch = stall_watch.watched_staff_unit(parent.name, row.name, successor)
             stretch = stall_watch.read_stretch(next_watch.stretch_path, "unchanged", START + 30)
+            stall_watch.save_stretch(next_watch.stretch_path, stretch)
+            self.assertFalse(watch.stretch_path.exists())
         self.assertEqual(stretch["since"], START + 30)
         self.assertFalse(stretch["bump_sent"])
         self.assertFalse(stretch["tell_sent"])
+
+    def test_save_stretch_continues_after_an_old_generation_file_cannot_be_removed(self) -> None:
+        blocked = self.root / "owner.1.json"
+        obsolete = self.root / "owner.2.json"
+        current = self.root / "owner.3.json"
+        blocked.touch()
+        obsolete.touch()
+        stretch = stall_watch.Stretch(pane_hash="idle", since=START, bump_sent=False, tell_sent=False, reported_status="")
+        unlink = Path.unlink
+
+        def remove(path: Path, *, missing_ok: bool = False) -> None:
+            if path == blocked:
+                raise PermissionError("fixture cannot remove the file")
+            unlink(path, missing_ok=missing_ok)
+
+        errors = io.StringIO()
+        with (mock.patch.object(Path, "glob", return_value=iter((blocked, obsolete))),
+              mock.patch.object(Path, "unlink", autospec=True, side_effect=remove), redirect_stderr(errors)):
+            stall_watch.save_stretch(current, stretch)
+        self.assertEqual(json.loads(current.read_text()), stretch)
+        self.assertTrue(blocked.exists())
+        self.assertFalse(obsolete.exists())
+        self.assertIn(str(blocked), errors.getvalue())
+        self.assertIn("fixture cannot remove the file", errors.getvalue())
 
     def configure(self, runners: dict[str, list[str]], *, stall_minutes: int = 5) -> None:
         """Give each showrunner an update timer, a production doc and staff rows for its units. Use the staff name."""

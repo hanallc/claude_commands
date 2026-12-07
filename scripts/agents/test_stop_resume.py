@@ -626,12 +626,8 @@ class StopResumeTests(unittest.TestCase):
                     for argument in ("--resume", "resume", old_identity):
                         self.assertNotIn(argument, world.arguments[1])
                     publication = pane_record.read("agents")
-                    receipt = staff.OwnerReceipt(
-                        old_row.id, staff.native_id(new_identity), configured, remote.local_machine(),
-                        datetime.fromisoformat(publication[world.pane]["written_at"]))
                     self.assertEqual(staff.initial_snapshot().rows, (replace(old_row,
-                        current_session=staff.native_id(new_identity), home=staff.SessionHome(homes[configured]),
-                        owner_receipts=(*old_row.owner_receipts, receipt)),))
+                        current_session=staff.native_id(new_identity), home=staff.SessionHome(homes[configured])),))
                     self.assertNotIn(old_pane, publication)
                     self.assertEqual(publication[world.pane].get("staff_id"), old_row.id)
                     self.assertTrue(publication[world.pane].get("producer_binding", False))
@@ -6664,10 +6660,11 @@ class StopResumeTests(unittest.TestCase):
         current = staff.by_id(row.id)
         assert current is not None
         if state in ("source advanced", "successor advanced"):
-            owner = staff.resolve_owner(staff.StaffSnapshot((current,)), current.id)
-            assert isinstance(owner, staff.StaffOwner)
-            fenced = staff.fence_owner(owner)
-            current = staff.publish_owner(fenced, current.current_session, "claude", host, started_at=began)
+            snapshot = staff.snapshot()
+            assert isinstance(current.ownership, staff.RecordedOwnership)
+            current = replace(current, ownership=replace(current.ownership, generation=current.ownership.generation + 1))
+            atomic_file.write_text_atomic(self.root / "staff.json", replace(
+                snapshot, rows=tuple(current if member.id == current.id else member for member in snapshot.rows)).encode())
         elif legacy_opening:
             current = staff.publish_owner(current, current.current_session, "claude", host, started_at=began)
         pending = stop_resume.pending_director_opening(current)
@@ -6690,6 +6687,43 @@ class StopResumeTests(unittest.TestCase):
             current = replace(source, current_session=replacement, home=staff.SessionHome(home),
                               ownership=replace(ownership, generation=ownership.generation + 1))
         self.assertEqual(staff.by_id(row.id), current)
+
+    def test_confirm_admitted_director_opening_recovers_only_recorded_test_ownership(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:8]}-1"
+        pane = self.entry["pane_id"]
+        home = self.root / ".claude3"
+        host = remote.local_machine()
+        for name, recorded in (("legacy-director", False), (f"{prefix}-director", True)):
+            with (self.subTest(name=name),
+                  patch.dict(os.environ, {"STAFF_FILE": str(self.root / f"{name}.json")})):
+                self.client.prompts.clear()
+                source = self._code_mode_move_director(name)
+                if recorded:
+                    source = staff.publish_owner(source, source.current_session, "claude", host,
+                                                 started_at=datetime.now(timezone.utc))
+                successor = staff.native_id(fixture_runtime_id(f"{name}-takeover"))
+                opening = stop_resume.code_mode_opening(source, staff.initial_snapshot(), self.root, home,
+                                                        code_mode.CodeModeSwitch(home / "source.jsonl"))
+                _ = opening.before_prompt(herdr.SessionTranscript(home, successor))
+                admitted = staff.by_id(source.id)
+                assert admitted is not None
+                self.assertEqual(admitted.current_session, successor)
+                pending = stop_resume.pending_director_opening(admitted)
+                assert isinstance(pending, code_mode.PendingDirectorOpening)
+                with (patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
+                      patch.object(self.client, "composer", return_value=herdr.ComposerInput("")),
+                      patch.object(staff, "update_current_session", wraps=staff.update_current_session) as update):
+                    live = herdr.LiveConversation("claude", (456,))
+                    self.assertEqual(stop_resume.confirm_director_opening(admitted, pending, live, self.client), pane)
+                if recorded:
+                    update.assert_called_once_with(source.current_session, successor,
+                        home=staff.SessionHome(home), expected_owner=source,
+                        owner_start=staff.NativeOwnerStart("claude", host, pending.since), recover_committed=True)
+                else:
+                    update.assert_not_called()
+                    self.assertEqual(admitted.ownership, staff.LegacyOwnership())
+                self.assertEqual(staff.by_id(source.id), admitted)
+                self.assertEqual([(target, prompt.text) for target, prompt in self.client.prompts], [(pane, opening.text)])
 
     def check_paused_move_starts_takeover(self) -> None:
         _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)

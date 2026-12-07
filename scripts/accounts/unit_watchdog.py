@@ -26,6 +26,7 @@ from typing import NotRequired, TypedDict, Protocol, cast
 from scripts.accounts import outage_alerts, role_map
 from scripts.herdr import herdr_types
 from scripts.production import session_staff, showrunners, staff
+from scripts.production.development_roles import is_test_role
 from scripts.whoami import account
 from scripts.agents import stop_results
 from scripts.lib import process_supervisor
@@ -204,8 +205,7 @@ def _write_state(state: dict[str, DownOutage]) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def _sources(report_failure: Callable[[str], None] = lambda _message: None, *,
-             qualified_only: bool = False) -> dict[tuple[str, str], RecoverySource | NoRecovery]:
+def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> dict[tuple[str, str], RecoverySource | NoRecovery]:
     from scripts.accounts import accounts
 
     record = staff.initial_snapshot()
@@ -214,13 +214,17 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None, *,
     for member in staff.active(record, "unit"):
         if not isinstance(member.worktree, staff.PresentWorktree):
             continue
-        parent = record.parent_of(member)
-        production = parent.name if parent is not None else ""
+        test_role = is_test_role(member.name)
+        if not test_role and member.worktree.machine != local_machine():
+            continue
         generation = 0
         family: staff.NativeFamily = "claude"
-        match staff.resolve_owner(record, member.id):
+        parent = record.parent_of(member)
+        production = parent.name if parent is not None else ""
+        ownership = staff.resolve_owner(record, member.id) if test_role else staff.LegacyOwner(member)
+        match ownership:
             case staff.LegacyOwner():
-                if qualified_only or member.worktree.machine != local_machine():
+                if test_role and member.worktree.machine != local_machine():
                     continue
             case staff.StaffOwner() as owner:
                 if staff.worktree_host(owner.host) != staff.worktree_host(local_machine()):
@@ -274,14 +278,15 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
                 return "staff member no longer exists"
             member = current
             identity = member.current_session
-            ownership = staff.resolve_owner(record, member.id)
+            test_role = is_test_role(member.name)
+            ownership = staff.resolve_owner(record, member.id) if test_role else staff.LegacyOwner(member)
             if isinstance(ownership, (staff.OwnerFenced, staff.OwnerStopped, staff.OwnerUnproved)):
                 return ownership.reason
             if isinstance(ownership, staff.StaffOwner):
                 if ownership.generation != generation or staff.worktree_host(ownership.host) != staff.worktree_host(local_machine()):
                     return f"{member.id}: recovery owner changed"
                 staff.require_current_owner(ownership)
-            elif generation:
+            elif generation and test_role:
                 return f"{member.id}: recovery owner proof is unavailable"
             parent = record.parent_of(member)
             if member.kind == "unit" and parent is not None:
@@ -446,21 +451,11 @@ def _recovery_result(job: RecoveryJob, now: datetime) -> RecoveryStillRunning | 
 
 def run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) -> list[str]:
     """Serialize direct calls with the same state lock as the scheduled pass."""
-    qualified_only = not role_map.is_role_map_host()
-    if qualified_only:
-        try:
-            record = staff.initial_snapshot()
-        except staff.StaffUnreadable:
-            return []
-        if not any(isinstance(owner := staff.resolve_owner(record, row.id), staff.StaffOwner)
-                   and staff.worktree_host(owner.host) == staff.worktree_host(local_machine())
-                   for row in staff.active(record, "unit")):
-            return []
-        if exited is not None and not isinstance(staff.resolve_native_owner(record, exited.identity), staff.StaffOwner):
-            exited = None
+    if not role_map.is_role_map_host():
+        return []
     if dry_run:
         with herdr.process_snapshot():
-            return _run(now, dry_run=True, qualified_only=qualified_only)
+            return _run(now, dry_run=True)
     path = _state_file().with_suffix(".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as lock:
@@ -468,7 +463,7 @@ def run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) -> 
         with herdr.process_snapshot():
             token = _recovery_observations.set(cache(_fresh_units))
             try:
-                return _run(now, dry_run=dry_run, exited=exited, qualified_only=qualified_only)
+                return _run(now, dry_run=dry_run, exited=exited)
             finally:
                 _recovery_observations.reset(token)
 
@@ -490,7 +485,7 @@ def _code_revision() -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None, qualified_only: bool = False) -> list[str]:
+def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) -> list[str]:
     """Check local production units, under the watcher's lock."""
     lines: list[str] = []
     runners = showrunners.ShowrunnerDiscovery()
@@ -516,7 +511,7 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None, qu
                 _retain_exit(exited, outage, state)
             elif (outage := state.get(exited.identity)) is not None and "job" in outage:
                 _retain_exit(exited, outage, state)
-        sources = _sources(lines.append, qualified_only=qualified_only)
+        sources = _sources(lines.append)
         runners = showrunners.registered_showrunners()
         observed_at = time.time()
 
