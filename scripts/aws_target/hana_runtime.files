@@ -207,6 +207,7 @@ scripts/production/behavior_check.py
 scripts/production/codex_hard_stop.py
 scripts/production/gate_modules.py
 scripts/production/hold_registry.py
+scripts/production/hold_words.py
 scripts/production/production_doc.py
 scripts/production/production_names.py
 scripts/production/session_labels.py

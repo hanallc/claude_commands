@@ -4334,7 +4334,10 @@ try {
         assert.equal(await evaluate("document.querySelector('#tip').classList.contains('on')"), false);
 
         for (const [reading, waits] of [
-          [readings.macroute_held, [[8100, 'mac', [['natedev','1st','memory'], ['mac','1st','build hold by fixture owner until released — fixture hold']]]]],
+          [readings.macroute_held, [[8100, 'mac', [
+            ['natedev', '1st', 'memory'],
+            ['mac', '1st', "build hold by fixture owner until released — fixture hold | nate's words: not recorded"],
+          ]]]],
           [readings.macroute_hold_fallback, [[8100, 'mac', [['natedev','1st','memory'], ['mac','1st','blocked by fixture owner until released']]]]],
           [readings.macroute_other_repository, [[8100, 'mac', [['natedev','1st','memory'], ['mac','1st','—']]]]],
           [readings.aws_slot_wait, [[8100, 'aws', [['aws','1st','AWS slot']]], [700001, 'aws', [['aws','—','launch']]],

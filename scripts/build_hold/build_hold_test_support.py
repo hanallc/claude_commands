@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextvars import ContextVar
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import AbstractContextManager, redirect_stdout, redirect_stderr
+from datetime import UTC, datetime
 import io
 import json
 import os
@@ -32,15 +33,57 @@ require_checkout(Path(__file__))
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lint.memory_test_support import fake_memory_readings
 from scripts.production.cli_fixture import process_boundary_for_case
+from scripts.production import hold_words
 
 _finish_writers: ContextVar[Callable[[], None] | None] = ContextVar("finish_hold_writers", default=None)
 
 
-def invoke_hold(arguments: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+FIXTURE_QUOTE = "Hold builds for the fixture."
+FIXTURE_SAID_AT = datetime(2026, 10, 1, 15, 30, tzinfo=UTC)
+
+
+def fixture_hold_words() -> hold_words.HoldWords:
+    return hold_words.HoldWords(FIXTURE_QUOTE, Path("/fixture/session.jsonl"), FIXTURE_SAID_AT)
+
+
+def hold_cli_arguments(arguments: list[str]) -> list[str]:
+    if arguments[0] not in {"clear", "drain", "block"} or "--quote" in arguments or "--source" in arguments:
+        return arguments
+    words = fixture_hold_words()
+    return [*arguments, "--quote", words.quote, "--source", str(words.source)]
+
+
+def fixture_words_patch() -> AbstractContextManager[object]:
+    def verify(source: Path, quote: str, now: datetime) -> hold_words.HoldWords:
+        return hold_words.HoldWords(quote, source, min(now, FIXTURE_SAID_AT))
+
+    return mock.patch.object(hold_words, "typed_hold_words", side_effect=verify)
+
+
+FIXTURE_HOLD_CLI = """import runpy
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[2]))
+from scripts.build_hold.build_hold_test_support import fixture_words_patch
+
+sys.argv = sys.argv[1:]
+with fixture_words_patch():
+    runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def fixture_hold_main(arguments: list[str]) -> int:
+    with fixture_words_patch():
+        return build_hold.main(hold_cli_arguments(arguments))
+
+
+def invoke_hold(arguments: list[str], environment: dict[str, str], *,
+                verified: bool = True) -> subprocess.CompletedProcess[str]:
     output, errors = io.StringIO(), io.StringIO()
     with mock.patch.dict(os.environ, environment, clear=True), redirect_stdout(output), redirect_stderr(errors):
         try:
-            status = build_hold.main(arguments)
+            status = fixture_hold_main(arguments) if verified else build_hold.main(arguments)
         except SystemExit as error:
             status = error.code if isinstance(error.code, int) else 0 if error.code is None else 1
     return subprocess.CompletedProcess(["python3", str(SCRIPT), *arguments], status, output.getvalue(), errors.getvalue())

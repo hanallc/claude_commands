@@ -127,6 +127,7 @@ UNSHIPPED_IMPORTS = {
     'lib/unit_runs.py': {'direct/worker_state.py'},
     'lint/memory_admit.py': {'message/unit_labels.py'},
     'mac_test/claim_state.py': {'buildlog/transfer_bytes.py'},
+    'production/hold_words.py': {'production/behavior_request.py'},
     'production/staff.py': {'agents/worker_lifecycle.py', 'agents/remote.py', 'lib/operation_environment.py',
         'accounts/__init__.py', 'accounts/role_map.py', 'message/address.py'},
 }
@@ -282,6 +283,17 @@ class HanaRenderTests(unittest.TestCase):
                 _ = destination.write_bytes(file.content)
                 destination.chmod(file.mode)
             self.assertEqual((runtime / 'runner.py').read_bytes(), entry.read_bytes())
+            decoded = subprocess.run([sys.executable, '-IB', '-c',
+                'import sys; sys.path.insert(0, "."); '
+                + 'from scripts.build_queue import admission_records, snapshot_codec; '
+                + 'record = {"kind": "HomeHeld", "holder": "fps", "purpose": "Phase 3 timing", "words": '
+                + '{"quote": "Hold builds for the render.", "source": "/fixture/session.jsonl", '
+                + '"said_at": "2026-12-07T13:00:00+00:00"}}; '
+                + 'held = snapshot_codec.parse_snapshot_value(record, admission_records.HomeHeld); '
+                + 'print(held.words.quote)'],
+                cwd=runtime, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(decoded.returncode, 0, decoded.stdout + decoded.stderr)
+            self.assertEqual(decoded.stdout, 'Hold builds for the render.\n')
             with self.subTest('Render and read an override'):
                 self.assertEqual((runtime / 'config/build_targets.conf').read_text(), 'loopback.shell_timeout_s=11\n')
                 compiler = checkout / 'compiler-version'
