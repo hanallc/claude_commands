@@ -649,7 +649,7 @@ class MemoryHoverTests(unittest.TestCase):
         guest = next(row for row in fixture.guest_gate_page()["walk"] if row.get("guest_run"))
         reading = {"total": 64, "read_at": 200, "walk": [
             {"name": "gpu", "kind": "cloud", "machine": "hana-gpu", "machine_name": "g6.2xlarge"},
-            {"name": "cpu", "kind": "cloud", "machine": "aws-hana", "machine_name": "—"},
+            {"name": "cpu", "kind": "cloud", "machine": "hana-gpu", "machine_name": "—"},
             {"name": "fixture", "kind": "cloud", "machine": "aws", "machine_name": "Feed value"},
             snapshot_codec.snapshot_value(native), snapshot_codec.snapshot_value(guest)]}
         rendered = self.page_expression("(renderWalk(data), $('walk').innerHTML)", reading, walk=True)
@@ -738,13 +738,13 @@ class MemoryHoverTests(unittest.TestCase):
         guest = {"name": "builder: gate", "unit": "builder", "showrunner": "builds", "queued": True,
                  "started_at": 100, "used": 1, "reserved": 0, "counted": 1, "machine": "mac-linux",
                  "guest_run": {"target": "mac-linux", "attempt": "guest-attempt"},
-                 "targets": ["natedev", "mac-linux", "hana-aws"], "runs_on": "natedev or mac-linux or hana-aws",
+                 "targets": ["natedev", "mac-linux", "hana-gpu"], "runs_on": "natedev or mac-linux or hana-gpu",
                  "title": {"unit": "builder", "step": "gate"}}
         native = {**guest, "name": "builder: mac gate", "machine": "mac", "guest_run": None,
-                  "targets": ["mac", "natedev", "mac-linux", "hana-aws"], "runs_on": "mac or natedev or mac-linux or hana-aws"}
+                  "targets": ["mac", "natedev", "mac-linux", "hana-gpu"], "runs_on": "mac or natedev or mac-linux or hana-gpu"}
         waiting = {"name": "builder: gate", "unit": "builder", "showrunner": "builds", "caller": "test",
                    "since": 100, "need": 1, "title": {"unit": "builder", "step": "test affected"},
-                   "targets": ["natedev", "mac-linux", "hana-aws"]}
+                   "targets": ["natedev", "mac-linux", "hana-gpu"]}
         data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "walk": [row, ci, guest, native], "waiters": [waiting]}
         rendered = cast(list[str], self.page_expression("(()=>{" + setup + "renderWalk(data);"
             + "return [$('walk').innerHTML, ...data.walk.map(row => tooltipHtml('row:'+row.key, data))];})()", data, walk=True))
@@ -781,7 +781,7 @@ class MemoryHoverTests(unittest.TestCase):
         waiting_target = root.find(".//tr[@data-tip='wait:fixture-wait-0']/td[@class='machine']")
         assert waiting_target is not None
         self.assertEqual([(icon.get("class"), icon.get("aria-label"), icon.get("data-machine")) for icon in waiting_target],
-                         [("machine machine-icon dim", name, name) for name in ("natedev", "mac-linux", "hana-aws")])
+                         [("machine machine-icon dim", name, name) for name in ("natedev", "mac-linux", "hana-gpu")])
         # Each machine name in the hover shows in its machine color.
         def machines(*names: str) -> str:
             return " or ".join(f'<span class="machine" data-machine="{name}">{name}</span>' for name in names)
@@ -795,8 +795,8 @@ class MemoryHoverTests(unittest.TestCase):
             return re.findall(r'<span class="machine machine-icon" data-machine="[^"]+"[^>]*role="img" aria-label="([^"]+)">',
                               found.group(1))
 
-        self.assertEqual(target_icons(rendered[3]), ["natedev", "mac-linux", "hana-aws"])
-        self.assertEqual(target_icons(rendered[4]), ["mac", "natedev", "mac-linux", "hana-aws"])
+        self.assertEqual(target_icons(rendered[3]), ["natedev", "mac-linux", "hana-gpu"])
+        self.assertEqual(target_icons(rendered[4]), ["mac", "natedev", "mac-linux", "hana-gpu"])
         self.assertNotIn("Named targets", rendered[3] + rendered[4])
         self.assertEqual(root.findtext(".//div[@data-run='fixture-run-1']//span[@class='name']"), "hana CI")
         self.assertEqual(root.findtext(".//div[@data-run='fixture-run-1']//span[@class='owner']"), "")
@@ -815,7 +815,6 @@ class MemoryHoverTests(unittest.TestCase):
             "mac-linux": ("#machine-apple", "#machine-linux", None),
             "aws": ("#machine-cloud", None, None),
             "claude-aws": ("#machine-cloud", "#machine-linux", None),
-            "hana-aws": ("#machine-cloud", None, "🌸"),
             "hana-gpu": ("#machine-cloud", None, "⚡"),
         }
         self.assertEqual(len(set(forms.values())), len(forms))

@@ -34,7 +34,7 @@ from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
-from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport, SshCommandTransport
+from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
 from scripts.lib import cancellation, conf
 from scripts.lib.display_text import display_field
 from scripts.build_queue.placement import (
@@ -233,22 +233,6 @@ def target_state(target: LocalTarget | SshTarget) -> TargetState:
             setup = hana_placement.gpu_setup(transport)
             if isinstance(setup, hana_placement.HanaStepRefused):
                 return Unreachable(setup.reason)
-        if isinstance(transport, hana_placement.HanaControlTransport):
-            from scripts.build_targets.targets import Free, StateUnreadable, Unreachable
-            from scripts.aws_target import hana_box
-            controller = hana_placement.controller_for(transport, read_only=True)
-            snapshot = controller.inspect()
-            if isinstance(snapshot, hana_placement.HanaLifecycleUnavailable):
-                return StateUnreadable(snapshot.reason)
-            if isinstance(snapshot, hana_placement.HanaUnprovisioned):
-                return Unreachable('Hana is unprovisioned')
-            if isinstance(snapshot, hana_placement.HanaResourcesHeld):
-                return Unreachable('Hana is busy or recovering')
-            if not controller.image_is_current(snapshot.deployment):
-                return Unreachable(hana_box.HANA_IMAGE_STALE)
-            if snapshot.claims or snapshot.state not in (hana_box.Lifecycle.READY, hana_box.Lifecycle.IDLE_STOPPED):
-                return Unreachable('Hana is busy or recovering')
-            return Free()
     return read_target_state(target)
 
 
@@ -547,23 +531,6 @@ def fixed_remote_candidates(
                 policy = hana_placement_adapter.fixed_gpu_step(transport,
                     repository.key if isinstance(repository, eligibility.KnownRepository) else '',
                     package, kind, command, configuration=configuration)
-            destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
-            return (placement.PlacementCandidate(destination, policy, settings),)
-        if isinstance(transport, HanaControlTransport):
-            # Only a Hana control target reads the Hana route.
-            from scripts.aws_target import hana_placement, hana_placement_adapter
-
-            scope = (claim_state.RepositoryScope(repository.name, repository.key)
-                     if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
-            if isinstance(rule, NatedevOnly):
-                policy = placement.FixedExclusion(rule.reason)
-            elif refusal := hana_placement_adapter.fixed_step_refusal(configuration,
-                    repository.key if isinstance(repository, eligibility.KnownRepository) else '', kind):
-                policy = placement.FixedExclusion(refusal)
-            elif command:
-                judgment = hana_placement.classify_command('check' if kind == 'check' else 'clippy', kind, command)
-                if isinstance(judgment, hana_placement.HanaStepRefused):
-                    policy = placement.FixedExclusion('command')
             destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
             return (placement.PlacementCandidate(destination, policy, settings),)
 
@@ -1110,7 +1077,6 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
     from scripts.mac_test import eligibility, mac_test
 
     session = claim_state.submitting_session(session)
-    from scripts.aws_target import hana_placement
     from scripts.build_targets import target_config
 
     settings = conf.read(target.settings) if isinstance(configuration, conf.UseConfiguredValue) else configuration
@@ -1129,28 +1095,6 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
             identity.key if isinstance(identity, eligibility.KnownRepository) else '',
             package, kind, (), configuration=settings)
         return ExcludedTarget(target, policy.reason) if isinstance(policy, FixedExclusion) else EligibleTarget(target)
-    if isinstance(transport, hana_placement.HanaControlTransport):
-        if isinstance(routing, LocalRequired):
-            return ExcludedTarget(target, routing.reason)
-        policy = hana_placement.fixed_policy(transport, str(repo_root), kind)
-        if isinstance(policy, hana_placement.HanaStepRefused):
-            return ExcludedTarget(target, policy.reason)
-        controller = hana_placement.controller_for(transport, read_only=True)
-        snapshot = controller.inspect()
-        if isinstance(snapshot, hana_placement.HanaUnprovisioned):
-            return ExcludedTarget(target, 'unprovisioned')
-        if isinstance(snapshot, hana_placement.HanaLifecycleUnavailable):
-            return ExcludedTarget(target, 'state unreadable')
-        if isinstance(snapshot, hana_placement.HanaResourcesHeld):
-            return ExcludedTarget(target, 'busy')
-        from scripts.aws_target import hana_box
-        if not controller.image_is_current(snapshot.deployment):
-            return ExcludedTarget(target, hana_box.HANA_IMAGE_STALE)
-        if snapshot.claims:
-            return ExcludedTarget(target, 'busy')
-        if snapshot.state not in (hana_box.Lifecycle.READY, hana_box.Lifecycle.IDLE_STOPPED):
-            return ExcludedTarget(target, 'starting' if snapshot.state == hana_box.Lifecycle.STARTING else 'recovery')
-        return EligibleTarget(target)
     if target.platform != "macos":
         reason = routing.reason if isinstance(routing, LocalRequired) else eligibility.LINUX_SSH_OFFLOAD_REFUSED
         return ExcludedTarget(target, reason)
@@ -1172,7 +1116,7 @@ def ssh_target_config(target: SshTarget) -> eligibility.OffloadConfig | Excluded
 
     if target.name == eligibility.MAC_LINUX_TARGET:
         return ExcludedTarget(target, 'The Mac Linux guest requires an exact queue assignment')
-    if isinstance(hana_placement.read_execution_transport(target), (hana_placement.HanaControlTransport, HanaGpuNextestTransport)):
+    if isinstance(hana_placement.read_execution_transport(target), HanaGpuNextestTransport):
         return ExcludedTarget(target, 'Hana requires an exact queue assignment')
 
     return eligibility.read_config(target.settings, target=target.name)
@@ -1402,24 +1346,6 @@ def reserve_assigned(args: CliArguments) -> int:
             and isinstance(transport, SshCommandTransport)):
         print(eligibility.LINUX_SSH_OFFLOAD_REFUSED, file=sys.stderr)
         return 1
-    if isinstance(transport, HanaControlTransport):
-        from scripts.aws_target import hana_placement
-        from scripts.build_queue import placement
-        from scripts.buildlog import store
-        from scripts.lib import process_start
-
-        owner = process_start.process_start(args.pid)
-        if not isinstance(owner, process_start.Started):
-            return 78
-        holder = placement.ClaimHolderIdentity(store.host_name(), args.pid, owner.start)
-        checked = hana_placement.validate_assignment(assignment, holder)
-        if isinstance(checked, hana_placement.HanaClaimRefused):
-            return 1
-        # F1 commits lifecycle demand after this process-bound reservation handoff.
-        identity = claim_state.ClaimIdentity(execution_identity.assigned_claim_id(assignment.episode, assignment.attempt),
-            assignment.episode, assignment.attempt)
-        publish_wait_reservation(args, target, identity, assignment.session)
-        return 0
     from scripts.mac_test import mac_test
 
     paths = mac_test.state_paths(target.name)

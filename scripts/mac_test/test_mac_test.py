@@ -5178,7 +5178,6 @@ class MachineOffOnPurposeTests(unittest.TestCase):
             "BUILD_TARGETS_STATE_DIR": str(self.root / "targets"), "BUILD_HOLD_DIR": str(self.root / "holds")})))
         _ = write_config_fixture(self.root / "mac_test.conf")
         _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
-        _ = write_config_fixture(self.root / "hana_aws.conf")
         since = datetime.fromtimestamp(1000, timezone.utc)
         mac_test.write_block(state / "block.json", mac_test.ActiveMacBlock(
             "hana", "nate closes the Mac", since, since + timedelta(hours=1), mac_test.HolderQueue("hana"),
@@ -5190,7 +5189,7 @@ class MachineOffOnPurposeTests(unittest.TestCase):
         with self.subTest(target="mac-linux"), redirect_stderr(io.StringIO()) as warnings:
             self.assertIs(mac_test.machine_off_on_purpose("mac-linux"), mac_test.MACHINE_IN_USE)
             self.assertEqual(warnings.getvalue(), "")
-        for target in ("natedev", "hana-aws"):
+        for target in ("natedev", "hana-gpu"):
             with self.subTest(target=target):
                 self.assertIs(mac_test.machine_off_on_purpose(target), mac_test.MACHINE_IN_USE)
                 _ = write_config_fixture(self.root / "build_targets.conf", f"enabled.{target}=off\n")
@@ -5203,7 +5202,7 @@ class MachineOffOnPurposeTests(unittest.TestCase):
         _ = (holds / "research").write_text("2026-11-23T00:00:00Z image work\n")
         self.assertEqual(mac_test.machine_off_on_purpose("natedev"),
                          mac_test.OffOnPurpose("research holds it: image work"))
-        self.assertIs(mac_test.machine_off_on_purpose("hana-aws"), mac_test.MACHINE_IN_USE)
+        self.assertIs(mac_test.machine_off_on_purpose("hana-gpu"), mac_test.MACHINE_IN_USE)
         (holds / "research").unlink()
         self.assertIs(mac_test.machine_off_on_purpose("natedev"), mac_test.MACHINE_IN_USE)
         holds.rmdir()
@@ -5218,7 +5217,7 @@ class MachineOffOnPurposeTests(unittest.TestCase):
             _ = write_config_fixture(registry, f"enabled.hana-gpu={value}\n")
             with self.subTest(value=value):
                 self.assertEqual(mac_test.machine_off_on_purpose("hana-gpu"), expected)
-                self.assertIs(mac_test.machine_off_on_purpose("hana-aws"), mac_test.MACHINE_IN_USE)
+                self.assertIs(mac_test.machine_off_on_purpose("natedev"), mac_test.MACHINE_IN_USE)
 
     def off_on_purpose(self, *arguments: str) -> int:
         with mock.patch.object(sys, "argv", ["mac_test.py", "off-on-purpose", *arguments]):

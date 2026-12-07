@@ -77,6 +77,7 @@ class ForYouTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.store.folder),
                                                "REBUILD_NEEDS_DIR": str(self.root / "needs"),
                                                "SHOWRUNNER_STATE_DIR": str(self.root / "production"),
+                                               "STAFF_FILE": str(self.root / "staff.json"),
                                                "NOTIFY_STATE_DIR": str(self.root / "notify"),
                                                "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
                                                "CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}))
@@ -86,6 +87,12 @@ class ForYouTests(unittest.TestCase):
         _ = self.enterContext(patch("scripts.accounts.accounts.role_colors", return_value={}))
         _ = self.enterContext(patch("subprocess.run", side_effect=AssertionError("The reader executed a command.")))
 
+    def file_refusal(self, unit: staff.StaffRow, now: datetime) -> update_registration.QuestionRecord:
+        draft = update_registration.RefusalQuestion(
+            f"{unit.id}/session/reset", "it cannot move the file", "mv old new", "The permission check refused the command.",
+            "The archive needs the file.", (("Move it", "The archive gets the file."), ("Keep it", "The file stays here.")))
+        return update_registration.file_refusal_question(unit, now, draft)
+
     def test_refusal_question_supplies_the_link_until_it_closes(self) -> None:
         owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("owner")), "showrunner", "release", staff.StaffRoot(),
                                current_session=staff.StaffId(fixture_runtime_id("owner-session")))
@@ -94,10 +101,8 @@ class ForYouTests(unittest.TestCase):
                               unit_type=staff.UnitDetails("direct"))
         members = staff.StaffSnapshot((owner, unit))
         now = datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles"))
-        saved = update_registration.file_refusal_question(
-            owner, unit, now, {f"{unit.id}/{unit.current_session}/reset": "Bash git reset --hard"}, ready=True)
-        question = saved.open_question
-        assert isinstance(question, update_registration.QuestionRecord)
+        with patch.object(staff, "snapshot", return_value=members):
+            question = self.file_refusal(unit, now)
         snapshot = for_you.read(self.config, members=members, include_running_revision=False)
         row, = snapshot.open_rows
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
@@ -105,7 +110,7 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(self.store.list(), ())
         with self.assertRaisesRegex(ValueError, "Answer the question"):
             for_you.clear_card(row.clear_id)
-        update_registration.write_question_record(replace(question, status="closed"))
+        self.assertTrue(update_registration.close_refusal_questions(unit, now))
         self.assertEqual(for_you.read(self.config, members=members, include_running_revision=False).open_rows, ())
 
     def test_unreadable_refusal_source_marks_the_badge_partial(self) -> None:
@@ -114,11 +119,9 @@ class ForYouTests(unittest.TestCase):
         unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("review-unit")), "unit", "report",
                               staff.ReportsTo(owner.id), current_session=staff.StaffId(""),
                               unit_type=staff.UnitDetails("direct"))
-        saved = update_registration.file_refusal_question(
-            owner, unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")),
-            {f"{unit.id}/session/reset": "- The permission check refused the tool."}, ready=True)
-        question = saved.open_question
-        assert isinstance(question, update_registration.QuestionRecord)
+        members = staff.StaffSnapshot((owner, unit))
+        with patch.object(staff, "snapshot", return_value=members):
+            question = self.file_refusal(unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
         unreadable = question.path.parent.parent.parent / "second-owner" / "questions"
         unreadable.mkdir(parents=True)
         damaged = unreadable / "question-second-refusal-damaged.md"
