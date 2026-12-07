@@ -539,13 +539,19 @@ class CodexHookInstallerTests(unittest.TestCase):
     def test_private_installer_refuses_live_account_homes(self) -> None:
         _ = self.environment.pop("HELD_DESIGN_TEST_ROOT", None)
         selected_claude = self.root / "custom-claude"
+        login_home = self.root / "login"
+        login_home.mkdir()
         self.environment["CLAUDE_CONFIG_DIR"] = str(selected_claude)
         audit_home_reads = """
+import pwd
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from scripts.hooks import codex_hooks
 
 root = Path(sys.argv.pop(1))
+login_home = sys.argv.pop(1)
+pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=login_home)
 def require_fixture_paths(event, arguments):
     if event in ('os.listdir', 'os.scandir', 'os.readlink', 'pathlib.Path.glob'):
         path = Path(arguments[0])
@@ -562,17 +568,20 @@ raise SystemExit(codex_hooks.main())
             ("install-claude", self.home / ".claude"),
             ("install-claude", self.home / ".claude42"),
             ("install-claude", selected_claude),
+            ("install", login_home / ".codex"),
+            ("install", login_home / ".codex42"),
+            ("install-claude", login_home / ".claude"),
         ):
             with self.subTest(action=action, home=home):
                 home.mkdir(exist_ok=True)
                 settings = home / ("hooks.json" if action == "install" else "settings.json")
                 original = b'{"hooks": {}}\n'
                 _ = settings.write_bytes(original)
-                alias = self.root / f"alternate-{action}-{home.name}"
+                alias = self.root / f"alternate-{action}-{home.parent.name}-{home.name}"
                 alias.symlink_to(home, target_is_directory=True)
                 for destination in (home, alias):
                     result = subprocess.run(
-                        [sys.executable, "-c", audit_home_reads, str(self.root.resolve()),
+                        [sys.executable, "-c", audit_home_reads, str(self.root.resolve()), str(login_home),
                          action, "--private-role-home", str(destination)],
                         env=self.environment, capture_output=True, text=True, check=False,
                         timeout=TEST_HANG_GUARD_SECS,
@@ -618,6 +627,15 @@ raise SystemExit(codex_hooks.main())
                                      text=True, env=unbound_env, input="{",
                                      timeout=TEST_HANG_GUARD_SECS, check=False)
             self.assertEqual((unbound.returncode, unbound.stdout, unbound.stderr), (0, "", ""))
+            account = {"CLAUDE_CONFIG_DIR": str(self.root / "claude-home")} if family == "claude" else {
+                "CODEX_HOME": str(self.codex_home)}
+            missing_role = subprocess.run(["sh", "-c", "exec " + command], cwd=self.root, capture_output=True,
+                text=True, env={**unbound_env, **account}, input=json.dumps({"hook_event_name": "PreToolUse",
+                    "tool_name": "Read", "tool_input": {}}), timeout=TEST_HANG_GUARD_SECS, check=False)
+            self.assertEqual((missing_role.returncode, missing_role.stderr), (0, ""))
+            denial = cast(dict[str, dict[str, str]], json.loads(missing_role.stdout))["hookSpecificOutput"]
+            self.assertEqual(denial["permissionDecision"], "deny")
+            self.assertEqual(denial["permissionDecisionReason"], "The held design role is unproved.")
             for role in ("designer", "reviewer"):
                 env = {"HELD_DESIGN_ROLE": role, "HELD_DESIGN_ID": "", "DESIGN_BINDING_GENERATION": ""}
                 for tool in ("Read", "Write"):
@@ -958,6 +976,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         for command, denied in (
             ("git stash list", True),
             (["env", "GIT_OPTIONAL_LOCKS=0", "git", "-C", str(self.root), "stash", "list"], True),
+            ("git stash '", True),
             ("echo 'git stash list'", False),
         ):
             with self.subTest(command=command):

@@ -1363,9 +1363,22 @@ def _install_private_agents(path: Path) -> None:
         write_text_atomic(path, prefix + PRIVATE_ROLE_INSTRUCTIONS)
 
 
-def _refuse_live_role_home(destination: Path) -> None:
+def refuse_live_role_home(destination: Path) -> None:
+    """Protect the login account and the homes selected by the environment."""
+    import pwd
+
     home = Path(_home()).resolve()
     resolved = destination.resolve()
+    try:
+        login_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError as error:
+        raise HookError("cannot determine the login home") from error
+    for base in {login_home, login_home.resolve()}:
+        for candidate in (destination.absolute(), resolved):
+            if candidate.is_relative_to(base):
+                parts = candidate.relative_to(base).parts
+                if parts and re.fullmatch(r"\.(claude|codex)[0-9]*", parts[0]):
+                    raise HookError(f"{destination}: private role settings cannot use a live account home")
     fixture_root = os.environ.get("HELD_DESIGN_TEST_ROOT")
     root = Path(fixture_root).resolve() if fixture_root else home
     fixture = root in home.parents and resolved.is_relative_to(root)
@@ -1388,9 +1401,25 @@ def _refuse_live_role_home(destination: Path) -> None:
         raise HookError(f"{destination}: private role settings cannot use a live account home")
 
 
+def _registered_private_role_tool(family: Literal["claude", "codex"]) -> bool:
+    if family == "codex":
+        path = Path(_codex_home()) / "hooks.json"
+    else:
+        home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(_home(), ".claude")
+        path = Path(home) / "settings.json"
+    hook = CodexHook("role-tool", PythonHookScript("codex_hooks.py", ("role-tool", family)),
+                     "PreToolUse", matcher="*")
+    try:
+        document = _object(cast(object, json.loads(path.read_text(encoding="utf-8"))), str(path))
+        groups = _object(document.get("hooks"), f"{path} hooks").get(hook.event)
+    except (HookError, OSError, ValueError):
+        return False
+    return isinstance(groups, list) and any(_managed_handlers(group, hook) for group in cast(list[object], groups))
+
+
 def _run(action: str, private_home: Path | None = None, *, check_workspace: bool = False) -> int:
     if private_home is not None:
-        _refuse_live_role_home(private_home)
+        refuse_live_role_home(private_home)
         paths = ("settings.json",) if action == "install-claude" else ("hooks.json", "config.toml", "AGENTS.md")
         for name in paths:
             path = private_home / name
@@ -1424,7 +1453,7 @@ def main() -> int:
     if len(sys.argv) == 3 and sys.argv[1] == "role-tool":
         family = sys.argv[2]
         if family in ("claude", "codex"):
-            if "HELD_DESIGN_ROLE" not in os.environ:
+            if "HELD_DESIGN_ROLE" not in os.environ and not _registered_private_role_tool(family):
                 return 0
             from scripts.hooks.hook_dispatch import role_tool
 

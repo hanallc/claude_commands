@@ -33,7 +33,6 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, Literal, cast, final
 
 from scripts.accounts import role_map
-from scripts.astra.design_roles import DESIGN_GENERATION_ENV
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr import herdr_types
 from scripts.lib import conf, file_lock, models_registry, nix_env, unit_runs
@@ -64,6 +63,7 @@ CLAUDE_REVIEW_ARGUMENTS = ("--tools", CLAUDE_REVIEW_TOOLS, "--mcp-config", CLAUD
 CLAUDE_DESIGN_ARGUMENTS = ("--tools", "Read,Grep,Glob,Edit,Write", "--mcp-config", CLAUDE_REVIEW_MCP, "--strict-mcp-config")
 DESIGN_ID_ENV = "HELD_DESIGN_ID"
 DESIGN_ROLE_ENV = "HELD_DESIGN_ROLE"
+DESIGN_GENERATION_ENV = "DESIGN_BINDING_GENERATION"
 
 
 class OrdinaryWorkerOwner(Enum):
@@ -1735,7 +1735,7 @@ def native_role_tool_denial(payload: dict[str, object], family: Literal["claude"
     """Check tool access for a held design role before the native tool runs."""
     role = os.environ.get(DESIGN_ROLE_ENV)
     if role is None:
-        return ""
+        return "The held design role is unproved."
     tool = payload.get("tool_name")
     if tool in ("Read", "Grep", "Glob", "read_file", "list_dir", "grep_files"):
         return ""
