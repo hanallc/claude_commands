@@ -967,6 +967,19 @@ class GateModuleKeyTests(unittest.TestCase):
         gate.keep_gate_module_keys(repo, checked, profile, jobs[:1], candidate=tree, watch=watch)
         self.assertNotIn("input_key", first)
 
+    def test_a_checkout_that_hides_tracked_edits_cannot_reuse_a_pass(self) -> None:
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = gate.checked_git(repo, "init", "-q")
+        source = repo / "tracked"
+        _ = source.write_text("original\n")
+        _ = gate.checked_git(repo, "add", source.name)
+        self.assertTrue(gate.checkout_checks_all_tracked_files(repo))
+        for setting in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(setting=setting):
+                _ = gate.checked_git(repo, "update-index", "--" + setting, source.name)
+                self.assertFalse(gate.checkout_checks_all_tracked_files(repo))
+                _ = gate.checked_git(repo, "update-index", "--no-" + setting, source.name)
+
 
 class DirectGatePlacementTests(unittest.TestCase):
     def checkout(self, folder: str) -> Path:

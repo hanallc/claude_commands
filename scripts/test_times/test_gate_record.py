@@ -84,12 +84,14 @@ class GateRecordTests(unittest.TestCase):
                 ("c", 8, 0, 0, "full", 30), ("d", 8, 1, 0, "full", 1000),
                 ("e", 16, 0, 0, "full", 1000), ("f", 8, 0, 1, "full", 1000),
                 ("g", 8, 0, 0, "affected", 1000), ("h", 8, 0, 0, "reused", 1000),
-                ("i", 8, 0, 0, "subset", 1)]
+                ("i", 8, 0, 0, "subset", 1), ("mixed", 8, 0, 0, "full", 1)]
         for identity, vcpus, status, aborted, selection, seconds in rows:
             connection.execute("""INSERT INTO gate_runs
                 (id, started_at, step, vcpus, status, aborted, selection, wall_s, max_jobs, modules_run)
                 VALUES (?, ?, 'gate', ?, ?, ?, ?, ?, 2, 1)""",
                 (identity, identity, vcpus, status, aborted, selection, seconds)).close()
+        connection.execute("""INSERT INTO gate_reused_modules (run_id, suite, module, source_run)
+                            VALUES ('mixed', 'lib', 'test_a.py', 'a')""").close()
         self.assertEqual(gate_record.history_time_limit(connection, 8, (), 2, False), gate_record.GateTimeLimit(40))
         self.assertIsInstance(gate_record.history_time_limit(connection, 4, (), 2, False), gate_record.NoGateTimeLimit)
         for run, suite, module, seconds, status in (

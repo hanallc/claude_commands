@@ -97,6 +97,67 @@ class ModuleRun(TypedDict):
     log: str
 
 
+class ReusedModuleRow(TypedDict):
+    suite: str
+    module: str
+    source_run: str
+    input_key: str
+
+
+@dataclass(frozen=True)
+class ReusedModule:
+    suite: str
+    module: str
+    source_run: str
+    input_key: str
+
+    @property
+    def name(self) -> str:
+        return f"{self.suite}/{self.module}"
+
+    @property
+    def path(self) -> str:
+        return f"scripts/{self.name}"
+
+    def row(self) -> ReusedModuleRow:
+        return {"suite": self.suite, "module": self.module, "source_run": self.source_run,
+                "input_key": self.input_key}
+
+
+@dataclass(frozen=True)
+class ModulePass:
+    """The input key and recorded reads from one clean first attempt."""
+
+    module: ReusedModule
+    reads: ModuleReadAudit
+
+    def row(self) -> dict[str, object]:
+        return {**self.module.row(), **self.reads}
+
+
+def reused_module(row: Mapping[str, object]) -> ReusedModule:
+    suite, module, source_run, key = (row.get(field) for field in ("suite", "module", "source_run", "input_key"))
+    if (not isinstance(suite, str) or not isinstance(module, str) or not isinstance(source_run, str)
+            or not isinstance(key, str) or not valid_module_key(key)
+            or not source_run or any(char.isspace() for char in source_run)
+            or "/" in suite or not module.rsplit("/", 1)[-1].startswith("test_") or not module.endswith(".py")
+            or any(part in {"", ".", ".."} or "\x00" in part or "\r" in part or "\n" in part
+                   for part in (suite, *module.split("/")))):
+        raise ValueError("Invalid reused module")
+    return ReusedModule(suite, module, source_run, key)
+
+
+def read_strings(value: object) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in cast(list[object], value)):
+        raise ValueError("Expected a recorded read list")
+    return cast(list[str], value)
+
+
+def module_pass(row: Mapping[str, object]) -> ModulePass:
+    return ModulePass(reused_module(row), {"config_reads": read_strings(row.get("config_reads")),
+                                          "used_reads": read_strings(row.get("used_reads"))})
+
+
 class SuiteRun(TypedDict):
     suite: str
     wall_s: float
@@ -141,6 +202,7 @@ class GateRun(TypedDict):
     suite_folders: NotRequired[list[str]]
     end: NotRequired[GateEnd]
     stopped_on_red: NotRequired[StoppedOnRedRecord]
+    reused_modules: NotRequired[list[ReusedModuleRow]]
     step: str
     dirty_paths: list[str]
     dirty_path_count: int
@@ -935,9 +997,10 @@ def history_time_limit(connection: sqlite3.Connection, vcpus: int, modules: Sequ
     count = conf.read("test_times").whole("slowest.claude_commands.runs")
     if not targeted:
         walls = [float(row[0]) for row in cast(list[tuple[float]], connection.execute(
-            """SELECT wall_s FROM gate_runs
+            """SELECT wall_s FROM gate_runs AS run
                WHERE vcpus = ? AND max_jobs = ? AND status = 0 AND aborted = 0
                  AND selection = 'full' AND step = 'gate' AND wall_s > 0 AND modules_run > 0
+                 AND NOT EXISTS (SELECT 1 FROM gate_reused_modules AS reused WHERE reused.run_id = run.id)
                ORDER BY started_at DESC, id DESC LIMIT ?""", (vcpus, jobs, count)).fetchall())]
         if walls:
             return GateTimeLimit(factor * statistics.median(walls), factor)

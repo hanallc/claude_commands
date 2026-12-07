@@ -482,6 +482,23 @@ def suite(connection: sqlite3.Connection, host: str, folder: str, days: int) -> 
         f"no gate runs recorded for suite {folder}")
 
 
+def run_modules(connection: sqlite3.Connection, run_id: str) -> None:
+    """Show one row per module with its execution or reuse source."""
+    rows = query(connection, """
+        SELECT suite, module, 'run' AS action, '' AS source_run
+        FROM gate_modules WHERE run_id = ? AND (suite, module) != (?, ?)
+        GROUP BY suite, module
+    """, (run_id, *TYPE_CHECK_JOB))
+    if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gate_reused_modules'").fetchone():
+        rows += query(connection, """
+            SELECT suite, module, 'reused' AS action, source_run
+            FROM gate_reused_modules WHERE run_id = ?
+        """, (run_id,))
+    output = [[f"{row['suite']}/{row['module']}", str(row["action"]), str(row["source_run"])] for row in rows]
+    print_table(["module", "action", "source run"], sorted(output), f"no test modules recorded for run {run_id}")
+
+
 def module(connection: sqlite3.Connection, host: str, name: str, runs: int) -> None:
     folder, filename = name.split("/", 1)
     attempts = [ModuleAttempt.from_row(row) for row in query(connection, MODULE_ATTEMPTS_QUERY + """
@@ -787,7 +804,7 @@ def positive(value: str) -> int:
     return number
 
 
-ReportCommand = Literal["top", "suites", "suite", "module", "test", "reds", "trend"]
+ReportCommand = Literal["top", "suites", "suite", "run", "module", "test", "reds", "trend"]
 
 
 @dataclass(init=False)
@@ -816,6 +833,8 @@ def arguments(argv: list[str]) -> ReportRequestArguments:
     suite_parser = subcommands.add_parser("suite", help="show one folder suite")
     _ = suite_parser.add_argument("subject", metavar="folder")
     _ = suite_parser.add_argument("--days", type=positive, default=7)
+    run_parser = subcommands.add_parser("run", help="show executed and reused modules for one gate run")
+    _ = run_parser.add_argument("subject", metavar="run-id")
     module_parser = subcommands.add_parser("module", help="show each execution of one module")
     _ = module_parser.add_argument("subject", metavar="folder/file")
     _ = module_parser.add_argument("--runs", type=positive, default=20)
@@ -845,7 +864,7 @@ def open_report_index() -> sqlite3.Connection:
                                  timeout=index.BUSY_TIMEOUT_MS / 1000)
     _ = connection.execute("PRAGMA query_only = ON")
     try:
-        connection.execute(f"SELECT 1 FROM {', '.join(index.GATE_TABLES)} LIMIT 0").close()
+        connection.execute(f"SELECT 1 FROM {', '.join(index.GATE_TIMING_TABLES)} LIMIT 0").close()
     except BaseException:
         connection.close()
         raise
@@ -927,6 +946,8 @@ def main(argv: list[str] | None = None) -> int:
                 suites(connection, host, request.days)
             case "suite":
                 suite(connection, host, request.subject, request.days)
+            case "run":
+                run_modules(connection, request.subject)
             case "module":
                 module(connection, host, request.subject, request.runs)
             case "test":

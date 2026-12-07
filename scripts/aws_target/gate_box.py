@@ -27,6 +27,22 @@ if TYPE_CHECKING:
     from scripts.test_times import gate_record, module_run
 
 
+def requested_module_passes(request: dict[str, object]) -> tuple[gate_record.ModulePass, ...]:
+    from scripts.aws_target import ledger
+    from scripts.test_times import gate_record
+
+    return (tuple(gate_record.module_pass(row) for row in ledger.rows(request, 'module_passes'))
+            if 'module_passes' in request else ())
+
+
+def reused_module_results(row: dict[str, object]) -> tuple[gate_record.ReusedModule, ...]:
+    from scripts.aws_target import ledger
+    from scripts.test_times import gate_record
+
+    return (tuple(gate_record.reused_module(item) for item in ledger.rows(row, 'reused_modules'))
+            if 'reused_modules' in row else ())
+
+
 def aws_module_tool_profile(repo: Path) -> module_run.ModuleToolProfile | module_run.UnknownModuleInput:
     """Read the AWS tool profile after the guest prepares the gate tools."""
     from scripts.test_times import module_run
@@ -390,6 +406,7 @@ try:
                                         time_limit=gate_runner.gate_record.GateTimeLimit(deadline_s),
                                         module_time_limit_s=links['module_time_limit_s'],
                                         selected=selected,
+                                        module_passes=requested_module_passes(gate_request),
                                         mode=gate_runner.SuiteMode(links['mode']))
             result['history_limit_stopped'] = history_sets_deadline and bool(gate.time_limit_report)
             if recording:
@@ -453,6 +470,7 @@ def run_guest(root: Path, links: dict[str, object], result: dict[str, object]) -
     namespace: dict[str, object] = {
         'root': root, 'links': links, 'result': result, 'log': root / 'gate.log', 'gate_request': request,
         'encode_run': encode_run, 'completion_record': completion_record,
+        'requested_module_passes': requested_module_passes,
     }
     exec(GUEST_TRANSFERS, namespace)
     if request.get('task') == 'paired':
@@ -1210,7 +1228,8 @@ def encode_run(run: object) -> dict[str, object]:
     red_stop = {'stopped_on_red': run.red_stop.record()} if isinstance(run.red_stop, GateStoppedOnRed) else {}
     waiting = ({'deadline_waiting': [item.name for item in run.deadline_waiting]}
                if run.time_limit_report or run.deadline_waiting else {})
-    return {'jobs': jobs, **executions, **red_stop, **waiting,
+    reused = {'reused_modules': [module.row() for module in run.reused_modules]} if run.reused_modules else {}
+    return {'jobs': jobs, **executions, **red_stop, **waiting, **reused,
             'seconds': run.seconds, 'peak_memory_mib': run.peak_memory_mib,
             'tests_reused': run.tests_reused, 'selection_certified': run.selection_certified,
             'time_limit_report': run.time_limit_report}
@@ -1305,6 +1324,11 @@ def decode_run(value: object) -> GateRun:
         jobs = tuple(result for result in jobs if result.name not in waiting)
         executions = tuple(result for result in executions if result.name not in waiting)
     attempted = {result.name for result in (*jobs, *executions)}
+    reused = reused_module_results(row)
+    reused_names = {module.name for module in reused}
+    if (len(reused_names) != len(reused) or reused_names.intersection(attempted)
+            or reused_names.intersection(waiting) or reused_names.intersection(skipped)):
+        raise ValueError('The result has an invalid list of reused modules')
     if waiting and (not row.get('time_limit_report') or attempted.intersection(waiting)):
         raise ValueError('The result has an invalid list of modules at the deadline')
     red_stop: GateStop | GateStoppedOnRed = GateStop.NO_CONFIRMED_RED
@@ -1331,7 +1355,7 @@ def decode_run(value: object) -> GateRun:
                    number(row, 'peak_memory_mib'), row['tests_reused'] is True,
                    row['selection_certified'] is True, executions,
                    report, red_stop=red_stop,
-                   deadline_waiting=tuple(ModuleDidNotRun(name) for name in waiting))
+                   deadline_waiting=tuple(ModuleDidNotRun(name) for name in waiting), reused_modules=reused)
 
 
 def execution_records(value: GateRun) -> list[gate_record.Execution]:
@@ -1370,6 +1394,8 @@ def completion_record(value: object, attempt: str, commit: str, tree: str, host:
             'aborted': False, 'dirty': False, 'dirty_paths': [], 'dirty_path_count': 0,
             'suites': suites, 'modules': modules, 'slow_test_s': gate_record.slow_test_s(),
             'tests_run': sum(module['tests_run'] for module in modules)}
+    if value.reused_modules:
+        entry['reused_modules'] = [module.row() for module in value.reused_modules]
     if isinstance(value.red_stop, GateStoppedOnRed):
         entry['stopped_on_red'] = value.red_stop.record()
         if not value.time_limit_report:

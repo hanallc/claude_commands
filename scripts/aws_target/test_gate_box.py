@@ -50,6 +50,36 @@ def unpack_boot_script(script: str) -> tuple[str, str]:
 
 
 class GateBoxTests(unittest.TestCase):
+    def test_all_reused_result_covers_each_module_and_refuses_changed_proof(self) -> None:
+        modules = tuple(gate_record.ReusedModule("fixture", f"test_{name}.py", "prior-run", "6:" + "a" * 64)
+                        for name in ("one", "two"))
+        run = gate.GateRun((), 1, 0, reused_modules=modules)
+        request: dict[str, object] = {
+            "attempt": "current", "commit": "commit", "tree": "tree",
+            "modules": [module.path for module in modules],
+            "module_passes": [{**module.row(), "used_reads": [], "config_reads": []} for module in modules],
+        }
+        wire = gate_box.encode_run(run)
+        decoded = gate_box.decode_run(wire)
+        self.assertEqual(decoded, run)
+        self.assertCountEqual(decoded.test_module_paths(), [module.path for module in modules])
+        self.assertTrue(decoded.passed)
+        record = gate_box.completion_record(run, "current", "commit", "tree", "box-host", 10, 11, "gate")
+        self.assertEqual(record["modules"], [])
+        self.assertEqual(record["tests_run"], 0)
+        reply: dict[str, object] = {"attempt": "current", "commit": "commit", "tree": "tree",
+                                    "host": "box-host", "verdict": "pass", "gate": wire, "record": record}
+        cloud_gate.validate_result(reply, request)
+        changed = {**modules[0].row(), "input_key": "6:" + "b" * 64}
+        with self.assertRaisesRegex(ValueError, "changed the offered module passes"):
+            cloud_gate.validate_result({**reply, "gate": {**wire, "reused_modules": [changed, modules[1].row()]}},
+                                       request)
+        with self.assertRaisesRegex(ValueError, "record has different reused modules"):
+            cloud_gate.validate_result({**reply, "record": {**record, "reused_modules": []}}, request)
+        duplicate = gate.GateJobResult("fixture", "test_one.py", 0, 1, "")
+        with self.assertRaisesRegex(ValueError, "invalid list of reused modules"):
+            _ = gate_box.decode_run(gate_box.encode_run(gate.GateRun((duplicate,), 1, 0, reused_modules=modules)))
+
     def test_boot_carries_the_controller_source_and_guest_payload_identity(self) -> None:
         links = {"step": "size", "production": "1", "expires": "2000000000"}
         source = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gate_box.py"

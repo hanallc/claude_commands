@@ -509,6 +509,7 @@ class ModuleProgress:
     """Keep the module total and the names of completed test modules."""
     _header = re.compile(r'Runner: ([0-9]{1,9}) modules, whole machine, [0-9]{1,9} CPUs')
     _result = re.compile(r'(.+) exit=(-?[0-9]{1,9}) seconds=([0-9]{1,12}\.[0-9]{1,9})( stopped)?')
+    _reused = re.compile(r'Gate module: (.+) reused from \S+')
 
     def __init__(self) -> None:
         self.total = 0
@@ -521,6 +522,8 @@ class ModuleProgress:
         start = self._header.fullmatch(line)
         if start:
             self.total = int(start[1])
+        elif reused := self._reused.fullmatch(line):
+            self.finished.add(reused[1])
         else:
             result = self._result.fullmatch(line)
             if result and result[1] != '/'.join(gate_record.TYPE_CHECK_JOB):
@@ -2048,6 +2051,15 @@ def validate_run_modules(run: gate.GateRun, request: dict[str, object]) -> None:
     if (len(tests) + len(checks) != len(run.jobs) or len(checks) > (1 if request.get('type_dirs') else 0)
             or len(modules) != len(set(modules)) or set(modules) != set(cast(list[str], request['modules']))):
         raise ValueError('The result has a different module list')
+    if run.reused_modules:
+        offered: set[gate_record.ReusedModule] = {
+            gate_record.reused_module(row) for row in ledger.rows(request, 'module_passes')
+        } if 'module_passes' in request else set()
+        completed = {job.name for job in tests}
+        if (request.get('dirty_paths') or not set(run.reused_modules) <= offered
+                or any(job.kind is gate.GateJobKind.TEST_MODULE and job.name not in completed
+                       for job in run.executions)):
+            raise ValueError('The result changed the offered module passes')
 
 
 def result_record(row: dict[str, object], run: gate.GateRun) -> dict[str, object]:
@@ -2078,10 +2090,13 @@ def validate_result(row: dict[str, object], request: dict[str, object], *, insta
             or record.get('sha') != request['commit'] or record.get('host') != row.get('host')
             or record.get('kind') != 'gate_run' or record.get('status') != int(not run.passed)):
         raise ValueError('The buildlog record differs from the result')
-    if run.unstarted_modules:
-        waiting = {module.name for module in run.unstarted_modules}
-        if any(f"{module.get('suite')}/{module.get('module')}" in waiting for module in ledger.rows(record, 'modules')):
-            raise ValueError('The buildlog record includes a module that did not run')
+    if gate_box.reused_module_results(record) != run.reused_modules:
+        raise ValueError('The buildlog record has different reused modules')
+    no_attempt = {module.name for module in run.unstarted_modules}
+    no_attempt.update(module.name for module in run.reused_modules)
+    if no_attempt and any(f"{module.get('suite')}/{module.get('module')}" in no_attempt
+                          for module in ledger.rows(record, 'modules')):
+        raise ValueError('The buildlog record includes a module that did not run')
 
 
 def _import_already_appended(marker: Path, handle: BinaryIO, destination: Path, record_id: str) -> bool:
@@ -2329,6 +2344,10 @@ def keep_lost_passes(request: dict[str, object], lost_boxes: Sequence[dict[str, 
     open_modules = [module for module in modules if module not in passed]
     if open_modules:
         request['modules'] = open_modules
+        if 'module_passes' in request:
+            remaining = set(open_modules)
+            request['module_passes'] = [row for row in ledger.rows(request, 'module_passes')
+                                        if gate_record.reused_module(row).path in remaining]
     request[LOST_BOXES] = list(lost_boxes)
 
 
@@ -2421,6 +2440,10 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
         # bob, List 643, Dec 1: used reads cost about 14% of the test CPU, so one merge gate each day records them.
         request['record_used_reads'] = True
         print('used reads: this run records them (no green merge gate run yet today)', flush=True)
+    if mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules) and not dirty:
+        proof = gate.recorded_module_passes(modules, store.CLOUD_GATE_PLACE, refresh=False)
+        if proof:
+            request['module_passes'] = [entry.row() for entry in proof]
     return request
 
 
@@ -3108,6 +3131,13 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
         return CloudDeclined(str(error))
     if gate.checked_git(repo, 'rev-parse', 'HEAD') != head:
         return CloudDeclined('The checkout changed during the cloud attempt')
+    if run.reused_modules:
+        try:
+            tree, dirty = working_tree(repo)
+            if tree != request['tree'] or dirty:
+                return CloudDeclined('Module inputs changed during the cloud attempt')
+        except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
+            return CloudDeclined(str(error))
     if isinstance(dispatch, AssignedCloudGate):
         if request.get('placement_claim') != dispatch.binding.claim.claim_id:
             return CloudDeclined('The verdict names a different AWS claim')
@@ -3116,6 +3146,9 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
     import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})
     log = (folder / 'gate.log').read_text()
     print(log, end='', flush=True)
+    if ledger.text(request, 'mode') == gate.SuiteMode.GATE.value and not request.get('split'):
+        for job in kept_jobs(request):
+            print(f'Gate module: {job.name} run', flush=True)
     if not run.passed or any(job.returncode for job in run.executions):
         outcomes = run.module_outcomes()
         if outcomes and outcomes != read_module_outcomes(log):

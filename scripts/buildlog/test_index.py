@@ -583,6 +583,39 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.rows(passes), [])
         self.assertEqual(self.rows("SELECT input_key FROM gate_modules WHERE reuse_evidence = 'unstable'"), [(input_key,)])
 
+    def test_latest_module_pass_uses_the_last_clean_attempt_at_the_requested_place(self) -> None:
+        earlier, latest, cloud = ("6:" + char * 64 for char in "abc")
+        clean: Record = {**gate_run()["modules"][0], "status": 0, "restart": "", "failures": 0,
+                         "tests": [], "config_reads": [], "used_reads": ["first.py"], "reuse_evidence": "clean"}
+        run: Record = {**gate_run(), "kind": "gate_run", "v": 1, "dirty": False}
+        self.write(self.host_file, {**run, "id": "earlier", "modules": [{**clean, "input_key": earlier}]},
+                   {**run, "id": "latest", "started_at": "2026-11-04T12:00:00Z",
+                    "modules": [{**clean, "input_key": latest, "used_reads": ["latest.py"]}]})
+        self.write(self.root / "aws" / self.host_file.name,
+                   {**run, "id": "cloud", "started_at": "2026-11-05T12:00:00Z",
+                    "modules": [{**clean, "input_key": cloud}]})
+        self.assertEqual(index.update(), 3)
+        paths = ["scripts/scripts/test_example.py"]
+        with closing(index.read_only()) as connection:
+            local, = index.latest_module_passes(connection, paths, self.host_file.parent.name)
+            remote, = index.latest_module_passes(connection, paths, "aws")
+        self.assertEqual((local.module.source_run, local.module.input_key, local.reads["used_reads"]),
+                         ("latest", latest, ["latest.py"]))
+        self.assertEqual((remote.module.source_run, remote.module.input_key), ("cloud", cloud))
+
+        store.append_line(self.host_file, {**run, "id": "reused", "modules": [], "reused_modules": [local.module.row()]})
+        self.assertEqual(index.update(), 1)
+        self.assertEqual(self.rows("SELECT modules_run FROM gate_runs WHERE id = 'reused'"), [(0,)])
+        self.assertEqual(self.rows("SELECT source_run FROM gate_reused_modules WHERE run_id = 'reused'"), [("latest",)])
+        self.assertEqual(self.rows("SELECT run_id FROM gate_modules WHERE run_id = 'reused'"), [])
+
+        store.append_line(self.host_file, {**run, "id": "red", "modules": [
+            {**clean, "input_key": earlier, "status": 1, "reuse_evidence": "unstable"}]})
+        self.assertEqual(index.update(), 1)
+        with closing(index.read_only()) as connection:
+            self.assertEqual(index.latest_module_passes(connection, paths, self.host_file.parent.name), ())
+            self.assertEqual(index.latest_module_passes(connection, paths, "aws"), ())
+
     def test_clean_pass_requires_verified_used_reads(self) -> None:
         clean: Record = {**gate_run()["modules"][0], "status": 0, "restart": "", "failures": 0, "tests": [],
                          "config_reads": [], "used_reads_set": "a" * 64,

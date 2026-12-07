@@ -225,6 +225,7 @@ class GateRun:
     coverage: ModuleCoverage = field(default=ModuleCoverage.COMPLETE, kw_only=True)
     red_stop: GateStoppedOnRed | GateStop = field(default=GateStop.NO_CONFIRMED_RED, kw_only=True)
     deadline_waiting: tuple[ModuleDidNotRun, ...] = field(default=(), kw_only=True)
+    reused_modules: tuple[gate_record.ReusedModule, ...] = field(default=(), kw_only=True)
 
     @property
     def unstarted_modules(self) -> tuple[ModuleDidNotRun, ...]:
@@ -235,7 +236,14 @@ class GateRun:
     def test_module_paths(self) -> tuple[str, ...]:
         names = tuple(job.name for job in self.jobs if job.kind is GateJobKind.TEST_MODULE)
         names += tuple(module.name for module in self.unstarted_modules)
+        names += tuple(module.name for module in self.reused_modules)
         return tuple(f"scripts/{name}" for name in names)
+
+    def module_report(self) -> str:
+        outcomes = {job.name: "run" for job in self.jobs if job.kind is GateJobKind.TEST_MODULE}
+        outcomes.update((module.name, f"reused from {module.source_run}") for module in self.reused_modules)
+        outcomes.update((module.name, "did not run") for module in self.unstarted_modules)
+        return "\n".join(f"Gate module: {name} {outcome}" for name, outcome in sorted(outcomes.items()))
 
     def module_outcomes(self) -> dict[str, ModuleOutcome]:
         first_attempt: dict[str, ModuleOutcome] = {}
@@ -264,7 +272,7 @@ class GateRun:
 
     @property
     def passed(self) -> bool:
-        return ((bool(self.jobs) or self.tests_reused or self.selection_certified)
+        return ((bool(self.jobs or self.reused_modules) or self.tests_reused or self.selection_certified)
                 and self.red_stop is GateStop.NO_CONFIRMED_RED
                 and not self.time_limit_report and not self.deadline_waiting
                 and all(job.outcome is ModuleOutcome.PASSED for job in self.jobs))

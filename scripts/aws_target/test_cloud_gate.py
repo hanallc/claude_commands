@@ -3530,6 +3530,15 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                + 'fixture/test_has space.py exit=0 seconds=1.00\n')
         self.assertEqual(cloud_gate.log_progress(log), progress_profile.ProgressCounter('modules', 1, 1))
 
+    def test_progress_counts_reuse_without_keeping_it_as_an_executed_spot_pass(self) -> None:
+        progress = cloud_gate.ModuleProgress()
+        for line in ("Runner: 2 modules, whole machine, 16 CPUs",
+                     "fixture/test_first.py exit=0 seconds=1.00",
+                     "Gate module: fixture/test_second.py reused from source-run"):
+            progress.observe(line)
+        self.assertEqual(progress.counter(), progress_profile.ProgressCounter("modules", 2, 2))
+        self.assertEqual(progress.passed, {"fixture/test_first.py": 1})
+
     def test_module_progress_excludes_the_type_check(self) -> None:
         log = ('Runner: 2 modules, whole machine, 16 CPUs\n'
                + 'fixture/test_one.py exit=0 seconds=1.00\n'
@@ -6939,6 +6948,24 @@ print('200', end='')
         self.assertEqual(output.getvalue(), 'used reads: this run records them (no green merge gate run yet today)\n')
         self.assertNotIn('record_used_reads', targeted)
         self.assertNotIn('record_used_reads', done)
+
+    def test_only_a_clean_full_request_carries_aws_module_passes(self) -> None:
+        path = self.modules[0][1].relative_to(self.repo).as_posix()
+        _, suite, filename = path.split("/", 2)
+        proof = gate_record.ModulePass(gate_record.ReusedModule(suite, filename, "source", "6:" + "a" * 64),
+                                       {"config_reads": [], "used_reads": ["fixture.txt"]})
+        with (mock.patch.object(gate, "used_reads_due", return_value=False),
+              mock.patch.object(gate, "recorded_module_passes", return_value=(proof,)) as previous):
+            request = cloud_gate.prepare_request(self.repo, self.root / "full", gate.SuiteMode.GATE, 1800)
+            previous.assert_called_once_with(request["modules"], store.CLOUD_GATE_PLACE, refresh=False)
+            self.assertEqual(gate_box.requested_module_passes(request), (proof,))
+            selected = gate.TreeSelection((path,), str(request["tree"]))
+            subset = cloud_gate.prepare_request(self.repo, self.root / "subset", gate.SuiteMode.GATE, 1800,
+                                                selected=selected)
+            self.assertNotIn("module_passes", subset)
+            _ = self.modules[0][1].write_text("# An uncommitted test change.\n")
+            dirty = cloud_gate.prepare_request(self.repo, self.root / "dirty", gate.SuiteMode.GATE, 1800)
+            self.assertNotIn("module_passes", dirty)
 
     def test_working_tree_reads_a_same_size_edit_at_the_index_mtime(self) -> None:
         _ = gate.checked_git(self.repo, 'config', 'core.trustctime', 'false')
