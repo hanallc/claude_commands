@@ -1015,7 +1015,10 @@ let bugLink;
 bindConsoleDialog(bugDialog,()=>bugDialog.close());
 bugDialog.addEventListener('close',()=>{
  bugFrame.removeAttribute('src');
- bugLink?.focus({preventScroll:true});
+ const key=bugLink?.closest('[data-list-item-focus]')?.dataset.listItemFocus;
+ const card=key && document.querySelector('[data-list-item-focus="'+CSS.escape(key)+'"]');
+ const target=bugLink?.isConnected ? bugLink : card?.querySelector('[data-review-item-link]') ?? card;
+ target?.focus({preventScroll:true});
  bugLink=null;
 });
 bugFrame.addEventListener('load',()=>bugFrame.contentDocument?.addEventListener('keydown',event=>{

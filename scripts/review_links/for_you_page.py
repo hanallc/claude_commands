@@ -9,7 +9,7 @@ from dataclasses import replace
 
 from scripts.for_you.action import SERVICE_REQUESTER_KEYS, ActionListItem
 from scripts.lib import conf
-from scripts.production import record_store, staff, the_list
+from scripts.production import staff, the_list
 from scripts.review_links import change_page, for_you, item_links, page_frame, page_version, staff_names
 
 PAGE_PATH = "/console/for-you.html"
@@ -39,28 +39,11 @@ def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
 def _item_targets(rows: tuple[for_you.ForYouRow, ...],
                   members: staff.StaffSnapshot) -> Mapping[int, item_links.ItemLinkTarget]:
     """Read only the List items that the open actions name."""
-    numbers = {row.item.number for row in rows if isinstance(row.item, ActionListItem)}
-    if not numbers:
+    identities = frozenset(f"L{row.item.number}" for row in rows if isinstance(row.item, ActionListItem))
+    if not identities:
         return item_links.NO_ITEM_TARGETS
-    main = record_store.configured_list_producer(conf.read_or_repository("console"), members)
-    targets: dict[int, item_links.ItemLinkTarget] = {}
-    for number in sorted(numbers):
-        identity = f"L{number}"
-        try:
-            paths = record_store.owner_state_paths(record_store.state_root(), f"list/{identity}.md")
-            keepers = {staff.StaffId(path.parent.parent.name) for path in paths}
-            if main is not None and main.id in keepers:
-                keeper = main.id
-            elif len(keepers) == 1:
-                keeper = next(iter(keepers))
-            else:
-                continue
-            item = the_list.load(keeper, identity)
-        except (OSError, ValueError):
-            continue
-        targets[number] = item_links.ItemLinkTarget(keeper, number, item.title,
-                                                   item.state is the_list.ItemState.CLOSED)
-    return targets
+    items = the_list.display_list_records(include_closed=True, only_items=identities)
+    return item_links.item_link_targets(items, members)
 
 
 def card(row: for_you.ForYouRow, *,
@@ -79,11 +62,13 @@ def card(row: for_you.ForYouRow, *,
         details = f'<p>{html.escape(reason)}</p>'
     body = f'<div><h2>{html.escape(row.title)}</h2>{details}'
     clear_attr = ""
+    focus_attr = ""
     if row.question_href:
         label = "Open Go ask" if row.key.startswith("list-go/") else "Open question"
         href = html.escape(row.question_href, quote=True)
         body += f'</div><div><a href="{href}" target="_top">{label}</a></div>'
     else:
+        metadata = ""
         if row.kind == "action":
             names = staff_names.for_page(names, staff.StaffSnapshot(()))
             reference = row.requester_reference or row.requested_by
@@ -93,19 +78,21 @@ def card(row: for_you.ForYouRow, *,
                     row = replace(row, requester_chain=for_you.requester_chain(member, names.members))
             fields = requester_fields(row, names, targets)
             if fields:
-                body += '<dl class="for-you-requesters">' + "".join(
+                metadata = '<dl class="for-you-requesters">' + "".join(
                     f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
+            if isinstance(row.item, ActionListItem):
+                focus_attr = f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
         close_line = html.escape(row.card_kind.close_line(row.machine))
         body += (f'<div class="for-you-close"><span>{close_line}</span>'
                  + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div></div>'
                  + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
-                 + page_frame.copy_code_block(row.command) + '</div>')
+                 + page_frame.copy_code_block(row.command) + metadata + '</div>')
         clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
     revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
     return (f'<article class="for-you-card" data-action="{html.escape(row.key, quote=True)}"'
-            + clear_attr
+            + clear_attr + focus_attr
             + f' data-card-revision="{revision}">{body}</article>')
 
 
@@ -132,6 +119,7 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             refresh_seconds: float, request_timeout_seconds: int, clear_token: str = "") -> bytes:
     count_attr, cards = "", ""
     show_empty = show_partial = False
+    sources = dict.fromkeys(source.source for source in snapshot.unavailable) if snapshot is not None else {}
     if snapshot is not None and isinstance(count := snapshot.count_with_current_stores(allow_partial=True),
                                            for_you.KnownOpenCount):
         count_attr = f' data-count="{count.value}"'
@@ -144,13 +132,16 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             if show_partial:
                 count_attr += ' data-count-stale'
         rows = snapshot.open_rows
-        names = staff_names.StaffNames(snapshot.members)
+        try:
+            names = staff_names.StaffNames(snapshot.members)
+        except (OSError, conf.Unusable):
+            sources["staff colors"] = None
+            names = staff_names.StaffNames(snapshot.members, read_colors=False)
         targets = _item_targets(rows, snapshot.members)
         cards = ''.join(card(row, names=names, targets=targets) for row in rows)
         show_empty = count.value == 0 and not show_partial
     else:
         heading = heading.replace('data-page-facts', f'data-page-facts data-read-error="{READ_ERROR}"', 1)
-    sources = dict.fromkeys(source.source for source in snapshot.unavailable) if snapshot is not None else {}
     source_notice = f"Unavailable sources · {', '.join(sources)}." if sources else ""
     empty_hidden = "" if show_empty else " hidden"
     partial_hidden = "" if show_partial else " hidden"

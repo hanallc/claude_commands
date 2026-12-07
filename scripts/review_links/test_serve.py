@@ -14224,6 +14224,26 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
         with self.assertRaises(LookupError):
             _ = cache.get().body(action.key)
 
+    def test_for_you_uses_the_review_target_for_an_aliased_list(self) -> None:
+        _ = change_page.console_folder(self.root)
+        keeper = self.configure_list_keeper()
+        _ = the_list.add(keeper.id, "Check the action link", owner=the_list.UnassignedOwner.NATE, source="nate",
+                         number=2403, changes={})
+        main = fixture_member("producer", name="main-list")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={main.id}\n")
+        alias = staff.StaffId("000-list-alias")
+        alias_folder = the_list.folder(alias)
+        alias_folder.parent.mkdir(parents=True)
+        alias_folder.symlink_to(the_list.folder(keeper.id), target_is_directory=True)
+        _ = ActionStore().add(title="Confirm the requester layout", machine="natedev", command="yes",
+                              cwd="/fixture/admin-console", requested_by=keeper.id, reason="Check the link.",
+                              waits="For you card update", concerns="Review", dedupe_key="requester-layout",
+                              item=ActionListItem(2403))
+        target = review_page.build_snapshot(self.root).item_targets[2403]
+        self.assertEqual(target.keeper, alias)
+        fragment = page_frame.list_item_fragment(target.keeper, target.number, only_item=True)
+        self.assertIn(fragment.replace("&", "&amp;").encode(), for_you_page.render())
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_for_you_page_shows_requester_roles_and_opens_the_item(self) -> None:
         _ = change_page.console_folder(self.root)
@@ -14274,6 +14294,10 @@ const until=async(test,message)=>{
  for(const [key,roles,linked] of expected){
   const card=findCard(key), rows=card?.querySelector('.for-you-requesters');
   check(rows,'The action card lacks requester rows: '+key);
+  const [left,right]=card.children, command=right.querySelector('.code-block');
+  check(left.getBoundingClientRect().right<=right.getBoundingClientRect().left &&
+   command.nextElementSibling===rows && command.getBoundingClientRect().bottom<=rows.getBoundingClientRect().top,
+   'The requester rows must appear below the command in the right column.');
   const labels=[...rows.querySelectorAll('dt')].map(label=>label.textContent);
   const expectedLabels=roles.map(([label])=>label);
   if(linked) expectedLabels.push('Item');
