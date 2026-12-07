@@ -2,12 +2,15 @@
 
 import html
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import urlencode
 
+from scripts.lib import conf
+from scripts.production import record_store, staff, the_list
 from scripts.review_links import page_frame
 
 _TAG_END = r"""(?:[^>"']|"[^"]*"|'[^']*')*>"""
@@ -66,13 +69,39 @@ class ItemLinkTarget:
     title: str
     closed: bool
 
-    def fragment(self) -> str:
-        fragment = page_frame.list_item_fragment(self.keeper, self.number)
+    def fragment(self, *, only_item: bool = False) -> str:
+        fragment = page_frame.list_item_fragment(self.keeper, self.number, only_item=only_item)
         return fragment + "&reveal=1" if self.closed else fragment
 
 
 type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
 NO_ITEM_TARGETS: Mapping[int, ItemLinkTarget] = MappingProxyType({})
+
+
+def item_link_targets(rows: Iterable[the_list.ScannedListRow], members: staff.StaffSnapshot, *,
+                      folder_aliases: Mapping[Path, Sequence[staff.StaffId]]) -> dict[int, ItemLinkTarget]:
+    """Prefer the main List. Link a number from another folder only when it is unique."""
+    keeper = record_store.configured_list_producer(conf.read_or_repository('console'), members)
+    main_keepers: set[staff.StaffId] = set()
+    if keeper is not None:
+        main_keepers.add(keeper.id)
+        for aliases in folder_aliases.values():
+            if keeper.id in aliases:
+                main_keepers.update(aliases)
+                break
+    main: dict[int, ItemLinkTarget] = {}
+    other: dict[int, ItemLinkTarget] = {}
+    ambiguous: set[int] = set()
+    for row in rows:
+        item = row.item
+        target = ItemLinkTarget(row.keeper, item.number, item.title, item.state is the_list.ItemState.CLOSED)
+        if row.keeper in main_keepers:
+            main[item.number] = target
+        elif item.number in other:
+            ambiguous.add(item.number)
+        else:
+            other[item.number] = target
+    return {**{number: target for number, target in other.items() if number not in ambiguous}, **main}
 
 
 @dataclass(frozen=True)
@@ -192,6 +221,13 @@ def reference_numbers(markup: str) -> Iterator[int]:
         yield reference.number
 
 
+def studio_dialog_link(href: str, label: str, *, title: str = "", style: str = "", review_overlay: bool = False) -> str:
+    """Render a link that opens a Studio item in a dialog."""
+    hook = 'data-review-item-link=""' if review_overlay else 'data-list-linked-card'
+    return (f'<a{style} {hook} aria-haspopup="dialog" href="{html.escape(href, quote=True)}"'
+            + (f' title="{html.escape(title, quote=True)}"' if title else '') + f'>{label}</a>')
+
+
 def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation) -> str:
     """Link references in text nodes. Keep tags, links and code as they are."""
     parts: list[str] = []
@@ -202,15 +238,13 @@ def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation) -
             continue
         label = markup[reference.start:reference.end]
         href = target.fragment()
-        if location is ItemLinkLocation.STUDIO_DIALOG:
-            attrs = ' data-list-linked-card aria-haspopup="dialog"'
-        else:
-            attrs = ' target="_top"'
-            href = "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + href})
-        href = html.escape(href, quote=True)
         parts.append(markup[end:reference.start])
-        parts.append(f'<a class="list-number-reference"{attrs} href="{href}"'
-                     + f' title="{html.escape(target.title, quote=True)}">{label}</a>')
+        if location is ItemLinkLocation.STUDIO_DIALOG:
+            parts.append(studio_dialog_link(href, label, title=target.title, style=' class="list-number-reference"'))
+        else:
+            href = "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + href})
+            parts.append(f'<a class="list-number-reference" target="_top" href="{html.escape(href, quote=True)}"'
+                         + f' title="{html.escape(target.title, quote=True)}">{label}</a>')
         end = reference.end
     parts.append(markup[end:])
     return "".join(parts)

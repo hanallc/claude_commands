@@ -35,38 +35,42 @@ A requester alias can match a stored requester.
 The filer updates a changed card and keeps its key, requester, and creation time.
 An identical request keeps the existing record.
 
-Staff file a For you question at once when a refused action stops work.
-Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file` from the staff session.
-Use the `pending` command to list refusal IDs.
-Use `resumed <refusal-id>` on the same command to record a recovery.
-Use `resumed --all` when all refused work resumes.
-This command records a cutoff that also covers refusals the scan has yet to read.
+The refusal scan runs every minute on natedev.
+It sends one message per refusal to the unit and its showrunner.
+The message gives the command, the permission check reason, the refusal ID, and the commands for the unit.
+The scan releases its locks before it sends messages.
+The stall watch also reports unresolved permission stops through its existing report.
 
-The refusal scan runs every minute on natedev for the units of the model.
+Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` from the staff session to list refusal IDs.
+The unit uses `resumed <refusal-id>` when work continues.
+This closes each open card that has that refusal ID and records "work resumed".
+Use `resumed --all` to close all the unit's refusal cards.
+That command also covers refusals through the current time that the scan has yet to read.
+
+The unit files a card when the refusal stops work and it needs Nate.
+Run the following command from the staff session.
+
+```sh
+~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> \
+  --action "<action>" --why "<why>" \
+  --answer "<answer>: <effect>" --answer "<answer>: <effect>"
+```
+
+Each card gives the command, the permission check reason, the unit's reason, and the effects of the answers.
+Each open card has an Open question link that opens its Studio item in a dialog.
+Escape closes the dialog and restores focus to the link.
+Studio sends the answer to the unit.
+The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
+
 The watch starts when the job or a command first reads a member state without a cutoff.
-Only refusals after that time can cause a question.
 The scan reads local Claude main and helper transcripts.
 It saves each refusal by staff ID, session ID, and tool-use ID.
 The staff registry retains the outgoing session at each handoff until the scan saves it.
+The unit can use refusal IDs from its earlier sessions.
 The archive decoder keeps its output between passes while the scan rotates through transcripts.
 The decoder releases its slot after two minutes without new bytes.
 Later tool results and status messages leave the refusal pending.
-The job uses the oldest refusal time across retries and session changes.
-`config/stall_watch.conf` sets the question deadline and the scan budget.
-The scan processes saved refusals first.
-It reserves two minute slots, 16 seconds for the notifier tick, and one scan budget before the deadline.
-This assumes the notifier finishes its previous tick in time for the next scheduled check.
-The `file` command reports an incomplete scan when it has more transcripts to read and no saved question.
-
-An open Review question groups refusals for its unit.
-A second stop in the same session reopens that day's closed question and keeps its history.
-After a transfer, the scan reopens the question under the current Review owner.
-An open question keeps its owner while that owner is available.
-The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
-For you links to each open question. Review sends the answer to the stopped unit.
-The scan releases its locks before it alerts the Review owner.
-The alert has its own time limit.
-A closed question or an explicit resume removes the covered refusals from the pending state.
+`config/stall_watch.conf` sets the scan budget.
 
 Read all retained records with `scripts/lib/py -m scripts.for_you.action list --json`.
 Withdraw an action with the following command:

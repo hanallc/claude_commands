@@ -9,15 +9,9 @@ class SshCommandTransport:
 
 
 @dataclass(frozen=True)
-class HanaControlTransport:
-    settings: Path
-    host: str
-
-
-@dataclass(frozen=True)
 class HanaGpuNextestTransport:
     settings: Path
     host: str
 
 
-ExecutionTransport = SshCommandTransport | HanaControlTransport | HanaGpuNextestTransport
+ExecutionTransport = SshCommandTransport | HanaGpuNextestTransport

@@ -1363,6 +1363,7 @@ class RestartTests(RestartTestCase):
                                                      "AGENT_NOTES_DIR": str(self.root / "notes"),
                                                      "CODEX_HOME": str(self.root / ".codex"),
                                                      "CLAUDE_CONFIG_DIR": str(config)})))
+        _ = os.environ.pop(code_mode.CODE_MODE_ENV, None)
         seed_restart_accounts(self.root)
         settings = config / ".claude.json"
         fields = cast(dict[str, object], json.loads(settings.read_text()))
@@ -2760,11 +2761,13 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             write_text_atomic(source, "".join(json.dumps({"type": role, "message": {"role": role, "content": text}}) + "\n"
                 for role, text in (("user", line), ("assistant", f"The report is ready.\nDONE {dispatch}"))))
 
-            def recover_after_send(row: staff.StaffRow, parent: staff.StaffRow, path: Path,
-                                   hold: worker_panes.WorkerLockHold, *, record: staff.StaffSnapshot,
-                                   pane: worker.CloseCompletedPane | worker.KeepCompletedPane) -> worker.CompletionRecovery:
+            def recover_after_send(
+                row: staff.StaffRow, parent: staff.StaffRow, path: Path,
+                hold: worker_panes.WorkerLockHold, *, record: staff.StaffSnapshot,
+                pane: worker_panes.CloseCompletedPane | worker_panes.KeepCompletedPane,
+            ) -> worker.CompletionRecovery:
                 send.assert_called_once()
-                self.assertIs(pane, worker.KeepCompletedPane.KEEP)
+                self.assertIs(pane, worker_panes.KeepCompletedPane.KEEP)
                 result = recover(row, parent, path, hold, record=record, pane=pane)
                 self.assertIs(result, worker.CompletionRecovery.WAITING_ON_RUNS)
                 return result
@@ -3447,8 +3450,6 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 self.assertEqual(errors.getvalue(), "")
 
     def test_start_row_uses_the_target_account_environment(self) -> None:
-        _ = cast(object, self.enterContext(patch.dict(os.environ)))
-        _ = os.environ.pop(code_mode.CODE_MODE_ENV, None)
         source, target = self.root / ".claude3", self.root / ".claude4"
         create_staff_launch_claude_account("claude4", "claude4@example.invalid")
         role_map.write_role_map(role_map.RoleMapChange("units", "claude4", "fixture selection",
@@ -4578,7 +4579,12 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
                     del configured
                     _ = client
-                    del session, destination, prepared, kind, arguments, timeout, agent, reported_unknown, codex
+                    del session, destination, prepared, kind, arguments, timeout, reported_unknown, codex
+                    if agent == held.name:
+                        assert isinstance(opening, herdr.OpeningPrompt)
+                        self.assertIn("You are paused:", opening.text)
+                        return herdr.AgentLaunched("w1:p1", herdr.PromptSubmissionNotRequired())
+                    self.assertEqual(agent, row.name)
                     if isinstance(opening, herdr.OpeningPrompt):
                         _ = opening.before_prompt(herdr.SessionTranscript(home, native_id))
                     message = (opening.text if isinstance(opening, herdr.OpeningPrompt) else
@@ -4615,11 +4621,13 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                           ["--resume" if family == "claude" else "resume", str(row.current_session)])),
                       patch.object(accounts, "configured_launch_account", return_value=account),
                       patch.object(worker, "restore", side_effect=restore_worker),
-                      patch.object(herdr, "launch_prepared_agent", side_effect=launched),
+                      patch.object(herdr, "launch_prepared_agent", side_effect=launched) as launch,
                       patch.object(time, "monotonic", side_effect=lambda: now[0]),
                       patch.object(time, "sleep", side_effect=advance),
                       redirect_stdout(io.StringIO()) as output):
                     self.assertEqual(restart.restart(only=tuple(str(item.id) for item in requested)), 0)
+                expected_launches = [row.name, held.name] if transcript_case is TranscriptAfterRestart.HELD_AND_WORKER else [row.name]
+                self.assertCountEqual([attempt.kwargs["agent"] for attempt in launch.call_args_list], expected_launches)
                 lines = [line for line in output.getvalue().splitlines() if "restart check:" in line]
                 self.assertEqual(lines, ([f"{row.name}: restart check: {failure}"] if failure else []) +
                                  [f"restart check: {passed} of 1 directors resumed"])

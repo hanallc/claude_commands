@@ -33,6 +33,9 @@ from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lint.memory_test_support import fake_memory_readings
 from scripts.production.cli_fixture import process_boundary_for_case
 
+# A dated release ETA far ahead. A clock time such as 23:59 passes for one minute each day.
+FUTURE_RELEASE_ETA = ("--release-eta", "2099-12-31T23:59", "--zone", "UTC")
+
 _finish_writers: ContextVar[Callable[[], None] | None] = ContextVar("finish_hold_writers", default=None)
 
 

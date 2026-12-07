@@ -263,7 +263,7 @@ class ListPageFixture(unittest.TestCase):
         cls._firefox = None
         config = cls.browser_root / "config"
         config.mkdir()
-        _ = (config / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        _ = write_config_fixture(config / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
         _ = write_config_fixture(config / "production.conf", "# whole: 20..\nquestion_title_max_chars=100\n")
         _ = (config / "statusline.conf").write_text(
             "role.showrunner=#a379fd\nrole.unit-director=#ffaf02\n"
@@ -3106,17 +3106,25 @@ function until(condition,message,handled){
  document.title=message;
  return new Promise((resolve,reject)=>{
   const observer=new MutationObserver(check);
+  const watch=()=>observer.observe(frame.contentDocument,{childList:true,subtree:true,attributes:true,characterData:true});
+  let deadline;
+  function finish(){
+   observer.disconnect();
+   progress.removeEventListener('change',check);
+   clearTimeout(deadline);
+  }
   function check(){
    try{
     if(handled && !handled()) return;
-    if(condition()) resolve();
-    else if(handled) reject(new Error(message));
-    else return;
-   }catch(error){reject(error);}
-   observer.disconnect();
-   progress.removeEventListener('change',check);
+    if(condition()){finish();resolve();return;}
+    // A newer check of the same words can replace the handled one; give that check time to settle the card.
+    if(handled && deadline===undefined){
+     deadline=setTimeout(()=>{finish();reject(new Error(message));},5000);
+     watch();
+    }
+   }catch(error){finish();reject(error);}
   }
-  if(!handled) observer.observe(frame.contentDocument,{childList:true,subtree:true,attributes:true,characterData:true});
+  if(!handled) watch();
   progress.addEventListener('change',check);
   check();
  });

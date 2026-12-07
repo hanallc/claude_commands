@@ -606,20 +606,25 @@ def words_text(item_type: ItemType, description: str, extra: str) -> str:
     return first + (f"\n\n{extra.strip()}" if extra.strip() else "")
 
 
-def _review_draft(key: review.QuestionKey, kind: str, words: str, request_id: str) -> None:
+DESCRIPTION_KINDS = frozenset({ItemType.BUG, ItemType.ENHANCEMENT})
+"""nate's words for these kinds are the description, not a title (List 2493)."""
+
+
+def _review_draft(key: review.QuestionKey, kind: str, words: str) -> None:
     """Give the model the title once and keep the original words for filing."""
+    if kind in DESCRIPTION_KINDS:
+        return  # nate's own words: no check refuses them or asks him to revise them.
     title, _, body = words.lstrip().partition("\n")
     original_title = title.removeprefix("Efficiency: ") if kind == ItemType.EFFICIENCY else title
     console_text.require(original_title.strip(), "list field", refusal=record_store.SubmissionError)
     draft = f"## {title.strip()}\n\n{body.lstrip()}" if body.strip() else f"## {title.strip()}"
-    try:
-        console_text.require(draft, cast(console_text.Kind, kind), identity=key, refusal=record_store.SubmissionError)
-    except record_store.SubmissionError as error:
-        raise record_store.SubmissionError(f"{error}\nRepeat with --draft-id {request_id}.") from error
+    console_text.require(draft, cast(console_text.Kind, kind), identity=key, refusal=record_store.SubmissionError)
 
 
 def require_submitted_title(words: str, kind: object) -> None:
-    """Check the title line of a New item submission."""
+    """Check the title line of a New item submission. A Bug or Enhancement has no title line."""
+    if kind in DESCRIPTION_KINDS:
+        return
     if title := new_item_dialog.submitted_title(words, kind):
         the_list.require_title_limit(title)
 
@@ -904,7 +909,6 @@ class Arguments(argparse.Namespace):
     extra: str = ""
     session: str = ""
     preview: bool = False
-    draft_id: str = ""
 
 
 class ResendArguments(argparse.Namespace):
@@ -963,15 +967,11 @@ def main(arguments: list[str] | None = None) -> int:
     _ = parser.add_argument("extra", nargs="?", default="")
     _ = parser.add_argument("--session", default=session, help=argparse.SUPPRESS)
     _ = parser.add_argument("--preview", action="store_true", help="read a Scheduled start and repeat without saving")
-    _ = parser.add_argument("--draft-id", help="Reuse the draft ID from the text review feedback.", default="")
     args = parser.parse_args(argv, namespace=Arguments())
     if not args.description.strip():
         parser.error("the description is empty")
     if args.preview and args.item_type != new_item_dialog.SCHEDULED_KIND:
         parser.error("--preview requires the scheduled type")
-    if args.draft_id and not re.fullmatch(r"r6-[0-9a-f]{32}", args.draft_id):
-        parser.error("--draft-id must start with r6- and end with 32 lowercase hexadecimal digits")
-    request_id = args.draft_id or "r6-" + secrets.token_hex(16)
     try:
         if args.item_type == new_item_dialog.SCHEDULED_KIND:
             words = f"{args.description} {args.extra}"
@@ -982,8 +982,8 @@ def main(arguments: list[str] | None = None) -> int:
                 members = staff.snapshot()
                 filing = prepare_scheduled(args.assignee, schedule, members)
                 run = filing.schedule.first if isinstance(filing.schedule, the_list.ScheduledSeries) else filing.schedule
-                key = console_text.draft_key("new-item", args.session, filing.member.id, args.item_type, request_id)
-                _review_draft(key, args.item_type, run.words, request_id)
+                key = console_text.draft_key("new-item", args.session, filing.member.id, args.item_type)
+                _review_draft(key, args.item_type, run.words)
                 _say_schedule(filing.readback)
                 saved = filing.save()
                 console_text.clear_refusal(key)
@@ -1043,9 +1043,10 @@ def main(arguments: list[str] | None = None) -> int:
                 if isinstance(recipient, Refusal):
                     print(f"new_item: {recipient.reason}", file=sys.stderr)
                     return Outcome.REFUSED
-                key = console_text.draft_key("new-item", args.session, member.id, item_type, request_id)
-                _review_draft(key, item_type, words, request_id)
-                draft = PendingListDraft(request_id, recipient.id, new_item_dialog.PageRecipient.PRODUCER, member.id, reference)
+                key = console_text.draft_key("new-item", args.session, member.id, item_type)
+                _review_draft(key, item_type, words)
+                draft = PendingListDraft("r6-" + secrets.token_hex(16), recipient.id,
+                                         new_item_dialog.PageRecipient.PRODUCER, member.id, reference)
                 path = scope / draft_path(address, args.session, member.id, item_type, words).with_suffix(".draft").name
                 scope.mkdir(mode=0o700, exist_ok=True)
                 atomic_file.write_text_atomic(
@@ -1062,7 +1063,7 @@ def main(arguments: list[str] | None = None) -> int:
                 if path.parent == scope and not any(scope.iterdir()):
                     scope.rmdir()
             if reply.status == 200:
-                key = console_text.draft_key("new-item", args.session, draft.assignee, item_type, draft.request_id)
+                key = console_text.draft_key("new-item", args.session, draft.assignee, item_type)
                 console_text.clear_refusal(key)
         if reply.status != 200:
             print(f"new_item: {_server_error(reply)}", file=sys.stderr)

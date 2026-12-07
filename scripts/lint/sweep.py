@@ -66,7 +66,7 @@ from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
 from scripts.lib import build_folders, conf, finished_output, git_files, removal_guard
 from scripts.production import staff
-from scripts.worktree import finished_worktrees, worktree_records
+from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.lib.display_text import display_field
 from scripts.lib.free_space import free_bytes as free_bytes
 from scripts.lib.cancellation import CANCELLATION_SIGNALS
@@ -141,6 +141,7 @@ BUILD_FLOOR_KEY = "sweep_build_floor_gib"
 RECENT_KEY = "recent_minutes"
 FLOOR_LOCK_ALERT_KEY = "floor_lock_alert_minutes"
 FLOOR_ONLY_FLAG = "--floor-only"
+NIGHTLY_SWEEP_ALERT = 63
 USE_STAMP = scratch.USE_STAMP
 # Every cargo target directory on natedev was under one of these (2026-10-21). ~/.cache came in when
 # 421 GiB of idle targets under ~/.cache/trace-targets, where hana_catalyst agents point
@@ -3930,18 +3931,29 @@ def observe_mac_output(output: MacBuildOutput) -> MacOutputObservation:
 
 
 @contextmanager
-def mac_output_locks(outputs: Mapping[MacBuildOutput, MacOutputObservation],
+def mac_output_locks(outputs: Mapping[MacBuildOutput, MacOutputObservation], *,
+                     stage: build_folders.PublicationName | None = None,
                      ) -> Generator[dict[Path, build_folders.AuthorizedFolderRemovalLease] | MacOutputRemoval]:
     """Hold the folder leases, busy marks, and all existing output locks."""
     paths = {output.path for output in outputs}
     folders = set(paths)
     roots = {output.path: output.root for output in outputs}
+    extra_names = tuple(build_folders.PublicationName(output.root, output.path)
+                        for output in outputs if output.location is MacOutputLocation.MIRROR)
+    if stage is not None:
+        extra_names = (*extra_names, stage)
     build = Path.home().resolve() / "build"
     for output in outputs:
         if output.location in (MacOutputLocation.BUILD, MacOutputLocation.NUMBERED_COPY):
             folders.update(parent for parent in output.path.parents if parent != build and parent.is_relative_to(build))
     leases: dict[Path, build_folders.AuthorizedFolderRemovalLease] = {}
     with ExitStack() as resources:
+        try:
+            # The caller holds the Mac group before the output locks.
+            _ = resources.enter_context(build_folders.hold_path_changes(paths, extra=extra_names))
+        except (OSError, ValueError):
+            yield MacOutputRemoval.REPOSITORY_BUSY
+            return
         for folder in sorted(folders):
             lease = resources.enter_context(build_folders.folder_removal_lease(
                 folder, children=folder in paths, wait=False, authorize_removal=folder in paths,
@@ -4054,7 +4066,8 @@ class MacTrimProcessClearance:
 
 def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObservation,
                               paths: Sequence[Path], lease: build_folders.AuthorizedFolderRemovalLease | LeasedCargoGroup,
-                              *, clearance: MacTrimProcessClearance | Literal[MacOutputProcessCheck.REQUIRED]
+                              *, reserved_stage: Path | None = None,
+                              clearance: MacTrimProcessClearance | Literal[MacOutputProcessCheck.REQUIRED]
                               = MacOutputProcessCheck.REQUIRED,
                               ) -> ConfirmedDeletion | MacOutputRemoval:
     """Verify every entry in the group before the shared guard removes any entry."""
@@ -4079,7 +4092,7 @@ def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObserva
                 return MacOutputRemoval.PROCESS_READ_EXPIRED
         for entry in checked:
             check_mac_floor_reader()
-            result = remove_checked_entry(entry, lease)
+            result = remove_checked_entry(entry, lease, reserved_stage=reserved_stage)
             freed += result.bytes
             removed += result.removed
             failures += result.failures
@@ -4205,7 +4218,7 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
                      check_batch: MacTrimBatchCheck = idle_mac_trim_groups) -> MacTrimOutcome:
     """Remove Cargo groups to meet the budget. Check the floor before each batch.
 
-    Record one row for each output that freed space.
+    Record budget takes once per output.
     """
     freed_by_output: dict[MacBuildOutput, int] = {}
     try:
@@ -4213,9 +4226,10 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
                                  floor_reached=floor_reached, deadline_expired=deadline_expired,
                                  remove_group=remove_group, check_batch=check_batch)
     finally:
-        for output, bytes_freed in freed_by_output.items():
-            if bytes_freed:
-                _ = record_sweep_removal(str(output.path), cause, bytes_freed, "partial", time.time())
+        if cause == "budget take":
+            for output, bytes_freed in freed_by_output.items():
+                if bytes_freed:
+                    _ = record_sweep_removal(str(output.path), cause, bytes_freed, "partial", time.time())
 
 
 def _trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], budget: int, recent_minutes: float,
@@ -4693,6 +4707,8 @@ def cull_mac_repository(
                 result = remove_mac_trim_group(output, observed, group, paths, clearance)
                 if result is MacOutputRemoval.REPOSITORY_BUSY:
                     busy.update(str(output.path) for output in available)
+                if isinstance(result, ConfirmedDeletion) and result.bytes:
+                    _ = record_sweep_removal(str(output.path), "floor take", result.bytes, "partial", time.time())
                 return result
 
     def trim_recent(observations: Mapping[MacBuildOutput, MacOutputObservation]) -> MacTrimOutcome:
@@ -4740,7 +4756,8 @@ def cull_mac_repository(
             if output not in current:
                 continue
             observed = {item: observe_mac_output(item) for item in current}
-            with mac_output_locks(observed) as locked:
+            stage = build_folders.removal_stage_path(output.path)
+            with mac_output_locks(observed, stage=build_folders.PublicationName(output.root, stage)) as locked:
                 if isinstance(locked, MacOutputRemoval):
                     busy.update(str(item.path) for item in current)
                     break
@@ -4759,7 +4776,8 @@ def cull_mac_repository(
                     break
                 if repository_is_held():
                     break
-                result = remove_mac_output_entries(output, checked[output], (output.path,), locked[output.path])
+                result = remove_mac_output_entries(output, checked[output], (output.path,), locked[output.path],
+                                                   reserved_stage=stage)
                 if isinstance(result, MacOutputRemoval):
                     busy.add(str(output.path))
                     break
@@ -5868,24 +5886,33 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
 
 
 def remove_finished_worktree(row: FinishedWorktree) -> int:
-    """Check the worktree again with a new staff record, then remove it with git worktree remove.
-
-    git worktree remove refuses a changed worktree. The staff record is read again because a unit can take the
-    worktree as its home after the list is made.
-    """
+    """Exclude staff publication through the final check and Git removal."""
     try:
-        still = finished_worktrees.finished_unit_worktrees(
-            row.source, row.unit_folder, row.unit_folder.name, staff.snapshot(), keep_unstarted=True)
-    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff.StaffAbsent,
+        names = build_folders.publication_names((row.path,))
+        if not names:
+            raise ValueError("the worktree is outside the publication roots")
+        with build_folders.hold_publication_names(names):
+            if reason := build_folders.publication_removal_use(names):
+                raise ValueError(reason)
+            snapshot = staff.authority_snapshot()
+            if snapshot.completeness is staff.StaffCompleteness.INCOMPLETE:
+                raise ValueError("the staff authority snapshot is incomplete")
+            return _remove_checked_finished_worktree(row, snapshot)
+    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff.StaffUnreadable,
             staff.StaffRefused) as error:
         print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
         return 1
+
+
+def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.StaffSnapshot) -> int:
+    still = finished_worktrees.finished_unit_worktrees(
+        row.source, row.unit_folder, row.unit_folder.name, snapshot, keep_unstarted=True)
     if row.path not in still:
         print(f"kept {str(row.path)!r}: it is no longer a finished worktree")
         return 0
     size = directory_blocks(str(row.path))
     try:
-        result = worktree_records.git(row.source, "worktree", "remove", str(row.path), check=False)
+        result = worktrees.git(row.source, "worktree", "remove", str(row.path), check=False)
     except (OSError, subprocess.SubprocessError) as error:
         detail = removal_guard.single_line(error)
     else:
@@ -5975,16 +6002,93 @@ def switch_removal_list() -> int:
     return 0
 
 
+def _sweep_mac_unused_folders() -> None:
+    from scripts.build_queue import admission_records
+    from scripts.lib import waits
+
+    timeout = waits.read(waits.WaitSize.MAXIMUM).seconds
+    # The queue confirms the remote stop and removes its receipts in this time.
+    cleanup_timeout = waits.read(waits.WaitSize.MEDIUM).seconds
+    scripts = Path(__file__).resolve().parents[1]
+    # The queue checks the installed script path.
+    mac_queue_run = worktree_records.main_checkout_path("claude") / "scripts/mac_test/mac_queue_run.py"
+    caller, lifetime = os.pipe()
+    argv = [sys.executable, str(scripts / "lib/nix_env.py"), "exec", sys.executable, str(mac_queue_run),
+            "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
+            "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
+            '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders']
+    with (os.fdopen(caller, "rb"), os.fdopen(lifetime, "wb") as caller_lifetime,
+          admission_records.default_owner("nightly")):
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   pass_fds=(caller,), start_new_session=True)
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            # Closing the pipe lets the queue clean up its remote run.
+            caller_lifetime.close()
+            try:
+                with suppress(subprocess.TimeoutExpired):
+                    # Read both pipes, so a full pipe cannot block the queue cleanup.
+                    _ = process.communicate(timeout=cleanup_timeout)
+            finally:
+                process_group.stop_process_group(process)
+                with suppress(subprocess.TimeoutExpired):
+                    _ = process.wait(timeout=cleanup_timeout)
+            raise
+        subprocess.CompletedProcess(argv, process.returncode, stdout, stderr).check_returncode()
+
+
+def sweep_unused_folders_all_machines() -> int:
+    """Sweep unused build folders on natedev and the Mac."""
+    status = 0
+    for machine in ("natedev", "Mac"):
+        try:
+            if machine == "natedev":
+                if main(["--unused-folders"]):
+                    raise RuntimeError("the build folder sweep failed")
+            else:
+                _sweep_mac_unused_folders()
+        except (Exception, KeyboardInterrupt) as error:
+            status = 1
+            reason = "interrupted by SIGINT" if isinstance(error, KeyboardInterrupt) else " ".join(str(error).splitlines())
+            detail = f"Nightly build folder sweep on {machine} failed: {reason}"
+            if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                streams = (cast(str | bytes | None, error.stderr), cast(str | bytes | None, error.stdout))
+                output = "".join(stream.decode(errors="replace") if isinstance(stream, bytes) else stream or ""
+                                 for stream in streams)
+                if output:
+                    detail += " " + " ".join(output.splitlines())
+            print(detail, flush=True)
+            if switch.allowed(NIGHTLY_SWEEP_ALERT):
+                try:
+                    _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly"), input=detail,
+                                       check=True, capture_output=True, text=True, timeout=send_budget.seconds())
+                except (Exception, KeyboardInterrupt) as notice_error:
+                    print(f"Nightly build folder sweep on {machine}: notice failed: "
+                          + " ".join(str(notice_error).splitlines()), flush=True)
+                    if isinstance(notice_error, KeyboardInterrupt):
+                        raise
+            if isinstance(error, KeyboardInterrupt):
+                raise
+    return status
+
+
 class UnusedFolderArguments(argparse.Namespace):
+    all_machines: bool = False
     dry_run: bool = False
     repo: Path | None = None
 
 
 def unused_folders_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="sweep.py --unused-folders", allow_abbrev=False)
+    _ = parser.add_argument("--all-machines", action="store_true", help="sweep unused folders on natedev and the Mac")
     _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--repo", type=Path)
     args = parser.parse_args(argv, namespace=UnusedFolderArguments())
+    if args.all_machines:
+        if args.dry_run or args.repo is not None:
+            parser.error("--all-machines cannot be used with --dry-run or --repo")
+        return sweep_unused_folders_all_machines()
     try:
         scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS
         if args.repo is not None:

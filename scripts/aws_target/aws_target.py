@@ -1,5 +1,5 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""Reconcile Hana lifecycle state and refresh regional prices and account charges."""
+"""Refresh regional prices and account charges."""
 from __future__ import annotations
 
 import time
@@ -30,7 +30,7 @@ from typing import cast, final
 from uuid import uuid4
 
 from scripts.alerts import switch
-from scripts.aws_target import hana_spend, key_refusal, ledger, machines, measurement, price_days, quota_requests, run_cost
+from scripts.aws_target import key_refusal, ledger, machines, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
 from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, default_gate_types, read_settings
@@ -204,15 +204,7 @@ def gate_sizes(values: conf.ConfigRead) -> tuple[str, ...]:
 
 
 def hours_check_scope(gate: conf.ConfigRead) -> run_cost.SpotHoursScope:
-    sizes = gate_sizes(gate)
-    try:
-        configuration = conf.read_or_repository('hana_aws')
-        region = configuration.text('region')
-        primary = configuration.text('instance_type')
-        hana = (primary, *hana_spend.read_fallback_instance_types(configuration, primary))
-    except conf.Unusable:
-        return run_cost.SpotHoursScope(sizes, {})
-    return run_cost.SpotHoursScope(tuple(dict.fromkeys((*sizes, *hana))), {region: hana})
+    return run_cost.SpotHoursScope(gate_sizes(gate))
 
 
 def spot_placement_requests(values: conf.ConfigRead) -> tuple[ledger.SpotPlacementRequest, ...]:
@@ -359,13 +351,10 @@ def placement_snapshot(settings_path: Path, directory: Path, *, execute: AwsExec
 def hours_gap_message(day: str, size: str, region: str, check: run_cost.HoursCheck, limit: Decimal) -> str:
     gap = (f'The gap is {check.hours_gap_ratio:.0%}.' if check.hours_gap_ratio is not None
            else 'The gap covers all billed hours.')
-    reservation = ((f'The ledger also reserves {check.hana_reserved_hours:.2f} h of Hana box time in that region for that day.',)
-                   if check.hana_reserved_hours else ())
     return '\n'.join((
         'AWS Spot hours differ from the cost ledger.',
         f'On {day} UTC, AWS billed {check.billed_hours or 0:.2f} h of {size} Spot in {region}.',
         f'The cost ledger records {check.box_hours:.2f} h for that size, region, and day.',
-        *reservation,
         f'{gap} The limit is {limit:.0%}.',
         'File an investigation for this gap and add it to the list.',
     ))
@@ -728,7 +717,7 @@ class AccountRefresh:
         self.start_read = start_read
 
     def tick(self) -> None:
-        if not isinstance(aws_switch("claude-aws", "hana-aws", "hana-gpu"), AwsOn):
+        if not isinstance(aws_switch("claude-aws", "hana-gpu"), AwsOn):
             return
         now = int(self.clock())
         configuration = conf.read(self.settings_path)
@@ -749,11 +738,6 @@ class AccountRefresh:
 
 def refused_key_code(error: Exception) -> str:
     """Name the AWS code when AWS refused the key itself; empty for every other failure."""
-    from scripts.aws_target.hana_provider import ProviderKeyRefused, ProviderStartRefused
-    if isinstance(error, ProviderKeyRefused):
-        return error.code
-    if isinstance(error, ProviderStartRefused):
-        return error.code if error.code in KEY_REFUSED_CODES else ''
     code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
     return code if code in KEY_REFUSED_CODES else ''
 
@@ -763,7 +747,7 @@ def key_refusal_holds(directory: Path) -> bool:
     refusal = key_refusal.read(directory)
     if isinstance(refusal, key_refusal.NoKeyRefusal):
         return False
-    switch = aws_switch("claude-aws", "hana-aws", "hana-gpu")
+    switch = aws_switch("claude-aws", "hana-gpu")
     if not isinstance(switch, AwsOn):
         # An unusable value is no proof that a person turned the machines off.
         if isinstance(switch, AwsOff) and not refusal.off_seen:
@@ -776,39 +760,28 @@ def key_refusal_holds(directory: Path) -> bool:
     return False
 
 
-def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *,
-                    lifecycle: Callable[[], object] | None = None, refresh: Callable[[], object] | None = None,
+def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[], object] | None = None,
                     clock: Callable[[], float] = time.time) -> int:
-    """Recover lifecycle state before an independent account refresh attempt; make no call after a refused key."""
-    from scripts.aws_target.hana_box import HanaController
-    from scripts.aws_target.hana_provider import AwsHanaProvider
+    """Refresh the account charges; make no call after a refused key."""
     if key_refusal_holds(directory):
         return 0
-    status = 0
-    controller = HanaController(directory, settings_path, workload_path,
-        AwsHanaProvider.from_settings(settings_path, directory, workload_path))
-    for name, step in (('Hana lifecycle', controller.tick if lifecycle is None else lifecycle),
-                       ('account refresh', AccountRefresh(settings_path, directory).tick if refresh is None else refresh)):
-        try:
-            _ = step()
-        except (OSError, ValueError, RuntimeError, ArithmeticError, subprocess.SubprocessError) as error:
-            detail = f'{type(error).__name__}: {error}' if name == 'Hana lifecycle' else type(error).__name__
-            print(f'aws_target: {name} unavailable: {detail}', file=sys.stderr)
-            code = refused_key_code(error)
-            if code:
-                key_refusal.write(directory, key_refusal.KeyRefused(code, int(clock()), off_seen=False))
-                print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
-                return 1
-            status = 1
-    return status
+    try:
+        _ = (AccountRefresh(settings_path, directory).tick if refresh is None else refresh)()
+    except (OSError, ValueError, RuntimeError, ArithmeticError, subprocess.SubprocessError) as error:
+        print(f'aws_target: account refresh unavailable: {type(error).__name__}', file=sys.stderr)
+        code = refused_key_code(error)
+        if code:
+            key_refusal.write(directory, key_refusal.KeyRefused(code, int(clock()), off_seen=False))
+            print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
+        return 1
+    return 0
 
 
-def serve(settings_path: Path, directory: Path, workload_path: Path, *,
+def serve(settings_path: Path, directory: Path, *,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
           pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True,
           code_version: Callable[[], str] | None = None) -> int:
     """Bound each tick in a child process and release all tick locks between attempts."""
-    from scripts.aws_target.hana_box import read_settings as lifecycle_settings
     if code_version is None:
         source_root = Path(__file__).resolve().parents[2]
         paths = loaded_source_paths(source_root)
@@ -822,14 +795,13 @@ def serve(settings_path: Path, directory: Path, workload_path: Path, *,
         if code_version() != started_version:
             print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
             return 1
-        settings = lifecycle_settings(conf.read(workload_path))
+        settings = conf.read(settings_path)
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
-                '--directory', str(directory), '--hana-settings', str(workload_path)],
-                timeout=settings.controller_tick_timeout_s, check=False, text=True)
+                '--directory', str(directory)], timeout=settings.whole('refresh_timeout_s'), check=False, text=True)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
-        pause(settings.tick_interval_s)
+        pause(settings.whole('refresh_interval_s'))
     return 0
 
 
@@ -863,8 +835,7 @@ def hana_disk_check(settings_path: Path, directory: Path, *, execute: AwsExecuto
             raise
     if any(row.get('State') != 'deleted' for row in volumes):
         return 0
-    spending = hana_spend.HanaSpending(book, settings_path, hana_spend.read_settings(conf.read_or_repository('hana_aws')))
-    spending.confirm_storage_deleted(int(clock()))
+    book.close_hana_storage(int(clock()))
     print(f'aws_target: the Hana data disk {volume} is gone; its storage cost row is closed', file=sys.stderr)
     return 0
 
@@ -872,7 +843,7 @@ def hana_disk_check(settings_path: Path, directory: Path, *, execute: AwsExecuto
 def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool = False) -> int:
     """Read prices and placement scores, check billed hours and the Hana disk, only while AWS is on."""
     # With AWS off, no charge refresh runs, so a provisional bill would give false hours-gap notices.
-    if not isinstance(aws_switch("claude-aws", "hana-aws", "hana-gpu"), AwsOn):
+    if not isinstance(aws_switch("claude-aws", "hana-gpu"), AwsOn):
         return 0
     # After a refused key, each call is refused too; only the controller tick clears the record.
     if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
@@ -903,7 +874,6 @@ def main() -> int:
     _ = parser.add_argument('command', choices=('tick', 'snapshot', 'serve', 'open-gates'))
     _ = parser.add_argument('--settings', type=Path)
     _ = parser.add_argument('--directory', type=Path)
-    _ = parser.add_argument('--hana-settings', type=Path)
     args = parser.parse_args(namespace=RefreshArguments())
     if args.command == 'open-gates':
         from scripts.aws_target.open_gates import report
@@ -911,8 +881,8 @@ def main() -> int:
     if args.command == 'snapshot':
         return hourly(args.settings, args.directory)
     if args.command == 'serve':
-        return serve(args.settings, args.directory, args.hana_settings)
-    return controller_tick(args.settings, args.directory, args.hana_settings)
+        return serve(args.settings, args.directory)
+    return controller_tick(args.settings, args.directory)
 
 
 class RefreshArguments(argparse.Namespace):
@@ -921,7 +891,6 @@ class RefreshArguments(argparse.Namespace):
         self.command: str = ''
         self.settings: Path = conf.path('aws_target')
         self.directory: Path = ssh_target_state_directory('aws')
-        self.hana_settings: Path = conf.path('hana_aws')
 
 
 if __name__ == '__main__':

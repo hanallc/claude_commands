@@ -6,7 +6,7 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Literal, Required, TypedDict, cast
 
@@ -14,15 +14,20 @@ from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 
 OWNER_MACHINE = "natedev"
 
-GUARD_ENROLLMENT_FIELDS = frozenset(("schema", "rows"))
+GUARD_ENROLLMENT_FIELDS = frozenset(("schema", "rows", "completeness"))
 GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "priority_request_proofs",
-                                   "design_workers", "sealed_design_starts"))
+                                   "design_workers", "sealed_design_starts", "publication_receipts"))
 Kind = Literal["showrunner", "unit", "worker", "producer", "session"]
 STAFF_KINDS: tuple[Kind, ...] = ("showrunner", "unit", "worker", "producer", "session")
 UnitType = Literal["direct", "merge", "style"]
 UNIT_TYPES: tuple[UnitType, ...] = ("direct", "merge", "style")
 _STAFF_ID = re.compile(r"(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|s[a-z0-9]{11})")
 _staff_reads: ContextVar[dict[Path, str] | None] = ContextVar("retained_staff_reads", default=None)
+
+
+class StaffCompleteness(StrEnum):
+    COMPLETE = "complete"
+    INCOMPLETE = "incomplete"
 
 
 class GuardMembership(Enum):
@@ -219,6 +224,8 @@ def read_staff_text(path: Path) -> str:
 
 def guard_member(fields: dict[str, object], session: str) -> MatchingShowrunner | GuardMembership:
     if fields.keys() - GUARD_ENROLLMENT_FIELDS - GUARD_UNRELATED_FIELDS:
+        return GuardMembership.NEEDS_AUTHORITY
+    if fields.get("completeness", StaffCompleteness.COMPLETE) != StaffCompleteness.COMPLETE:
         return GuardMembership.NEEDS_AUTHORITY
     rows = fields.get("rows")
     if not isinstance(rows, list):
