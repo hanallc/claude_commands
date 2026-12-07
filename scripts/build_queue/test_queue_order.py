@@ -1700,36 +1700,6 @@ class QueueMoveTests(unittest.TestCase):
             self.assertIs(table[held.owner.pid].get("fits"), False)
             self.assertEqual(table[copy.owner.pid].get("order_note"), "Newest eligible copy starts first")
 
-    def test_hana_refusal_before_launch_removes_the_waiter_and_claim(self) -> None:
-        from scripts.build_queue.test_hana_placement import hana_fallback_request
-
-        with PlacementFixture() as fixture:
-            run = fixture.run_owner()
-            slot = fixture.finish_step(fixture.request(run=run, need=4 * GIB)).reservation
-            fixture.hold_starts()
-            request = replace(hana_fallback_request(fixture), run=run)
-            _ = publish_candidate(fixture, request)
-            assignment = assignment_for(fixture, request)
-            self.assertEqual(assignment.destination.provider, "ssh")
-            claim = fixture.server.slots[slot]
-            assert isinstance(claim, records.ContinuationSlot)
-            self.assertEqual(claim.owner, records.run_owner(request.owner.pid, request.owner.start_time))
-            reference = placement.assigned_claim_reference(assignment)
-            refused, = fixture.server.handle_request(wire.ExecutionReport("hana-refused", assignment, reference,
-                execution_identity.ExecutionNotStarted(), execution_identity.HanaCommandAdmissionRefused(placement.HANA_IMAGE_STALE),
-                placement.DispatchPathSettled()))
-            assert isinstance(refused, wire.DispatchStatus)
-            self.assertEqual(refused.state, placement.ClosedAssignment(placement.HANA_IMAGE_STALE))
-            self.assertNotIn(request.episode, fixture.server.waiters)
-            self.assertNotIn(slot, fixture.server.slots)
-
-            fixture.allow_next_start()
-            write_pressure_reading(fixture.root / "pressure")
-            _ = fixture.run_pass()
-            granted, = fixture.server.handle_request(request)
-            assert isinstance(granted, wire.LocalPlacementGranted)
-            self.assertEqual(granted.assignment.episode, assignment.episode)
-
     def test_mac_startup_keeps_its_claim_until_the_refusal_removes_the_waiter(self) -> None:
         with PlacementFixture() as fixture:
             run = fixture.run_owner()

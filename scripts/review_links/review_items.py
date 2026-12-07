@@ -608,6 +608,7 @@ def for_you_item(row: for_you.ForYouRow, members: staff.StaffSnapshot, *, zone: 
         member = members.resolve_member_reference(requester)
         if isinstance(member, staff.StaffRow):
             owner = member.id
+            row = replace(row, requester_chain=for_you.requester_chain(member, members))
     elif row.requester_reference:
         member = members.by_member_reference(row.requester_reference)
         if member is not None:

@@ -53,7 +53,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
 from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
-from scripts.review_links import decision_items, list_page, send_hold, test_change_page
+from scripts.review_links import decision_items, for_you_page, list_page, send_hold, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
@@ -349,14 +349,15 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIn('.list-toggle{white-space:nowrap}', body)
         self.assertIn('<col style="width:17%">', body)
 
+    def file_refusal(self, unit: staff.StaffRow, tool: str = 'refusal') -> update_registration.QuestionRecord:
+        draft = update_registration.RefusalQuestion(
+            f'{unit.id}/{unit.current_session}/{tool}', 'it cannot move the file', 'mv old new',
+            'The permission check refused the command.', 'The archive needs the file.',
+            (('Move it', 'The archive gets the file.'), ('Keep it', 'The file stays here.')))
+        return update_registration.file_refusal_question(unit, datetime.now(user_zone()), draft)
+
     def test_refusal_question_keeps_its_native_review_answer(self) -> None:
-        members = staff.snapshot()
-        owner = next(row for row in members.rows if row.name == 'page-owner')
-        unit = self.fixture.unit
-        saved = update_registration.file_refusal_question(owner, unit, datetime.now(user_zone()),
-            {f'{unit.id}/{unit.current_session}/refusal': '- The permission check refused the tool.'}, ready=True)
-        question = saved.open_question
-        assert isinstance(question, update_registration.QuestionRecord)
+        question = self.file_refusal(self.fixture.unit)
         key = review_items.question_record_key(question)
         snapshot = review_page.build_snapshot(self.root)
         self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
@@ -369,10 +370,8 @@ class ReviewPageTests(unittest.TestCase):
         rows = tuple(unit if row.id == unit.id else row for row in staff.snapshot().rows)
         self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot(rows)))
         owner = next(row for row in rows if row.name == 'page-owner')
-        saved = update_registration.file_refusal_question(owner, unit, datetime.now(user_zone()),
-            {f'{unit.id}/{unit.current_session}/refusal': '- The permission check refused the tool.'}, ready=True)
-        question = saved.open_question
-        assert isinstance(question, update_registration.QuestionRecord)
+        with patch.object(update_registration, 'refusal_review_owner', return_value=owner):
+            question = self.file_refusal(unit)
         key = review_items.question_record_key(question)
         snapshot = review_page.build_snapshot(self.root)
         self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
@@ -387,15 +386,10 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(send.call_args.args[0], unit.id)
         self.assertIn(words, cast(str, send.call_args.args[2]))
 
-    def test_reopened_refusal_moves_after_transfer_and_keeps_both_answers(self) -> None:
+    def test_refusal_after_transfer_keeps_the_first_answer(self) -> None:
         unit = self.fixture.unit
-        moments = datetime.now(user_zone())
         words = 'Keep both files.'
-        owner = update_registration.RefusalOwnerFromStaff.CURRENT
-        first = update_registration.file_refusal_question(
-            owner, unit, moments, {f'{unit.id}/{unit.current_session}/first': '- The first tool failed.'},
-            ready=True).open_question
-        assert isinstance(first, update_registration.QuestionRecord)
+        first = self.file_refusal(unit, 'first')
 
         def answer(question: update_registration.QuestionRecord) -> None:
             key = review_items.question_record_key(question)
@@ -416,59 +410,19 @@ class ReviewPageTests(unittest.TestCase):
         runner = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), destination))
         with staff.row_operation(unit.id):
             _ = staff.move(unit.id, staff.ReportsTo(runner.id))
-        before_transfer = staff.snapshot()
-        current = replace(before_transfer, pending_retire=(first.owner,))
-        second_id = f'{unit.id}/{unit.current_session}/second'
-        with staff.supplied_snapshot(current):
-            reasons = {second_id: '- The second tool failed.'}
-            reopened = update_registration.file_refusal_question(owner, unit, moments, reasons, ready=True).open_question
-            assert isinstance(reopened, update_registration.QuestionRecord)
-            retry = update_registration.file_refusal_question(owner, unit, moments, reasons, ready=True).open_question
-            self.assertEqual(retry, reopened)
-            self.assertEqual(reopened.owner, runner.id)
-            self.assertEqual(reopened.item.get('review_id'), first.item.get('review_id'))
-            self.assertEqual(reopened.item.get('review_log'), closed.item.get('review_log'))
-            self.assertFalse(first.path.exists())
-            rows = for_you.read(members=current).open_rows
-            link, = [row.question_href for row in rows if row.question_href]
-            self.assertIn(runner.id, link)
-            self.assertIn(reopened.path.name, link)
-            answer(reopened)
-            update_registration.record_review_log(reopened.path, 'answer: ' + words, owner=reopened.owner)
+        current = staff.snapshot()
+        second = self.file_refusal(unit, 'second')
+        self.assertEqual(second.owner, runner.id)
+        self.assertNotEqual(second.item.get('review_id'), first.item.get('review_id'))
+        self.assertEqual(update_registration.read_question_record(first.path, first.owner), closed)
 
-        saved = update_registration.read_question_record(reopened.path, reopened.owner)
-        events = review_events.decode(saved.item.get('review_log', ''))
-        answers = [event for event in events if event.words == 'answer: ' + words]
-        self.assertEqual([event.feedback_request_id for event in answers], ['', second_id])
-
-    def test_refusal_answers_in_the_question_queue_keep_the_reopening_id(self) -> None:
-        unit = self.fixture.unit
-        moments = datetime.now(user_zone())
-        words = 'Keep both files.'
-        owner = update_registration.RefusalOwnerFromStaff.CURRENT
-        second_id = f'{unit.id}/{unit.current_session}/second'
-        def answer(identity: str) -> change_browser.WaitingQuestion:
-            record = update_registration.file_refusal_question(
-                owner, unit, moments, {identity: '- The permission check refused the tool.'}, ready=True).open_question
-            assert isinstance(record, update_registration.QuestionRecord)
-            row = staff.snapshot().by_id(record.owner)
-            assert row is not None
-            question = change_browser.WaitingQuestion(change_browser.question_key(record), row.name, record, row,
-                                                      record.owner, unit.id)
-            delivery, _ = change_browser.submit_question(question, 'answer', words, self.status)
-            self.assertEqual(delivery.recipients, (unit.id,))
-            with patch.object(change_page, 'send_to_staff'):
-                change_page.deliver(delivery, self.status)
-            return question
-
-        _ = answer(f'{unit.id}/{unit.current_session}/first')
-        question = answer(second_id)
-        with self.assertRaises(change_page.QuestionAnswerRefused):
-            _ = change_browser.submit_question(question, 'answer', words, self.status)
-        saved = update_registration.read_question_record(question.record.path, question.owner)
-        events = review_events.decode(saved.item.get('review_log', ''))
-        answers = [event for event in events if event.words == 'answer: ' + words]
-        self.assertEqual([event.feedback_request_id for event in answers], ['', second_id])
+        rows = for_you.read(members=current).open_rows
+        link, = [row.question_href for row in rows if row.question_href]
+        self.assertIn(runner.id, link)
+        self.assertIn(second.path.name, link)
+        answer(second)
+        saved = update_registration.read_question_record(second.path, second.owner)
+        self.assertIn('answer: ' + words, [event.words for event in review_events.decode(saved.item.get('review_log', ''))])
 
     def test_staff_owners_sources_and_log_names_have_role_colors(self) -> None:
         _ = self.question()
@@ -6357,6 +6311,63 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                           if entry['type'] == 'for-you'],
                          [(owner.id, owner.name)] * 2)
         self.assertEqual(snapshot.page.count(b'data-owner-name="builds"'), 1)
+
+    def test_for_you_cards_keep_the_requester_when_no_chain_resolves(self) -> None:
+        first = replace(self.fixture.unit, name='Shared <name>')
+        second = replace(first, id=staff.StaffId(str(uuid4())), current_session=str(uuid4()))
+        service_collision = replace(second, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
+                                    current_session=str(uuid4()))
+        retired_unit_id = staff.StaffId(str(uuid4()))
+        orphan = staff.StaffRow(staff.StaffId(str(uuid4())), 'worker', 'Former worker',
+                                staff.ReportsTo(retired_unit_id), current_session=staff.StaffId(str(uuid4())))
+        members = staff.StaffSnapshot((first, second, service_collision, orphan))
+        missing_session = str(uuid4())
+        cases = (
+            (PRICE_READ_REQUESTER, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER),
+            (missing_session, missing_session, missing_session),
+            (first.name, first.name, 'Shared &lt;name&gt;'),
+            (retired_unit_id, 'Retired unit', 'Retired unit'),
+            (orphan.id, orphan.name, orphan.name),
+            ('', '', 'Not recorded'),
+        )
+        rows = tuple(for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
+            'natedev', '/fixture', name, 'Confirm the folder.', '', '', 'open', 'manual', '',
+            requester_reference=reference) for reference, name, _ in cases)
+        with (patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot(rows, (), members=members)),
+              patch.object(review_items, 'read', return_value=[])):
+            snapshot = review_page.build_snapshot(self.root)
+        for row, (_, _, expected) in zip(rows, cases, strict=True):
+            for page, card in (('Review', snapshot.body(row.key).decode()),
+                               ('For you', for_you_page.card(row, names=snapshot.names))):
+                with self.subTest(requester=row.requester_reference, page=page):
+                    self.assertEqual(card.count('<dt>Requester</dt>'), 1)
+                    self.assertIn(f'<dt>Requester</dt><dd>{expected}</dd>', card)
+                    self.assertNotIn('<dt>Unit</dt>', card)
+
+    def test_for_you_cards_show_the_units_chain_for_each_worker_role(self) -> None:
+        lead = fixture_member('showrunner', name='Release lead')
+        producer = fixture_member('producer', name='Console producer')
+        unit = replace(self.fixture.unit, name='Console unit', parent=staff.ReportsTo(lead.id))
+        roles: tuple[staff.WorkerRole, ...] = ('impl', 'astra-designer', 'astra-reviewer')
+        workers = tuple(staff.StaffRow(staff.StaffId(str(uuid4())), 'worker', role, staff.ReportsTo(unit.id),
+                                      current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole(role))
+                        for role in roles)
+        members = staff.StaffSnapshot((unit, lead, producer, *workers))
+        _ = write_config_fixture(self.fixture.temporary / 'config' / 'producer_map.conf',
+                                 f'{unit.id}={producer.id}\n')
+        rows = tuple(for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
+            'natedev', '/fixture', worker.name, 'Confirm the folder.', '', '', 'open', 'manual', '',
+            requester_reference=worker.current_session) for worker in workers)
+        with (patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot(rows, (), members=members)),
+              patch.object(review_items, 'read', return_value=[])):
+            snapshot = review_page.build_snapshot(self.root)
+        for role, row in zip(roles, rows, strict=True):
+            for page, card in (('Review', snapshot.body(row.key).decode()),
+                               ('For you', for_you_page.card(row, names=snapshot.names))):
+                with self.subTest(role=role, page=page):
+                    fields = re.finditer(r'<dt>(Unit|Showrunner|Producer|Worker|Requester)</dt><dd>(.*?)</dd>', card)
+                    self.assertEqual([(field[1], re.sub('<[^>]+>', '', field[2])) for field in fields],
+                                     [('Unit', unit.name), ('Showrunner', lead.name), ('Producer', producer.name)])
 
     def test_for_you_owner_leaves_service_keys_and_combined_rebuild_labels_unresolved(self) -> None:
         cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', 'aws-unit'), ('rebuild', 'alice, bob'))

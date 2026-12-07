@@ -1154,6 +1154,7 @@ class StaffTestCase(unittest.TestCase):
     def setUp(self) -> None:
         from scripts.lib.git_test_support import fixture_git_environment
         from scripts.lib.py_floor_test_support import interpreter_cache_environment
+        from scripts.lib.testing_folders import run_environment
 
         _ = self.enterContext(redirect_stdout(io.StringIO()))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
@@ -1168,6 +1169,8 @@ class StaffTestCase(unittest.TestCase):
         write_text_atomic(ssh, f"#!{sys.executable}\n{FAKE_SSH}")
         ssh.chmod(0o755)
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
+            # The run marker and private roots keep staff children off the live state.
+            **run_environment(),
             **fixture_git_environment(self.root),
             "HOME": str(self.root / "home"),
             **interpreter_cache_environment(self.root / "cache"),
