@@ -276,6 +276,7 @@ class GateFolderGuardTests(unittest.TestCase):
         root_prefix, gate_name = gate_key.split(".")
         computed_gate_key = re.compile(
             rf'([\'\"]){root_prefix}\.\{{(\w+)\}}\1[^\n]*\n\s*for \2 in \([^\n]*([\'\"]){gate_name}\3')
+        checkout = Path(__file__).resolve().parents[2]
         # List 542 tip B removes these lines.
         move_worker = {
             ("config/build_folders.conf", f"{gate_key}={memory}"),
@@ -286,8 +287,10 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/disks/cleanup_old_folders.py",
              f'text = conf.read_or_repository("build_folders").value("{gate_key}", str, default="")'),
         }
+        guest_key = f"{gate_key}.mac-linux"
+        folder_settings = conf.settings((checkout / "config/build_folders.conf").read_text(encoding="utf-8"))
         guest_parent = {
-            ("config/build_folders.conf", f"{gate_key}.mac-linux=/build"),
+            ("config/build_folders.conf", f"{guest_key}={folder_settings[guest_key].value}"),
             ("scripts/lib/build_folders.py",
              'f"' + gate_key + '.{target}", Path, recover_invalid=False, host_override=conf.HostOverride.IGNORED)'),
             ("scripts/lib/build_folders.py",
@@ -388,7 +391,6 @@ class GateFolderGuardTests(unittest.TestCase):
         allowed = (move_worker | guest_parent | guest_isolation | removal_isolation | move_fixtures
                    | main_fixtures | memory_mentions | aws_box | chrome_mentions | fixed_folders
                    | word_migration | gate_publication)
-        checkout = Path(__file__).resolve().parents[2]
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
         # The /tune order record names each tuned key with its order number. It reads no root.
         order_record = Path("config/settings-orders.json")
@@ -1854,6 +1856,43 @@ gate.run_gate_suites = fail_suites
         pending = lines.index("--- gamma/test_first.py exit=124 ---")
         self.assertEqual(lines[pending + 1], "did not start before the time limit")
         self.assertEqual(lines.count("did not start before the time limit"), 1, lines)
+
+    @gate_suites("hooks")
+    def test_gate_module_uses_private_temp_and_drops_the_caller_session(self) -> None:
+        caller = {
+            "BASH_ENV": "/session/caller/shell-env",
+            "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1",
+            "CLAUDE_CODE_SESSION_ID": "caller",
+            "CLAUDE_SESSION_FOLDER": "/session/caller",
+            "HERDR_PANE_ID": "caller-pane",
+            "SESSION_TEMP_ROOT": "/session",
+            "SESSION_FORMER_ROOT": "/session/former",
+            "TMP": "/session/caller",
+            "TEMP": "/session/caller",
+        }
+        self.write(self.checkout / "scripts/hooks/test_first.py", dedent("""\
+            import os
+            from pathlib import Path
+            import tempfile
+            import unittest
+
+            class ModuleEnvironmentTest(unittest.TestCase):
+                def test_private_environment(self):
+                    for name in ("BASH_ENV", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "CLAUDE_CODE_SESSION_ID",
+                                 "CLAUDE_SESSION_FOLDER", "HERDR_PANE_ID", "TMP", "TEMP"):
+                        self.assertNotIn(name, os.environ)
+                    root = Path(os.environ["TMPDIR"]).resolve()
+                    self.assertEqual(root, Path(os.environ["GATE_MODULE_TEMP_DIR"]))
+                    self.assertEqual(root, Path(tempfile.gettempdir()).resolve())
+                    self.assertTrue(root.is_relative_to(Path(os.environ["GATE_FIXTURE_TMP"]).resolve()))
+                    self.assertEqual(Path(os.environ["SESSION_TEMP_ROOT"]).resolve(), root / "session")
+                    self.assertEqual(Path(os.environ["SESSION_FORMER_ROOT"]).resolve(), root / "former-session")
+                    (Path(os.environ["GATE_TEST_STATE"]) / "environment-checked").touch()
+            """))
+        with mock.patch.dict(self.environment, caller):
+            result = self.run_gate("--tests-only", "--module", "hooks/test_first.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.state / "environment-checked").is_file())
 
     def test_module_folders_are_removed_after_success_and_preparation_error(self) -> None:
         prepare = gate.test_module_environment

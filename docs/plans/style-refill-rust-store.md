@@ -743,6 +743,8 @@ Phase 9 must compare those behaviors before the native selector replaces them.
 | Git objects | IDs and availability | Keep the source object store; the existing reader handles missing objects |
 
 For item 1683, read the full status from each comparison.
+Each trial reads a private copy of the staff record from the capture (item 2490), so a staff change during the trials cannot reach them.
+The status is `staff changed` only when the live record changed during the capture.
 Keep the difference log when the status is `staff changed`.
 Count that attempt as one retry and repeat the same unit and mode.
 Exclude the attempt from the 20 comparisons.

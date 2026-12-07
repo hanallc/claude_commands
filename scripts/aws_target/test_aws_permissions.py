@@ -1,7 +1,7 @@
 """List 950: AWS is off by default, so each AWS call of the scaler code must be in a scaler policy.
 
 A new call fails this test until it is in SCALER_CALLS and a stack template allows it.
-deploy.py, teardown.py, retained.py, box.py, spot_end.py and hana_replacement.py run with the administrator
+deploy.py, teardown.py and box.py run with the administrator
 profile, and plan_run.py runs with the plan identity; this test does not cover them.
 """
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import cast
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / 'scripts/aws_target'
+# The Hana stack stays in AWS until nate deletes it; its policy still grants the Hana disk check.
 TEMPLATES = (ROOT / 'docs/plans/builds-aws/cloudformation.json', ROOT / 'docs/plans/builds-aws/hana-cloudformation.json')
 CALL_METHODS = frozenset(('call', '_run', 'ec2_dry_run'))
 
@@ -37,8 +38,6 @@ SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
         ('s3api', 'put-public-access-block'), ('s3api', 'upload-part-copy'),
         ('sts', 'get-caller-identity'),
     }),
-    'hana_provider.py': frozenset({('configure', 'export-credentials')}),
-    'hana_transport.py': frozenset({('configure', 'export-credentials'), ('s3api', 'put-object')}),
     'quota_requests.py': frozenset({('service-quotas', 'list-requested-service-quota-change-history-by-quota')}),
 }
 

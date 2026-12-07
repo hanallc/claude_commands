@@ -1309,12 +1309,39 @@ class ConfiguredLaunchTests(unittest.TestCase):
         self.assertEqual(direct, [("accounts/accounts.py", "_exec_program")])
 
     def test_a_member_pin_expires_when_its_group_moves(self) -> None:
-        moves.pin_member(self.row.id, "units", "claude3")
+        _ = moves.pin_member(self.row.id, "units", "claude3", test_pin=False)
         self.assertEqual(member_launch.configured_launch(self.row.id).account.label, "claude3")
         document = cast(dict[str, object], json.loads(self.groups.read_text()))
         document["units"] = {"label": "claude2", "move_id": "next-move"}
         _ = self.groups.write_text(json.dumps(document))
         self.assertEqual(member_launch.configured_launch(self.row.id).account.label, "claude2")
+
+    def test_a_test_role_launch_reads_the_base_pin_on_an_old_authority(self) -> None:
+        row = replace(self.row, name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
+        base_read = ("member-pin-read", row.id, "units")
+        test_read = (*base_read, "test-role")
+        _ = self.groups.write_text(json.dumps({"units": "claude2", "member_pins": {row.id: {
+            "group": "units", "label": "claude3", "selection": "claude2",
+        }}}))
+        requests: list[tuple[str, ...]] = []
+
+        def old_authority(arguments: tuple[str, ...]) -> str:
+            requests.append(arguments)
+            if arguments == test_read:
+                raise role_map.RemoteCommandRefused("accounts: invalid member pin request")
+            self.assertEqual(arguments, base_read)
+            with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            return output.getvalue()
+
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))) as read,
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=old_authority)):
+            launch = member_launch.configured_launch(row.id)
+        self.assertEqual(launch.account.label, "claude3")
+        self.assertEqual(requests, [test_read, base_read])
+        read.assert_called_once_with()
 
     def test_a_staff_role_without_effort_refuses_a_start(self) -> None:
         _ = self.registry.write_text("[production.claude]\ndirector=opus\n[claude.agents]\nopus=xhigh\n")

@@ -33,7 +33,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 
-from scripts.lib import conf_fixture, ssh_text
+from scripts.lib import build_folders_test_support, conf_fixture, ssh_text
 from scripts.copies.copies_test_support import copy_fixture_snapshot
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
@@ -898,7 +898,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
         main = source if source is not None else self.home / "rust/origin"
         _ = write_config_fixture(config / "build_folders.conf",
             f"roots.workspace={self.trees}\nroots.build={build}\nmain_checkout.origin={main}\n"
-            + conf_fixture.worktree_build_root_settings(build)
+            + build_folders_test_support.worktree_build_root_settings(build)
             + f"roots.gate={self.root / 'gate'}\n"
             + f"roots.scratch={scratch_root}\nroots.scratch.{host_key}={scratch_root}\n"
             + f"roots.session={session_root}\nroots.session.{host_key}={session_root}\n"
@@ -929,7 +929,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
     def make_output_fixture(self, build: Path | None = None) -> Path:
         build = self.root / "build" if build is None else build
         config = Path(self.environment["CONF_DIR"]) / "build_folders.conf"
-        _ = write_config_fixture(config, conf_fixture.worktree_build_root_settings(build))
+        _ = write_config_fixture(config, build_folders_test_support.worktree_build_root_settings(build))
         return build
 
     def next_flat_fixture(self) -> None:
@@ -5062,10 +5062,11 @@ for path in paths:
     def test_make_checks_the_output_before_creating_a_checkout(self) -> None:
         self.layout_fixture()
         build = self.make_output_fixture()
-        source = self.migration_main()
+        _ = self.migration_main()
         foreign_origin = self.root / "foreign.git"
         _ = self.git(self.root, "clone", "--bare", str(self.origin), str(foreign_origin))
-        _ = self.git(self.root, "clone", str(foreign_origin), str(source.with_name("foreign")))
+        # A checkout outside ~/rust with no main_checkout key gives no approved name.
+        _ = self.git(self.root, "clone", str(foreign_origin), str(self.root / "elsewhere/foreign"))
         for repo, unit, short, reason in (
                 ("foreign", "fixture-unit", "probe", "repo name is not approved: foreign"),
                 ("origin", "unknown", "probe", "unit name is not approved: unknown"),

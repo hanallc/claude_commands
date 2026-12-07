@@ -50,7 +50,7 @@ from scripts.accounts.home_test_support import clear_notes_directory_cache, scra
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.accounts import accounts, next_moves, refusal_watch, refusals, role_map, session_state
 from scripts.accounts.nix_env_fake import FakeShellRefusal, fake_nix_loader, imports_with_nix_loader, installed_program
-from scripts.lib import atomic_file, conf, file_lock, process_start, unit_runs
+from scripts.lib import atomic_file, conf, file_lock, process_start, session_folder, unit_runs
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import models_registry
@@ -10493,6 +10493,7 @@ class PickerTests(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         _ = cast(object, self.enterContext(scratch_account_home(self.home, {
             "AGENT_NOTES_DIR": str(self.home / "notes"), "USER_ZONE": "UTC",
+            session_folder.ROOT_ENV: str(self.home / "session"),
         }, clear=True)))
         write_machine_config(Path(os.environ["CONF_DIR"]))
         (self.home / "notes").mkdir()

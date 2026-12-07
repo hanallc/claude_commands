@@ -11,12 +11,13 @@ import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
-from scripts.accounts import accounts, role_map
+from scripts.accounts import accounts, moves, role_map
 from scripts.agents import remote, worker_lifecycle
 from scripts.herdr import herdr
 from scripts.lib import codex_models_cache, conf, models_registry, operation_deadline, registry_rows, session_footer
@@ -361,6 +362,7 @@ class SessionState(StrEnum):
     ABSENT = "absent"
     UNKNOWN = "unknown"
     NO_PANE = "no pane"
+    MOVING = "moving"
     CONFIRMED = "confirmed"
     FAILED = "failed"
 
@@ -369,6 +371,22 @@ class SessionState(StrEnum):
 class SessionResult:
     state: SessionState
     reason: str = ""
+
+
+def _moving_sessions(rows: list[staff.StaffRow]) -> dict[staff.StaffId, SessionResult]:
+    return {identity: SessionResult(SessionState.MOVING, "an account move of this unit runs")
+            for identity in moves.read_moving_staff_ids([row.id for row in rows])}
+
+
+def _observe_with_moves(rows: list[staff.StaffRow]) -> dict[staff.StaffId, unit_lookup.LabeledSession | SessionResult]:
+    moving = _moving_sessions(rows)
+    return _observe([row for row in rows if row.id not in moving]) | moving
+
+
+def _with_move_cause(row: staff.StaffRow, result: SessionResult) -> SessionResult:
+    if result.state in (SessionState.CONFIRMED, SessionState.PANE, SessionState.MOVING):
+        return result
+    return _moving_sessions([row]).get(row.id, result)
 
 
 def _observe(rows: list[staff.StaffRow]) -> dict[staff.StaffId, unit_lookup.LabeledSession | SessionResult]:
@@ -422,7 +440,7 @@ def _claude_selection(pane: unit_lookup.LabeledSession, owner: unit_lookup.LiveC
             raise ValueError("the process configuration directory is unknown")
     except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError) as error:
         operation_deadline.check()
-        raise ValueError("the selected pane's Claude account is unresolved") from error
+        raise ValueError(f"the selected pane's Claude account is unresolved: {error}") from error
     return target._replace(model=_claude_account_model(target.model, Path(config_dir), operation_deadline.remaining()))
 
 
@@ -510,7 +528,7 @@ def on_remote(arguments: list[str]) -> int:
             results[identity] = SessionResult(SessionState.UNKNOWN, "the staff conversation changed or is unavailable")
         else:
             rows.append(row)
-    observed = _observe(rows)
+    observed = _observe_with_moves(rows)
     checks = _checks(conf.read("set_model"))
     for row in rows:
         owner = observed[row.id]
@@ -520,6 +538,7 @@ def on_remote(arguments: list[str]) -> int:
             results[row.id] = SessionResult(SessionState.FAILED, "the pane stopped before the update")
         else:
             results[row.id] = owner
+        results[row.id] = _with_move_cause(row, results[row.id])
         if target is not None:
             result = results.pop(row.id)
             print(json.dumps({row.id: [result.state, result.reason]}), flush=True)
@@ -530,29 +549,38 @@ def on_remote(arguments: list[str]) -> int:
 
 def _update_sessions(rows: list[staff.StaffRow], target: models_registry.LaunchSettings, checks: ScreenChecks
                      ) -> dict[staff.StaffId, SessionResult]:
-    local = _observe(rows)
-    peer = _peer_results(rows, ["observe"],
-                         (SessionState.PANE, SessionState.NO_PANE, SessionState.ABSENT, SessionState.UNKNOWN))
-    results: dict[staff.StaffId, SessionResult] = {}
+    local = _observe_with_moves(rows)
+    results = {identity: result for identity, result in local.items()
+               if isinstance(result, SessionResult) and result.state is SessionState.MOVING}
+    unchecked = [row for row in rows if row.id not in results]
+    peer = _peer_results(unchecked, ["observe"],
+                         (SessionState.PANE, SessionState.NO_PANE, SessionState.ABSENT, SessionState.UNKNOWN,
+                          SessionState.MOVING))
     remote_rows: list[staff.StaffRow] = []
-    for row in rows:
+    for row in unchecked:
         here, there = local[row.id], peer[row.id]
-        if isinstance(here, unit_lookup.LabeledSession):
+        if there.state is SessionState.MOVING:
+            result = there
+        elif isinstance(here, unit_lookup.LabeledSession):
             if there.state == SessionState.PANE:
-                results[row.id] = SessionResult(SessionState.FAILED, "both hosts report a pane for the conversation")
+                result = SessionResult(SessionState.FAILED, "both hosts report a pane for the conversation")
             else:
-                results[row.id] = _apply(row, here, target, checks)
+                result = _apply(row, here, target, checks)
         elif there.state == SessionState.PANE:
             remote_rows.append(row)
+            continue
         elif here.state == SessionState.NO_PANE:
-            results[row.id] = here
+            result = here
         elif here.state == SessionState.UNKNOWN and there.state != SessionState.NO_PANE:
-            results[row.id] = here
+            result = here
         else:
-            results[row.id] = there
-    return {**results, **_peer_results(remote_rows, ["apply", target.kind, target.model, target.effort],
-                                       (SessionState.CONFIRMED, SessionState.FAILED, SessionState.UNKNOWN,
-                                        SessionState.NO_PANE), limit={"kind": "while link alive"})}
+            result = there
+        results[row.id] = _with_move_cause(row, result)
+    applied = _peer_results(remote_rows, ["apply", target.kind, target.model, target.effort],
+                            (SessionState.CONFIRMED, SessionState.FAILED, SessionState.UNKNOWN,
+                             SessionState.NO_PANE, SessionState.MOVING), limit={"kind": "while link alive"})
+    results.update((row.id, _with_move_cause(row, applied[row.id])) for row in remote_rows)
+    return results
 
 
 def _save(configuration: models_registry.RegistryEditBase, changes: tuple[registry_rows.RowChange, ...],
@@ -622,13 +650,22 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
             return 1
     else:
         registry_ok = _save(configuration, changes, f"Set {role_name} to {model} {target.effort}")
+    saved_at = datetime.now(timezone.utc)
     results = _update_sessions(rows, target, _checks(conf.read("set_model")))
+    moves_after_save: set[staff.StaffId] = set()
+    if registry_ok and role.kind == "unit" and target.kind == "claude" and configuration.path == models_registry.registry_path():
+        # The move records the member start before it stops or resumes the prior session.
+        moves_after_save = moves.read_moving_staff_ids(
+            [identity for identity, result in results.items() if result.state is SessionState.MOVING],
+            scope=moves.LocalMovesStartedAfter(saved_at))
     failed = False
     for row in rows:
         result = results[row.id]
         if result.state not in (SessionState.CONFIRMED, SessionState.ABSENT):
             failed = True
-            print(f"{row.name}: {result.reason}")
+            reason = ("the account move uses the new model and effort if it restarts this unit"
+                      if row.id in moves_after_save else result.reason)
+            print(f"{row.name}: {reason}")
     if failed or not registry_ok:
         return 1
     print("100 percent")

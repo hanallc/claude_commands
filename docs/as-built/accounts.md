@@ -1136,10 +1136,18 @@ An active producer records a dated start from a native hook only when its staff 
 The Claude takeover checks the saved owner generation only for a test director.
 For a live director, confirmation updates the staff row only when the current session changes.
 
-A single-member Claude account move stores a pin in `groups.json`.
-The pin uses the staff ID and the current selection of the member's group.
+A live member has one flat account pin in `groups.json` under `member_pins`.
+The pin uses the staff ID and the current group selection.
 A group move ends the pin when it changes that selection.
 The launch reads the pin before it reads the group account.
+A test role can store separate family pins under `test_member_pins`.
+A group move ends a current test pin that points to a different Claude account.
+The test pin cleanup uses the saved selection after the group move releases its lock.
+A separate process expires the test pins.
+Only test roles use the claim store at `member-move-claims/<native_row_key>` beside the role map store.
+Only a test role's latest request file contains the `generation` field.
+A hand move saves the test role's admitted group request for Retry before it replaces the current request.
+Retry clears the saved group request after the member resumes on its saved destination.
 
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.

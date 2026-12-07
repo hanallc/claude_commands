@@ -360,7 +360,6 @@ class RunnerCompletionTests(unittest.TestCase):
                                              owner="verify", holder_session="fixture")
             result = offload.PassedOnMac(1)
             controller = offload.ProcessController()
-            controller.pending = offload.PendingHanaOperation()
             with (mock.patch.object(sys, "stderr", None),
                   redirect_stdout(io.StringIO()) as output,
                   mock.patch.object(offload, "report_placement_result", side_effect=OSError),
@@ -1654,41 +1653,6 @@ exit "$EXIT_STATUS"
                                  ["ssh-reservation", "ssh-reservation.identity"])
                 self.assertEqual((hold / "ssh-reservation").read_text(), "mac\tsettings\n")
                 self.assertEqual((hold / "ssh-reservation.identity").read_text(), "claim\tepisode\tattempt\tsession\n")
-
-
-class HanaCleanupEvidenceTests(unittest.TestCase):
-    def test_rejected_local_inputs_leave_hana_cleanup_unconfirmed(self) -> None:
-        from scripts.aws_target import hana_box, hana_placement, hana_transport
-        from scripts.buildlog import record
-
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        scope = claim_state.RepositoryScope("hana", "github.com/hanallc/hana")
-        assigned = placement.PlacementAssignment("episode", "attempt",
-            placement.PlacementDestination("ssh", "fixture-target", "fixture-host", scope, 1),
-            execution_identity.SourceKeyKnown("source"), placement.SubmittingOwner("local", 1, "started"),
-            NoOwningSession(), time.time())
-        settings = root / "hana.conf"
-        _ = settings.write_text("execution_transport=hana-control\n")
-        transport = hana_placement.HanaControlTransport(settings, "fixture-host")
-        lifecycle = hana_box.HanaController(root, root / "account.conf", settings, hana_box.ProviderNotInstalled())
-        request = offload.OffloadRequest(root, "hana", "refused-inputs", offload.NO_RESULT_FILE, (),
-                                         owner="", holder_session="", verb="check", target="fixture-target",
-                                         placement=offload.AssignedOffloadRequest(assigned))
-        controller = offload.ProcessController()
-        started = time.monotonic()
-        with (mock.patch.object(hana_placement, "validate_assignment", return_value=transport),
-              mock.patch.object(hana_placement, "controller_for", return_value=lifecycle),
-              mock.patch.object(hana_transport, "check_inputs", side_effect=ValueError("fixture inputs refused")),
-              mock.patch.object(hana_placement, "claim_assigned") as claim,
-              mock.patch.object(record, "ssh_attempt") as write):
-            outcome = offload.claimed_run(controller, transport, request, eligibility.KnownRepository("hana"), started)
-            offload.persist_attempt(request, outcome, controller.attempt_evidence, started)
-        claim.assert_not_called()
-        self.assertIsInstance(outcome, offload.HanaCommandAdmissionRefused)
-        write.assert_called_once()
-        attempt = cast(record.SshAttempt, write.call_args.args[0])
-        self.assertEqual(attempt["cleanup"], "unconfirmed")
-        self.assertIsNone(attempt["unresolved_count"])
 
 
 class FixedFolderRouteTests(unittest.TestCase):

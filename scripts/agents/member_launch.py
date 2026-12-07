@@ -12,7 +12,7 @@ from typing import Literal, NewType, TypedDict, cast
 
 from scripts.accounts import moves, role_map
 from scripts.lib import atomic_file, claude_flags, models_registry
-from scripts.production import staff
+from scripts.production import development_roles, staff
 from scripts.production.development_roles import is_test_role
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
@@ -356,7 +356,8 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
             configuration = models_registry.current_launch_snapshot()
         settings = staff_launch_settings(row, record, configuration, worker_family=worker_family)
         group = moves.member_group(row)
-        pin = moves.member_pin(staff_id, "workers" if settings.kind == "codex" else group)
+        pin = moves.member_pin(staff_id, "workers" if settings.kind == "codex" else group,
+                               test_pin=development_roles.is_test_role(row.name))
         if isinstance(pin, NumberedAccountLabel):
             return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort))
         return _launch_settings(settings, role_map.read_role_map(), group, claude_worker=row.kind == "worker")
@@ -405,7 +406,7 @@ def director_launch(role: DirectorRole) -> ConfiguredLaunch:
 
 
 def worker_launch(role: staff.WorkerRole, family: Family, *,
-                  member: staff.StaffId | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
+                  member: staff.StaffRow | staff.StaffId | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
                   configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                   models_registry.FRESH_LAUNCH_CONFIGURATION) -> ConfiguredLaunch:
     """Read the worker role settings before staff admission."""
@@ -414,7 +415,9 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
             configuration = models_registry.current_launch_snapshot()
         settings = models_registry.worker_launch_settings(role, family, configuration=configuration)
         if not isinstance(member, LaunchWithoutStaff):
-            pin = moves.member_pin(member, "workers" if settings.kind == "codex" else "showrunners")
+            member_id = member.id if isinstance(member, staff.StaffRow) else member
+            test_role = isinstance(member, staff.StaffRow) and development_roles.is_test_role(member.name)
+            pin = moves.member_pin(member_id, "workers" if settings.kind == "codex" else "showrunners", test_pin=test_role)
             if isinstance(pin, NumberedAccountLabel):
                 return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort))
         return _launch_settings(settings, role_map.read_role_map(), "showrunners", claude_worker=True)

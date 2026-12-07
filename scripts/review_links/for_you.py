@@ -16,18 +16,22 @@ from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Lock
-from typing import Literal, cast
-from urllib.parse import urlencode
+from typing import TYPE_CHECKING, Literal, cast
 
 from scripts.for_you.action import (
-    PRICE_READ_REQUESTER, REVIEW_PATH, ActionClearCheck, ActionStore, ActionStoreError, UserAction, WordDecision, action_id,
+    PRICE_READ_REQUESTER, ActionClearCheck, ActionListItem, ActionStore, ActionStoreError,
+    NoActionListItem, UserAction, WordDecision, action_id,
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
 from scripts.production import record_store, staff, update_registration
 from scripts.rebuild import need
+from scripts.review_links import page_frame
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
+
+if TYPE_CHECKING:
+    from scripts.production.producer_map import ProducerMapSnapshot
 
 
 @dataclass(frozen=True)
@@ -67,6 +71,15 @@ def machine_location(machine: str) -> str:
 
 
 @dataclass(frozen=True)
+class ActionRequesterName:
+    """Keep the staff name and role shown on the action card."""
+
+    id: staff.StaffId
+    kind: staff.Kind
+    name: str
+
+
+@dataclass(frozen=True)
 class ForYouRow:
     """One action card or one machine card with its open rebuild requests."""
 
@@ -91,7 +104,14 @@ class ForYouRow:
     occurrence: str = ""
     decision: WordDecision | None = None
     tab: str = ""
+    item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT
+    requester_chain: tuple[ActionRequesterName, ...] = ()
     question_href: str = ""
+
+    @property
+    def is_question_card(self) -> bool:
+        return bool(self.question_href) or self.key.startswith(("question/", "list-go/"))
+
 
     @property
     def clear_id(self) -> str:
@@ -301,7 +321,38 @@ def action_row(record: UserAction, requester: str) -> ForYouRow:
                      record.evidence or record.withdraw_reason, updated_at=record.updated_at,
                      requester_reference=record.requested_by, card_kind=kind,
                      occurrence=f"{record.key}/{record.clear_revision()}",
-                     decision=None if service else record.decision, tab="" if service else record.tab)
+                     decision=None if service else record.decision, tab="" if service else record.tab,
+                     item=record.item)
+
+
+def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot, *,
+                    producers: ProducerMapSnapshot | None = None) -> tuple[ActionRequesterName, ...]:
+    """Start a worker's action card at its unit."""
+    holder = requester
+    if requester.kind == "worker":
+        from scripts.production import investigation
+
+        unit = next((member for identity in investigation.owner_chain(requester.id, members)
+                     if (member := members.by_id(identity)) is not None and member.kind == "unit"), None)
+        if unit is None:
+            return ()
+        holder = unit
+    chain = [holder]
+    if holder.kind in ("unit", "showrunner"):
+        from scripts.production import producer_map
+
+        showrunner = producer_map.showrunner_of(holder, members)
+        if showrunner.id != holder.id:
+            chain.append(showrunner)
+        try:
+            snapshot = producer_map.read_rows() if producers is None else producers
+            producer = snapshot.producer_for(holder.id, members)
+        except conf.Unusable:
+            pass
+        else:
+            if isinstance(producer, producer_map.MappedProducer):
+                chain.append(producer.producer)
+    return tuple(ActionRequesterName(member.id, member.kind, member.name) for member in chain)
 
 
 def action_card_kind(record: UserAction) -> CardKind:
@@ -377,6 +428,7 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
     paths: list[Path] = []
     root = record_store.state_root()
     sources.append(root)
+    sources.append(root / ".list-exchanges")
     try:
         owners = list(root.iterdir())
     except FileNotFoundError:
@@ -410,13 +462,20 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             continue
         if question.status != "open" or "permission_refusals" not in question.item:
             continue
-        key = f"question/{question.owner}/{path.name}"
-        href = REVIEW_PATH + "?" + urlencode({"body": key, "view": "card"})
-        rows.append(ForYouRow(key, "action", question.item["text"], href, "", "",
+        key = update_registration.staff_question_source_key(question)
+        href = ""
+        try:
+            saved = update_registration.refusal_studio_item(question, sources=sources)
+            if saved is not None:
+                destination, _ = saved
+                href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+                    destination.keeper, destination.number, only_item=True)
+        except (OSError, ValueError):
+            unavailable.append(UnavailableSource("Studio", "The question link could not be read."))
+        rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
                               names.get(question.asker, question.asker), question.item.get("question", ""),
                               "", question.item["since"], "open", "automatic", "",
-                              requester_reference=question.asker, card_kind=CardKind(direction="Open the question in Review."),
-                              question_href=href))
+                              requester_reference=question.asker, question_href=href))
     return rows
 
 
@@ -757,7 +816,7 @@ def read(config: Path | None = None, *,
     count = _open_count(actions_count, requests_count, compared_count)
     if not isinstance(count, UnavailableOpenCount):
         count = replace(count, value=count.value - len(cleared) + len(refusal_rows))
-        if refusal_failures:
+        if any(failure.partial for failure in refusal_failures):
             parts = count.affected_parts if isinstance(count, PartialOpenCount) else (
                 count.kept_parts if isinstance(count, StaleOpenCount) else ())
             count = PartialOpenCount(count.value, (*parts, ForYouCountPart.REFUSAL_QUESTIONS))

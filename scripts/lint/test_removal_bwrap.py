@@ -463,8 +463,8 @@ assert result.removed > 0, result
         paths = ", ".join(map(str, (candidate, hanadocs, model, model.parent.parent, worktree, bare.parent)))
         _ = sandbox.host_path(sandbox.home / "config/disks.conf").write_text(
             f"[cleanup]\ncleanup.dead.natedev={paths}\ncleanup.dead.mac={paths}\n"
-            + f"cleanup.list_only.natedev={sandbox.build / 'sccache'}\ncleanup.list_only.mac=~/build/slot\n"
-            + "cleanup.list_only_reason.natedev=shared tool cache\ncleanup.list_only_reason.mac=bob's hand step\n")
+            + f"cleanup.list_only.natedev={sandbox.build / 'sccache'}\ncleanup.list_only.mac=~/build/kept\n"
+            + "cleanup.list_only_reason.natedev=shared tool cache\ncleanup.list_only_reason.mac=kept by hand\n")
 
         proc = sandbox.home / "proc"
         if sys.platform == "linux":

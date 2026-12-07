@@ -606,8 +606,14 @@ def words_text(item_type: ItemType, description: str, extra: str) -> str:
     return first + (f"\n\n{extra.strip()}" if extra.strip() else "")
 
 
+DESCRIPTION_KINDS = frozenset({ItemType.BUG, ItemType.ENHANCEMENT})
+"""nate's words for these kinds are the description, not a title (List 2493)."""
+
+
 def _review_draft(key: review.QuestionKey, kind: str, words: str) -> None:
     """Give the model the title once and keep the original words for filing."""
+    if kind in DESCRIPTION_KINDS:
+        return  # nate's own words: no check refuses them or asks him to revise them.
     title, _, body = words.lstrip().partition("\n")
     original_title = title.removeprefix("Efficiency: ") if kind == ItemType.EFFICIENCY else title
     console_text.require(original_title.strip(), "list field", refusal=record_store.SubmissionError)
@@ -616,7 +622,9 @@ def _review_draft(key: review.QuestionKey, kind: str, words: str) -> None:
 
 
 def require_submitted_title(words: str, kind: object) -> None:
-    """Check the title line of a New item submission."""
+    """Check the title line of a New item submission. A Bug or Enhancement has no title line."""
+    if kind in DESCRIPTION_KINDS:
+        return
     if title := new_item_dialog.submitted_title(words, kind):
         the_list.require_title_limit(title)
 
