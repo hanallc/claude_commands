@@ -1023,7 +1023,7 @@ class NewItemServerTests(unittest.TestCase):
                     number = cast(dict[str, object], json.loads(response.body))["list_number"]
                     item = the_list.load(keeper.id, f"L{number}")
                     self.assertEqual(item.title, (prefix + first_line)[:120])
-                    self.assertIn(first_line, item.latest_status)
+                    self.assertIn(first_line, the_list.item_description(item))
 
     def test_scheduled_send_checks_instruction_title_before_filing(self) -> None:
         server = test_serve.ReviewLinksServerTests()
