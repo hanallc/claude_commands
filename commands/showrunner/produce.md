@@ -1019,11 +1019,12 @@ Use `cargo-berth sequence` for merge order.
    13 hours overnight on one refused command). The user may be asleep or away,
    and units must keep working without them. On the first status check that shows a
    unit blocked on the user, do all of this in that turn:
-   File a For you question at once when a refused action stops work.
-   For your own refusal, run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file`.
+   Use `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+   Use `resumed --all` when all work continues.
+   File a For you question when a refusal stops work and you need Nate.
+   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
    For a unit's refusal, have that unit run the command.
-   Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when you solve the refusal another way.
-   Use `pending` in place of `file` to show the refusal IDs.
    1. **Find the real cause** in the unit director's transcript, not in its
       one-line `blocked:`. Name the exact action that was refused and the
       reason given. Check if the safety check refused only the command form,

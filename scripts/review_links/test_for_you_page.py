@@ -17,7 +17,7 @@ from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import staff, update_registration
+from scripts.production import producer_map, staff, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import change_page, for_you, for_you_page, item_links, page_frame, review_submissions
 from scripts.review_links.list_page_test_support import ListPageFixture, NOW, OWNER
@@ -52,15 +52,20 @@ class ForYouPageTests(unittest.TestCase):
                               current_session=staff.StaffId("owner-session"))
         row = for_you.ForYouRow("action/fixture", "action", "Confirm the layout", "Go", "natedev", "",
                                unit.id, "The card is ready.", "", "", "open", "manual", "")
-        snapshot = for_you.ForYouSnapshot((row,), (), members=staff.StaffSnapshot((unit,)))
+        other = replace(row, key="action/other", title="Check the new link")
+        snapshot = for_you.ForYouSnapshot((row, other), (), members=staff.StaffSnapshot((unit,)))
         with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
               patch.object(for_you, "read_for_console", return_value=snapshot),
+              patch.object(producer_map, "read_rows", wraps=producer_map.read_rows) as read_rows,
               patch("scripts.accounts.accounts.role_colors", side_effect=conf.Unusable("Cannot read colors."))):
             markup = for_you_page.render().decode()
-        self.assertIn('data-count="1" data-count-confirmed', markup)
+        read_rows.assert_called_once_with()
+        self.assertIn('data-count="2" data-count-confirmed', markup)
+        self.assertIn("<h2>Check the new link</h2>", markup)
         self.assertIn("<h2>Confirm the layout</h2>", markup)
         self.assertIn("<dt>Unit</dt><dd>Console &amp; Studio</dd>", markup)
-        self.assertIn('<p data-for-you-sources role="status">Unavailable sources · staff colors.</p>', markup)
+        self.assertIn('<p data-for-you-sources role="status" hidden>', markup)
+        self.assertNotIn('Unavailable sources · staff colors.', markup)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_escape_restores_focus_to_the_refreshed_item_link_or_card(self) -> None:
@@ -267,10 +272,11 @@ class ForYouStudioTests(ListPageFixture):
                               unit_type=staff.UnitDetails("direct"))
         members = staff.StaffSnapshot(tuple(owner if row.id == owner.id else row for row in staff.snapshot().rows) + (unit,))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in members.rows]}))
-        saved = update_registration.file_refusal_question(owner, unit, NOW,
-            {f"{unit.id}/{unit.current_session}/refusal": "- The permission check refused the tool."}, ready=True)
-        question = saved.open_question
-        assert isinstance(question, update_registration.QuestionRecord)
+        draft = update_registration.RefusalQuestion(
+            f"{unit.id}/{unit.current_session}/refusal", "it cannot move the file", "mv old new",
+            "The permission check refused the command.", "The archive needs the file.",
+            (("Move it", "The archive gets the file."), ("Keep it", "The file stays here.")))
+        question = update_registration.file_refusal_question(unit, NOW, draft)
         snapshot = for_you.read(self.root / "config/statusline.conf", include_running_revision=False)
         row, = [row for row in snapshot.open_rows if row.is_question_card]
         self.assertTrue(row.question_href)

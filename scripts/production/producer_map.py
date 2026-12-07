@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Mapping
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 
@@ -58,7 +59,8 @@ class UnknownMember:
         return f"{self.reference}: no active {' or '.join(kinds)} has this name or staff id."
 
 
-def _rows() -> dict[str, str]:
+def read_rows() -> dict[str, str]:
+    """Read the map with normalized staff IDs."""
     return {key.lower(): value.lower() for key, value in conf.read_or_repository(STEM).values().items()}
 
 
@@ -71,9 +73,11 @@ def _mapped(identity: str, holder: staff.StaffRow, members: staff.StaffSnapshot)
     return StaleRow(holder, row.name if row is not None else identity)
 
 
-def producer_for(identity: staff.StaffId, members: staff.StaffSnapshot) -> MappedProducer | NoProducer:
-    """Read the map at use; the nearest row or producer on the owner chain wins."""
-    rows = _rows()
+def producer_for(identity: staff.StaffId, members: staff.StaffSnapshot, *,
+                 rows: Mapping[str, str] | None = None) -> MappedProducer | NoProducer:
+    """Find the nearest mapped row or producer on the owner chain."""
+    if rows is None:
+        rows = read_rows()
     for candidate in investigation.owner_chain(identity, members):
         row = members.by_id(candidate)
         if row is None:
@@ -131,7 +135,7 @@ def saved_line(assignee: staff.StaffRow, mapped: staff.StaffRow, producer: staff
     saved = f"Saved: {mapped.name} = {producer.name}"
     if mapped.kind == "unit":
         return f"{saved}."
-    rows = _rows()
+    rows = read_rows()
     own_rows = any(unit.id.lower() in rows for unit in staff.active(members, "unit")
                    if showrunner_of(unit, members) == mapped)
     if assignee.kind == "unit":
@@ -190,7 +194,7 @@ def main(arguments: list[str] | None = None) -> int:
                               "--why", f"{mapped.name} reports to producer {producer.name}",
                               "--user-words", args.user_words])
         # tune also exits 2 when the row is live and only main lacks it.
-        if code and _rows().get(mapped.id.lower()) != producer.id.lower():
+        if code and read_rows().get(mapped.id.lower()) != producer.id.lower():
             return code
         print(saved_line(member, mapped, producer, members))
         return 0

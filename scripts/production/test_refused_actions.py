@@ -11,7 +11,7 @@ import time
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +22,7 @@ from scripts.lib import file_lock, transcripts
 from scripts.message import rca
 from scripts.production import investigation, refused_actions, staff, stall_watch, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.review_links import answer_sources, review_events, review_items
+from scripts.review_links import review_events, review_items
 
 NOW = datetime(2026, 12, 5, 14, tzinfo=timezone.utc).timestamp()
 MINUTE = 60
@@ -56,7 +56,7 @@ class RefusedActionFixture(unittest.TestCase):
         config = self.root / "config"
         config.mkdir()
         _ = (config / "stall_watch.conf").write_text(
-            "# whole: 1..\nrefusal_question_minutes=60\n# range: 0.001..\nrefusal_scan_seconds=10\n")
+            "# range: 0.001..\nrefusal_scan_seconds=10\n")
         _ = (config / "rca.conf").write_text("# range: 0.001..\nsend_seconds=10\n")
         _ = (config / "console.conf").write_text(f"owner.default={OWNER.id}\npage.list.owner={PRODUCER.id}\n")
         self.enterContext(patch.dict(os.environ, {"USER_ZONE": "UTC", "CONF_DIR": str(config),
@@ -106,6 +106,23 @@ class RefusedActionFixture(unittest.TestCase):
     def scan(self, now: float = NOW) -> None:
         self.run_command("scan", now=now)
 
+    def identity(self, tool_id: str, *, session: str = UNIT.current_session) -> str:
+        return f"{UNIT.id}/{session}/{tool_id}"
+
+    def file_words(self, tool_id: str, *, session: str = UNIT.current_session) -> list[str]:
+        return ["file", self.identity(tool_id, session=session), "--action", "it cannot move the file",
+                "--why", "The archive needs the file.", "--answer", "Move it: The archive gets the file.",
+                "--answer", "Keep it: The file stays here."]
+
+    def file(self, tool_id: str, *, session: str = UNIT.current_session) -> None:
+        with redirect_stdout(io.StringIO()):
+            self.run_command(*self.file_words(tool_id, session=session))
+
+    def pending(self) -> str:
+        with redirect_stdout(io.StringIO()) as output:
+            self.run_command("pending")
+        return output.getvalue()
+
     def questions(self) -> list[update_registration.QuestionRecord]:
         return update_registration.question_records_for_owner(OWNER.id, strict=True)
 
@@ -125,69 +142,14 @@ class RefusalWatchStartTests(RefusedActionFixture):
         self.assertEqual(self.alerts, [])
         self.assertEqual(self.saved_state()["resumed_through"], NOW)
 
-    def test_refusal_after_the_first_scan_files_at_the_hour(self) -> None:
+    def test_refusal_after_the_watch_starts_sends_on_the_next_scan(self) -> None:
         self.scan(NOW - 61 * MINUTE)
         self.call("new", "mv old new", NOW - 60 * MINUTE)
-        self.scan(NOW - 3 * MINUTE)
+        self.scan(NOW - 59 * MINUTE)
+        self.assertEqual(len(self.alerts), 2)
+        self.scan()
+        self.assertEqual(len(self.alerts), 2)
         self.assertEqual(self.questions(), [])
-        self.scan()
-        question, = self.questions()
-        self.assertEqual(question.item.get("permission_refusals"), [f"{UNIT.id}/{UNIT.current_session}/new"])
-
-    def test_refusal_files_and_reopens_a_studio_question(self) -> None:
-        _ = self.enterContext(patch.object(self, "members", staff.StaffSnapshot((OWNER, UNIT, PRODUCER))))
-        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
-            row.to_json() for row in self.members.rows]}))
-        self.scan(NOW - 61 * MINUTE)
-        self.call("move", "mv draft.md archive/", NOW - 60 * MINUTE)
-        self.call("check", "cat report.md", NOW - 60 * MINUTE)
-        self.scan()
-        question, = self.questions()
-        key = review_items.question_record_key(question)
-        route = the_list.exchange_reservation(key)
-        assert isinstance(route, the_list.ExchangeDestination)
-        destination = route.destination
-        item = the_list.load(destination.keeper, f"L{destination.number}")
-        self.assertEqual(item.native_question, the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
-        self.assertTrue(the_list.has_open_question_to_nate(item))
-        exchange, = item.filed_exchanges
-        self.assertEqual(exchange.question, question.item.get("question"))
-        when = datetime.fromtimestamp(NOW, timezone.utc)
-        answer = update_registration.question_review_event(question.item, when, "nate", "answer: Keep the draft.")
-        closed = replace(question, status="closed", item={**question.item, "review_log": review_events.encode((answer,))})
-        update_registration.write_question_record(closed)
-        with staff.supplied_snapshot(self.members):
-            answer_sources.file_saved_question(closed, self.members)
-        self.call("again", "mv draft.md old/", NOW + MINUTE)
-        self.scan(NOW + 61 * MINUTE)
-        self.assertEqual(the_list.exchange_reservation(key), route)
-        reopened = the_list.load(destination.keeper, item.id)
-        self.assertTrue(the_list.has_open_question_to_nate(reopened))
-        self.assertIn("mv draft.md old/", reopened.filed_exchanges[-1].question)
-        self.assertEqual(reopened.filed_exchanges[0].answer,
-                         answer_sources.ExchangeAnswer("Keep the draft.", when, answer_sources.AnswerRead.NOT_TRACKED))
-
-    def test_withdrawn_refusal_question_stays_closed_for_old_refusals(self) -> None:
-        watch_start = NOW - 61 * MINUTE
-        self.scan(watch_start)
-        self.call("first", "mv old new", watch_start + MINUTE)
-        self.scan()
-        first, = self.questions()
-        self.assertEqual(first.status, "open")
-        withdrawal = update_registration.ListQuestionWithdrawal(investigation.ListDestination(PRODUCER.id, 1),
-            PRODUCER.id, "List", "The first stop was settled.", datetime.fromtimestamp(NOW, timezone.utc),
-            update_registration.WithdrawalListState.CHECK_LOG)
-        with update_registration.wrap_question_locks(OWNER.id):
-            withdrawn = update_registration.save_list_question_withdrawal(first, withdrawal)
-        self.assertEqual(withdrawn.status, "closed")
-        self.assertIn("list_withdrawal", withdrawn.item)
-
-        self.call("old", "mv next archive", watch_start - MINUTE)
-        self.scan(NOW + 7 * MINUTE)
-        self.assertEqual(self.questions(), [withdrawn])
-        self.assertEqual(len(self.alerts), 1)
-        positions = cast(dict[str, refused_actions.TranscriptPosition], self.saved_state()["positions"])
-        self.assertEqual(positions[str(self.path)]["offset"], self.path.stat().st_size)
 
     def test_existing_state_without_a_watch_start_drops_old_pending_refusals(self) -> None:
         self.folder.mkdir(parents=True)
@@ -203,12 +165,11 @@ class RefusalWatchStartTests(RefusedActionFixture):
                 }))
                 self.scan()
                 self.assertEqual(self.questions(), [])
-                self.assertEqual(self.alerts, [])
+                self.assertEqual(len(self.alerts), 2 if keep_later else 0)
                 saved = self.saved_state()
                 self.assertEqual(saved["resumed_through"], NOW)
-                self.assertEqual(saved["refusals"], kept)
-                self.assertEqual(saved["first_at"], later["at"] if keep_later else 0)
-                self.assertEqual(saved["announced"], "old notice" if keep_later else "")
+                expected = ({prefix + "later": {**later, "notified": [UNIT.id, OWNER.id]}} if keep_later else {})
+                self.assertEqual(saved["refusals"], expected)
 
 
 @final
@@ -218,25 +179,44 @@ class RefusedActionTests(RefusedActionFixture):
         super().setUp()
         self.scan(NOW - 61 * MINUTE)
 
-    def test_status_after_a_refused_reset_still_files_at_the_hour(self) -> None:
-        self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
-        self.call("status", "git status", NOW - 58 * MINUTE, refused=False)
-        self.scan(NOW - 2 * MINUTE)
-        self.assertEqual(self.questions(), [])
+    def test_refused_question_close_and_resume_send_notices_without_cards(self) -> None:
+        close = "scripts/lib/py -m scripts.production.update_registration withdraw Q828"
+        resume = f"scripts/lib/py -m scripts.production.refused_actions resumed {self.identity('old')}"
+        self.call("close", close, NOW - MINUTE)
+        self.call("resume", resume, NOW - 30)
         self.scan()
-        question, = self.questions()
-        self.assertIn("git reset --hard", question.item.get("question", ""))
-        self.assertIn("answer", review_items.question_item(question, self.members).actions)
-        sent, = self.alerts
-        self.assertIn(f"session:{OWNER.current_session}", sent)
+        self.scan(NOW + 24 * 60 * MINUTE)
 
-    def test_later_success_waits_for_explicit_resume(self) -> None:
-        self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
-        self.call("retry", "git reset --hard", NOW - 58 * MINUTE, refused=False)
-        self.run_command("resumed", "--all")
-        self.scan()
         self.assertEqual(self.questions(), [])
-        self.assertEqual(self.alerts, [])
+        self.assertEqual(len(self.alerts), 4)
+        for tool_id, refused in (("close", close), ("resume", resume)):
+            identity = self.identity(tool_id)
+            messages = [command for command in self.alerts if command[command.index("--key") + 1] == identity]
+            self.assertEqual({words[words.index("--to") + 1] for words in messages},
+                             {f"staff:{UNIT.id}", f"staff:{OWNER.id}"})
+            for words in messages:
+                message = words[words.index("--text") + 1]
+                self.assertIn("--once-per-key", words)
+                self.assertIn(refused, message)
+                self.assertIn("[Git Destructive].", message)
+                self.assertIn(f"resumed {identity}", message)
+                self.assertIn(f"file {identity} --action", message)
+
+    def test_successful_retry_leaves_the_refusal_pending(self) -> None:
+        self.call("move", "mv old new", NOW - 59 * MINUTE)
+        self.call("retry", "mv old new", NOW - 58 * MINUTE, refused=False)
+        self.scan()
+        self.assertIn(self.identity("move"), self.pending())
+        self.assertNotIn(self.identity("retry"), self.pending())
+        with redirect_stdout(io.StringIO()) as first, redirect_stderr(io.StringIO()) as errors:
+            self.run_command("resumed", self.identity("move"))
+        self.assertEqual(first.getvalue(), "")
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.pending(), "")
+        with redirect_stdout(io.StringIO()) as retry:
+            self.run_command("resumed", self.identity("move"), now=NOW + 1)
+        self.assertEqual(retry.getvalue(), "unchanged\n")
+        self.assertEqual(self.questions(), [])
 
     def test_resume_all_covers_unread_refusals_through_the_cutoff(self) -> None:
         self.call("first", "mv old new", NOW - 59 * MINUTE)
@@ -246,8 +226,8 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.questions(), [])
         self.call("second", "mv next archive", NOW + 1)
         self.scan(NOW + 60 * MINUTE)
-        question, = self.questions()
-        self.assertEqual(question.item.get("permission_refusals"), [f"{UNIT.id}/{UNIT.current_session}/second"])
+        self.assertIn(self.identity("second"), self.pending())
+        self.assertEqual(self.questions(), [])
 
     def test_resumed_id_survives_later_transcript_compression(self) -> None:
         self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
@@ -278,115 +258,180 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertNotIn(str(self.path), saved)
         self.assertFalse(cache.exists())
 
-    def test_a_successful_retry_and_a_failed_notice_keep_one_question(self) -> None:
-        self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
-        self.call("retry", "git reset --hard", NOW - 58 * MINUTE, refused=False)
-        self.alert_status = 1
-        self.scan()
-        first, = self.questions()
+    def test_failed_notice_retries_with_the_same_send_key(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.alert_status = 3
+        with redirect_stderr(io.StringIO()):
+            self.scan()
         self.alert_status = 0
         self.scan()
         self.scan()
-        self.assertEqual(self.questions(), [first])
-        self.assertEqual(len(self.alerts), 2)
-        self.assertEqual(self.alerts[0], self.alerts[1])
+        self.assertEqual(self.alerts[:2], self.alerts[2:])
+        self.assertEqual(len(self.alerts), 4)
+        self.assertEqual(self.questions(), [])
 
-    def test_resumed_one_refusal_keeps_the_first_deadline_for_the_other(self) -> None:
-        self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
-        old = self.path
-        resumed = staff.StaffId(fixture_runtime_id("resumed-session"))
-        self.scan(NOW - 2 * MINUTE)
-        self.members = staff.StaffSnapshot((OWNER, replace(UNIT, current_session=resumed)))
-        self.path = old.with_name(f"{resumed}.jsonl")
-        self.call("retry", "git reset --hard", NOW - 15 * MINUTE)
-        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": resumed}):
-            self.run_command("resumed", f"{UNIT.id}/{UNIT.current_session}/reset")
-        self.scan()
+    def test_file_saves_the_command_reason_and_each_answer(self) -> None:
+        self.members = staff.StaffSnapshot((*self.members.rows, PRODUCER))
+        _ = staff.record_path().write_text(json.dumps({
+            "schema": 2, "rows": [row.to_json() for row in self.members.rows],
+        }))
+        command = "mv " + "x" * 320 + "\n  archive"
+        self.call("move", command, NOW - MINUTE)
+        self.file("move")
         question, = self.questions()
-        self.assertEqual(question.item.get("permission_refusals"), [f"{UNIT.id}/{resumed}/retry"])
+        self.assertEqual(question.item["text"], "report is stopped: it cannot move the file")
+        self.assertEqual(question.item.get("permission_refusals"), [self.identity("move")])
+        body = question.item.get("question", "")
+        self.assertIn("    " + command.replace("\n", "\n    "), body)
+        self.assertIn("[Git Destructive].", body)
+        self.assertIn("The archive needs the file.", body)
+        self.assertIn("- **Move it**. The archive gets the file.", body)
+        self.assertIn("- **Keep it**. The file stays here.", body)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        item = the_list.load(route.destination.keeper, f"L{route.destination.number}")
+        self.assertEqual(item.native_question, the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
+        self.assertTrue(the_list.has_open_question_to_nate(item))
+        exchange, = item.filed_exchanges
+        self.assertEqual(exchange.question, body)
 
-    def test_two_refusals_share_one_question(self) -> None:
-        self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
-        self.call("move", "mv old new", NOW - 15 * MINUTE)
-        self.scan()
-        question, = self.questions()
-        self.assertEqual(len(question.item.get("permission_refusals", [])), 2)
-        self.assertEqual(len(self.alerts), 1)
+    def test_file_requires_the_action_why_and_two_answers_on_one_error_line(self) -> None:
+        valid = self.file_words("move")
+        attempts = ((valid[:-2], "Give --why and at least two --answer options."),
+                    (valid[:4] + valid[6:], "Give --why and at least two --answer options."),
+                    (valid[:2] + valid[4:], "Give --action in simple words."),
+                    (valid[:-1] + ["Keep it"], 'Use --answer "<answer>: <what it does>" on one line.'))
+        for words, error in attempts:
+            with self.subTest(words=words), redirect_stderr(io.StringIO()) as output:
+                self.assertEqual(refused_actions.main(words), 1)
+                self.assertEqual(output.getvalue().splitlines(), [f"refused-actions: {error}"])
+        self.assertEqual(self.questions(), [])
 
-    def test_manual_filing_and_timer_share_an_open_question(self) -> None:
-        self.call("reset", "git reset --hard", NOW - MINUTE)
-        self.run_command("file")
+    def test_file_rejects_a_title_with_a_path(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        words = self.file_words("move")
+        words[3] = "it cannot move /tmp/file"
+        with staff.supplied_snapshot(self.members), redirect_stderr(io.StringIO()) as output:
+            self.assertEqual(refused_actions.main(words), 1)
+        self.assertIn("omit-file-path", output.getvalue())
+        self.assertEqual(self.questions(), [])
+
+    def test_each_file_saves_its_own_card_and_scan_keeps_the_cards(self) -> None:
+        self.call("first", "mv old new", NOW - MINUTE)
+        self.file("first")
         first, = self.questions()
-        self.call("move", "mv old new", NOW - 30)
+        self.call("second", "mv next archive", NOW - 30)
         self.scan()
-        updated, = self.questions()
-        self.assertEqual(updated.path, first.path)
-        self.assertEqual(len(updated.item.get("permission_refusals", [])), 2)
-        self.assertEqual(len(self.alerts), 1)
+        self.assertEqual(self.questions(), [first])
+        self.file("second")
+        second, = [question for question in self.questions() if question.path != first.path]
+        self.assertEqual(second.item.get("permission_refusals"), [self.identity("second")])
+        with redirect_stdout(io.StringIO()) as output:
+            self.run_command("resumed", self.identity("first"))
+        self.assertEqual(output.getvalue(), "")
+        closed = update_registration.read_question_record(first.path, first.owner)
+        self.assertEqual(closed.status, "closed")
+        self.assertEqual(closed.item.get("closed_by"), UNIT.name)
+        self.assertEqual([event.words for event in review_events.decode(closed.item.get("review_log", ""))],
+                         ["work resumed"])
+        self.assertEqual(update_registration.read_question_record(second.path, second.owner), second)
+        self.scan(NOW + MINUTE)
+        self.assertCountEqual(self.questions(), [closed, second])
 
-    def test_closed_question_retires_pending_and_keeps_the_daily_limit(self) -> None:
-        self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
-        self.scan()
+    def test_resume_reports_unchanged_for_a_closed_card(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.file("move")
         question, = self.questions()
         update_registration.write_question_record(replace(question, status="closed"))
-        self.call("move", "mv old new", NOW - 10)
-        self.run_command("file")
-        only, = self.questions()
-        self.assertEqual(only.status, "open")
-        self.assertEqual(only.path, question.path)
-        self.assertEqual(only.item.get("permission_refusals_settled"), [f"{UNIT.id}/{UNIT.current_session}/reset"])
-        self.assertIn("mv old new", only.item.get("question", ""))
-        path = self.folder / f"{UNIT.id}.json"
-        self.assertNotIn("git reset --hard", path.read_text())
+        self.run_command("resumed", "--all")
+        self.assertEqual(self.pending(), "")
+        saved = question.path.read_bytes()
+        with redirect_stdout(io.StringIO()) as output:
+            self.run_command("resumed", self.identity("move"))
+        self.assertEqual(output.getvalue(), "unchanged\n")
+        self.assertEqual(question.path.read_bytes(), saved)
 
-    def test_second_stop_reopens_todays_answered_question(self) -> None:
-        self.call("first", "mv old new", NOW - 59 * MINUTE)
-        self.scan()
-        first, = self.questions()
-        answer = review_events.ReviewLog(datetime.fromtimestamp(NOW, timezone.utc), "nate", "answer: Keep both files.")
-        log = review_events.encode((answer,))
-        update_registration.write_question_record(replace(first, status="closed", item={**first.item, "review_log": log}))
-        self.call("second", "mv next archive", NOW + MINUTE)
-        self.scan(NOW + 60 * MINUTE)
-        reopened, = self.questions()
-        self.assertEqual(reopened.path, first.path)
-        self.assertEqual(reopened.item.get("review_id"), first.item.get("review_id"))
-        self.assertEqual(reopened.item.get("review_log"), log)
-        self.assertEqual(reopened.status, "open")
-        self.assertEqual(len(reopened.item.get("permission_refusals", [])), 2)
-        self.assertIn("answer", review_items.question_item(reopened, self.members).actions)
-        self.assertNotEqual(self.alerts[0][-1], self.alerts[1][-1])
+        archive = question.path.parent / "archive"
+        archive.mkdir()
+        archived = question.path.rename(archive / question.path.name)
+        with redirect_stdout(io.StringIO()) as output:
+            self.run_command("resumed", self.identity("move"))
+        self.assertEqual(output.getvalue(), "unchanged\n")
+        self.assertEqual(archived.read_bytes(), saved)
 
-    def test_second_stop_reopens_a_question_after_feedback(self) -> None:
-        self.call("first", "mv old new", NOW - 59 * MINUTE)
-        self.scan()
-        first, = self.questions()
-        feedback = review_events.ReviewLog(datetime.fromtimestamp(NOW, timezone.utc), "nate", "feedback sent: Keep both files.")
-        log = review_events.encode((feedback,))
-        update_registration.write_question_record(replace(first, status="closed", item={**first.item, "review_log": log}))
-        self.call("second", "mv next archive", NOW + MINUTE)
-        self.scan(NOW + 59 * MINUTE)
-        reopened, = self.questions()
-        self.assertEqual((reopened.path, reopened.status), (first.path, "open"))
-        self.assertEqual(reopened.item.get("review_log"), log)
-        self.assertEqual(reopened.item.get("permission_refusals_settled"), [f"{UNIT.id}/{UNIT.current_session}/first"])
-
-    def test_second_stop_reopens_a_question_with_a_withdrawal_receipt(self) -> None:
-        self.call("first", "mv old new", NOW - 59 * MINUTE)
-        self.scan()
-        first, = self.questions()
-        withdrawal = update_registration.ListQuestionWithdrawal(investigation.ListDestination(PRODUCER.id, 1),
-            PRODUCER.id, "List", "The first stop was settled.", datetime.fromtimestamp(NOW, timezone.utc),
-            update_registration.WithdrawalListState.CHECK_LOG)
-        with update_registration.wrap_question_locks(OWNER.id):
-            _ = update_registration.save_list_question_withdrawal(first, withdrawal)
-        self.call("second", "mv next archive", NOW + MINUTE)
-        self.scan(NOW + 59 * MINUTE)
+    def test_resume_reports_unchanged_for_a_withdrawn_card(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.file("move")
         question, = self.questions()
-        self.assertEqual((question.path, question.status), (first.path, "open"))
-        self.assertNotIn("list_withdrawal", question.item)
-        self.assertIn(withdrawal.words, question.item.get("review_log", ""))
-        self.assertIn("answer", review_items.question_item(question, self.members).actions)
+        withdrawal = update_registration.ListQuestionWithdrawal(
+            investigation.ListDestination(PRODUCER.id, 1), PRODUCER.id, "List", "This request is obsolete.",
+            datetime.fromtimestamp(NOW, timezone.utc), update_registration.WithdrawalListState.CHECK_LOG)
+        with update_registration.wrap_question_locks(question.owner):
+            withdrawn = update_registration.save_list_question_withdrawal(question, withdrawal)
+        self.run_command("resumed", "--all")
+        self.assertEqual(self.pending(), "")
+        with redirect_stdout(io.StringIO()) as output:
+            self.run_command("resumed", self.identity("move"))
+        self.assertEqual(output.getvalue(), "unchanged\n")
+        self.assertEqual(self.questions(), [withdrawn])
+
+    def test_resume_refuses_an_unknown_id(self) -> None:
+        with (staff.supplied_snapshot(self.members), redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(refused_actions.main(["resumed", self.identity("unknown")]), 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(errors.getvalue(), "refused-actions: Use pending to find a refusal ID for this staff row.\n")
+
+    def test_resume_with_an_empty_id_keeps_the_card_open(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.file("move")
+        with staff.supplied_snapshot(self.members), redirect_stderr(io.StringIO()) as output:
+            self.assertEqual(refused_actions.main(["resumed", ""]), 1)
+        self.assertEqual(output.getvalue().splitlines(), ["refused-actions: Give a refusal ID from pending."])
+        question, = self.questions()
+        self.assertEqual(question.status, "open")
+
+    def test_scan_does_not_repeat_a_notice_after_transfer(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        other = replace(OWNER, id=staff.StaffId(fixture_runtime_id("other-owner")), name="destination")
+        self.members = staff.StaffSnapshot((OWNER, other, replace(UNIT, parent=staff.ReportsTo(other.id))))
+        self.scan()
+        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual(self.questions(), [])
+
+    def test_resume_all_closes_each_card_across_review_owners(self) -> None:
+        self.call("first", "mv old new", NOW - MINUTE)
+        self.file("first")
+        other = replace(OWNER, id=staff.StaffId(fixture_runtime_id("other-owner")), name="destination")
+        self.members = staff.StaffSnapshot((OWNER, other, replace(UNIT, parent=staff.ReportsTo(other.id))))
+        self.call("second", "mv next archive", NOW - 30)
+        self.file("second")
+        self.run_command("resumed", "--all")
+        first, = self.questions()
+        second, = update_registration.question_records_for_owner(other.id, strict=True)
+        self.assertEqual((first.status, second.status), ("closed", "closed"))
+        self.assertEqual((first.item.get("closed_by"), second.item.get("closed_by")), (UNIT.name, UNIT.name))
+        self.assertEqual(self.pending(), "")
+
+    def test_pending_file_and_resume_keep_a_refusal_id_after_a_session_move(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        _ = staff.record_path().write_text(json.dumps({"schema": 2, "rows": [OWNER.to_json(), UNIT.to_json()]}))
+        latest = staff.StaffId(fixture_runtime_id("new-account-session"))
+        _ = staff.update_current_session(UNIT.current_session, latest)
+        self.members = staff.snapshot()
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": latest}):
+            self.assertIn(self.identity("move"), self.pending())
+            self.file("move")
+            opened, = self.questions()
+            self.assertEqual(opened.item.get("permission_refusals"), [self.identity("move")])
+            self.run_command("resumed", self.identity("move"))
+            self.assertEqual(self.pending(), "")
+        closed, = self.questions()
+        self.assertEqual(closed.status, "closed")
+        self.assertEqual(closed.item.get("closed_by"), UNIT.name)
 
     def test_handoff_retains_a_session_replaced_between_scans(self) -> None:
         self.scan(NOW - 59 * MINUTE)
@@ -399,8 +444,8 @@ class RefusedActionTests(RefusedActionFixture):
         _ = staff.update_current_session(middle, latest)
         self.members = staff.snapshot()
         self.scan()
-        question, = self.questions()
-        self.assertEqual(question.item.get("permission_refusals"), [f"{UNIT.id}/{middle}/middle"])
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": latest}):
+            self.assertIn(self.identity("middle", session=middle), self.pending())
         self.assertEqual(staff.refusal_handoff_paths(UNIT.id), [])
 
     def test_partial_archive_advances_across_scans(self) -> None:
@@ -417,13 +462,14 @@ class RefusedActionTests(RefusedActionFixture):
         _ = partial.write_bytes(b"".join(lines[:2]) + lines[2][:20])
         with patch.object(refused_actions, "_queue_decode"):
             self.scan()
-            first, = self.questions()
-            self.assertEqual(first.item.get("permission_refusals"), [f"{UNIT.id}/{UNIT.current_session}/first"])
+            self.assertEqual(len(self.alerts), 2)
+            self.assertIn(self.identity("first"), self.pending())
+            self.assertNotIn(self.identity("second"), self.pending())
             _ = partial.write_bytes(b"".join(lines))
             self.scan(NOW + MINUTE)
-            second, = self.questions()
-            self.assertEqual(second.path, first.path)
-            self.assertEqual(len(second.item.get("permission_refusals", [])), 2)
+            self.assertIn(self.identity("second"), self.pending())
+            self.assertEqual(len(self.alerts), 4)
+            self.assertEqual(self.questions(), [])
         self.assertTrue(partial.is_file())
 
     def test_archive_decoder_keeps_progress_and_releases_a_stalled_slot(self) -> None:
@@ -533,178 +579,41 @@ class RefusedActionTests(RefusedActionFixture):
 
         with patch.object(refused_actions, "_read_transcript", side_effect=read), patch.object(time, "monotonic", monotonic):
             self.scan()
-            self.assertEqual(self.questions(), [])
+            self.assertEqual(self.alerts, [])
             self.scan(NOW + MINUTE)
-            self.assertIn("mv next archive", (self.folder / f"{UNIT.id}.json").read_text())
-            self.scan(NOW + 2 * MINUTE)
-            question, = self.questions()
-        self.assertEqual(question.item.get("permission_refusals"), [f"{UNIT.id}/{UNIT.current_session}/helper"])
+        self.assertEqual(len(self.alerts), 2)
+        self.assertTrue(all(self.identity("helper") in words for words in self.alerts))
 
     def test_manual_file_reports_incomplete_discovery_without_a_question(self) -> None:
         with (staff.supplied_snapshot(self.members), redirect_stderr(io.StringIO()) as output,
               patch.object(refused_actions, "_discover", return_value=refused_actions.Discovery.INCOMPLETE)):
-            self.assertEqual(refused_actions.main(["file"]), 1)
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
         self.assertIn("The scan is incomplete", output.getvalue())
+        self.assertEqual(self.questions(), [])
 
-    def test_retry_filing_after_a_busy_lock_within_the_hour(self) -> None:
-        from scripts.lib.file_lock import exclusive
-
-        self.call("reset", "git reset --hard", NOW - 60 * MINUTE)
-        self.scan(NOW - 3 * MINUTE)
-        owner_lock = update_registration.outstanding_path_for_owner(OWNER.id).with_suffix(".lock")
-        owner_lock.parent.mkdir(parents=True, exist_ok=True)
-        with exclusive(owner_lock):
-            self.scan(NOW - 2 * MINUTE)
-            self.assertEqual(self.questions(), [])
-        self.scan(NOW - MINUTE)
-        self.assertEqual(len(self.questions()), 1)
-
-    def test_retry_saves_by_the_hour_across_minute_boundaries(self) -> None:
-        refusal = NOW - 60 * MINUTE + 11
-        self.call("reset", "git reset --hard", refusal)
-        self.scan(NOW - 3 * MINUTE)
-        publish = update_registration._publish_question  # pyright: ignore[reportPrivateUsage]
-        attempts: list[float] = []
-
-        def busy_once(record: update_registration.QuestionRecord, *, wait: bool) -> str:
-            attempts.append(time.time())
-            if len(attempts) == 1:
-                raise BlockingIOError("The Question publication lock is busy.")
-            return publish(record, wait=wait)
-
-        with patch.object(update_registration, "_publish_question", side_effect=busy_once):
-            self.scan(NOW - 2 * MINUTE)
-            self.assertEqual(self.questions(), [])
-            self.scan(NOW - MINUTE + 16)
-        question, = self.questions()
-        self.assertEqual(question.item["since"], "2026-12-05T13:59")
-        self.assertEqual(attempts, [NOW - 2 * MINUTE, NOW - MINUTE + 16])
-        self.assertLessEqual(attempts[-1] + 10, refusal + 60 * MINUTE)
-
-    def test_slow_notice_does_not_hold_the_scan_or_unit_lock(self) -> None:
-        other = replace(UNIT, id=staff.StaffId(fixture_runtime_id("other-unit")), name="other",
-                        current_session=staff.StaffId(fixture_runtime_id("other-session")))
-        self.members = staff.StaffSnapshot((OWNER, UNIT, other))
-        self.scan(NOW - 61 * MINUTE)
-        self.call("first", "mv old new", NOW - 59 * MINUTE)
-        self.scan(NOW - 3 * MINUTE)
-        self.path = self.path.with_name(f"{other.current_session}.jsonl")
-        self.call("second", "mv next archive", NOW - 59 * MINUTE)
-        clock = 100.0
-        discover = refused_actions._discover  # pyright: ignore[reportPrivateUsage]
-
-        def discover_to_deadline(state: refused_actions.UnitRefusals, member: staff.StaffRow,
-                                 job: refused_actions.RefusalScan) -> refused_actions.Discovery:
-            nonlocal clock
-            result = discover(state, member, job)
-            if member.id == other.id and job.now == NOW:
-                clock = job.deadline
-            return result
+    def test_notice_releases_the_scan_and_unit_locks(self) -> None:
+        self.call("first", "mv old new", NOW - MINUTE)
 
         def send(command: list[str], *, capture_output: bool, check: bool,
                  timeout: float) -> subprocess.CompletedProcess[bytes]:
-            if any(f"in {UNIT.name}." in word for word in command):
-                self.assertEqual(timeout, 10)
-                with file_lock.exclusive(self.folder / f"{UNIT.id}.lock", wait=False) as lock:
+            for path in (self.folder / ".scan.lock", self.folder / f"{UNIT.id}.lock"):
+                with file_lock.exclusive(path, wait=False) as lock:
                     self.assertIs(lock, file_lock.LockResult.ACQUIRED)
-                self.scan(NOW + MINUTE)
-                raise subprocess.TimeoutExpired(command, timeout)
             return self.send(command, capture_output=capture_output, check=check, timeout=timeout)
 
-        with (patch.object(refused_actions, "_discover", side_effect=discover_to_deadline),
-              patch("scripts.production.refused_actions.subprocess.run", side_effect=send),
-              patch.object(time, "monotonic", side_effect=lambda: clock)):
+        with patch("scripts.production.refused_actions.subprocess.run", side_effect=send):
             self.scan()
-        self.assertEqual({question.asker for question in self.questions()}, {UNIT.id, other.id})
-        sent, = self.alerts
-        self.assertTrue(any(f"in {other.name}." in word for word in sent))
+        self.assertEqual(len(self.alerts), 2)
 
-    def test_transfer_before_manual_filing_uses_the_current_question_store(self) -> None:
-        other = replace(OWNER, id=staff.StaffId(fixture_runtime_id("other-owner")), name="destination",
-                        current_session=staff.StaffId(fixture_runtime_id("other-owner-session")))
-        _ = staff.record_path().write_text(json.dumps({"schema": 2, "rows": [row.to_json() for row in (OWNER, UNIT, other)]}))
-        self.call("first", "mv old new", NOW - 59 * MINUTE)
-        self.scan(NOW - 3 * MINUTE)
-        stale = staff.snapshot()
-        scan_members = refused_actions._scan_members  # pyright: ignore[reportPrivateUsage]
-        filed: list[update_registration.QuestionRecord] = []
-
-        def transfer(job: refused_actions.RefusalScan, members: staff.StaffSnapshot,
-                     notices: dict[staff.StaffId, refused_actions.OwnerNotice]) -> None:
-            with staff.row_operation(UNIT.id):
-                _ = staff.move(UNIT.id, staff.ReportsTo(other.id))
-            self.members = staff.snapshot()
-            self.run_command("file")
-            filed.extend(update_registration.question_records_for_owner(other.id, strict=True))
-            scan_members(job, members, notices)
-
-        with (patch.object(refused_actions, "_scan_members", side_effect=transfer),
-              patch.object(time, "time", return_value=NOW)):
-            job = refused_actions._job()  # pyright: ignore[reportPrivateUsage]
-            refused_actions.scan(job, stale)
-        self.scan(NOW + MINUTE)
-        self.assertEqual(len(filed), 1)
-        self.assertEqual(update_registration.question_records_for_owner(other.id, strict=True), filed)
-        self.assertEqual(self.questions(), [])
-
-    def test_open_question_moves_when_its_previous_owner_retires(self) -> None:
-        self.call("first", "mv old new", NOW - 59 * MINUTE)
-        self.scan()
-        first, = self.questions()
-        other = replace(OWNER, id=staff.StaffId(fixture_runtime_id("other-owner")), name="destination")
-        self.members = staff.StaffSnapshot((other, replace(UNIT, parent=staff.ReportsTo(other.id))))
-        self.scan(NOW + MINUTE)
-        moved, = update_registration.question_records_for_owner(other.id, strict=True)
-        self.assertEqual(moved.item, first.item)
-        self.assertEqual(self.questions(), [])
-
-    def test_transfer_keeps_the_existing_question(self) -> None:
-        self.call("first", "mv old new", NOW - 59 * MINUTE)
-        self.scan()
-        first, = self.questions()
-        other = replace(OWNER, id=staff.StaffId(fixture_runtime_id("other-owner")), name="another showrunner")
-        self.members = staff.StaffSnapshot((OWNER, other, replace(UNIT, parent=staff.ReportsTo(other.id))))
-        self.call("second", "mv next archive", NOW + MINUTE)
-        self.scan(NOW + MINUTE)
-        question, = self.questions()
-        self.assertEqual(question.path, first.path)
-        self.assertEqual(len(question.item.get("permission_refusals", [])), 2)
-        self.assertEqual(update_registration.question_records_for_owner(other.id, strict=True), [])
-
-    def test_helper_and_pre_resume_refusals_share_one_question(self) -> None:
-        self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
-        old = self.path
-        self.path = old.parent / UNIT.current_session / "subagents" / "agent-editor.jsonl"
-        self.path.parent.mkdir(parents=True)
-        self.call("move", "mv old new", NOW - 58 * MINUTE)
-        self.path = self.projects / "resumed" / old.name
-        self.path.parent.mkdir()
-        self.call("status", "git status", NOW - 57 * MINUTE, refused=False)
-        self.scan()
-        question, = self.questions()
-        self.assertEqual(len(question.item.get("permission_refusals", [])), 2)
-
-    def test_damaged_helper_cannot_block_a_known_case(self) -> None:
-        self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
-        self.scan(NOW - MINUTE)
-        helper = self.path.parent / UNIT.current_session / "subagents" / "agent-editor.jsonl.zst"
-        helper.parent.mkdir(parents=True)
-        _ = helper.write_bytes(b"Damaged archive")
-        error = subprocess.CalledProcessError(1, ["zstd"])
-        with patch.object(transcripts, "decompress_transcript", side_effect=error):
-            self.scan()
-        self.assertEqual(len(self.questions()), 1)
-
-    def test_busy_question_lock_defers_the_case(self) -> None:
-        self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
+    def test_busy_question_lock_defers_manual_filing(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
         owner_lock = update_registration.outstanding_path_for_owner(OWNER.id).with_suffix(".lock")
         owner_lock.parent.mkdir(parents=True)
-        from scripts.lib.file_lock import exclusive
-
-        with exclusive(owner_lock):
-            self.scan()
-            self.assertEqual(self.questions(), [])
-        self.scan()
+        with (file_lock.exclusive(owner_lock), staff.supplied_snapshot(self.members),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        self.assertEqual(self.questions(), [])
+        self.file("move")
         self.assertEqual(len(self.questions()), 1)
 
     def test_stall_watch_runs_without_the_refusal_job(self) -> None:
@@ -720,6 +629,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.members = staff.StaffSnapshot((OWNER, PRODUCER, standalone))
         self.call("reset", "git reset --hard", NOW - 59 * MINUTE)
         self.scan()
+        self.file("reset")
         question, = self.questions()
         self.assertEqual((question.owner, question.asker), (OWNER.id, UNIT.id))
-        self.assertIn(f"session:{OWNER.current_session}", self.alerts[0])
+        self.assertIn(f"staff:{OWNER.id}", self.alerts[1])

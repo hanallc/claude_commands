@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from scripts.for_you.action import SERVICE_REQUESTER_KEYS, ActionListItem
 from scripts.lib import conf
-from scripts.production import staff, the_list
+from scripts.production import producer_map, staff, the_list
 from scripts.review_links import change_page, for_you, item_links, page_frame, page_version, staff_names
 
 PAGE_PATH = "/console/for-you.html"
@@ -29,10 +29,7 @@ def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
         label = f'item {row.item.number}'
         target = targets.get(row.item.number)
         if target is not None:
-            href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
-                target.keeper, target.number, only_item=True)
-            if target.closed:
-                href += '&reveal=1'
+            href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
             label = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog"'
                      f' href="{html.escape(href)}">{label}</a>')
         fields.append(('Item', label))
@@ -70,7 +67,8 @@ def question_link(row: for_you.ForYouRow) -> str:
 
 def card(row: for_you.ForYouRow, *,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
-         targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS) -> str:
+         targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+         producer_rows: Mapping[str, str] | None = None) -> str:
     """Show the action details and the command in two columns."""
     if (decision := row.decision) is not None:
         sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
@@ -91,7 +89,8 @@ def card(row: for_you.ForYouRow, *,
         if not row.requester_chain and reference not in SERVICE_REQUESTER_KEYS:
             member = names.members.resolve_member_reference(reference)
             if isinstance(member, staff.StaffRow):
-                row = replace(row, requester_chain=for_you.requester_chain(member, names.members))
+                chain = for_you.requester_chain(member, names.members, producer_rows=producer_rows)
+                row = replace(row, requester_chain=chain)
         fields = requester_fields(row, names, targets)
         if fields:
             metadata = '<dl class="for-you-requesters">' + "".join(
@@ -154,10 +153,13 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
         try:
             names = staff_names.StaffNames(snapshot.members)
         except (OSError, conf.Unusable):
-            sources["staff colors"] = None
             names = staff_names.StaffNames(snapshot.members, read_colors=False)
         targets = _item_targets(rows, snapshot.members)
-        cards = ''.join(card(row, names=names, targets=targets) for row in rows)
+        try:
+            producer_rows = producer_map.read_rows() if rows else {}
+        except (OSError, conf.Unusable):
+            producer_rows = {}
+        cards = ''.join(card(row, names=names, targets=targets, producer_rows=producer_rows) for row in rows)
         show_empty = count.value == 0 and not show_partial
     else:
         heading = heading.replace('data-page-facts', f'data-page-facts data-read-error="{READ_ERROR}"', 1)

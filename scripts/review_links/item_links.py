@@ -69,8 +69,8 @@ class ItemLinkTarget:
     title: str
     closed: bool
 
-    def fragment(self) -> str:
-        fragment = page_frame.list_item_fragment(self.keeper, self.number)
+    def fragment(self, *, only_item: bool = False) -> str:
+        fragment = page_frame.list_item_fragment(self.keeper, self.number, only_item=only_item)
         return fragment + "&reveal=1" if self.closed else fragment
 
 

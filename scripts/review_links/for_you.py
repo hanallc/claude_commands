@@ -322,7 +322,8 @@ def action_row(record: UserAction, requester: str) -> ForYouRow:
                      item=record.item)
 
 
-def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot) -> tuple[ActionRequesterName, ...]:
+def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot, *,
+                    producer_rows: Mapping[str, str] | None = None) -> tuple[ActionRequesterName, ...]:
     """Find the requester and the staff above it for the action card."""
     chain = [requester]
     if requester.kind in ("unit", "showrunner"):
@@ -332,7 +333,7 @@ def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot) -> 
         if showrunner.id != requester.id:
             chain.append(showrunner)
         try:
-            producer = producer_map.producer_for(requester.id, members)
+            producer = producer_map.producer_for(requester.id, members, rows=producer_rows)
         except conf.Unusable:
             pass
         else:
