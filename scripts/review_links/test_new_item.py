@@ -905,17 +905,20 @@ class NewItemServerTests(unittest.TestCase):
                     output, errors = io.StringIO(), io.StringIO()
                     start = " Start 2099-11-30T09:00Z." if item_type == "scheduled" else ""
                     reader.reset_mock()
-                    with redirect_stdout(output), redirect_stderr(errors):
-                        refused = new_item.main([item_type, bob.name, draft + start])
-                    self.assertEqual(refused, new_item.Outcome.FAILED)
-                    self.assertIn("Name the screenshot.", errors.getvalue())
-                    self.assertEqual({item.id for item in the_list.records(keeper.id)}, before)
+                    # List 2493: no check refuses nate's words for a Bug or an Enhancement.
+                    described = item_type in new_item.DESCRIPTION_KINDS
+                    if not described:
+                        with redirect_stdout(output), redirect_stderr(errors):
+                            refused = new_item.main([item_type, bob.name, draft + start])
+                        self.assertEqual(refused, new_item.Outcome.FAILED)
+                        self.assertIn("Name the screenshot.", errors.getvalue())
+                        self.assertEqual({item.id for item in the_list.records(keeper.id)}, before)
                     errors = io.StringIO()
                     with redirect_stdout(output), redirect_stderr(errors):
                         outcome = new_item.main([item_type, bob.name, description])
                     server.finish_new_item_posts()
                     self.assertEqual(outcome, new_item.Outcome.FILED, errors.getvalue())
-                    reader.assert_called_once()
+                    self.assertEqual(reader.call_count, 0 if described else 1)
                     added, = (item for item in the_list.records(keeper.id) if item.id not in before)
                     self.assertIn(f"List item {added.number}.", output.getvalue())
                     if item_type == "scheduled":
