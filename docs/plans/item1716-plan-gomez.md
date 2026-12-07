@@ -7,6 +7,7 @@
 ## Delegation Context
 
 - **Project:** Item 1716 adds one operation to choose a profile and reconcile its members. Keep the producer → showrunner → unit director → worker hierarchy.
+- **Project started:** 2026-12-06T23:12:13.286+00:00
 - **Stack:** Python and shell in the Claude commands repository, native Claude and Codex clients, and Herdr 0.9.5 on Linux and Darwin.
 - **Layout:** All phases of this plan use the Claude commands repository.
 - **Key files:** The inventory below gives the source entry points for the phases of this unit. Each Work Order gives its exact write set. Installed hook and skill files come from their tracked source.
@@ -80,7 +81,7 @@ The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, 
 
 ## Phases
 
-### Phase 1 — Fence account moves and retain family pins  · status: todo
+### Phase 1 — Fence account moves and retain family pins  · status: done
 
 **Depends on:** none
 
@@ -102,6 +103,9 @@ Existing native account identities support standalone claim and pin tests.
 
 - `scripts/accounts/moves.py` — impl owns family pins and admitted claims.
 - `scripts/accounts/test_moves.py` — impl owns regression coverage for moves.
+- `scripts/accounts/accounts.py` — impl owns routing worker group moves and group admission through the claim API.
+- `scripts/accounts/pane_moves.py` — impl owns admission before a pane move stops a worker.
+- `scripts/agents/stop_resume.py` — impl owns passing the member reference and native identity to group admission.
 - `scripts/accounts/role_map.py` — test owns compatible role placement.
 - `scripts/agents/member_account.py` — test owns member-scoped selection.
 - `scripts/accounts/test_role_map.py` — test owns regression coverage for role map.
@@ -115,9 +119,59 @@ Existing native account identities support standalone claim and pin tests.
 
 **Acceptance gate:** Race two requests with a group edit. Restart at each claim boundary. Round-trip Claude through the default Codex pool. Verify at most one admitted owner and the correct numbered account. Move the private group with both document jobs active. Require one claim for the ordinary worker. Require zero claims, pins, stops or relaunches for either job. Verify both retain their original families and native IDs. Run `./scripts/lib/py -m unittest scripts.accounts.test_moves scripts.accounts.test_role_map` and the affected gate.
 
-### Phase 2 — Perform one recoverable live switch  · status: todo
+### Phase 2 — Close the move claim races and lock holds  · status: todo
 
 **Depends on:** Phase 1
+
+Phase 1 closed with eight findings open after three repair rounds (nate: at most three repair rounds per phase). This phase finishes them. Each is a rare crash or race path; the realistic path passed in Phase 1.
+
+#### Work Order
+
+**Goal:** Make the Phase 1 move claim correct under a selection edit, a peer host and a remote wait.
+
+**Test roles.** Use the Phase 1 fixtures: a private unit director, an ordinary worker with Claude and Codex pins, and a Codex producer.
+
+**Spec:**
+
+1. A selection change between the revision read and admission never saves a stale claim, on the authority host or on a peer. The check and the save are one compare-and-swap step on the authority host. A peer asks the authority host to admit; it never saves a claim from its own read. (Phase 1 finding F002.)
+2. Hold no filesystem lock during an SSH wait on any move path: the group run lock, the worker lock, the native row lock and the staff row lock. Read pins and the selection before the locks are taken, or release the locks for the wait. Compare the operation and generation on return. Cover worker launch (`worker_panes.py`), producer resume (`member_launch.configured_launch`) and the group command. (F004.)
+3. The Codex producer admits only the target that the current pool revision selects. A pool edit after preflight and before admission refuses before the stop. (F015.)
+4. Add the acceptance tests Phase 1 left out: a peer admission row for item 1, a producer row that edits the pool after preflight for item 3, and one account-flow test that races two requests with a selection edit. (F008.)
+5. A hand move during an admitted group move keeps the group request recoverable until the hand move can start. When recovery confirms the outcome, the hand move runs at once and restarts its unfinished work. If the deadline expires first, keep the hand request queued and give it to recovery, which runs it when the group move settles. Invoke the unit watchdog once after the row locks are released. Add no refusal: nate's rule keeps hand moves immediate. (F007.)
+6. Continuation delivery is at least once. Save the attempt through the `on_submission` callback just before transport. After an attempt with no transcript receipt, keep the claim and report "continuation unconfirmed" until the transcript proves delivery. A rare second prompt after a crash in the submit interval is accepted. (F018.)
+7. A producer recovers on its frozen account. Pass the admitted account into the resume executor with `use_move_launch_account`. Check the native session and its live account before recording success or clearing the claim. Check credits before any move to the new pool. (F019.)
+8. `clear_moves` keeps a saved producer request that matches the active admission and its frozen account, so producer recovery keeps its original request ID. Keep the strict producer ownership check. (F020.)
+
+**Approach (from the Phase 1 Astra review; two Phase 1 tries per item failed):**
+
+- Item 1: admit in one operation on the selection authority. Under the selection and claim locks, compare the current revision, the pending operation and the expected member generation. Commit the claim there, and make its pin update recoverable under the same operation ID. When the SSH reply is lost, read that decision by ID. A peer stops the member only after it confirms the admission and checks local ownership again.
+- Item 2: resolve launch settings outside the locks and pass the checked settings into the resume call, including its executor thread. After the locks are taken again, check the member, native session, operation and generation before any action. At the fixture SSH boundary, probe every lock during worker launch, producer resume and rollback.
+- Item 3: use the item 1 authority operation for producers. A new admission compares both the numbered account and the revision with the current workers pool under the selection lock. Recovery uses the frozen account of the existing claim.
+- Item 4: use two public account-move calls with a barrier between the first revision read and admission. Exercise both orders of the edit and the admission, on the authority and peer fixtures. Assert at most one admitted owner, the correct numbered account and one delivery of unfinished work.
+- Items 5 to 8: tests. Item 5: one transient failure and one failure that lasts through the deadline; the deadline case names who owns recovery. Item 6: a receipt that appears after recovery starts gets one submission. Item 7: `codex2` admitted and `codex3` credit-blocked; check the launched `CODEX_HOME` and keep the claim on a mismatch. Item 8: a failed producer start, then Clear, then a pool pass; recovery uses the original ID, and Clear keeps a newer hand request.
+
+**Files:**
+
+- `scripts/accounts/moves.py` — impl owns admission on the authority host.
+- `scripts/accounts/pane_moves.py` — impl owns worker move lock scope.
+- `scripts/accounts/accounts.py` — impl owns group command lock scope.
+- `scripts/agents/stop_resume.py` — impl owns producer preflight and resume lock scope.
+- `scripts/agents/member_launch.py` — impl owns pin reads before locks.
+- `scripts/herdr/worker_panes.py` — impl owns worker launch lock scope.
+- `scripts/accounts/test_moves.py` — test owns regression coverage for items 1 to 4.
+
+**Workers:** 2 writers
+
+- `impl` — hub: `scripts/accounts/moves.py`. Own the files marked impl.
+- `test` — opens as impl. Own the files marked test.
+
+**Constraints from prior phases:** Use the Phase 1 member claim API (`admit_member_move`, `finish_member_move`, `read_member_move_claims`). Do not add a second claim store.
+
+**Acceptance gate:** Each new test fails on the Phase 1 tree and passes after this phase. Run `./scripts/lib/py -m unittest scripts.accounts.test_moves scripts.accounts.test_role_map scripts.herdr.test_worker_panes` and the affected gate.
+
+### Phase 3 — Perform one recoverable live switch  · status: todo
+
+**Depends on:** Phase 1, Phase 2
 **Waits for:** wednesday phase 4 and morticia phase 3 on `familyplan-worktree`.
 
 morticia phase 3 supplies history. Phase 1 supplies the move claim. wednesday phase 4 proves the compatible launcher on the published configuration. The switch uses that reader.
@@ -161,11 +215,11 @@ morticia phase 3 supplies history. Phase 1 supplies the move claim. wednesday ph
 
 **Acceptance gate:** Switch an ordinary worker each way. Interrupt each journal step. Test concurrent edits, peer loss, unknown terminal, stale owner, queued revision and rollback. Require one accepted result. Preview and apply the private group move in each direction with both document jobs active. Only the ordinary worker receives a move claim. Verify the jobs keep their native IDs and families through completion. Require zero job pins, stops and relaunches. Require zero effects from the combined CLI preview. Count one claim, profile publication, account pin, destination start and accepted result across both submissions. Match the native account and profile. Reject a wrong-family account without effects. Run `./scripts/lib/py -m unittest scripts.agents.test_shutdown_cli scripts.agents.test_set_model scripts.production.test_worker_admission scripts.production.test_staff_operation` and the affected gate.
 
-### Phase 3 — Keep Berth reservations and parent operations  · status: todo
+### Phase 4 — Keep Berth reservations and parent operations  · status: todo
 
-**Depends on:** Phase 2
+**Depends on:** Phase 3
 
-Phase 2 supplies the transfer claim and verified destination. It already includes morticia phase 2’s parent and rename transactions.
+Phase 3 supplies the transfer claim and verified destination. It already includes morticia phase 2’s parent and rename transactions.
 
 #### Work Order
 
@@ -198,6 +252,6 @@ Phase 2 supplies the transfer claim and verified destination. It already include
 - `impl` — hub: `scripts/direct/prepare_session.sh`. Own the files marked impl for reservation binding and merge release.
 - `test` — opens as impl. Own the files marked test for parent and lifecycle operations.
 
-**Constraints from prior phases:** Use Phase 2’s claim and generation. Reuse morticia phase 2’s named-row and parent receipts during lifecycle recovery. These are on `familyplan-worktree` before this phase starts: morticia phase 2.
+**Constraints from prior phases:** Use Phase 3’s claim and generation. Reuse morticia phase 2’s named-row and parent receipts during lifecycle recovery. These are on `familyplan-worktree` before this phase starts: morticia phase 2.
 
 **Acceptance gate:** Switch with two open phases. Edit and checkpoint each. Merge and release in reverse order. Retry release. Repeat after one binding and with one pending release. Verify both original run IDs and exactly one release each. Run `./scripts/lib/py -m unittest scripts.direct.test_phase_reservation scripts.production.test_unit_move` and the affected gate.

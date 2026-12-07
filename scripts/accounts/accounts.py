@@ -2196,19 +2196,34 @@ def _check_group_admission(group: ClaudeGroup, batch_id: str, selection_id: str)
             raise moves.GroupAdmissionClosed("The group selection changed before the stop.")
 
 
+def check_remote_group_admission(intent: moves.SelectedGroupMove, batch_id: str) -> None:
+    """Read the group decision from the authority without holding a filesystem lock."""
+    response = role_map.ssh_role_map(("group-move-check", intent.group, batch_id, intent.selection_id)).strip()
+    if response:
+        raise moves.GroupAdmissionClosed(response)
+
+
 @contextmanager
-def group_member_admission(intent: moves.SelectedGroupMove, batch_id: str) -> Generator[None]:
-    """Check admission with the member's row locked."""
-    selection = intent.selection_id
-    if role_map.is_role_map_host():
+def group_member_admission(intent: moves.SelectedGroupMove, batch_id: str, *,
+                           reference: str = "", identity: str = "",
+                           fence: moves.GroupAdmissionFence | moves.GroupAdmissionScope = moves.GroupAdmissionScope.CHECK_SELECTION,
+                           remote_checked: bool = False) -> Generator[None]:
+    """Check the selection and fence the first signal."""
+    local = role_map.is_role_map_host()
+    if isinstance(fence, moves.GroupAdmissionScope) and identity:
+        fence = moves.read_group_admission_fence(batch_id, reference, identity, intent.selection_id)
+    if local:
         with moves.group_admission_lock(intent.group):
-            _check_group_admission(intent.group, batch_id, selection)
+            _check_group_admission(intent.group, batch_id, intent.selection_id)
+            if isinstance(fence, moves.GroupAdmissionFence):
+                moves.check_group_admission_fence(fence)
             yield
         return
+    if not remote_checked:
+        check_remote_group_admission(intent, batch_id)
     with moves.remote_member_check_lock(intent.group):
-        response = role_map.ssh_role_map(("group-move-check", intent.group, batch_id, selection)).strip()
-        if response:
-            raise moves.GroupAdmissionClosed(response)
+        if isinstance(fence, moves.GroupAdmissionFence):
+            moves.check_group_admission_fence(fence)
         yield
 
 
@@ -2239,6 +2254,7 @@ def _restore_group_selection(group: ClaudeGroup, restore: moves.PendingGroupRest
         revision = moves.group_revision(current, group)
         if revision != restore.revision:
             moves.update_pending_restore_revision(group, revision)
+        role_map.migrate_member_pins(groups)
         atomic_file.write_locked_atomic(path, json.dumps(groups, sort_keys=True) + "\n", mode=0o600)
         account = group_label(_group_accounts(current), group)
         return revision, account if isinstance(account, str) else ""
@@ -3834,7 +3850,9 @@ class SessionBatchMove(Protocol):
                  staff_members: Collection[staff.StaffId] = (),
                  user_command: bool = False,
                  refused_members: Mapping[str, str] = ...,
-                 initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> list[stop_results.MoveResult]: ...
+                 initiator: moves.MoveInitiator = moves.MoveInitiator.HAND,
+                 producer_recovery: moves.MemberMoveClaim | moves.NoAdmittedMemberMove = moves.NoAdmittedMemberMove.NONE,
+                 ) -> list[stop_results.MoveResult]: ...
 
 
 def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.MoveCause = "by hand", live: Sequence[ListedSession] | None = None, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
@@ -4015,7 +4033,7 @@ def _workers_move_rows(record: staff.StaffSnapshot, family: str) -> tuple[staff.
 
     producers: set[staff.StaffId] = {row.id for row in eligible_producers(record, family)} if family == "codex" else set()
     return tuple(row for row in record.rows
-                 if (row.kind == "worker" and (not row.current_session or
+                 if (row.kind == "worker" and moves.is_continuing_member(row) and (not row.current_session or
                      session_staff.worker_family(record, row.id) == family)) or
                     row.id in producers)
 
@@ -4060,14 +4078,21 @@ def _preview_worker_moves(target: str, why: str) -> GroupMoveDryRun:
 
 
 def _move_worker_row(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.StaffSnapshot,
-                     target: str, why: str, *, cause: moves.MoveCause, user_command: bool) -> SessionMoveOutcome:
+                     target: str, why: str, *, cause: moves.MoveCause, user_command: bool,
+                     recovery: moves.MemberMoveClaim | moves.NoAdmittedMemberMove = moves.NoAdmittedMemberMove.NONE,
+                     ) -> SessionMoveOutcome:
     from scripts.production import staff
 
     try:
         if row.kind == "producer":
             batch = cast(SessionBatchMove, import_module("scripts.agents.stop_resume").move_sessions)
-            result = batch([str(row.current_session)], target, why=why, cause=cause, source_accounts={},
-                           intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=user_command)[0]
+            if isinstance(recovery, moves.MemberMoveClaim):
+                result, = batch([row.id], target, why=why, cause=cause, source_accounts={}, staff_members=(row.id,),
+                                intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=user_command,
+                                producer_recovery=recovery)
+            else:
+                result, = batch([str(row.current_session)], target, why=why, cause=cause, source_accounts={},
+                                intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT, user_command=user_command)
             if isinstance(result, stop_results.SessionNotFound):
                 return SessionMoveRefused(row.current_session, "no saved session was found")
             if isinstance(result, (stop_results.ClaudeUp, stop_results.MoveHandedOff, stop_results.ResumePending, moves.MoveWaitingForRow)):
@@ -4081,7 +4106,8 @@ def _move_worker_row(pane_moves: PaneMoves, row: staff.StaffRow, record: staff.S
 
 def _current_workers_target() -> str:
     """Read the authority without reusing the command's earlier observation."""
-    return Context().run(read_role_map).workers
+    with worker_moves_remote_checks():
+        return Context().run(read_role_map).workers
 
 
 def _resolve_worker_move_target(destination: FollowWorkersRole | FixedClaudeWorkersTarget) -> str:
@@ -4116,6 +4142,19 @@ def _codex_target_credit_block(label: str, now: datetime) -> TargetCanWork | Cre
     return CreditsOffTarget(f"{label}: it may not spend credits and its included usage is gone; the worker stays")
 
 
+def worker_move_capacity(target: str) -> TargetCanWork | CreditsOffTarget | MoveRefused:
+    """Check the target again before admitting a worker move."""
+    now = datetime.now(timezone.utc)
+    if _label_is(target, "codex"):
+        return _codex_target_credit_block(target, now)
+    note = _account_note(target)
+    if isinstance(note, ExpectedAccountLogin):
+        reading = refusals.stored_reading("claude", note.login, now)
+        if isinstance(reading, FreshReading):
+            return claude_move_usage_refusal(target, reading, now)
+    return TargetCanWork()
+
+
 @settings_report_scope()
 def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget, why: str, *,
                       cause: moves.MoveCause, user_command: bool) -> GroupMoveStarted | GroupMoveStartFailed:
@@ -4125,24 +4164,45 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
     results: dict[staff.StaffId, SessionMoveOutcome] = {}
     attempted: dict[staff.StaffId, str] = {}
     family = "codex" if isinstance(destination, FollowWorkersRole) else "claude"
-    with _workers_move_lock("run"):
+    with _worker_moves_run():
         if isinstance(destination, FollowWorkersRole):
+            target = _resolve_worker_move_target(destination)
             with _workers_move_lock("schedule"):
                 if isinstance(_read_pending_worker_moves(), NoPendingWorkerMoves):
-                    _queue_worker_moves(_resolve_worker_move_target(destination))
+                    _queue_worker_moves(target)
         while True:
             record = staff.local_snapshot()
             for row in _workers_move_rows(record, family):
                 target = _resolve_worker_move_target(destination)
                 if attempted.get(row.id) == target:
                     continue
-                block = _codex_target_credit_block(target, datetime.now(timezone.utc)) if family == "codex" else TargetCanWork()
-                results[row.id] = (SessionMoveRefused(row.id, block.reason) if isinstance(block, CreditsOffTarget)
-                                   else _move_worker_row(pane_moves, row, record, target, why, cause=cause,
-                                                         user_command=user_command))
+                try:
+                    admission = moves.read_member_move_claims(row.id).admitted
+                    if row.kind == "producer" and isinstance(admission, moves.MemberMoveClaim):
+                        frozen = admission.request.account
+                        result = _move_worker_row(pane_moves, row, record, frozen, why, cause=cause,
+                                                  user_command=user_command, recovery=admission)
+                        if not isinstance(result, stop_results.ClaudeUp) or result.account != frozen or frozen == target:
+                            results[row.id] = result
+                            attempted[row.id] = target
+                            continue
+                        admission = moves.NoAdmittedMemberMove.NONE
+                        target = _resolve_worker_move_target(destination)
+                    block = _codex_target_credit_block(target, datetime.now(timezone.utc)) if family == "codex" else TargetCanWork()
+                    results[row.id] = (SessionMoveRefused(row.id, block.reason) if isinstance(block, CreditsOffTarget)
+                                       and isinstance(admission, moves.NoAdmittedMemberMove)
+                                       else _move_worker_row(pane_moves, row, record, target, why, cause=cause,
+                                                             user_command=user_command))
+                except (OSError, ValueError, RecursionError) as error:
+                    results[row.id] = SessionMoveRefused(row.id, str(error).replace("\n", " "))
                 attempted[row.id] = target
-            with _workers_move_lock("schedule") if isinstance(destination, FollowWorkersRole) else nullcontext():
-                target = _resolve_worker_move_target(destination)
+            follow = isinstance(destination, FollowWorkersRole)
+            with _workers_move_lock("schedule") if follow else nullcontext():
+                checked = _read_pending_worker_moves() if follow else NoPendingWorkerMoves()
+            target = _resolve_worker_move_target(destination)
+            with _workers_move_lock("schedule") if follow else nullcontext():
+                if follow and checked != _read_pending_worker_moves():
+                    continue
                 latest = staff.local_snapshot()
                 if any(attempted.get(row.id) != target for row in _workers_move_rows(latest, family)):
                     continue
@@ -4501,11 +4561,15 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
                     matches = [item for item in live if item.session_id == session]
                     if len(matches) == 1 and session_account_label(matches[0]) == target:
                         member = staff.initial_snapshot().by_current_session(session)
-                        if member is not None and member.kind != "session":
-                            moves.pin_member(member.id, moves.member_group(member), target)
-                        with moves.claim_lock():
-                            moves.latest_request_path(session).unlink(missing_ok=True)
-                        return MoveStarted(session, target, f"{matches[0].name}: already on {target}\n", "", 0)
+                        admission = moves.native_group_claim(session)
+                        if isinstance(admission, moves.MemberMoveClaim):
+                            on_target = True
+                        else:
+                            if member is not None and member.kind != "session":
+                                moves.pin_member(member.id, moves.member_group(member), target)
+                            with moves.claim_lock():
+                                moves.latest_request_path(session).unlink(missing_ok=True)
+                            return MoveStarted(session, target, f"{matches[0].name}: already on {target}\n", "", 0)
             except staff.StaffRefused:
                 # Another operation holds the row: the move below waits while the row is held.
                 # The session is on the target, so it skips the quota check, the same as on a free row.
@@ -4609,6 +4673,36 @@ def _workers_move_file() -> Path:
 
 def _workers_move_lock_path(purpose: Literal["run", "schedule"]) -> Path:
     return _workers_move_file().with_suffix(f".{purpose}.lock")
+
+
+_worker_moves_run_lock: ContextVar[ExitStack | None] = ContextVar("worker_moves_run_lock", default=None)
+
+
+@contextmanager
+def _worker_moves_run() -> Generator[None]:
+    with ExitStack() as stack:
+        _ = stack.enter_context(_workers_move_lock("run"))
+        token = _worker_moves_run_lock.set(stack)
+        try:
+            yield
+        finally:
+            _worker_moves_run_lock.reset(token)
+
+
+@contextmanager
+def worker_moves_remote_checks() -> Generator[None]:
+    """Release the group run lock during a remote account check."""
+    stack = _worker_moves_run_lock.get()
+    if stack is None or role_map.is_role_map_host():
+        yield
+        return
+    stack.close()
+    token = _worker_moves_run_lock.set(None)
+    try:
+        yield
+    finally:
+        _ = stack.enter_context(_workers_move_lock("run"))
+        _worker_moves_run_lock.reset(token)
 
 
 @contextmanager
@@ -9170,9 +9264,20 @@ def _member_pin_command(arguments: list[str]) -> int:
             moves.pin_member(staff.StaffId(identity), group, label)
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label, "rollback"]:
             moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction.ROLLBACK)
+        case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
+              "move" | "rollback" as action, revision]:
+            try:
+                moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
+                                 expected_revision=revision)
+            except moves.MemberPinSelectionChanged:
+                print("selection changed")
         case ["member-pins-current", "units" | "showrunners" | "producers" as group]:
             if moves.group_has_member_pins(group):
                 print("yes")
+        case ["member-move-revision", "units" | "showrunners" | "producers" | "workers" as group]:
+            print(moves.member_move_revision(group))
+        case ["member-move-revision", "workers", target]:
+            print(moves.member_move_revision("workers", target=target))
         case _:
             raise AccountsError("invalid member pin request")
     return 0
@@ -9181,7 +9286,7 @@ def _member_pin_command(arguments: list[str]) -> int:
 @role_map.role_map_command
 def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
          move_initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> int:
-    if argv and argv[0] in {"member-pin-read", "member-pin-write", "member-pins-current"}:
+    if argv and argv[0] in {"member-pin-read", "member-pin-write", "member-pins-current", "member-move-revision"}:
         try:
             return _member_pin_command(argv)
         except (OSError, ValueError) as error:

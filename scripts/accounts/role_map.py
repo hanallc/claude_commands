@@ -33,6 +33,38 @@ Role = ClaudeGroup | Literal["workers"]
 RecordedRefusalWindow = Literal["weekly", "five_hour", "weekly_fable", "unknown"]
 
 
+def member_account_role(group: ClaudeGroup, family: Literal["claude", "codex"]) -> Role:
+    """Select the group that owns the member's account pin."""
+    return "workers" if family == "codex" else group
+
+
+class StoredMemberPin(TypedDict):
+    group: Role
+    selection: object
+    label: str
+
+
+def member_family_pins(value: object) -> dict[str, object]:
+    """Read the family map or infer the family of a legacy flat pin."""
+    if not isinstance(value, dict):
+        return {}
+    fields = cast(dict[str, object], value)
+    label = fields.get("label")
+    if isinstance(label, str) and isinstance(account := parse_account_label(label), NumberedAccountLabel):
+        return {account.tool: fields}
+    return fields.copy()
+
+
+def migrate_member_pins(document: dict[str, object]) -> None:
+    """Convert flat pins while the caller holds the groups lock."""
+    pins = document.get("member_pins")
+    if isinstance(pins, dict):
+        document["member_pins"] = {
+            member: member_family_pins(cast(dict[str, object], value)) if isinstance(value, dict) else value
+            for member, value in cast(dict[str, object], pins).items()
+        }
+
+
 @dataclass(frozen=True)
 class RecordedTransitionReason:
     text: str
@@ -776,6 +808,7 @@ def write_role_map(
                     if change.role == "workers":
                         values["workers"] = change.label
                     else:
+                        migrate_member_pins(values)
                         values[change.role] = _stored_group_selection(change, source)
                     row = _role_history_entry(change, source)
                     try:
