@@ -30,7 +30,7 @@ from unittest import mock
 
 
 from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, hana_box, hana_image, hana_render, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote
-from scripts.aws_target import aws_page, cloud_gate, gate_retirement, teardown
+from scripts.aws_target import aws_page, cloud_gate, gate_retirement, hana_replacement, hana_replacement_record, teardown
 from scripts.aws_target.control_test_support import TestClock
 from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, hana_command_lock
 from scripts.aws_target import machines
@@ -39,6 +39,8 @@ from scripts.aws_target.ledger_test_support import CostFixture, account_reply, n
 from scripts.aws_target.hana_provider import AwsHanaProvider
 from scripts.aws_target.measurement_test_support import DAY, narrow
 from scripts.aws_target.test_box import SYSTEM, FakeTailnet, write_aws_claim
+from scripts.aws_target.test_hana_provider import IDENTITY as HANA_IDENTITY
+from scripts.aws_target.test_hana_setup import RootReplacementAws, fake_aws_calls
 from scripts.aws_target.test_spot_end import Disk, FakeEc2, TAG as HANA_TAG
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.atomic_file import write_text_atomic
@@ -604,6 +606,65 @@ class HanaSetupFailureTests(CostFixture):
         _ = self.enterContext(mock.patch.object(deploy, 'read_deployment_settings', return_value=settings))
         _ = self.enterContext(mock.patch.object(deploy.Deployment, '_check_credentials'))
         _ = self.enterContext(mock.patch.object(deploy.Deployment, '_validate_inputs'))
+
+    def test_approved_hana_setup_removes_the_old_image_after_root_replacement(self) -> None:
+        workload = conf.read(self.workload)
+        aws = RootReplacementAws(self.state, hana_render.guest_digest(workload))
+        original = aws.image
+        new = 'ami-fixture-reviewed'
+        subject = deploy.Deployment(self.settings, self.state, self.root / 'output', clock=self.clock)
+        self.setup_path.parent.mkdir(exist_ok=True)
+        write_text_atomic(self.setup_path, json.dumps({'version': 2, 'region': HANA_IDENTITY.region,
+            'stack': workload.text('stack_name'), 'instance': HANA_IDENTITY.instance,
+            'spot_request': HANA_IDENTITY.spot_request, 'deployment': HANA_IDENTITY.deployment,
+            'data_volume': 'vol-fixture-data', 'image': original}))
+        hana_box.HanaController(self.state, self.settings, self.workload,
+                               hana_box.ProviderNotInstalled()).register(HANA_IDENTITY)
+        _ = hana_image.save(self.state, hana_image.RegisteredImage('nixos-hana-fixture', new,
+            '000000000000', 'vpc-fixture', 'subnet-fixture', aws.digest))
+        tag = conf.read(self.settings)
+        tags = [{'Key': tag.text('cost_explorer_tag_key'), 'Value': tag.text('cost_explorer_tag_value')}]
+        images = [{'ImageId': image, 'Name': 'nixos-hana-' + image, 'Tags': image_tags,
+                   'BlockDeviceMappings': [{'Ebs': {'SnapshotId': 'snap-' + image}}]}
+                  for image, image_tags in ((new, tags), (original, tags), ('ami-other-deployment', tags),
+                                            ('ami-untagged', []))]
+        removed: list[str] = []
+
+        def respond(operation: str, *arguments: str, service: str, timeout_s: float | None) -> dict[str, object]:
+            if operation == 'get-caller-identity':
+                return {'Account': '000000000000'}
+            if operation == 'describe-images' and arguments[:2] == ('--owners', 'self'):
+                return {'Images': images}
+            if operation == 'describe-instances' and '--filters' in arguments:
+                self.assertIn('Name=image-id,Values=' + original, arguments)
+                return {'Reservations': []}
+            if operation in ('deregister-image', 'delete-snapshot'):
+                self.assertEqual(aws.image, new)
+                self.assertEqual(remote.read_record(self.setup_path)['image'], new)
+                self.assertFalse(hana_replacement_record.held(self.state))
+                removed.append(arguments[-1])
+                return {}
+            return aws.call(operation, *arguments, service=service, timeout_s=timeout_s)
+
+        def checks(_timeout: int, _interval: int, *, check_at_deadline: bool = False) -> Generator[float]:
+            for _ in range(1 if check_at_deadline else 5):
+                yield self.clock()
+
+        api = aws_cli.AwsCli('fixture-admin', HANA_IDENTITY.region, 1, mock.Mock(side_effect=AssertionError))
+        with (fake_aws_calls(respond), mock.patch.object(subject, '_api', return_value=api),
+              mock.patch.object(subject, '_hana_provider', return_value=SimpleNamespace(api=api)),
+              mock.patch.object(subject, '_hana_policy_stack'), mock.patch.object(subject, '_install_hana_policy'),
+              mock.patch.object(subject, '_hana_check_times', side_effect=checks), redirect_stdout(StringIO())):
+            creations = teardown.HanaImageCreations(self.state, api)
+            creations.record_upload('snap-' + original)
+            creations.record_registration(original, 'snap-' + original)
+            aws.initial_task_states = ['in-progress']
+            with self.assertRaisesRegex(hana_replacement.ReplacementRefused, 'has not finished'):
+                _ = subject.hana_setup(approve_resources=True)
+            self.assertEqual(removed, [])
+            aws.complete(next(iter(aws.tasks.values())))
+            self.assertTrue(subject.hana_setup(approve_resources=True))
+        self.assertEqual(removed, [original, 'snap-' + original])
 
     def subject(self, fake: FakeEc2, *, waiter_timeout: bool = False, retain_on_delete: bool = False,
                 spot_prices: tuple[tuple[str, str], ...] = (('us-east-2b', '0.10'),),
@@ -2793,6 +2854,63 @@ sys.exit(7)
             self.assertTrue(subject.remove_images(approve_destroy=True))
         self.assertIn('remove-images: nothing to remove', output.getvalue())
         self.assertEqual(len(fake.gate_changes), 2)
+        self.check_remove_images_hana_scope(subject)
+
+    def check_remove_images_hana_scope(self, subject: deploy.Deployment) -> None:
+        workload = write_hana_config()
+        region = conf.read(workload).text('region')
+        tag = [{'Key': 'Project', 'Value': 'fixture-build'}]
+        images = [{'ImageId': image, 'Name': name, 'Tags': tags, 'CreationDate': '2026-01-02T03:04:05.000Z',
+                   'BlockDeviceMappings': [{'Ebs': {'SnapshotId': 'snap-' + image}}]}
+                  for image, name, tags in (
+                      ('ami-hana-current', 'nixos-hana-current', tag),
+                      ('ami-hana-registered', 'nixos-hana-registered', tag),
+                      ('ami-hana-old', 'nixos-hana-old', tag),
+                      ('ami-hana-untagged', 'nixos-hana-untagged', []),
+                      ('ami-other', 'nixos-other', tag))]
+        registration = subject.directory / hana_image.RECORD
+        registration.parent.mkdir(exist_ok=True)
+        write_text_atomic(registration, '{"image":"ami-hana-registered"}\n')
+        removed: list[str] = []
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            service = 'sts' if arguments[6] == 'get-caller-identity' else 'ec2'
+            self.assertEqual(arguments[3:6], ['--region', region, service])
+            operation = arguments[6]
+            reply: dict[str, object] = {}
+            if operation == 'describe-images':
+                self.assertIn('self', arguments)
+                reply = {'Images': images}
+            elif operation == 'get-caller-identity':
+                reply = {'Account': '000000000000'}
+            elif operation == 'describe-instances':
+                self.assertIn('Name=image-id,Values=ami-hana-current,ami-hana-old', arguments)
+                reply = {'Reservations': [{'Instances': [{'ImageId': 'ami-hana-current'}]}]}
+            elif operation in ('deregister-image', 'delete-snapshot'):
+                removed.append(arguments[8])
+            else:
+                raise AssertionError(arguments)
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        api = aws_cli.AwsCli('fixture-admin', region, 1, execute=execute)
+        command = ['deploy.py', 'remove-images', '--workload', 'hana']
+        before = {path: path.read_bytes() for path in subject.directory.rglob('*') if path.is_file()}
+        with (mock.patch.object(sys, 'argv', command), mock.patch.object(deploy, 'Deployment', return_value=subject),
+              mock.patch.object(subject, '_api', return_value=api), redirect_stdout(StringIO()) as output):
+            self.assertEqual(deploy.main(), 0)
+            self.assertEqual(removed, [])
+            self.assertEqual({path: path.read_bytes() for path in subject.directory.rglob('*') if path.is_file()}, before)
+            self.assertEqual(output.getvalue().splitlines(), [
+                f'remove-images --workload hana: candidates in {region}',
+                'ami-hana-old  nixos-hana-old  2026-01-02T03:04:05.000Z  snapshots: snap-ami-hana-old',
+                'Verify that each image belongs to this deployment.',
+                teardown.HANA_IMAGES_APPROVAL,
+            ])
+            command.append('--approve-destroy')
+            self.assertEqual(deploy.main(), 0)
+        self.assertEqual(removed, ['ami-hana-old', 'snap-ami-hana-old'])
+        self.assertIn('remove-images --workload hana: removed the old Hana images and snapshots', output.getvalue())
+        self.assertEqual(remote.read_record(registration), {'image': 'ami-hana-registered'})
 
     def test_remove_images_preserves_regional_stacks_and_copied_images(self) -> None:
         for cpu in ('', 'ami-home-cpu'):
@@ -3280,6 +3398,7 @@ sys.exit(7)
                 self.assertNotIn(resource, deleted)
                 deleted.append(resource)
                 if resource.startswith(f'{prefix}-old-'):
+                    self.assertTrue(registered and copied)
                     self.assertEqual([row['cpu_image'] for row in ledger.rows(remote.read_record(manifest), 'regions')],
                                      ['ami-cpu-east', 'ami-cpu-west'])
                     self.assertEqual(resource, f'{prefix}-old-{"east" if region == east else "west"}')
@@ -3392,6 +3511,10 @@ sys.exit(7)
             saved = remote.read_record(images)
             saved[f'{west}:ami-orphan-source'] = {'region': west, 'cpu_gate': True,
                                                   'copy_token': orphan_token, 'release': old_release}
+            omitted = 'us-west-1'
+            omitted_copy = {'region': omitted, 'cpu_gate': True, 'image': 'ami-omitted',
+                            'snapshots': ['snap-omitted']}
+            saved[f'{omitted}:ami-omitted'] = omitted_copy
             write_text_atomic(images, json.dumps(saved))
             attempts[orphan_token] = 'ami-orphan'
             self.set_clock(self.now + 1)
@@ -3399,7 +3522,10 @@ sys.exit(7)
             self.assertEqual(policy, {'ami-official-west'})
             self.assertEqual([row['image'] for row in ledger.rows(remote.read_record(manifest), 'regions')],
                              [settings.ami_id, 'ami-official-west'])
-            self.assertEqual(set(remote.read_record(images)), {f'{west}:ami-fixture'})
+            retained = remote.read_record(images)
+            self.assertEqual(set(retained), {f'{west}:ami-fixture', f'{omitted}:ami-omitted'})
+            self.assertEqual(retained[f'{omitted}:ami-omitted'], omitted_copy)
+            self.assertFalse({'ami-omitted', 'snap-omitted'} & set(deleted))
             self.assertTrue({'ami-cpu-east', 'snap-cpu-east', 'ami-cpu-west', 'snap-cpu-west'} <= set(deleted))
             self.assertLess(deleted.index('ami-orphan'), deleted.index('snap-orphan'))
             self.assertNotIn(west_cost, costs())
@@ -3808,6 +3934,10 @@ sys.exit(7)
         subject, _commands = self.gate_fixture()
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
         (self.state / 'gate-region-times.json').mkdir()
+        images = self.state / 'regional-images.json'
+        saved = {'us-west-2:ami-old': {'region': 'us-west-2', 'image': 'ami-old',
+                                       'cpu_gate': True, 'snapshots': ['snap-old']}}
+        write_text_atomic(images, json.dumps(saved))
         network = deploy.RegionalNetwork('us-west-2', 'fixture-vpc', [], 'fixture-image')
         with (mock.patch.object(subject, 'regional_network', return_value=network),
                 mock.patch.object(subject, 'regional_gate_stack', return_value={'region': network.region}),
@@ -3817,6 +3947,7 @@ sys.exit(7)
         self.assertEqual(warnings, ['cloud-gate: warning: could not write gate-region-times.json'] * 2)
         manifest = remote.read_record(self.state / 'gate-deployment.json')
         self.assertEqual([row['region'] for row in ledger.rows(manifest, 'regions')], ['us-east-2', 'us-west-2'])
+        self.assertEqual(remote.read_record(images), saved)
 
     def test_gate_up_saves_each_successful_region_before_a_later_region_fails(self) -> None:
         subject, _commands = self.gate_fixture()

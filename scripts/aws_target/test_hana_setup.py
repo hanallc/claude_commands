@@ -1166,6 +1166,8 @@ class HanaSetupTests(CostFixture):
         def api_call(operation: str, *arguments: str, service: str = 'ec2', timeout_s: float | None = None) -> dict[str, object]:
             _ = service, timeout_s
             calls.append((operation, arguments))
+            if operation == 'get-caller-identity':
+                return {'Account': '000000000000'}
             if operation == 'describe-route-tables':
                 return {'RouteTables': [{'Associations': [{'Main': True}], 'Routes': [
                     {'DestinationCidrBlock': '0.0.0.0/0', 'State': 'active', 'GatewayId': 'igw-fixture'}]}]}
@@ -1312,6 +1314,9 @@ class HanaSetupTests(CostFixture):
         self.assertEqual(hana_image.saved(self.state), hana_image.RegisteredImage(
             'nixos-hana-26.05.fixture-0123456789ab', 'fixture-hana-image', 'fixture-owner', 'fixture-vpc', 'fixture-subnet-b',
             FIXTURE_GUEST_DIGEST))
+        record = self.state / teardown.HANA_IMAGE_CREATIONS / '000000000000-us-east-2.json'
+        self.assertEqual(remote.read_record(record), {'account': '000000000000', 'region': 'us-east-2',
+            'uploads': {'fixture-snapshot': True}, 'registrations': {'fixture-hana-image': 'fixture-snapshot'}})
 
     def test_image_with_the_same_name_is_not_uploaded_again(self) -> None:
         _ = hana_image.save(self.state, hana_image.PendingImageRegistration(
@@ -1320,6 +1325,7 @@ class HanaSetupTests(CostFixture):
         self.assertEqual((local, uploads), ([], []))
         self.assertNotIn('register-image', dict(calls))
         self.assertIsInstance(hana_image.saved(self.state), hana_image.RegisteredImage)
+        self.assertFalse((self.state / teardown.HANA_IMAGE_CREATIONS).exists())
 
     def test_completed_snapshot_with_the_image_description_is_registered_without_upload(self) -> None:
         calls, local, uploads = self.run_image(existing=False, snapshot_states=('completed',))
@@ -1330,6 +1336,9 @@ class HanaSetupTests(CostFixture):
                                                         '--max-attempts', '240', 'fixture-snapshot']])
         self.assertIn('SnapshotId=fixture-snapshot', ' '.join(dict(calls)['register-image']))
         self.assertIsInstance(hana_image.saved(self.state), hana_image.RegisteredImage)
+        record = self.state / teardown.HANA_IMAGE_CREATIONS / '000000000000-us-east-2.json'
+        self.assertEqual(remote.read_record(record), {'account': '000000000000', 'region': 'us-east-2',
+            'uploads': {}, 'registrations': {'fixture-hana-image': 'fixture-snapshot'}})
 
     def test_pending_snapshot_with_the_image_description_is_saved_before_wait(self) -> None:
         with self.assertRaisesRegex(deploy.DeploymentRefused, 'fixture wait failure'):
