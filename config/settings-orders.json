@@ -2,6 +2,7 @@
   "accounts": {
     "claude_credit_accounts": 90,
     "codex_credit_accounts": 63,
+    "github_unlock_days": 106,
     "login_sitting_interval_days": 25,
     "next_move_percent": 82
   },
@@ -24,17 +25,16 @@
     "max_runs.natedev.hana": 51
   },
   "build_folders": {
-    "roots.gate.mac-linux": 67
+    "roots.gate.mac-linux": 105
   },
   "build_targets": {
     "cap.claude-aws.claude_commands": 49,
     "cap.hana-gpu.hana": 75,
     "cap.hana-gpu.hana.gpu_tests": 75,
     "enabled.claude-aws": 53,
-    "enabled.hana-aws": 34,
     "enabled.hana-gpu": 3,
     "enabled.mac": 65,
-    "enabled.mac-linux": 72,
+    "enabled.mac-linux": 107,
     "lanes.claude-aws.claude_commands": 49,
     "lanes.hana-gpu.hana": 75,
     "lanes.hana-gpu.hana.gpu_tests": 75,
@@ -71,10 +71,6 @@
   },
   "gate": {
     "gate_time_limit_factor": 5
-  },
-  "hana_aws": {
-    "enabled": 34,
-    "source_allowed_ignored": 1
   },
   "lint": {
     "sweep": 11,

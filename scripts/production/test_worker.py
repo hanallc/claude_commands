@@ -462,8 +462,11 @@ class WorkerCommandTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.production.staff_test_support import private_publication_peer
+
         _ = self.enterContext(patch.object(os, "fsync", new=skip_fsync))
         self.fixture = set_up_fixture(self.addCleanup, pane_fixtures.WorkerPaneTests("runTest"))
+        _ = self.enterContext(private_publication_peer(self.fixture.root))
         _ = write_config_fixture(self.fixture.root / "conf/shutdown.conf")
         _ = write_config_fixture(self.fixture.root / "conf/detached_runs.conf")
         _ = self.enterContext(detached_fixture_processes())

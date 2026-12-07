@@ -618,9 +618,12 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
     return item_text_html(cast(str, value)) or "Not recorded"
 
 
+def source_label_html(source: str, names: staff_names.StaffNames) -> str:
+    return names.html(source, owner_name(names.members, staff.StaffId(source)))
+
+
 def log_source_html(source: str, names: staff_names.StaffNames) -> str:
-    label = names.html(source, owner_name(names.members, staff.StaffId(source)))
-    return " <small>— " + label + "</small>"
+    return " <small>— " + source_label_html(source, names) + "</small>"
 
 
 def time_html(moment: datetime, today: datetime) -> str:
@@ -628,11 +631,13 @@ def time_html(moment: datetime, today: datetime) -> str:
 
 
 def log_row(index: str, moment: datetime, body: str, today: datetime, *,
-            question: Literal["Question", "Answer"] | None = None) -> str:
+            question: Literal["Question", "Answer"] | None = None, answerer: str = "") -> str:
+    """List 2495: an answer row names who answered: "Answer from linus"."""
     color_class = ''
     if question is not None:
         color_class = ' class="question"'
-        body = f'<strong>{question}</strong>' + body
+        label = f"Answer from {answerer}" if question == "Answer" and answerer else question
+        body = f'<strong>{label}</strong>' + body
     return f'<li{color_class} data-log-index="{index}">' + time_html(moment, today) + '<div>' + body + '</div></li>'
 
 
@@ -670,6 +675,7 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
     question: Literal["Question", "Answer"] | None = None
+    answerer = ""
     if isinstance(content, the_list.FieldChange):
         heading = content.action + by
         body = f'<strong>{heading}</strong>'
@@ -703,10 +709,12 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
         body += item_text_html(content.words, paragraphs=True)
     elif isinstance(content, the_list.QuestionAnswered):
         question = "Answer"
-        body = " to question " + html.escape(content.question_id) + by
+        answerer = source_label_html(the_list.source_without_clock(change.source), names)
+        body = " to question " + html.escape(content.question_id)
     elif isinstance(content, the_list.ReturnedAnswer):
         question = "Answer"
-        body = by + item_text_html(content.words, paragraphs=True)
+        answerer = source_label_html(the_list.source_without_clock(change.source), names)
+        body = item_text_html(content.words, paragraphs=True)
     elif isinstance(content, the_list.QuestionClosed):
         question = "Question"
         body = (" " + html.escape(content.question.question_id) + " closed with the item" + by
@@ -749,7 +757,7 @@ def log_entry_html(change: the_list.ItemChange, index: int, today: datetime, nam
         body = item_text_html(content) + by
     else:
         return ""
-    return log_row(str(index), change.time, body, today, question=question)
+    return log_row(str(index), change.time, body, today, question=question, answerer=answerer)
 
 
 class ItemLog(NamedTuple):
@@ -802,10 +810,9 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                         else datetime.fromisoformat(answer.answered_at).astimezone(UTC))
             source = (the_list.source_without_clock(answer_entry.source) if answer_entry is not None
                       else question.recipient_id(record.keeper))
-            answer_body = log_source_html(source, names)
             rows.append((answered, log_row(f"{identity}-answered", answered,
-                                           answer_body + item_text_html(answer.text, paragraphs=True), today,
-                                           question="Answer")))
+                                           item_text_html(answer.text, paragraphs=True), today,
+                                           question="Answer", answerer=source_label_html(source, names))))
     rows.reverse()
     rows.extend(extra_rows)
     if (extra_rows or answers.difference(unread_answers)
@@ -874,12 +881,15 @@ class ItemBadgeLocation(Enum):
     SEQUENCE = "Sequence"
 
 
-def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None, *,
-                      show_saved_answer: bool = True, location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY) -> str:
+def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None, *, show_saved_answer: bool = True,
+                      location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY, question_late: bool = False) -> str:
     """Show the marks and omit the state pill for a Blocked or Paused item."""
     hides_state = state_pill_hidden(item)
+    # List 2495: nate approved the Late mark (image 53eec4561609).
+    late = ('<span class="list-state state-blocked" data-question-late>Late</span>'
+            if location is ItemBadgeLocation.SUMMARY and question_late else '')
     if pill is not None and not hides_state:
-        return f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(pill.label)}</span>'
+        return f'<span class="list-state {QUESTION_PILLS[pill]}">{html.escape(pill.label)}</span>' + late
     primary = primary_mark(item.state, item.marks)
     pills: list[str] = []
     if primary is not None:
@@ -891,7 +901,7 @@ def item_state_badges(item: the_list.ListItem, pill: ListChip | None = None, *,
             continue
         answer = ' data-new-answer' if location is ItemBadgeLocation.SUMMARY and mark is the_list.ItemMark.NEW_ANSWER else ''
         pills.append(f'<span class="list-state {MARK_TONES[mark]}" data-item-mark{answer}>{mark.value}</span>')
-    return "".join(pills)
+    return "".join(pills) + late
 
 
 def state_note_html(item: the_list.ListItem) -> str:
@@ -1663,9 +1673,9 @@ def filed_exchange_cards(item: the_list.ListItem, today: datetime, names: staff_
             body += f'<h3>Answer from {answerer}{marker}{answered}</h3>' + answer_html(answer.text, answer_links)
             if answered_at is not None:
                 newest = answered_at if newest is None else max(newest, answered_at)
-                rows.append((answered_at, log_row(f"{row_key}-answered", answered_at, f" <small>— {answerer}</small>"
-                                                  + question_text_html(answer.text, answer_links, paragraphs=True), today,
-                                                  question="Answer")))
+                rows.append((answered_at, log_row(f"{row_key}-answered", answered_at,
+                                                  question_text_html(answer.text, answer_links, paragraphs=True), today,
+                                                  question="Answer", answerer=answerer)))
         cards.append(QuestionCard(f'<section class="page-question"{answer_key}>' + body + '</section>',
                                   newest, pending or missing_time or unread and bool(answer_key), tuple(rows),
                                   unread and bool(answer_key), filed_answer))
@@ -2613,13 +2623,30 @@ def log_toggle_html(log_id: str, count: int) -> str:
             + f'<span class="list-chevron" aria-hidden="true">›</span>Log <b>{count}</b></button>')
 
 
-def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames) -> str:
-    """Item 1029: the status of a question item says the state of its answer, never the question again."""
-    answered = [exchange for exchange in item.filed_exchanges if isinstance(exchange.answer, list_exchange.ExchangeAnswer)]
-    if not answered:
+def answer_state_text(item: the_list.ListItem, names: staff_names.StaffNames, keeper: staff.StaffId) -> str:
+    """Item 1029: the status of a question item says the state of its answer, never the question again.
+
+    List 2495: the newest answer gives the name, from a filed exchange or a List question.
+    The log row of that answer shows its time, so the status shows no time.
+    """
+    answers: list[tuple[datetime | None, str]] = []
+    for exchange in item.filed_exchanges:
+        if isinstance(exchange.answer, list_exchange.ExchangeAnswer):
+            actor = exchange.answerer
+            who = actor.name if isinstance(actor, list_exchange.RecordedAnswerer) else owner_name(names.members, staff.StaffId(actor))
+            stamp = exchange.answer.time if isinstance(exchange.answer.time, datetime) else None
+            answers.append((stamp, who))
+    sources = {change.what.question_id: the_list.source_without_clock(change.source)
+               for change in item.log if isinstance(change.what, the_list.QuestionAnswered)}
+    for question in item.questions:
+        if question.answer is not None:
+            source = sources.get(question.question_id, question.recipient_id(keeper))
+            stamp = datetime.fromisoformat(question.answer.answered_at).astimezone(UTC)
+            answers.append((stamp, owner_name(names.members, staff.StaffId(source))))
+    if not answers:
         return ""
-    actor = answered[-1].answerer
-    who = actor.name if isinstance(actor, list_exchange.RecordedAnswerer) else owner_name(names.members, staff.StaffId(actor))
+    dated = [(stamp, who) for stamp, who in answers if stamp is not None]
+    _, who = max(dated, key=lambda answer: answer[0]) if dated else answers[-1]
     return f"Answered by {who}."
 
 
@@ -2653,7 +2680,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     status_time = progress.status_time if isinstance(progress.status_time, datetime) else None
     followup_open = question and the_list.has_open_followup(item)
     if question and not followup_open and (not latest_status.strip() or repeats_question(latest_status, asked)):
-        latest_status = answer_state_text(item, names)
+        latest_status = answer_state_text(item, names, entry.keeper)
+        status_time = None
     delivered = the_list.delivered_status_lines(item)
     duplicate_status = bool(delivered) or (isinstance(item.report, the_list.ListReport)
                                            and latest_status.strip() == item.report.words.strip())
@@ -3211,7 +3239,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if item.tags:
         tags = html.escape(json.dumps([tag.text for tag in item.tags], ensure_ascii=False), quote=True)
         attrs += f' data-tags="{tags}"'
-    state = item_state_badges(item, pill, show_saved_answer=False) + waits_html(item, links)
+    question_late = the_list.question_late(item, entry.keeper)
+    state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late) + waits_html(item, links)
     if reply.chip is ListChip.ANSWERED:
         state += question_path.NEW_ANSWER_HTML
     if pill is None or state_pill_hidden(item):
@@ -3262,7 +3291,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
                      if prose_targets or inline_targets else '')
     sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
-    version_data = (item, mark, visibility, parked, sequence,
+    # The Late mark turns on when the producer order is sent, so the card version carries it.
+    version_data = (item, mark, visibility, parked, sequence, question_late,
                     linked_review_versions, replies.read_data(), change_versions,
                     linked_picture_version(pictures, entry, today, names, progress.next_step), prose_version)
     # A new signing key needs fresh forms even when the item stays the same.
@@ -4695,7 +4725,8 @@ def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNa
                     + titled_item_link(entry)
                     + '<div class="list-top-next">' + field_html("next_step", item.next_step, today, names)
                     + '</div></div>'
-                    + '<div class="list-top-meta">' + item_state_badges(item)
+                    + '<div class="list-top-meta">'
+                    + item_state_badges(item, question_late=the_list.question_late(item, entry.keeper))
                     + '<small>ETA ' + html.escape(eta) + '</small></div>')
 
 
@@ -5499,6 +5530,7 @@ overflow-wrap:anywhere}
 .list-state-note.state-blocked{color:light-dark(#b42323,#ff7070)}
 .list-state-note.state-needs-me{color:light-dark(#835600,#edc46d)}
 .list-state.state-blocked{color:light-dark(#b42323,#ff7070);background:light-dark(#fde8e8,rgb(255 112 112/.13))}
+.list-state[data-question-late]{margin-left:4px}
 .list-state.state-paused{color:light-dark(#5b3fb0,#b49cff);background:light-dark(#efeafd,rgb(180 156 255/.13))}
 .list-state.state-answered{color:light-dark(#6a45c2,#af90ed);background:light-dark(#f1ecfd,rgb(175 144 237/.15))}
 .list-state.state-delivered{color:light-dark(#1d7a3c,#6fd08c);background:light-dark(#e5f6ea,rgb(111 208 140/.13))}
@@ -6360,18 +6392,20 @@ async function readClosedRows(list){
  return undefined;
 }
 function loadClosedRows(){
- const list=content;
- if(!list.dataset.closedRowsUrl || closedRowsRead || list.dataset.closedVersion===closedRowsVersion) return closedRowsRead;
+ const readFrom=content,version=readFrom.dataset.closedVersion;
+ if(!readFrom.dataset.closedRowsUrl || closedRowsRead || version===closedRowsVersion) return closedRowsRead;
  // A List with no Closed items has no rows to read.
- if(!closedFilterRows(list).length){
-  closedRowsFailed=false;closedRowsVersion=list.dataset.closedVersion;
+ if(!closedFilterRows(readFrom).length){
+  closedRowsFailed=false;closedRowsVersion=version;
   return null;
  }
  closedRowsRead=(async()=>{
-  const markup=await readClosedRows(list);
+  const markup=await readClosedRows(readFrom);
   // Add the rows after the first contentful paint, so that paint never waits for them.
   await firstContentfulPaint();
-  if(list!==content) return;
+  // A refresh can replace the list without changing the Closed rows.
+  const list=content;
+  if(version!==list.dataset.closedVersion) return;
   closedRowsFailed=markup===undefined;
   if(closedRowsFailed){
    // A link to a closed item now shows its notice; the next refresh reads the rows again.
@@ -6395,12 +6429,15 @@ function loadClosedRows(){
    else if(existing.hasAttribute('data-closed-row') && existing!==tableView.openItem) existing.replaceWith(row);
   }
   closedPending=[];closedRowsLoaded=true;
-  closedRowsVersion=list.dataset.closedVersion;
+  closedRowsVersion=version;
   // A link that named a closed item before its row loaded opens the item now.
   if(linkedArrives || linked && closedKeys.has(linked) && !tableView.opened.has(linked))
    tableView.followItemLink({inheritFilters:true});
   else tableView.preserveRecordRowTop(()=>tableView.apply(false));
- })().finally(()=>{closedRowsRead=null;});
+ })().finally(()=>{
+  closedRowsRead=null;
+  if(version!==content.dataset.closedVersion) loadClosedRowsWhenShown();
+ });
  return closedRowsRead;
 }
 // A Closed row can show under the Closed chip, for a search or a link, when no open row matches,

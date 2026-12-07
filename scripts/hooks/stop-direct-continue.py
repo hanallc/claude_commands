@@ -6,9 +6,10 @@ Exit 2 sends the reason from stderr to the agent in a system-reminder.
 The guards permit declared waits and stops without context measurements.
 A pending CLI background task permits a stop for every director.
 The hook wakes above the threshold only when the final line differs from the last wake.
-A merge unit with no worker work or queued message stops without a wake.
+A unit stops without a wake when its work records show no work.
+For a direct unit, also check the open phases, the plan, and the work queue.
 Own detached runs supply later notices and do not count as merge work.
-Unknown merge state permits the stop and reports one anomaly line.
+Unknown work state permits the stop and reports one anomaly line.
 A director can stop while only its own detached runs remain live.
 Paused status lines permit the stop without a wake.
 Exceptions permit the stop without output.
@@ -63,30 +64,77 @@ def build_reason(tokens: int, trigger: int, command: str) -> str:
 
 
 @dataclass(frozen=True)
-class MergeWorkFound:
+class UnitWorkFound:
     evidence: str
 
 
 @dataclass(frozen=True)
-class MergeIdle:
+class UnitIdle:
     pass
 
 
 @dataclass(frozen=True)
-class MergeWorkUnknown:
+class UnitWorkUnknown:
     errors: tuple[str, ...]
 
 
-type MergeWorkState = MergeWorkFound | MergeIdle | MergeWorkUnknown
+type UnitWorkState = UnitWorkFound | UnitIdle | UnitWorkUnknown
 
 
-def merge_work_state(session_dir: Path, row: staff.StaffRow) -> MergeWorkState:
-    """Check worker work and queued messages for the merge unit."""
+def direct_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
+    """Check the work queue and the records of the run."""
+    from scripts.direct import pass_record, plan_history, recorder_state
+    from scripts.production import unit_queue
+
+    errors: list[str] = []
+    queue = unit_queue.state_path(row.id)
+    try:
+        if unit_queue.read_items(row.id):
+            return UnitWorkFound(f"{queue}: queued work")
+    except (OSError, ValueError) as error:
+        errors.append(f"{queue}: {error}")
+
+    path = session_dir / recorder_state.STATE_FILENAME
+    try:
+        state = recorder_state.read_state(path)
+        if recorder_state.open_phases(state):
+            return UnitWorkFound(f"{path}: open phase")
+        raw_passes = state.get("pass", {})
+        if pass_record.open_passes(state):
+            return UnitWorkFound(f"{path}: active dispatch")
+        if not isinstance(raw_passes, dict):
+            errors.append(f"{path}: invalid dispatch records")
+        raw_phases = state.get(recorder_state.OPEN_PHASES_KEY)
+        if not isinstance(raw_phases, list) or raw_phases:
+            errors.append(f"{path}: invalid open phases")
+        plan = state.get("project_plan_doc") or state.get("plan_doc")
+        if isinstance(plan, str) and plan:
+            working_dir = Path(pass_record.string(state.get("working_dir")))
+            if not working_dir.is_absolute() and not Path(plan).expanduser().is_absolute():
+                raise ValueError("The plan has no recorded worktree.")
+            plan_path = plan_history.resolve_plan_path(working_dir, plan)
+            if any(not phase["done"] for phase in plan_history.plan_phases(plan_path)):
+                return UnitWorkFound(f"{plan_path}: pending phase")
+    except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+        errors.append(f"{path}: {error}")
+
+    return UnitWorkUnknown(tuple(errors)) if errors else UnitIdle()
+
+
+def unit_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
+    """Check the work that can require a direct or merge unit to wake."""
     from scripts.agents.detached_runs import DETACHED_RUNS_DIR, live_run_evidence_for_staff
     from scripts.direct.progress_history import ActiveDispatch, ActiveDispatchUnavailable, active_dispatch
     from scripts.message import send
 
     errors: list[str] = []
+    if staff.unit_command(row) == "/unit:direct":
+        direct = direct_work_state(session_dir, row)
+        if isinstance(direct, UnitWorkFound):
+            return direct
+        if isinstance(direct, UnitWorkUnknown):
+            errors.extend(direct.errors)
+
     workers: list[staff.StaffRow] = []
     try:
         workers = staff.local_snapshot().find(kind="worker", parent=row.id)
@@ -95,7 +143,7 @@ def merge_work_state(session_dir: Path, row: staff.StaffRow) -> MergeWorkState:
     for worker in workers:
         dispatch = active_dispatch(worker.id, session_dir)
         if isinstance(dispatch, ActiveDispatch):
-            return MergeWorkFound(f"{worker.id}: active dispatch {dispatch.instance_id}")
+            return UnitWorkFound(f"{worker.id}: active dispatch {dispatch.instance_id}")
         if isinstance(dispatch, ActiveDispatchUnavailable):
             errors.append(dispatch.reason)
     identities = frozenset(worker.id for worker in workers)
@@ -104,7 +152,7 @@ def merge_work_state(session_dir: Path, row: staff.StaffRow) -> MergeWorkState:
         evidence = live_run_evidence_for_staff(runs, identities)
         if evidence.runs:
             evidence.report_errors()
-            return MergeWorkFound(f"{runs}: live detached run")
+            return UnitWorkFound(f"{runs}: live detached run")
         errors.extend(str(error) for error in evidence.read_errors)
     except (OSError, ValueError) as error:
         errors.append(f"{runs}: {error}")
@@ -130,8 +178,32 @@ def merge_work_state(session_dir: Path, row: staff.StaffRow) -> MergeWorkState:
         for message in messages:
             owner = message.get("stable_recipient", "")
             if owner in keys or path in own_paths and not owner.startswith("staff:"):
-                return MergeWorkFound(f"{path}: queued message")
-    return MergeWorkUnknown(tuple(errors)) if errors else MergeIdle()
+                return UnitWorkFound(f"{path}: queued message")
+    return UnitWorkUnknown(tuple(errors)) if errors else UnitIdle()
+
+
+def work_allows_stop(session_dir: Path, row: staff.StaffRow) -> bool:
+    errors: list[str] = []
+    if staff.unit_command(row) == "/unit:direct":
+        from scripts.agents.detached_runs import DETACHED_RUNS_DIR, live_run_evidence_for_staff
+
+        runs = session_dir / DETACHED_RUNS_DIR
+        try:
+            evidence = live_run_evidence_for_staff(runs, frozenset({row.id}))
+            if evidence.runs:
+                return True
+            errors.extend(str(error) for error in evidence.read_errors)
+        except (OSError, ValueError) as error:
+            errors.append(f"{runs}: {error}")
+    work = unit_work_state(session_dir, row)
+    if isinstance(work, UnitWorkFound):
+        return False
+    if isinstance(work, UnitWorkUnknown):
+        errors.extend(work.errors)
+    if errors:
+        reason = " ".join("; ".join(dict.fromkeys(errors)).splitlines())
+        report_anomaly(f"anomaly: stop-direct-continue: {reason}")
+    return True
 
 
 def main() -> None:
@@ -173,13 +245,8 @@ def main() -> None:
         return
     if pending_background_tasks(payload):
         return
-    if command == "/unit:merge" and row is not None:
-        merge = merge_work_state(session_dir, row)
-        if isinstance(merge, MergeWorkUnknown):
-            reason = " ".join("; ".join(merge.errors).splitlines())
-            report_anomaly(f"anomaly: stop-direct-continue: {reason}")
-        if not isinstance(merge, MergeWorkFound):
-            return
+    if command == "/unit:merge" and row is not None and work_allows_stop(session_dir, row):
+        return
 
     status = turn_wait_reason(final_message)
     if re.search(
@@ -187,11 +254,15 @@ def main() -> None:
     ):
         return
 
-    from scripts.agents.detached_runs import DETACHED_RUNS_DIR, live_runs_for_staff
+    if command != "/unit:merge" and row is not None:
+        if command == "/unit:direct" and row.kind == "unit":
+            if work_allows_stop(session_dir, row):
+                return
+        else:
+            from scripts.agents.detached_runs import DETACHED_RUNS_DIR, live_runs_for_staff
 
-    if (command != "/unit:merge" and row is not None
-            and live_runs_for_staff(session_dir / DETACHED_RUNS_DIR, frozenset({row.id}))):
-        return
+            if live_runs_for_staff(session_dir / DETACHED_RUNS_DIR, frozenset({row.id})):
+                return
 
     wake_line = session_dir / "compaction_wake_line"
     try:

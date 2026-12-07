@@ -26,6 +26,7 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
 from typing import NamedTuple, cast, override
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.testing_folders import run_environment
 
 
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
@@ -156,6 +157,8 @@ class IsolatedHookTests(unittest.TestCase):
         _ = staff_file.write_text('{"schema":2,"rows":[]}\n', encoding="utf-8")
         # Start afresh: never inherit a director's active run, state, pane or log paths.
         self.environment = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
+        # Hooks keep the run marker and private session roots of this test run.
+        self.environment.update(run_environment())
         self.environment.update({
             **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.home), "TMPDIR": str(temp), "USER_ZONE": "UTC",
             "XDG_STATE_HOME": str(self.home / ".local/state"),
