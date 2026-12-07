@@ -55,14 +55,8 @@ def member_family_pins(value: object) -> dict[str, object]:
     return fields.copy()
 
 
-def migrate_member_pins(document: dict[str, object]) -> None:
-    """Convert flat pins while the caller holds the groups lock."""
-    pins = document.get("member_pins")
-    if isinstance(pins, dict):
-        document["member_pins"] = {
-            member: member_family_pins(cast(dict[str, object], value)) if isinstance(value, dict) else value
-            for member, value in cast(dict[str, object], pins).items()
-        }
+LIVE_MEMBER_PINS = "member_pins"
+TEST_MEMBER_PINS = "test_member_pins"
 
 
 @dataclass(frozen=True)
@@ -808,7 +802,6 @@ def write_role_map(
                     if change.role == "workers":
                         values["workers"] = change.label
                     else:
-                        migrate_member_pins(values)
                         values[change.role] = _stored_group_selection(change, source)
                     row = _role_history_entry(change, source)
                     try:
