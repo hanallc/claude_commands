@@ -57,6 +57,7 @@ from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import change_review, gate, promotion, staff
 from scripts.production.gate_modules import GateRefused, discover_test_modules
+from scripts.production.gate_routes import ModuleOutcome
 from scripts.production.test_change_review import ProducerFixture
 from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_member, fixture_unit_location, isolated_source_readers, isolated_staff_file, source_environment,
@@ -1824,9 +1825,10 @@ gate.run_gate_suites = fail_suites
             process = cast(subprocess.Popen[str], mock.Mock(spec=subprocess.Popen, pid=987654321,
                                                             returncode=1 if suite == "alpha" else None))
             self.write(log, f"{suite} fixture failure output\n")
+            started = now
             if suite == "beta":
                 now = 10.0
-            return gate.RunningGateJob(suite, path, process, now, 0, log.open("r+"), log, path.name)
+            return gate.RunningGateJob(suite, path, process, started, 0, log.open("r+"), log, path.name)
 
         def stop(jobs: Sequence[gate.RunningGateJob]) -> None:
             for job in jobs:
@@ -1835,7 +1837,7 @@ gate.run_gate_suites = fail_suites
         with (mock.patch.dict(os.environ, self.environment),
               mock.patch.object(time, "monotonic", side_effect=lambda: now),
               mock.patch.object(time, "sleep"),
-              mock.patch.object(os, "cpu_count", return_value=1),
+              mock.patch.object(os, "cpu_count", return_value=2),
               mock.patch.object(gate, "start_gate_job", side_effect=start),
               mock.patch.object(gate, "stop_gate_jobs", side_effect=stop),
               mock.patch.object(os, "wait4", return_value=(0, 0, resource.getrusage(resource.RUSAGE_SELF))),
@@ -1844,16 +1846,19 @@ gate.run_gate_suites = fail_suites
             run = gate.run_suites(self.checkout, machine=machine, time_limit=GateTimeLimit(10))
 
         self.assertFalse(run.passed)
-        self.assertEqual({job.suite: job.returncode for job in run.jobs}, {"alpha": 1, "beta": -15, "gamma": 124})
+        self.assertEqual({job.suite: job.returncode for job in run.jobs}, {"alpha": 1, "beta": -signal.SIGTERM})
+        self.assertEqual([job.name for job in run.executions], ["alpha/test_first.py", "beta/test_first.py"])
+        self.assertEqual(run.module_outcomes(), {"alpha/test_first.py": ModuleOutcome.UNCONFIRMED,
+                                                 "beta/test_first.py": ModuleOutcome.STOPPED,
+                                                 "gamma/test_first.py": ModuleOutcome.DID_NOT_RUN})
         self.assertIn("alpha fixture failure output", run.time_limit_report)
         self.assertIn("beta fixture failure output", run.time_limit_report)
         lines = output.getvalue().splitlines()
-        failure = lines.index("alpha fixture failure output")
-        self.assertLess(failure, lines.index("Starting module: beta/test_first.py"))
-        self.assertIn("beta fixture failure output", lines)
-        pending = lines.index("--- gamma/test_first.py exit=124 ---")
-        self.assertEqual(lines[pending + 1], "did not start before the time limit")
-        self.assertEqual(lines.count("did not start before the time limit"), 1, lines)
+        failure = lines.index("--- module attempt failure: alpha/test_first.py exit=1 ---")
+        self.assertLess(lines.index("Starting module: beta/test_first.py"), failure)
+        self.assertEqual(lines[failure + 1], "alpha fixture failure output")
+        self.assertIn("Module outcome: gamma/test_first.py did-not-run", lines)
+        self.assertNotIn("Starting module: gamma/test_first.py", lines)
 
     def test_module_folders_are_removed_after_success_and_preparation_error(self) -> None:
         prepare = gate.test_module_environment
@@ -1921,7 +1926,7 @@ gate.run_gate_suites = fail_suites
         self.assertTrue(all(call["cwd"] == str(self.checkout) for call in launches))
         timings = gate.read_measures(self.state / "runner" / "module_seconds.json")
         self.assertEqual(set(timings), {"hooks/test_first.py", "hooks/tests/test_first.py"})
-        self.assertEqual(self.pass_records()[0]["suites"], ["hooks"])
+        self.assertEqual(self.pass_records(), [])
 
     def test_gate_ignores_the_inherited_module_folder_for_placement(self) -> None:
         temporary = self.fixture_root.parent
@@ -2550,12 +2555,11 @@ class GateRecoveryTests(MergeGateFixture):
                     stop_jobs = gate.stop_gate_jobs
                     loop = gate._run_suites
                     lines, first = inspect.getsourcelines(loop)
-                    line = first + next(i for i, text in enumerate(lines) if text.strip() == "while pending or running:")
-                    jumps = [i.offset for i in dis.get_instructions(loop)
-                             if i.positions.lineno == line and "JUMP" in i.opname
-                             and isinstance(i.argval, int) and i.argval < i.offset]
-                    assert 1 <= len(jumps) <= 2, jumps
-                    target = jumps[0] if {has_pending} else jumps[-1]
+                    index = next(i for i, text in enumerate(lines) if text.strip() == "while pending or running or retries:")
+                    column = lines[index].index("pending" if {has_pending} else "running")
+                    target, = [i.offset for i in dis.get_instructions(loop)
+                               if i.positions.lineno == first + index and i.positions.col_offset == column
+                               and "JUMP" in i.opname and isinstance(i.argval, int) and i.argval < i.offset]
 
                     def run_one_job_at_a_time(*args, **options):
                         return run_suites(*args, max_running_jobs=1, **options)

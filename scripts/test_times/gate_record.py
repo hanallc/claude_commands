@@ -67,6 +67,7 @@ class ModuleRun(TypedDict):
     folder_scans: NotRequired[list[str]]
     content_reads: NotRequired[list[str]]
     used_reads: NotRequired[list[str]]
+    stop_reason: NotRequired[str]
     suite: str
     module: str
     attempt: int
@@ -112,6 +113,15 @@ class GateFolderEnd(GateFolderOwner):
     end: GateEnd
 
 
+STOPPED_ON_RED_REASON = "stopped at a red module"
+
+
+class StoppedOnRedRecord(TypedDict):
+    red: list[str]
+    did_not_run: list[str]
+    exceeded_rerun_limit: NotRequired[int]
+
+
 class GateRun(TypedDict):
     vcpus: NotRequired[int]
     pid: NotRequired[int]
@@ -119,6 +129,7 @@ class GateRun(TypedDict):
     boot_id: NotRequired[str]
     suite_folders: NotRequired[list[str]]
     end: NotRequired[GateEnd]
+    stopped_on_red: NotRequired[StoppedOnRedRecord]
     step: str
     dirty_paths: list[str]
     dirty_path_count: int
@@ -386,6 +397,7 @@ class Execution:
     times: ModuleTimes | NoModuleTimes | TimingNotApplicable
     output: str
     wall_clock: WallClockSpan | WallClockNotRecorded = field(default=WallClockNotRecorded("not recorded"), kw_only=True)
+    stop_reason: str = field(default="", kw_only=True)
 
 
 def _fields(value: object) -> dict[str, object]:
@@ -486,6 +498,8 @@ def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[Mod
         if isinstance(job.wall_clock, WallClockSpan):
             module["started_at"] = store.utc_iso(job.wall_clock.started_at)
             module["ended_at"] = store.utc_iso(job.wall_clock.ended_at)
+        if job.stop_reason:
+            module["stop_reason"] = job.stop_reason
         if not isinstance(job.times, (NoModuleTimes, TimingNotApplicable)):
             times = job.times
             reads = module_read_record(times.get("config_reads"), times.get("folder_scans"), times.get("content_reads"))
@@ -515,13 +529,29 @@ def report_not_written(error: BaseException, *, record_name: str = "gate run") -
     _report_record_error(f"{record_name} not written", error)
 
 
+def validate_attempts(modules: Sequence[ModuleRun], executions: Sequence[Execution]) -> None:
+    """Check the identity of each attempt before pairing its log with a record."""
+    if len(modules) != len(executions):
+        raise ValueError("The buildlog record names different attempts")
+    attempts: dict[tuple[str, str], int] = {}
+    for module, job in zip(modules, executions, strict=True):
+        key = job.suite, job.module
+        attempt = attempts.get(key, 0) + 1
+        attempts[key] = attempt
+        if (module["suite"] != job.suite or module["module"] != job.module or module["attempt"] != attempt
+                or module["status"] != job.status or module["restart"] != job.restart):
+            raise ValueError("The buildlog record names different attempts")
+
+
 def keep_failure_logs(record_id: str, host: str, epoch: float, modules: Sequence[ModuleRun],
                       executions: Sequence[Execution]) -> None:
     """Keep each failed attempt under the host that recorded the gate."""
     from scripts.buildlog import record
 
-    for module in modules:
+    for module, job in zip(modules, executions, strict=True):
         module["log"] = ""
+        if job.stop_reason:
+            module["stop_reason"] = job.stop_reason
     failures = [(module, job) for module, job in zip(modules, executions, strict=True)
                 if job.status != 0 and not job.restart]
     if failures:

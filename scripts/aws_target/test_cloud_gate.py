@@ -4510,6 +4510,73 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(contents[len(prefix):].splitlines()), 1)
         self.assertEqual(ledger.mapping(cast(object, json.loads(contents[len(prefix):])))['id'], 'gate-attempt')
 
+    def test_import_accepts_an_older_box_record_with_a_memory_stop(self) -> None:
+        stopped = gate.GateJobResult('fixture', 'test_ok.py', -15, 2, 'first attempt used too much memory',
+                                     killed_for='memory limit', memory_stopped=True)
+        passed = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, 'OK')
+        destination = store.host_file('aws', self.now)
+        for with_stop in (True, False):
+            with self.subTest(with_stop=with_stop):
+                row = self.result()
+                saved = ledger.mapping(row['record'])
+                saved['id'] = f'gate-memory-{with_stop}'
+                passed_row, = ledger.rows(saved, 'modules')
+                passed_row['cpu_s'] = 0.25
+                if with_stop:
+                    saved['modules'] = [{**passed_row, 'status': -15}, {**passed_row, 'attempt': 2}]
+                row['gate'] = gate_box.encode_run(gate.GateRun((passed,), 3, 2, executions=(stopped, passed)))
+
+                cloud_gate.import_record(self.folder, row)
+
+                first, second = ledger.rows(list(store.locked_rows(destination))[-1], 'modules')
+                self.assertEqual((first['attempt'], first['status'], first['stop_reason']), (1, -15, 'memory limit'))
+                self.assertTrue(first['log'])
+                self.assertEqual((second['attempt'], second['status'], second['cpu_s']), (2, 0, 0.25))
+
+    def test_import_pairs_a_kept_spot_pass_with_its_own_record(self) -> None:
+        stopped = gate.GateJobResult('fixture', 'test_ok.py', -15, 2, 'memory failure output', killed_for='memory limit')
+        replacement = gate.GateRun((stopped,), 2, 0, executions=(stopped,))
+        row = self.result(1)
+        record = gate_box.completion_record(replacement, 'attempt', 'commit', 'tree', 'fixture-guest',
+                                            self.now, self.now + 2, 'gate')
+        request: dict[str, object] = {'modules': ['scripts/fixture/test_ok.py'], cloud_gate.LOST_BOXES: [
+            {'attempt': 'lost', 'kept': [{'module': 'scripts/fixture/test_kept.py', 'seconds': 1.0}]}]}
+        run, record = cloud_gate.join_kept_passes(request, replacement, record)
+        row.update(gate=gate_box.encode_run(run), record=record)
+        cloud_gate.import_record(self.folder, row)
+
+        saved, = store.locked_rows(store.host_file('aws', self.now))
+        kept, failed = ledger.rows(saved, 'modules')
+        self.assertEqual((kept['module'], kept['log']), ('test_kept.py', ''))
+        self.assertEqual((failed['module'], failed['stop_reason']), ('test_ok.py', 'memory limit'))
+        self.assertTrue(failed['log'])
+        record['id'] = 'gate-different-order'
+        record['modules'] = [failed, kept]
+        with self.assertRaisesRegex(ValueError, 'different attempts'):
+            cloud_gate.import_record(self.folder, row)
+
+    def test_import_omits_legacy_deadline_rows_for_unstarted_modules(self) -> None:
+        report = 'time limit: limit 3 s; elapsed 4.000 s; running modules: fixture/test_busy.py'
+        waiting = gate.GateJobResult('fixture', 'test_waiting.py', 124, 0, report, killed_for=report)
+        busy = gate.GateJobResult('fixture', 'test_busy.py', 124, 4, 'busy traceback', killed_for=report)
+        legacy = gate.GateRun((waiting, busy), 4, 0, executions=(waiting, busy), time_limit_report=report)
+        row = self.result(1)
+        record = gate_box.completion_record(legacy, 'attempt', 'commit', 'tree', 'fixture-guest', self.now, self.now + 4, 'gate')
+        payload = gate_box.encode_run(legacy)
+        _ = payload.pop('deadline_waiting', None)
+        row.update(gate=payload, record=record)
+        request: dict[str, object] = {'attempt': 'attempt', 'commit': 'commit', 'tree': 'tree',
+                                      'modules': ['scripts/fixture/test_waiting.py', 'scripts/fixture/test_busy.py']}
+        cloud_gate.validate_result(row, request)
+        cloud_gate.import_record(self.folder, row)
+
+        run = gate_box.decode_run(row['gate'])
+        self.assertEqual(run.module_outcomes(), {waiting.name: 'did-not-run', busy.name: 'stopped'})
+        saved, = store.locked_rows(store.host_file('aws', self.now))
+        real, = ledger.rows(saved, 'modules')
+        self.assertEqual((real['module'], real['status']), ('test_busy.py', 124))
+        self.assertTrue(real['log'])
+
     def test_import_retries_after_append_without_appending_again(self) -> None:
         destination = store.host_file('aws', self.now)
         result_path = self.folder / cloud_gate.RESULT_FILE
@@ -5164,6 +5231,60 @@ wait_for_watchdog()
 
 
 class GateDispatchJournalTests(unittest.TestCase):
+    def test_deadline_fallback_keeps_a_failure_block_after_an_unframed_summary(self) -> None:
+        request: dict[str, object] = {'attempt': 'deadline', 'commit': 'commit', 'tree': 'tree', 'mode': 'gate',
+            'modules': ['scripts/lib/test_first.py', 'scripts/lib/test_busy.py']}
+        for marker in ('module attempt failure: ', ''):
+            with self.subTest(marker=marker):
+                log = ('lib/test_first.py exit=1 seconds=1.00\nStarting module: lib/test_busy.py\n'
+                       '--- lib/test_first.py exit=1 ---\nunframed deadline summary\n'
+                       f'--- {marker}lib/test_busy.py exit=-15 ---\nkilled: peak memory exceeds the limit\n'
+                       '--- end module failure ---\nlib/test_busy.py exit=-15 seconds=3.00 stopped\n')
+                row = cloud_gate.time_limit_result(request, log, 4, 3, 2)
+                first, busy = gate_box.decode_run(row['gate']).executions
+                self.assertEqual(first.output, '')
+                self.assertEqual(busy.output, 'killed: peak memory exceeds the limit')
+
+    def test_deadline_fallback_saves_each_attempts_own_failure_output(self) -> None:
+        request: dict[str, object] = {
+            'attempt': 'deadline', 'commit': 'commit', 'tree': 'tree', 'mode': 'gate',
+            'modules': ['scripts/lib/test_red.py', 'scripts/lib/test_busy.py'],
+        }
+        log = ('Starting module: lib/test_red.py\nStarting module: lib/test_busy.py\n'
+               '--- lib/test_red.py exit=1 ---\nfirst traceback\n--- end module failure ---\n'
+               'lib/test_red.py exit=1 seconds=0.50\nStarting module: lib/test_red.py\n'
+               '--- lib/test_red.py exit=1 ---\nretry traceback\n--- end module failure ---\n'
+               'lib/test_red.py exit=1 seconds=0.25\n')
+        row = cloud_gate.time_limit_result(request, log, 10, 9, 2)
+        run = gate_box.decode_run(row['gate'])
+        self.assertEqual([job.output for job in run.executions if job.module == 'test_red.py'],
+                         ['first traceback', 'retry traceback'])
+        self.assertEqual([job.name for job in run.executions], ['lib/test_red.py'] * 2 + ['lib/test_busy.py'])
+        self.assertIn('Stopped at the limit: 1 modules: lib/test_busy.py', gate.time_limit_notice(run, 'gate log'))
+
+    def test_deadline_fallback_keeps_red_attempts_and_omits_skipped_modules(self) -> None:
+        request: dict[str, object] = {
+            'attempt': 'deadline', 'commit': 'commit', 'tree': 'tree', 'mode': 'gate',
+            'modules': ['scripts/lib/test_red.py', 'scripts/lib/test_waiting.py', 'scripts/lib/test_busy.py'],
+        }
+        log = ('Starting module: lib/test_red.py\nlib/test_red.py exit=1 seconds=0.50\n'
+               'Starting module: lib/test_red.py\nlib/test_red.py exit=1 seconds=0.25\n'
+               'Starting module: lib/test_busy.py\nlib/test_busy.py exit=124 seconds=5.00 stopped\n'
+               'Red module: lib/test_red.py\n1 modules did not run\n'
+               'Module outcome: lib/test_red.py red\nModule outcome: lib/test_waiting.py did-not-run\n'
+               'Module outcome: lib/test_busy.py stopped\n')
+        row = cloud_gate.time_limit_result(request, log, 10, 9, 2)
+        cloud_gate.validate_result(row, request)
+        run = gate_box.decode_run(row['gate'])
+        self.assertFalse(run.passed)
+        self.assertEqual([job.name for job in run.jobs], ['lib/test_red.py', 'lib/test_busy.py'])
+        self.assertEqual(run.module_outcomes()['lib/test_busy.py'], 'stopped')
+        self.assertEqual([job.name for job in run.executions], ['lib/test_red.py'] * 2 + ['lib/test_busy.py'])
+        record = ledger.mapping(row['record'])
+        attempts = ledger.rows(record, 'modules')
+        self.assertEqual([module['module'] for module in attempts], ['test_red.py'] * 2 + ['test_busy.py'])
+        self.assertEqual(attempts[-1]['stop_reason'], 'The module stopped on the box.')
+        self.assertIn('Module outcome: lib/test_waiting.py did-not-run', run.time_limit_report)
     def test_worker_logs_the_run_word_refusal_before_a_controller_stop_error(self) -> None:
         with TemporaryDirectory() as directory, redirect_stderr(StringIO()) as errors:
             folder = Path(directory)

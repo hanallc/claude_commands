@@ -200,6 +200,40 @@ class MergeGateSuitesTests(GateSuitesFixture):
                 self.assertEqual(run.jobs, (rerun,))
                 self.assertNotIn("passed on rerun alone", output.getvalue())
 
+    @gate_suites("hooks")
+    def test_rerun_does_not_start_when_the_first_failure_reaches_the_deadline(self) -> None:
+        now = 0.0
+        attempts = 0
+
+        def start(*arguments: object) -> gate.RunningGateJob:
+            nonlocal attempts
+            attempts += 1
+            suite, path, log = cast(str, arguments[0]), cast(Path, arguments[1]), cast(Path, arguments[5])
+            process = cast(subprocess.Popen[str], cast(object, SimpleNamespace(pid=987654321, returncode=None)))
+            self.write(log, "fixture attempt output\n")
+            return gate.RunningGateJob(suite, path, process, now, 0, log.open("r+"), log, path.name)
+
+        def reap(pid: int, _options: int) -> tuple[int, int, resource.struct_rusage]:
+            nonlocal now
+            now = 10.01
+            return pid, 1 << 8, resource.getrusage(resource.RUSAGE_SELF)
+
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(time, "monotonic", side_effect=lambda: now),
+              mock.patch.object(time, "sleep"),
+              mock.patch.object(gate, "start_gate_job", side_effect=start),
+              mock.patch.object(os, "wait4", side_effect=reap),
+              mock.patch.object(process_group, "send_process_group"),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            run = gate.run_suites(self.checkout, machine=gate.WholeMachine(rerun_failed_modules=True),
+                                  time_limit=gate_record.GateTimeLimit(10))
+        self.assertEqual(attempts, 1, output.getvalue())
+        self.assertFalse(run.passed)
+        self.assertEqual(len(run.executions), 1)
+        self.assertIn("limit 10 s", run.time_limit_report)
+        self.assertEqual(run.module_outcomes()["hooks/test_first.py"], "unconfirmed")
+        self.assertEqual(checkpoint_gate.red_names(["gate.py"], output.getvalue()), frozenset())
+
     def test_time_limit_notice_resolves_staff_ids_and_unit_names(self) -> None:
         from scripts.message import roster, send
         from scripts.production import staff

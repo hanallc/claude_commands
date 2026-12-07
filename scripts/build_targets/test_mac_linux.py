@@ -30,7 +30,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
-from scripts.aws_target import cloud_gate
+from scripts.aws_target import cloud_gate, gate_box
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_service, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
@@ -56,6 +56,7 @@ from scripts.lib.gate_state_paths import DEFAULT_GATE_STATE_DIR
 from scripts.production import affected_modules, checkpoint_gate, gate
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import ALL_MODULES, AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, NoGateRecord, RecordSelection, SuiteMode, TreeSelection
+from scripts.production.gate_routes import GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome
 from scripts.production.test_checkpoint_gate import GatePlacementFixture
 from scripts.test_times.gate_record import NoGateTimeLimit, WallClockSpan
 
@@ -848,6 +849,34 @@ class GuestCheckoutTests(unittest.TestCase):
 
 
 class GuestEntryTests(unittest.TestCase):
+    def test_stopped_guest_gate_accepts_waiting_modules_and_preserves_the_result(self) -> None:
+        failed = gate.GateJobResult('fixture', 'test_red.py', 1, 1.0, 'failed')
+        stopped = gate.GateJobResult('fixture', 'test_busy.py', 1, 1.0, 'memory stop', memory_stopped=True)
+        waiting = ModuleDidNotRun('fixture/test_waiting.py')
+        guest_run = GateRun((failed, stopped), 2.0, 0.0, executions=(failed, stopped, failed),
+                           red_stop=GateStoppedOnRed((failed.name,), (waiting,)))
+        wire_run = gate_box.encode_run(guest_run)
+        request = mac_linux.GuestRequest(attempt='attempt', commit='commit', tree='tree', origin_main='main',
+                                        runner_commit='runner', mode='gate', full=True, selection='all',
+                                        type_dirs=[], type_checker='', module_time_limit_s=10.0,
+                                        run_time_limit_seconds=20, jobs=2, unit='fixture')
+        paths = frozenset(f'scripts/{name}' for name in (failed.name, stopped.name, waiting.name))
+        source = mac_linux.CandidateSource('head', 'commit', 'tree', 'main', 'origin', 'runner',
+                                           paths, ModuleCoverage.COMPLETE)
+        data = {key: request[key] for key in ('attempt', 'commit', 'tree', 'origin_main')}
+        result = json.dumps({**data, 'gate': wire_run, 'verdict': 'fail'})
+        reply = mac_linux.GuestReply(result, 1, mac_linux.BundleForm.FIRST, mac_linux.BundleReason.FIRST_RUN, '', True)
+        run = mac_linux.reply_run(reply, request, source)
+        self.assertFalse(run.passed)
+        self.assertEqual(gate_box.encode_run(run)['stopped_on_red'], wire_run['stopped_on_red'])
+        self.assertEqual(run.module_outcomes(), {failed.name: ModuleOutcome.RED, stopped.name: ModuleOutcome.STOPPED,
+                                                 waiting.name: ModuleOutcome.DID_NOT_RUN})
+        self.assertEqual([job.name for job in run.executions], [failed.name, stopped.name, failed.name])
+        self.assertEqual(run.module_skips, {})
+        wrong_paths = paths.difference({f'scripts/{waiting.name}'}) | {'scripts/fixture/test_other.py'}
+        with self.assertRaisesRegex(mac_linux.GuestUnavailable, 'different module list'):
+            _ = mac_linux.reply_run(reply, request, replace(source, modules=wrong_paths))
+
     def test_guest_memory_samples_only_the_gate_tree(self) -> None:
         proc = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for pid, parent, rss in ((10, 1, 20), (11, 10, 30), (12, 11, 40), (13, 1, 100)):
@@ -6968,8 +6997,11 @@ with (patch.object(conf, 'read', read_config),
               redirect_stdout(io.StringIO()) as output,
               self.assertRaisesRegex(GateResultUnknown, 'fixture SSH dropped after the first failure')):
             _ = self.route('rerun-red')
-        self.assertIn('--- fixture/test_first.py exit=1 ---\nfixture first failure', output.getvalue())
-        self.assertNotIn('Gate tests:', output.getvalue())
+        streamed = output.getvalue()
+        self.assertIn('--- module attempt failure: fixture/test_first.py exit=1 ---\nfixture first failure', streamed)
+        self.assertIn('--- end module failure ---', streamed)
+        self.assertNotIn('Red module:', streamed)
+        self.assertNotIn('Gate tests:', streamed)
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_host_prints_structured_failures_with_missing_or_discarded_frames(self) -> None:

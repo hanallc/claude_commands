@@ -38,7 +38,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from time import monotonic, sleep, time, time_ns
-from typing import TYPE_CHECKING, Literal, TextIO, TypedDict, cast, final, override
+from typing import TYPE_CHECKING, Literal, NotRequired, TextIO, TypedDict, cast, final, override
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -59,7 +59,7 @@ from scripts.mac_test.claim_state import (
 )
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.gate_routes import (
-    AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, NoGateRecord,
+    AllModules, GateJobKind, GateResultUnknown, GateRun, GateStoppedOnRed, GuestGateBlocked, ModuleCoverage, NoGateRecord,
     RecordSelection, SuiteMode, TreeSelection,
 )
 from scripts.test_times import gate_record
@@ -462,6 +462,7 @@ class GuestRequest(GuestRunRequest):
     mode: str
     full: bool
     selection: list[str] | Literal['all']
+    named_modules: NotRequired[bool]
     type_dirs: list[str]
     # natedev's basedpyright as a pip requirement; the guest installs it, as the AWS box does.
     type_checker: str
@@ -3426,7 +3427,7 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
             raise GuestUnavailable(f'the guest result has a different {key}')
     run = gate_box.decode_run(row['gate'])
     test_jobs = tuple(job for job in run.jobs if job.kind is GateJobKind.TEST_MODULE)
-    modules = tuple(f'scripts/{job.suite}/{job.module}' for job in test_jobs)
+    modules = run.test_module_paths()
     if len(modules) != len(source.modules) or frozenset(modules) != source.modules:
         raise GuestUnavailable('the guest result has a different module list')
     type_jobs = tuple((job.kind, job.suite, job.module) for job in run.jobs if job.kind is not GateJobKind.TEST_MODULE)
@@ -3435,10 +3436,11 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
         raise GuestUnavailable('the guest result has a different type-check job list')
     if row.get('verdict') != ('pass' if run.passed else 'fail'):
         raise GuestUnavailable('the guest result has an invalid verdict')
-    skips = {path: job.times['skipped'] for path, job in zip(modules, test_jobs, strict=True)
+    skips = {f'scripts/{job.name}': job.times['skipped'] for job in test_jobs
              if isinstance(job.times, dict)}
     return MacLinuxGateRun(run.jobs, run.seconds, run.peak_memory_mib, run.tests_reused, run.selection_certified,
-                           run.executions, run.time_limit_report, coverage=source.coverage,
+                           run.executions, run.time_limit_report, coverage=source.coverage, red_stop=run.red_stop,
+                           deadline_waiting=run.deadline_waiting,
                            bundle_bytes=reply.bundle_bytes, bundle_form=reply.bundle_form,
                            bundle_reason=reply.bundle_reason, module_skips=skips)
 
@@ -3454,8 +3456,9 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
                                          samples.end.at, request['mode'])
         # The guest uses a fixed time limit. Keep its rows out of the shared time limit history.
         _ = row.pop('vcpus')
+        if not run.time_limit_report and not isinstance(run.red_stop, GateStoppedOnRed):
+            row['reason'] = 'Mac Linux guest gate'
         row.update(checkout=str(repo), source=TARGET, dirty=source.commit != source.head, selection=record.name,
-                   reason='time limit' if run.time_limit_report else 'Mac Linux guest gate',
                    max_jobs=request['jobs'], mac_load_start=samples.start.mac_load,
                    mac_load_end=samples.end.mac_load)
         executions = gate_box.execution_records(run)
@@ -3633,6 +3636,8 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                                type_checker=(gate.type_checker_requirement() or '') if relative_type_dirs else '',
                                module_time_limit_s=module_time_limit_s, run_time_limit_seconds=run_time_limit_seconds,
                                jobs=settings.jobs, unit=unit)
+        if isinstance(record, NoGateRecord) and isinstance(selected, TreeSelection) and selected.paths:
+            request['named_modules'] = True
         try:
             with reservation() as claim:
                 try:
@@ -4399,10 +4404,16 @@ def run_copy(request_path: Path, reply: int) -> None:
                 suites = gate.run_suites
                 if hasattr(gate, 'MacLinuxGuestGateParent'):
                     suites = partial(suites, suite_location=gate.MacLinuxGuestGateParent(gate_parent, home))
+                if selection == 'all':
+                    selected = ALL_MODULES
+                elif request.get('named_modules') is True and hasattr(gate, 'NamedModules'):
+                    selected = gate.NamedModules(tuple(selection))
+                else:
+                    selected = SelectedModules(tuple(selection))
                 with report_guest_memory(request['attempt'], reply, report.lock):
                     run = suites(repo, type_dirs=tuple(map(str, type_dirs)), full=request['full'],
                                  mode=SuiteMode(request['mode']), machine=machine,
-                                 selected=ALL_MODULES if selection == 'all' else SelectedModules(tuple(selection)),
+                                 selected=selected,
                                  module_time_limit_s=request['module_time_limit_s'],
                                  time_limit=GateTimeLimit(request['run_time_limit_seconds']))
             from scripts.aws_target import gate_box

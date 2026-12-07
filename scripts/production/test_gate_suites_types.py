@@ -1162,11 +1162,36 @@ class MainRedTests(unittest.TestCase):
 
     def run_end(self, returncode: int, output: str = MAIN_RED_TRACEBACK, *, time_limit_report: str = "") -> None:
         job = gate.GateJobResult("message", "test_send.py", returncode, 0, output)
-        gate.record_main_red(self.repo, gate.GateRun((job,), 0, 0, time_limit_report=time_limit_report))
+        attempts = (job, job) if returncode and not time_limit_report else (job,)
+        gate.record_main_red(self.repo, gate.GateRun((job,), 0, 0, executions=attempts,
+                                                    time_limit_report=time_limit_report))
 
     def saved(self) -> Path:
         path, = (self.root / "state/main-red").glob("*.json")
         return path
+
+    def test_main_deadline_records_only_completed_reds(self) -> None:
+        _ = self.commit("fast-track(fixes): add the send test", main=True)
+        red = gate.GateJobResult("message", "test_send.py", 1, 1, MAIN_RED_TRACEBACK)
+        unconfirmed = gate.GateJobResult("message", "test_once.py", 1, 1, "one failure")
+        stopped = gate.GateJobResult("message", "test_busy.py", 124, 4, "time limit", killed_for="time limit")
+        run = gate.GateRun((red, unconfirmed, stopped), 5, 0, executions=(red, red, unconfirmed, stopped),
+                           time_limit_report="time limit: limit 5 s")
+
+        with mock.patch.object(showrunners, "tell", return_value="told builds") as notice:
+            gate.record_main_red(self.repo, run)
+
+        notice.assert_called_once()
+        self.assertEqual(gate.read_main_red(self.saved()).module, red.name)
+
+    def test_memory_stop_on_main_creates_no_red_issue(self) -> None:
+        _ = self.commit("fast-track(fixes): add the send test", main=True)
+        stopped = gate.GateJobResult("message", "test_send.py", 1, 1, "memory limit",
+                                     killed_for="memory limit", memory_stopped=True)
+        with mock.patch.object(showrunners, "tell", return_value="told builds") as notice:
+            gate.record_main_red(self.repo, gate.GateRun((stopped,), 2, 0, executions=(stopped, stopped)))
+        notice.assert_not_called()
+        self.assertEqual(list((self.root / "state/main-red").glob("*.json")), [])
 
     def test_a_red_main_module_tells_the_author_team_once_until_a_later_main_passes(self) -> None:
         first = self.commit("fast-track(fixes): add the send test", main=True)
@@ -1254,11 +1279,11 @@ class MainRedTests(unittest.TestCase):
         assert self.fixer is not None
         with (mock.patch.object(gate, "datetime", NightlyClock), mock.patch.object(gate, "send_nightly_red") as push,
               mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice, redirect_stdout(io.StringIO())):
-            self.run_end(1, "killed: still running after 600 s, the module time limit")
+            self.run_end(1, "AssertionError: test failed outside a named test")
             team, _key, text = cast(tuple[str, str, str], notice.call_args.args)
             self.assertEqual(team, "sdlc")
             self.assertIn(f"No author unit was found for change {first[:10]}.", text)
-            self.assertIn("the module time limit", text)
+            self.assertIn("test failed outside a named test", text)
             identity = self.saved().stem
             for minutes, expected in ((29, 1), (30, 2), (59, 2), (60, 3)):
                 NightlyClock.current = finished + timedelta(minutes=minutes)
