@@ -38,6 +38,7 @@ from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import config_environment
+from scripts.notify import review
 from scripts.production import (
     showrunners, staff, change_routing, delivery_state, merge_checkpoint, session_staff, production_doc, unit_config, unit_lookup,
 )
@@ -3794,6 +3795,50 @@ class ActionTest(unittest.TestCase):
                 code, _, errors = run_with_image(*command, "--check", "Open the panel.")
                 self.assertEqual(code, 0, errors)
                 self.assertIn("Keep the icons visible", self.path.read_text())
+
+    def test_change_add_accepts_a_repeat_after_model_feedback(self) -> None:
+        command = ("add", "--production", DOC, "--list", str(self.path), "--image", fixture_image(),
+                   "--change", "Keep the icons visible", "--see", "Both icons stay visible.")
+        check = "Open the panel."
+        refused = review.QuestionReviewFailed("", ("Name the panel.",))
+        with mock.patch.object(review, "review_question", return_value=refused) as reader:
+            for retry in (check, "Open the layout panel."):
+                with self.subTest(retry=retry):
+                    original = self.path.read_bytes()
+                    reader.reset_mock()
+                    code, _, errors = run(*command, "--check", check)
+                    self.assertEqual(code, 1)
+                    self.assertIn("Name the panel.", errors)
+                    self.assertEqual(self.path.read_bytes(), original)
+                    code, output, errors = run(*command, "--check", retry)
+                    self.assertEqual(code, 0, errors)
+                    reader.assert_called_once()
+                    row = next(row for row in change_review.pending(self.path) if row["#"] == output.strip())
+                    self.assertIn(retry, row[change_review.CHECK])
+
+    def test_change_add_refusals_use_the_explicit_request_id_and_keep_the_review_key(self) -> None:
+        command = ("add", "--production", DOC, "--list", str(self.path),
+                   "--change", "Keep the icons visible", "--see", "Both icons stay visible.")
+        original = self.path.read_bytes()
+        refused = review.QuestionReviewFailed("", ("Name the panel.",))
+        with mock.patch.object(review, "review_question", return_value=refused) as reader:
+            request = "a" * 32
+            code, _, errors = run_with_image(*command, "--check", "Open the panel.", "--request-id", request)
+            self.assertEqual(code, 1)
+            self.assertIn("Name the panel.", errors)
+            self.assertIn(f"Repeat the add with --request-id {request}.", errors)
+            other = "1" * 32
+            code, _, errors = run_with_image(*command, "--check", "Open the other panel.", "--request-id", other)
+            self.assertEqual(code, 1)
+            self.assertIn(f"Repeat the add with --request-id {other}.", errors)
+            self.assertEqual(self.path.read_bytes(), original)
+            code, _, errors = run_with_image(*command, "--check", "Open the layout panel.", "--request-id", request)
+            self.assertEqual(code, 0, errors)
+            keys = [cast(review.QuestionKey, call.args[0]) for call in reader.call_args_list]
+        expected = review.QuestionKey(f"change/{self.path.resolve()}/add", "")
+        self.assertEqual(keys, [expected, expected])
+        self.assertEqual([key.refusal_scope for key in keys], [request, other])
+        self.assertIn("Open the layout panel.", self.path.read_text())
 
     def test_add_requires_an_image_and_adds_the_image_column_to_a_list(self) -> None:
         original = """## To review

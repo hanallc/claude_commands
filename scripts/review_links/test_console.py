@@ -823,10 +823,12 @@ addEventListener('load',async()=>{
   const place=()=>new URLSearchParams(view.location.hash.slice(1));
   const reviewTab=document.querySelector('[data-page="review"]');
   check(place().get('show')==='new' && place().get('q')==='Draft source','Studio starts with both filters.');
+  reviewTab.click();
+  const review=document.querySelector('[data-console-page="review"]');
+  // Console connects this fixture when the Review frame loads.
+  await new Promise(resolve=>review.addEventListener('load',resolve,{once:true}));
   for(const [index,number] of [[0,2264],[1,2265]]){
-   reviewTab.click();
-   const review=document.querySelector('[data-console-page="review"]');
-   await until(()=>review.contentDocument.querySelector('details a'),'Review did not load.');
+   if(index) reviewTab.click();
    const historyLength=view.history.length;
    if(number===2265) check(!row(number),'The closed row must wait for its link.');
    review.contentDocument.querySelectorAll('details a')[index].click();
@@ -843,6 +845,8 @@ addEventListener('load',async()=>{
     check(place().get('q')==='','The conflicting search filter must clear.');
    }
   }
+  if(view.fixtureClosedRowReads!==undefined)
+   check(view.fixtureClosedRowReads===1,'The refresh must use the pending closed-row response.');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 },{once:true});
@@ -850,10 +854,33 @@ addEventListener('load',async()=>{
             reveal_shell = console.render((studio, warm_review), console.UnavailablePage()).replace(
                 b"</body>", reveal_probe + b"</body>")
             start = urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + "#show=new&q=Draft+source"})
-            self.assertEqual(window_probe_results({
+            documents = {
                 "/console/": reveal_shell, page_frame.STUDIO_PAGE_PATH: reveal_page,
                 "/console/review": reveal_question.encode(), "/fixture-closed-rows": closed_rows,
-            }, "/console/?" + start, "firefox"), [[]])
+            }
+            self.assertEqual(window_probe_results(documents, "/console/?" + start, "firefox"), [[]])
+
+            with self.subTest(closed_rows="refresh replaces the list during the read"):
+                hold_closed_rows = br"""<script>
+const fetchBeforeHold=window.fetch;
+window.fixtureClosedRowReads=0;
+window.fetch=(path,options)=>{
+ const response=fetchBeforeHold(path,options);
+ if(path!=='/fixture-closed-rows' || ++window.fixtureClosedRowReads!==1) return response;
+ // Hold the response until the refresh on return to Studio replaces the list.
+ const list=document.querySelector('[data-list]');
+ const replaced=new Promise(resolve=>{
+  const observer=new MutationObserver(()=>{
+   if(list.isConnected) return;
+   observer.disconnect();resolve();
+  });
+  observer.observe(list.parentNode,{childList:true});
+ });
+ return Promise.all([response,replaced]).then(([result])=>result);
+};
+</script>"""
+                documents[page_frame.STUDIO_PAGE_PATH] = reveal_page.replace(b"</head>", hold_closed_rows + b"</head>", 1)
+                self.assertEqual(window_probe_results(documents, "/console/?" + start, "firefox"), [[]])
 
     def test_builds_url_resolves_from_its_public_function(self) -> None:
         folder = self.root / "snapshots/builds"

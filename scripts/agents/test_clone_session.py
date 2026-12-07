@@ -1,6 +1,7 @@
 """Fixture checks for the agents clone command."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext, redirect_stderr
 from functools import cached_property
 import io
@@ -12,8 +13,9 @@ from unittest.mock import ANY, Mock, call, patch
 
 from scripts.agents import member_account, pane_record, restart, shutdown, shutdown_record, stop_resume
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import conf, copy_record, models_registry, scratch, session_folder
+from scripts.lib import build_folders, conf, copy_record, models_registry, scratch, session_folder
 from scripts.lib.test_models_registry import write_registry
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import roster, send, sessions
 from scripts.message.review_hold import SessionMessageKind
 from scripts.production import broadcast, staff
@@ -56,6 +58,7 @@ class CloneCommandTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
             "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config"),
             copy_record.ROOT_ENV: str(self.root / "scratch"),
@@ -410,6 +413,17 @@ class CloneCommandTests(StaffTestCase):
         assert call is not None
         self.assertEqual(cast(list[str], call.args[4])[:3], ["--resume", THIRD, "--fork-session"])
 
+    def test_clone_refuses_a_held_checkout_before_launch_or_admission(self) -> None:
+        self.source("claude", self.clone_scratch / ".claude4", ["claude"], footer="Opus 4.8 high")
+        with (patch.object(build_folders, "hold_checkout_publication",
+                           side_effect=BlockingIOError("publication name is held")) as hold,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertNotEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
+        hold.assert_called_once_with(self.folder)
+        self.assertIn("publication name is held", errors.getvalue())
+        cast(Mock, self.launch).assert_not_called()
+        self.assertEqual(staff.initial_snapshot().rows, (self.owner,))
+
     def test_clone_refuses_an_existing_staff_name_before_launch(self) -> None:
         self.assertEqual(shutdown.main(["clone", SOURCE, "ALPHA"]), 2)
         cast(Mock, self.launch).assert_not_called()
@@ -553,20 +567,51 @@ class CloneCommandTests(StaffTestCase):
         self.assertEqual(staff.initial_snapshot().rows, (self.owner,))
         cast(Mock, self.client.close_terminal_pane).assert_called_once_with(FORK_PANE, "fixture-terminal")
 
-    def test_clone_keeps_the_launch_if_staff_commits_before_its_reply_fails(self) -> None:
-        self.source("claude", self.clone_scratch / ".claude", ["claude"], footer="Opus 4.8 high")
-        create = staff.create_session
+    def test_clone_recovers_a_managed_fork_after_the_staff_reply_is_lost(self) -> None:
+        self.assert_clone_recovers_after_lost_reply(managed=True)
 
-        def lose_reply(name: str, identity: str, folder: staff.SessionLaunchFolder, home: staff.SessionHome) -> staff.StaffRow:
-            _ = create(name, identity, folder, home)
+    def test_clone_recovers_an_unmanaged_fork_after_the_staff_reply_is_lost(self) -> None:
+        self.assert_clone_recovers_after_lost_reply(managed=False)
+
+    def test_clone_recovers_after_another_pane_write_converts_the_fork_record(self) -> None:
+        self.assert_clone_recovers_after_lost_reply(managed=True, convert_pane=True)
+
+    def assert_clone_recovers_after_lost_reply(self, *, managed: bool, convert_pane: bool = False) -> None:
+        config = self.root / "clone-config"
+        environment = config_environment(config)
+        workspace = self.folder.parent if managed else self.root / "unrelated-worktrees"
+        _ = write_config_fixture(config / "build_folders.conf", f"roots.workspace={workspace}\n")
+        self.source("claude", self.clone_scratch / ".claude", ["claude"], footer="Opus 4.8 high")
+        store = cast(Callable[..., None], getattr(staff, "_store"))
+
+        def lose_reply(*args: object, **kwargs: object) -> None:
+            store(*args, **kwargs)
             raise staff.StaffUnreadable("lost staff reply")
 
         diagnostic = io.StringIO()
-        with patch.object(staff, "create_session", side_effect=lose_reply), redirect_stderr(diagnostic):
-            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
-        self.assertIn("staff admission is unconfirmed", diagnostic.getvalue())
-        self.assertIsNotNone(staff.initial_snapshot().by_current_session(FORK))
+        with patch.dict(os.environ, environment):
+            with patch.object(staff, "_store", side_effect=lose_reply), redirect_stderr(diagnostic):
+                self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
+            self.assertIn("staff admission is unconfirmed", diagnostic.getvalue())
+            row = staff.initial_snapshot().by_current_session(FORK)
+            assert row is not None
+            if convert_pane:
+                server = self.client.session
+                self.assertEqual(pane_record.read_strict(server)[FORK_PANE].get("session_id"), FORK)
+                pane_record.write(server, pane_record.launch("w1:p3", THIRD, str(self.folder), {}, ["claude"], kind="claude"))
+                self.assertEqual(pane_record.read_strict(server)[FORK_PANE].get("staff_id"), row.id)
+            names = build_folders.checkout_publication_names(self.folder)
+            if managed:
+                self.assertIn("remains unresolved", build_folders.publication_removal_use(names))
+            else:
+                self.assertEqual(names, ())
+            with (patch.object(staff, "create_session", side_effect=AssertionError("retry tried to create the row")),
+                  redirect_stderr(retry_errors := io.StringIO())):
+                self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0, retry_errors.getvalue())
+            self.assertEqual(staff.initial_snapshot().by_current_session(FORK), row)
+            self.assertEqual(build_folders.publication_removal_use(names), "")
         self.assertIsNotNone(pane_record.publication_for_session(FORK))
+        cast(Mock, self.launch).assert_called_once()
         cast(Mock, self.client.close_terminal_pane).assert_not_called()
 
     def test_create_session_validates_name_and_identity_on_the_staff_owner(self) -> None:

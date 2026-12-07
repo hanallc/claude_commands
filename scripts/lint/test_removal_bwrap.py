@@ -14,7 +14,7 @@ import tempfile
 import time
 import unittest
 
-from scripts.lib import conf, removal_guard
+from scripts.lib import build_folders, conf, removal_guard
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, BuildMount, RemovalSandbox
@@ -310,8 +310,12 @@ assert result.removed > 0, result
             if log:
                 log_folder = str((checkout / log).parent)
                 command.extend(["--bind", log_folder, log_folder])
+        # The cull also writes its publication locks in the fixture state.
+        state = Path(environment["CONF_DIR"]) / build_folders.FIXTURE_PUBLICATION_DIR
+        state.mkdir(mode=0o700, exist_ok=True)
         # Restore the fixture when the private /dev hides a fixture under /dev/shm.
         command.extend(["--proc", "/proc", "--ro-bind", str(base), str(base), "--bind", str(mirror), str(mirror),
+                        "--bind", str(state), str(state),
                         "--ro-bind", str(source), str(mounted), "--", sys.executable, "-B", "-c", program])
         result = subprocess.run(command, cwd=checkout, env={
             **os.environ, **environment, "HOME": str(home), "PYTHONPATH": str(checkout),

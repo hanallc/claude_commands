@@ -1,7 +1,6 @@
 # Model registry
 
 Codex code reviews use the unit's persistent `review` and `review2` workers through `assign.sh --role review`.
-The [daily simplify run](simplify-lens.md) uses a fresh Claude review.
 Pool maintenance paths do not dispatch new reviews.
 
 ## What it is
@@ -60,7 +59,8 @@ producer=300000
 
 Options sections hold launch flags instead of agent rows.
 `[<function>.options]` can set `codex_service_tier` and `codex_service_tier.<subtask>`.
-It can also set `claude_account` and `claude_account.<subtask>`: the Claude launch account, `workers` (the default) or `caller`. `agent_exec.sh` runs a `caller` task on the caller's own account; `[direct.options] claude_account.simplify=caller` keeps the /simplify review there.
+`claude_account` and `claude_account.<subtask>` select the Claude launch account.
+The default is `workers`. `agent_exec.sh` runs a `caller` task on the caller's account.
 The editor excludes options sections from family enumeration.
 
 A family is `codex` or `claude`.
@@ -74,7 +74,7 @@ A direct change to an unsupported family refuses without writing.
 
 | Function | Sub-tasks |
 | --- | --- |
-| `direct` | `impl`, `test`, `fix`, `review`, plus the Claude `simplify` task |
+| `direct` | `impl`, `test`, `fix`, `review` |
 | `cli` | `merge_branch`, `interactive` |
 | `production` | `director` |
 | `design_roles` | `designer`, `reviewer` |
@@ -378,7 +378,19 @@ The output names preserved pinned functions and marks inactive rows.
 Invalid argument counts print usage and return 1.
 `commands/default_models.md` relays the script output and renders resolved rows as a table.
 
-`agents set-model ROLE MODEL [EFFORT]` saves a role default and checks the role's live sessions on both hosts.
+`agents set-model ROLE MODEL [EFFORT]` saves a role default.
+In the `[roles]` format, the command writes a `family:model:effort` value under the role key.
+For example, `agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh`.
+With plain `astra-designer` and `astra-reviewer` commands, it also updates live sessions for that role.
+The command reports each session that it cannot update.
+
+`--dry-run` prints a preview without changes.
+Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
+`--request-id` identifies the request.
+Use the same request ID with `--preview-id` to submit or retry a model change.
+Use `agents move` for an account change.
+
+The command checks the role's live sessions on both hosts when it applies a live update.
 It sends model and effort commands during a turn or while idle.
 The command never clears composer text.
 It reports each session with unsent text by name so Nate can repair it.

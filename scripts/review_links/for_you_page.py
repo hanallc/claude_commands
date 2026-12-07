@@ -4,9 +4,13 @@ from __future__ import annotations
 import hashlib
 import html
 import time
+from collections.abc import Mapping
+from dataclasses import replace
 
+from scripts.for_you.action import SERVICE_REQUESTER_KEYS, ActionListItem
 from scripts.lib import conf
-from scripts.review_links import change_page, for_you, page_frame, page_version
+from scripts.production import record_store, staff, the_list
+from scripts.review_links import change_page, for_you, item_links, page_frame, page_version, staff_names
 
 PAGE_PATH = "/console/for-you.html"
 CLEAR_PATH = "/console/for-you-clear"
@@ -14,7 +18,54 @@ READ_ERROR = "Some actions could not be read."
 PARTIAL_READ = "At least one record could not be read."
 
 
-def card(row: for_you.ForYouRow) -> str:
+def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
+                     targets: Mapping[int, item_links.ItemLinkTarget]) -> list[tuple[str, str]]:
+    """Render the requester roles and the link to the action's List item."""
+    fields = [(member.kind.capitalize(), names.html(member.id, member.name)) for member in row.requester_chain]
+    if isinstance(row.item, ActionListItem):
+        label = f'item {row.item.number}'
+        target = targets.get(row.item.number)
+        if target is not None:
+            href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+                target.keeper, target.number, only_item=True)
+            if target.closed:
+                href += '&reveal=1'
+            label = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog"'
+                     f' href="{html.escape(href)}">{label}</a>')
+        fields.append(('Item', label))
+    return fields
+
+
+def _item_targets(rows: tuple[for_you.ForYouRow, ...],
+                  members: staff.StaffSnapshot) -> Mapping[int, item_links.ItemLinkTarget]:
+    """Read only the List items that the open actions name."""
+    numbers = {row.item.number for row in rows if isinstance(row.item, ActionListItem)}
+    if not numbers:
+        return item_links.NO_ITEM_TARGETS
+    main = record_store.configured_list_producer(conf.read_or_repository("console"), members)
+    targets: dict[int, item_links.ItemLinkTarget] = {}
+    for number in sorted(numbers):
+        identity = f"L{number}"
+        try:
+            paths = record_store.owner_state_paths(record_store.state_root(), f"list/{identity}.md")
+            keepers = {staff.StaffId(path.parent.parent.name) for path in paths}
+            if main is not None and main.id in keepers:
+                keeper = main.id
+            elif len(keepers) == 1:
+                keeper = next(iter(keepers))
+            else:
+                continue
+            item = the_list.load(keeper, identity)
+        except (OSError, ValueError):
+            continue
+        targets[number] = item_links.ItemLinkTarget(keeper, number, item.title,
+                                                   item.state is the_list.ItemState.CLOSED)
+    return targets
+
+
+def card(row: for_you.ForYouRow, *,
+         names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
+         targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS) -> str:
     """Show the action details and the command in two columns."""
     if (decision := row.decision) is not None:
         sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
@@ -26,17 +77,35 @@ def card(row: for_you.ForYouRow) -> str:
         reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
         reason = "\n".join(reasons) or row.reason
         details = f'<p>{html.escape(reason)}</p>'
-    where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
-             or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
-    close_line = html.escape(row.card_kind.close_line(row.machine))
-    body = (f'<div><h2>{html.escape(row.title)}</h2>{details}'
-            + f'<div class="for-you-close"><span>{close_line}</span>'
-            + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div></div>'
-            + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
-            + page_frame.copy_code_block(row.command) + '</div>')
+    body = f'<div><h2>{html.escape(row.title)}</h2>{details}'
+    clear_attr = ""
+    if row.question_href:
+        label = "Open Go ask" if row.key.startswith("list-go/") else "Open question"
+        href = html.escape(row.question_href, quote=True)
+        body += f'</div><div><a href="{href}" target="_top">{label}</a></div>'
+    else:
+        if row.kind == "action":
+            names = staff_names.for_page(names, staff.StaffSnapshot(()))
+            reference = row.requester_reference or row.requested_by
+            if not row.requester_chain and reference not in SERVICE_REQUESTER_KEYS:
+                member = names.members.resolve_member_reference(reference)
+                if isinstance(member, staff.StaffRow):
+                    row = replace(row, requester_chain=for_you.requester_chain(member, names.members))
+            fields = requester_fields(row, names, targets)
+            if fields:
+                body += '<dl class="for-you-requesters">' + "".join(
+                    f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
+        where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
+                 or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
+        close_line = html.escape(row.card_kind.close_line(row.machine))
+        body += (f'<div class="for-you-close"><span>{close_line}</span>'
+                 + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div></div>'
+                 + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
+                 + page_frame.copy_code_block(row.command) + '</div>')
+        clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
     revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
     return (f'<article class="for-you-card" data-action="{html.escape(row.key, quote=True)}"'
-            + f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
+            + clear_attr
             + f' data-card-revision="{revision}">{body}</article>')
 
 
@@ -74,7 +143,10 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             show_partial = open_count.affected_parts != (for_you.ForYouCountPart.REBUILD_COMPARISON,)
             if show_partial:
                 count_attr += ' data-count-stale'
-        cards = ''.join(map(card, snapshot.open_rows))
+        rows = snapshot.open_rows
+        names = staff_names.StaffNames(snapshot.members)
+        targets = _item_targets(rows, snapshot.members)
+        cards = ''.join(card(row, names=names, targets=targets) for row in rows)
         show_empty = count.value == 0 and not show_partial
     else:
         heading = heading.replace('data-page-facts', f'data-page-facts data-read-error="{READ_ERROR}"', 1)
@@ -96,12 +168,13 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             + f'<p data-for-you-read-error role="status"{read_error_hidden}>{READ_ERROR}</p>'
             + f'<p data-for-you-sources role="status"{sources_hidden}>{html.escape(source_notice)}</p>'
             + '<button type="button" class="button-outline" data-for-you-retry>Retry</button></div>'
-            + cards + '</div>'
-            + '<script>' + page_frame.REFRESH_SCRIPT + page_frame.HELD_SEND_SCRIPT + SCRIPT + '</script>')
+            + cards + '</div>' + page_frame.LIST_ITEM_DIALOG
+            + '<script>' + page_frame.REFRESH_SCRIPT + page_frame.HELD_SEND_SCRIPT
+            + page_frame.LIST_ITEM_DIALOG_SCRIPT + SCRIPT + '</script>')
     return page_frame.rendered(change_page.document(body, "For you"), started, read_at)
 
 
-STYLE = '''<style>
+STYLE = '<style>' + item_links.NUMBER_STYLE + '''
 main{max-width:none}
 [data-for-you-cards]{display:grid;gap:12px;margin-top:22px;font:15px/1.45 system-ui,sans-serif}
 [data-for-you-cards]>[hidden]{display:none}
@@ -111,6 +184,10 @@ padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var
 .for-you-card p{margin:0;color:var(--ink-2)}
 .for-you-facts{display:grid;gap:5px}
 .for-you-facts strong{color:var(--ink)}
+.for-you-requesters{display:grid;grid-template-columns:90px minmax(0,1fr);gap:5px 16px;
+ margin:12px 0;color:var(--ink);font-size:13px}
+.for-you-requesters dt{color:var(--ink-3)}
+.for-you-requesters dd{margin:0;overflow-wrap:anywhere}
 .for-you-notice{margin:16px 0 0;color:var(--warn,var(--ink))}
 .for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin-top:5px;color:var(--ink-2);font-size:13px}
 .for-you-close button{min-height:0;margin:0;padding:3px 9px;border-radius:9px;line-height:18px;font-family:inherit;font-size:inherit;
@@ -242,4 +319,5 @@ SCRIPT = r'''(() => {
 })();'''
 
 SCRIPT_VERSION = page_version.script_version(change_page.DOCUMENT_ASSETS, STYLE, READ_ERROR, PARTIAL_READ,
-                                             page_frame.REFRESH_SCRIPT, page_frame.HELD_SEND_SCRIPT, SCRIPT)
+                                             page_frame.REFRESH_SCRIPT, page_frame.HELD_SEND_SCRIPT,
+                                             page_frame.LIST_ITEM_DIALOG, page_frame.LIST_ITEM_DIALOG_SCRIPT, SCRIPT)

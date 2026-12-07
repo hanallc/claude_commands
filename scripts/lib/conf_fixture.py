@@ -1,7 +1,8 @@
 """Apply the shared configuration fixture rules."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from decimal import Decimal, DecimalException
 from functools import lru_cache
 import math
@@ -25,6 +26,67 @@ class FixtureSetting(Protocol):
 
 type SettingsReader = Callable[[str], Mapping[str, FixtureSetting]]
 type NumberReader = Callable[[str], Decimal]
+
+
+def main_checkout_setting(word: str, checkout: Path) -> str:
+    """Set the main checkout for a fixture repo."""
+    return f"main_checkout.{word}={checkout}\n"
+
+
+@contextmanager
+def host_account_home(home: Path) -> Generator[None]:
+    """Set the home in the fixture host account record."""
+    import os
+    import pwd
+    from unittest.mock import patch
+
+    get_account = pwd.getpwuid
+
+    def account(uid: int) -> pwd.struct_passwd:
+        original = get_account(uid)
+        if uid != os.getuid():
+            return original
+        return pwd.struct_passwd((*original[:5], str(home), original.pw_shell))
+
+    with patch.object(pwd, "getpwuid", account):
+        yield
+
+
+def worktree_build_root_settings(root: Path) -> str:
+    """Set a private build root and its removal templates for the current host."""
+    from scripts.lib import conf, removal_guard
+
+    host = conf.local_host_key_name()
+    templates = " ".join(str(root.joinpath(*form.value)) for form in removal_guard.Form)
+    return f"roots.build.{host}={root}\nremoval.path_templates.{host}={templates}\n"
+
+
+APPROVED_MODEL_PROFILES = """
+[roles]
+producer=claude:fable:high
+showrunner=claude:opus:high
+unit=claude:opus:xhigh
+worker.implement=codex:sol:high
+worker.test=codex:sol:high
+worker.fix=codex:sol:high
+worker.review=codex:sol:high
+designer=codex:astra:xhigh
+reviewer=codex:astra:xhigh
+"""
+
+APPROVED_CLI_CHOICES = """
+# one of: claude, codex
+family=claude
+
+# one of: claude, codex
+merge_branch.family=codex
+
+# agent: codex
+merge_branch.codex.model=gpt-test:medium
+
+# one of: default, fast, flex, pace
+merge_branch.codex.service_tier=fast
+"""
 
 
 _SESSION_RETRIES_FIXTURE = """# whole: 1..
@@ -240,6 +302,8 @@ TEST_CONFIG_DEFAULTS = {
     ),
     "build_targets.conf": (
         "targets=hana-aws,mac,mac-linux,natedev\n"
+        "# what: The repositories we build or test ourselves. The Build limits table shows one row for each.\n"
+        "repositories=claude_commands hana bevy bevy_brp cargo-liner nateroids obsidian_knife studio\n"
         "pinned_targets=hana-gpu\n"
         "kind.hana-gpu=ssh\n"
         "platform.hana-gpu=linux\n"
@@ -304,7 +368,6 @@ TEST_CONFIG_DEFAULTS = {
         "sync.hosts.aws=aws-build\n"
         "sync.hosts.mac=Mac,Nates-MacBook-Pro-2023,mac,macbook\n"
         "sync.hosts.natedev=natedev\n"
-        "vault.question_production=natedev\n"
     ),
     "buildlog.conf": "index_read_wait_seconds=1\n",
     "change_review.conf": (
@@ -455,10 +518,7 @@ TEST_CONFIG_DEFAULTS = {
         "worker_publish_lock_seconds=15\n"
         "verify_result_env_names=NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR CI TZ LANG LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME LC_ADDRESS LC_IDENTIFICATION LC_MEASUREMENT LC_NAME LC_PAPER LC_TELEPHONE\n"
         "verify_result_env_prefixes=HANA_ WGPU_ BEVY_ INSTA_ TRACE_\n"
-        "simplify_agents=reuse simplification efficiency altitude\n"
         "verify_test_fixed_env=TERM=xterm-256color COLORTERM=truecolor TERM_PROGRAM=verify COLUMNS=80 LINES=24\n"
-        "simplify_lens=off\n"
-        "simplify_first_run_before=2026-11-05T22:50:00-05:00\n"
         "worker_first_turn_text=Reply with ready. Do not use tools.\n"
     ),
     "disks.conf": (
@@ -628,7 +688,6 @@ TEST_CONFIG_DEFAULTS = {
     "models.conf": (
         "[assignments]\n"
         "direct=codex\n"
-        "direct.simplify=claude\n"
         "cli=codex\n"
         "production=claude\n"
         "design_roles=codex\n\n"
@@ -648,10 +707,6 @@ TEST_CONFIG_DEFAULTS = {
         "test=sol:high\n"
         "fix=sol:high\n"
         "review=sol:high\n\n"
-        "[direct.claude]\n"
-        "simplify=opus:high\n\n"
-        "[direct.options]\n"
-        "claude_account.simplify=caller\n\n"
         "[codex.agents]\n"
         "gpt-6.1-sol=low,medium,high,xhigh,max,ultra\n"
         "gpt-6-astra=low,medium,high,xhigh,max,ultra\n"

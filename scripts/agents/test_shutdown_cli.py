@@ -19,6 +19,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextvars import Context
 from dataclasses import replace
 from functools import cached_property
 from enum import Enum
@@ -61,8 +62,7 @@ from scripts.production import (
 from scripts.production.change_review_test_support import pictured_changes
 from scripts.production.cli_fixture import ImmutableGitSeed
 from scripts.production.production_doc import Production, Refusal, read_production
-from scripts.production.add_showrunner_test_support import write_guard_proof
-from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD
+from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff import StaffId
 from scripts.production.staff_test_support import (
     foreign_hostname,
@@ -285,7 +285,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             ("move", "usage: agents move [-h] [--dry-run] [--why WHY] SESSION_OR_GROUP ACCOUNT",
              "Move Claude sessions to <claudeN>.", ("default",)),
             ("set-model", "usage: agents set-model [-h] ROLE MODEL [EFFORT]",
-             "Example: agents set-model producers fable high", ()),
+             "Example: agents set-model producers fable high", ("--member", "--remove-override")),
         )
         for command, usage, guidance, forbidden_text in cases:
             # The script start is tested in test_help_option_prints_the_same_public_usage; this help runs in this process.
@@ -297,6 +297,19 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(lines[:2], [usage, guidance])
                 for forbidden in forbidden_text:
                     self.assertNotIn(forbidden, output)
+
+    def test_set_model_reports_usage_for_invalid_options(self) -> None:
+        for arguments, diagnostic in (
+            (["units", "sol", "--member=i1716-00e4a339-3-unit"],
+             "unrecognized arguments: --member=i1716-00e4a339-3-unit"),
+            (["units", "sol", "--remove-override"], "unrecognized arguments: --remove-override"),
+            (["producers", "fable", "high", "--account", "claude2"], "--account requires --dry-run"),
+        ):
+            with self.subTest(arguments=arguments):
+                status, output, errors = self.invoke(["set-model", *arguments])
+                self.assertEqual((status, output), (2, ""))
+                self.assertTrue(errors.startswith("usage: agents"))
+                self.assertIn(diagnostic, errors)
 
     def test_unknown_command_prints_usage_and_exits_two(self) -> None:
         status, output, errors = self.invoke(["unknown-command"])
@@ -717,6 +730,17 @@ class RetireUnitTests(ShutdownRepositoryFixture):
     @cached_property
     def pane_world(self) -> PaneWorld:
         return PaneWorld()
+
+    def test_retirement_retains_the_checkout_and_row_when_publication_is_held(self) -> None:
+        before = self.staff.staff_file.read_bytes()
+        with mock.patch.object(build_folders, "hold_checkout_publication",
+                               side_effect=BlockingIOError("publication name is held")) as hold:
+            code, output = self.retire()
+        hold.assert_called_once_with(self.worktree)
+        self.assertEqual(code, 0, output)
+        self.assertIn("publication name is held", output)
+        self.assertTrue(self.worktree.is_dir())
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
 
     def test_showrunner_retirement_names_the_directors_that_block_it(self) -> None:
         unit = staff.by_id(self.unit_staff_id)
@@ -2476,6 +2500,9 @@ class RetireUnitTests(ShutdownRepositoryFixture):
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
         self.restore_repository()
+        from scripts.production.staff_test_support import private_publication_peer
+
+        _ = self.enterContext(private_publication_peer(self.root))
         config = shutdown_fixture_configuration(self.root)
         _ = self.limits()
         environment = retirement_copies_environment(self.root)
@@ -5108,7 +5135,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
 
     def test_enrolled_document_rename_recovers_on_the_same_staff_id(self) -> None:
         with saved_fixture(self.root) as restore:
-            for form in ("guarded", "migrated"):
+            for form in ("new", "migrated"):
                 for stage in ("complete", "before staff", "after staff"):
                     with self.subTest(form=form, stage=stage):
                         restore()
@@ -5175,7 +5202,7 @@ class ProductionRenameTests(support.ProductionRenameFixture):
         folder = production_admission.admission_folder()
         receipt = folder / f"{owner.id}.json"
         inventory = folder / "rollout-inventory.json"
-        if form in ("guarded", "legacy alias") or stage == "interrupted capture":
+        if form in ("new", "legacy alias") or stage == "interrupted capture":
             receipt.unlink()
             inventory.unlink()
         if form == "legacy alias":
@@ -5218,11 +5245,8 @@ class ProductionRenameTests(support.ProductionRenameFixture):
             if form == "migrated":
                 production_admission.record_verified_move(read_production(owner), source)
             owner = staff.set_doc(owner.id, staff.LiveDoc(machine, source))
-            if form == "guarded":
-                write_guard_proof(self.root, self.state, self.checkout)
-                with mock.patch.object(production_doc, "GUARD_REPOSITORY", self.checkout):
-                    production_admission.require_admission(read_production(owner))
-                (self.state / GUARD_READY_FILE).unlink()
+            if form == "new":
+                production_admission.require_admission(read_production(owner))
 
         binding = staff.LiveDoc(machine, destination)
         rename = (OLD, NEW, "--to-doc", str(destination), "--to-branch", OLD)
@@ -5285,9 +5309,9 @@ class ProductionRenameTests(support.ProductionRenameFixture):
                 _ = staff.set_doc(owner.id, rejected)
             self.assertEqual(staff.by_id(owner.id), renamed)
         uncaptured = fixture_member("showrunner", name="uncaptured", doc=staff.LiveDoc(machine, unrelated))
-        # Without an inventory, a legacy document with no receipt is told to capture one, not to prove the guard.
+        # After the inventory capture, a document with no receipt is a new production.
         captured = form in ("legacy", "migrated")
-        refusal = GUARD_READY_FILE if captured else f"no admission receipt.+--staff-id {uncaptured.id}"
+        refusal = "new productions require Merge checkout" if captured else f"no admission receipt.+--staff-id {uncaptured.id}"
         with self.assertRaisesRegex(Refusal, refusal):
             production_admission.require_admission(read_production(uncaptured))
 
@@ -6062,7 +6086,10 @@ class UnitRenameTests(UnitRenameFixture):
     def test_idle_rename_moves_the_worktree_and_existing_output(self) -> None:
         self.assert_managed_unit_rename(hold_numbered_copy=False)
 
-    def assert_managed_unit_rename(self, *, hold_numbered_copy: bool) -> None:
+    def test_rename_keeps_the_row_and_checkout_when_the_destination_prefix_is_held(self) -> None:
+        self.assert_managed_unit_rename(hold_numbered_copy=False, hold_destination=True)
+
+    def assert_managed_unit_rename(self, *, hold_numbered_copy: bool, hold_destination: bool = False) -> None:
         row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
         source_root, build_root = self.home / "worktrees", self.root / "build"
         self.write(Path(self.env["CONF_DIR"]) / "build_folders.conf",
@@ -6106,6 +6133,26 @@ class UnitRenameTests(UnitRenameFixture):
         row = staff.set_worktree(row.id, staff.PresentWorktree("natedev", source), expected=row.worktree)
         destination = source_root / "origin/gamma/director"
         new_output = build_root / "origin/gamma"
+        if hold_destination:
+            before = staff.by_id(row.id)
+            journal = unit_move.rename_move_path(row.id)
+            notice = shutdown.rename_notice_path(row.id)
+            with mock.patch.dict(os.environ, self.env, clear=True):
+                names = build_folders.publication_names((destination.parent,))
+                with build_folders.hold_publication_names(names), RenameDisplays(row).installed():
+                    blocked = Context().run(self.invoke, ["rename", "alpha", "gamma"])
+            self.assertNotEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
+            self.assertIn("publication name is held", blocked.stderr)
+            self.assertEqual(staff.by_id(row.id), before)
+            self.assertFalse(journal.exists())
+            self.assertFalse(notice.exists())
+            self.assertTrue(source.is_dir())
+            self.assertFalse(destination.exists())
+            self.assertEqual((source / "target").readlink(), output / "director")
+            self.assertEqual((other / "target").readlink(), output / "review")
+            self.assertEqual(internal.readlink(), source)
+            self.assertEqual(alias.readlink(), internal)
+            return
         finish_rename = unit_move.finish_rename
 
         def finish_with_lock(current: staff.StaffRow, pending: unit_move.PendingRename) -> bool:

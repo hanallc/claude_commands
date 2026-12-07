@@ -14,8 +14,10 @@ import tempfile
 import unittest
 from unittest import mock
 from typing import ClassVar, cast, override
+from uuid import uuid4
 
 from scripts.copies import copies, copy_guard, shell_syntax
+from scripts.lib import conf, conf_fixture
 from scripts.production.cli_fixture import ImmutableGitSeed
 
 
@@ -454,16 +456,25 @@ class CopyGuardTests(unittest.TestCase):
         helper = scripts / "worktree/make_worktree.sh"
         workspace = self.root / "workspace"
         checkout = workspace / "origin/original/work"
+        repository = self.root / "rust/origin"
         config = self.root / "config"
         config.mkdir()
         _ = (config / "build_folders.conf").write_text(
             f"roots.workspace={workspace}\nroots.build={self.root / 'build'}\n"
+            + conf_fixture.worktree_build_root_settings(self.root / "build")
+            + conf_fixture.main_checkout_setting("origin", repository)
             + "# range: 0..1\nlocks.probe_wait_seconds=0.05\n# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")
         copies_config = config / "copies.conf"
         _ = copies_config.write_text("# range: 0.001..\ngit_timeout_seconds=5\n")
-        repository = self.root / "rust/origin"
         repository.parent.mkdir()
         _ = self.repo.rename(repository)
+        staff_file = self.root / "staff.json"
+        showrunner = str(uuid4())
+        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [
+            {"id": showrunner, "parent": None, "kind": "showrunner", "name": "fixture"},
+            {"id": str(uuid4()), "parent": showrunner, "kind": "unit", "name": "original", "unit_type": "direct",
+             "worktree": {"machine": conf.local_host_key_name(), "path": str(repository), "state": "present"}},
+        ]}))
         request = ["bash", str(helper), "origin", "original", "work"]
         command = shlex.join(request)
         self.assertEqual(copy_guard.refusal(command, repository), "")
@@ -478,7 +489,7 @@ class CopyGuardTests(unittest.TestCase):
         result = subprocess.run(request,
                                 cwd=repository, text=True, capture_output=True, timeout=10, check=False,
                                 env={**os.environ, "HOME": str(self.root), "CONF_DIR": str(config),
-                                     "STAFF_FILE": str(self.root / "staff.json"),
+                                     "STAFF_FILE": str(staff_file),
                                      "WORKTREES_STATE_DIR": str(self.root / "worktree state")})
         self.assertEqual(result.returncode, 0, result.stderr)
         branch = subprocess.run(["git", "-C", str(checkout), "branch", "--show-current"],
