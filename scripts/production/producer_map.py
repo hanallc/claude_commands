@@ -6,6 +6,7 @@ import sys
 from collections.abc import Mapping
 from contextlib import redirect_stdout
 from dataclasses import dataclass
+from enum import Enum
 
 from scripts.lib import conf, tune
 from scripts.lib.waiting_rows import NAMED_ROWS
@@ -59,9 +60,32 @@ class UnknownMember:
         return f"{self.reference}: no active {' or '.join(kinds)} has this name or staff id."
 
 
-def read_rows() -> dict[str, str]:
+class MapRead(Enum):
+    CURRENT = "read the current producer map"
+
+
+@dataclass(frozen=True)
+class ProducerMapSnapshot:
+    rows: Mapping[str, str]
+
+    def producer_for(self, identity: staff.StaffId, members: staff.StaffSnapshot) -> MappedProducer | NoProducer:
+        """Find the nearest mapped row or producer on the owner chain."""
+        for candidate in investigation.owner_chain(identity, members):
+            row = members.by_id(candidate)
+            if row is None:
+                continue
+            if row.kind == "producer":
+                return _mapped(row.id, row, members)
+            target = self.rows.get(candidate.lower())
+            if target is not None:
+                return _mapped(target, row, members)
+        return NO_ROW
+
+
+def read_rows() -> ProducerMapSnapshot:
     """Read the map with normalized staff IDs."""
-    return {key.lower(): value.lower() for key, value in conf.read_or_repository(STEM).values().items()}
+    return ProducerMapSnapshot({key.lower(): value.lower()
+                                for key, value in conf.read_or_repository(STEM).values().items()})
 
 
 def _mapped(identity: str, holder: staff.StaffRow, members: staff.StaffSnapshot) -> MappedProducer | NoProducer:
@@ -73,21 +97,9 @@ def _mapped(identity: str, holder: staff.StaffRow, members: staff.StaffSnapshot)
     return StaleRow(holder, row.name if row is not None else identity)
 
 
-def producer_for(identity: staff.StaffId, members: staff.StaffSnapshot, *,
-                 rows: Mapping[str, str] | None = None) -> MappedProducer | NoProducer:
-    """Find the nearest mapped row or producer on the owner chain."""
-    if rows is None:
-        rows = read_rows()
-    for candidate in investigation.owner_chain(identity, members):
-        row = members.by_id(candidate)
-        if row is None:
-            continue
-        if row.kind == "producer":
-            return _mapped(row.id, row, members)
-        target = rows.get(candidate.lower())
-        if target is not None:
-            return _mapped(target, row, members)
-    return NO_ROW
+def producer_for(identity: staff.StaffId, members: staff.StaffSnapshot) -> MappedProducer | NoProducer:
+    """Read the map and find the producer for this member."""
+    return read_rows().producer_for(identity, members)
 
 
 def showrunner_of(member: staff.StaffRow, members: staff.StaffSnapshot) -> staff.StaffRow:
@@ -135,7 +147,7 @@ def saved_line(assignee: staff.StaffRow, mapped: staff.StaffRow, producer: staff
     saved = f"Saved: {mapped.name} = {producer.name}"
     if mapped.kind == "unit":
         return f"{saved}."
-    rows = read_rows()
+    rows = read_rows().rows
     own_rows = any(unit.id.lower() in rows for unit in staff.active(members, "unit")
                    if showrunner_of(unit, members) == mapped)
     if assignee.kind == "unit":
@@ -194,7 +206,7 @@ def main(arguments: list[str] | None = None) -> int:
                               "--why", f"{mapped.name} reports to producer {producer.name}",
                               "--user-words", args.user_words])
         # tune also exits 2 when the row is live and only main lacks it.
-        if code and read_rows().get(mapped.id.lower()) != producer.id.lower():
+        if code and read_rows().rows.get(mapped.id.lower()) != producer.id.lower():
             return code
         print(saved_line(member, mapped, producer, members))
         return 0

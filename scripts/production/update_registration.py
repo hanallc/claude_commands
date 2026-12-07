@@ -28,7 +28,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast, overload
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -1549,7 +1549,7 @@ def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQu
         owner = refusal_review_owner(current, members)
         with wrap_question_locks(owner.id, wait=False):
             record = _save_refusal_question(owner, current, now, draft)
-    _file_list_exchange(record, members)
+    _file_list_exchange(record, members, required=True)
     return record
 
 
@@ -1598,12 +1598,14 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime,
                 ids = record.item["permission_refusals"]
                 if identity is not None and identity not in ids and identity.removeprefix(f"{asker.id}/") not in ids:
                     continue
+                events = review_events.decode(record.item.get("review_log", ""))
                 if record.status != "open":
                     if outcome is RefusalQuestionClose.ABSENT:
                         outcome = RefusalQuestionClose.ALREADY_CLOSED
+                    if events and events[-1].words == "work resumed":
+                        closed_records.append(record)
                     continue
                 item = record.item.copy()
-                events = review_events.decode(item.get("review_log", ""))
                 event = review_events.ReviewLog(now, asker.name, "work resumed")
                 item["review_log"] = review_events.encode(review_events.append(events, event))
                 item["closed_by"] = asker.name
@@ -1614,7 +1616,7 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime,
         if closed_records:
             members = staff.snapshot()
             for closed in closed_records:
-                _file_list_exchange(closed, members)
+                _file_list_exchange(closed, members, required=True)
     return outcome
 
 
@@ -1896,10 +1898,16 @@ def store_questions(production: QuestionScope, entries: list[OutstandingItem], i
         _file_list_exchange(record, identities.record)
 
 
-def _file_list_exchange(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
-    file_exchange = cast(Callable[[QuestionRecord, staff.StaffSnapshot], None],
-                         import_module("scripts.review_links.answer_sources").file_saved_question)
-    file_exchange(record, members)
+class _FileSavedQuestion(Protocol):
+    def __call__(self, record: QuestionRecord, members: staff.StaffSnapshot, /, *, required: bool = False) -> None: ...
+
+
+def _file_list_exchange(record: QuestionRecord, members: staff.StaffSnapshot, *, required: bool = False) -> None:
+    file_exchange = cast(_FileSavedQuestion, import_module("scripts.review_links.answer_sources").file_saved_question)
+    if required:
+        file_exchange(record, members, required=True)
+    else:
+        file_exchange(record, members)
 
 
 def question_member(production: QuestionScope, item: OutstandingItem, identities: QuestionStaff) -> staff.StaffRow:

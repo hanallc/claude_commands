@@ -24,7 +24,7 @@ from scripts.for_you.action import (
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
-from scripts.production import record_store, staff, update_registration
+from scripts.production import producer_map, record_store, staff, update_registration
 from scripts.rebuild import need
 from scripts.review_links import page_frame
 from scripts.statusline import rebuild_row
@@ -323,17 +323,17 @@ def action_row(record: UserAction, requester: str) -> ForYouRow:
 
 
 def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot, *,
-                    producer_rows: Mapping[str, str] | None = None) -> tuple[ActionRequesterName, ...]:
+                    producers: producer_map.ProducerMapSnapshot | producer_map.MapRead = producer_map.MapRead.CURRENT
+                    ) -> tuple[ActionRequesterName, ...]:
     """Find the requester and the staff above it for the action card."""
     chain = [requester]
     if requester.kind in ("unit", "showrunner"):
-        from scripts.production import producer_map
-
         showrunner = producer_map.showrunner_of(requester, members)
         if showrunner.id != requester.id:
             chain.append(showrunner)
         try:
-            producer = producer_map.producer_for(requester.id, members, rows=producer_rows)
+            snapshot = producer_map.read_rows() if producers is producer_map.MapRead.CURRENT else producers
+            producer = snapshot.producer_for(requester.id, members)
         except conf.Unusable:
             pass
         else:

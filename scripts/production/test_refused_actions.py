@@ -66,7 +66,10 @@ class RefusedActionFixture(unittest.TestCase):
             "CODEX_THREAD_ID": "", "STALL_WATCH_STATE_DIR": str(self.folder.parent),
             "STALL_WATCH_PROJECTS_DIR": str(self.projects), "STALL_WATCH_SEND": str(self.root / "send.py"),
             "STAFF_FILE": str(self.root / "staff.json")}))
-        self.members = staff.StaffSnapshot((OWNER, UNIT))
+        self.members = staff.StaffSnapshot((OWNER, UNIT, PRODUCER))
+        _ = staff.record_path().write_text(json.dumps({
+            "schema": 2, "rows": [row.to_json() for row in self.members.rows],
+        }))
         self.alerts = []
         _ = self.enterContext(patch.object(refused_actions, "local_machine", return_value="natedev"))
         _ = self.enterContext(patch.object(refused_actions, "subprocess", SimpleNamespace(
@@ -271,10 +274,6 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.questions(), [])
 
     def test_file_saves_the_command_reason_and_each_answer(self) -> None:
-        self.members = staff.StaffSnapshot((*self.members.rows, PRODUCER))
-        _ = staff.record_path().write_text(json.dumps({
-            "schema": 2, "rows": [row.to_json() for row in self.members.rows],
-        }))
         command = "mv " + "x" * 320 + "\n  archive"
         self.call("move", command, NOW - MINUTE)
         self.file("move")
@@ -291,10 +290,44 @@ class RefusedActionTests(RefusedActionFixture):
         route = the_list.exchange_reservation(key)
         assert isinstance(route, the_list.ExchangeDestination)
         item = the_list.load(route.destination.keeper, f"L{route.destination.number}")
+        self.assertEqual(item.title, question.item["text"])
         self.assertEqual(item.native_question, the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
         self.assertTrue(the_list.has_open_question_to_nate(item))
         exchange, = item.filed_exchanges
         self.assertEqual(exchange.question, body)
+
+    def test_file_reports_a_list_read_failure(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(the_list, "scan_list_records", side_effect=OSError("Cannot read the List.")),
+              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        self.assertIn("Cannot read the List.", errors.getvalue())
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn(self.identity("move"), self.pending())
+
+    def test_resume_retries_studio_filing_after_the_source_closes(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.file("move")
+        question, = self.questions()
+        route = the_list.exchange_reservation(review_items.question_record_key(question))
+        assert isinstance(route, the_list.ExchangeDestination)
+        keeper, number = route.destination.keeper, route.destination.number
+        words = ("resumed", self.identity("move"))
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(the_list, "scan_list_records", side_effect=OSError("Cannot read the List.")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(refused_actions.main(list(words)), 1)
+        self.assertIn("Cannot read the List.", errors.getvalue())
+        self.assertEqual(self.questions()[0].status, "closed")
+        self.assertTrue(the_list.has_open_question_to_nate(the_list.load(keeper, f"L{number}")))
+
+        self.run_command(*words, now=NOW + MINUTE)
+
+        self.assertEqual(the_list.load(keeper, f"L{number}").state, the_list.ItemState.CLOSED)
+        self.assertEqual([event.words for event in review_events.decode(
+            self.questions()[0].item.get("review_log", ""))], ["work resumed"])
+        self.assertEqual(self.pending(), "")
 
     def test_file_requires_the_action_why_and_two_answers_on_one_error_line(self) -> None:
         valid = self.file_words("move")
@@ -405,7 +438,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.call("first", "mv old new", NOW - MINUTE)
         self.file("first")
         other = replace(OWNER, id=staff.StaffId(fixture_runtime_id("other-owner")), name="destination")
-        self.members = staff.StaffSnapshot((OWNER, other, replace(UNIT, parent=staff.ReportsTo(other.id))))
+        self.members = staff.StaffSnapshot((OWNER, other, replace(UNIT, parent=staff.ReportsTo(other.id)), PRODUCER))
         self.call("second", "mv next archive", NOW - 30)
         self.file("second")
         self.run_command("resumed", "--all")
@@ -418,7 +451,9 @@ class RefusedActionTests(RefusedActionFixture):
     def test_pending_file_and_resume_keep_a_refusal_id_after_a_session_move(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         self.scan()
-        _ = staff.record_path().write_text(json.dumps({"schema": 2, "rows": [OWNER.to_json(), UNIT.to_json()]}))
+        _ = staff.record_path().write_text(json.dumps({
+            "schema": 2, "rows": [OWNER.to_json(), UNIT.to_json(), PRODUCER.to_json()],
+        }))
         latest = staff.StaffId(fixture_runtime_id("new-account-session"))
         _ = staff.update_current_session(UNIT.current_session, latest)
         self.members = staff.snapshot()

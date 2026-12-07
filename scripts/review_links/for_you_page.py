@@ -59,7 +59,8 @@ def question_link(row: for_you.ForYouRow) -> str:
             else:
                 keeper = ""
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", keeper) and re.fullmatch(r"L[1-9][0-9]*", number):
-            href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, int(number[1:]), only_item=True)
+            target = item_links.ItemLinkTarget(keeper, int(number[1:]), row.title, closed=False)
+            href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
             label = "Open Go ask" if row.key.startswith("list-go/") else "Open question"
             return f'<a data-review-item-link="" aria-haspopup="dialog" href="{html.escape(href, quote=True)}">{label}</a>'
     return '<p role="status">The Studio item is unavailable.</p>'
@@ -68,7 +69,7 @@ def question_link(row: for_you.ForYouRow) -> str:
 def card(row: for_you.ForYouRow, *,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
          targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
-         producer_rows: Mapping[str, str] | None = None) -> str:
+         producers: producer_map.ProducerMapSnapshot | producer_map.MapRead = producer_map.MapRead.CURRENT) -> str:
     """Show the action details and the command in two columns."""
     if (decision := row.decision) is not None:
         sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
@@ -89,7 +90,7 @@ def card(row: for_you.ForYouRow, *,
         if not row.requester_chain and reference not in SERVICE_REQUESTER_KEYS:
             member = names.members.resolve_member_reference(reference)
             if isinstance(member, staff.StaffRow):
-                chain = for_you.requester_chain(member, names.members, producer_rows=producer_rows)
+                chain = for_you.requester_chain(member, names.members, producers=producers)
                 row = replace(row, requester_chain=chain)
         fields = requester_fields(row, names, targets)
         if fields:
@@ -155,11 +156,12 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
         except (OSError, conf.Unusable):
             names = staff_names.StaffNames(snapshot.members, read_colors=False)
         targets = _item_targets(rows, snapshot.members)
-        try:
-            producer_rows = producer_map.read_rows() if rows else {}
-        except (OSError, conf.Unusable):
-            producer_rows = {}
-        cards = ''.join(card(row, names=names, targets=targets, producer_rows=producer_rows) for row in rows)
+        if rows:
+            try:
+                producers = producer_map.read_rows()
+            except (OSError, conf.Unusable):
+                producers = producer_map.ProducerMapSnapshot({})
+            cards = ''.join(card(row, names=names, targets=targets, producers=producers) for row in rows)
         show_empty = count.value == 0 and not show_partial
     else:
         heading = heading.replace('data-page-facts', f'data-page-facts data-read-error="{READ_ERROR}"', 1)

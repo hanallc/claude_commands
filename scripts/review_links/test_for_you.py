@@ -128,9 +128,9 @@ class ForYouTests(unittest.TestCase):
 
     def test_unreadable_refusal_source_marks_the_badge_partial(self) -> None:
         owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("review-owner")), "showrunner", "release",
-                               staff.StaffRoot(), current_session=staff.StaffId(""))
+                               staff.StaffRoot(), current_session=staff.StaffId(fixture_runtime_id("review-owner-session")))
         unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("review-unit")), "unit", "report",
-                              staff.ReportsTo(owner.id), current_session=staff.StaffId(""),
+                              staff.ReportsTo(owner.id), current_session=staff.StaffId(fixture_runtime_id("review-unit-session")),
                               unit_type=staff.UnitDetails("direct"))
         keeper = staff.StaffRow(staff.StaffId(fixture_runtime_id("keeper")), "producer", "keeper", staff.StaffRoot(),
                                 current_session=staff.StaffId(fixture_runtime_id("keeper-session")))
