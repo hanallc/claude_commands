@@ -10,7 +10,8 @@ The former permanent `aws-build` target is absent.
 Cloud gates use `~/.local/state/build-targets/aws` without an `aws` target registration.
 `regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
 The saved deployment record identifies the regions available for launch.
-Boxes boot the official NixOS image and fetch their tools at boot.
+CPU gates use the CPU image where deployment records a regional copy.
+Other gate boxes boot the official NixOS image and fetch their tools at boot.
 GPU trial boxes then import the prepared GPU system and reboot.
 
 `config/aws_target.conf` supplies the account spending caps and billing settings.
@@ -1081,15 +1082,28 @@ Reconciliation and the expiry sweep retain their existing end times.
 Results include `kernel_boot_at` from `/proc/stat` and `user_data_started_at` from the first user data command.
 Each timestamp is a UTC epoch time from the box.
 Results include `instance_running_at` when a cached instance identity document supplies `pendingTime`.
+For a public clone, the result records the start and end of each source step that runs.
+The steps use the prefixes `source_clone`, `source_bundle_get`, `source_bundle_fetch`, `source_checkout`, and `source_tree_check`.
+The result also records `result_summary`, `log_collection`, and `log_put` start and end times for those steps.
+Each pair uses the suffixes `_started_at` and `_finished_at`.
+The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
+The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
+If this write fails, the controller completes the gate with the downloaded result.
+The controller reports the write error when stderr is available.
+The receipt time bounds the PUT completion time from above and includes polling and download time.
+A result omits timestamps for steps it did not measure.
+The controller accepts absent timestamps, including summary timestamps from an older candidate.
 The gate box gets `packages` from `config/cloud_gate.conf` at the deployment host's locked nixpkgs revision.
 The list includes bubblewrap, and the packages that the natedev tests need: noto-fonts and hack-font for the page width checks, imagemagick for `magick`, and firefox.
 The user approved these four packages on 2026-11-28: "add the fonts, the image tool and firefox to  the tools of the aws machine if it needs them".
-The box has no fonts of its own, so the boot script writes `fonts.conf` with the `share/fonts` folder of each pinned package and includes `/etc/fonts/fonts.conf`.
+On the official image, the boot script writes `fonts.conf` with the `share/fonts` folder of each pinned package.
+The CPU image includes the tool profile and `fonts.conf`.
+Both font files include `/etc/fonts/fonts.conf`.
 `FONTCONFIG_FILE` names that file for `gate-trial`.
 The boot script links each pinned tool into the system profile `/run/current-system/sw/bin`, and that folder comes first on the `gate-trial` PATH.
 So tools and `sys.executable` have the natedev paths, as the test fixtures expect.
 The boot script also makes `/build` (root:users 1775) and `/session` (gate-trial:users 755), the natedev folder layout.
-Before `guest.py` starts, the boot script runs `bwrap --ro-bind / / true` as `gate-trial`.
+Before the guest checks tool versions, the boot script runs `bwrap --ro-bind / / true` as `gate-trial`.
 Success writes `stage=bwrap ready` to the boot log.
 Failure reports that bwrap or unprivileged user namespaces do not work for `gate-trial`.
 The boot log and the boot error record include this reason.
@@ -1099,7 +1113,20 @@ The handler requests poweroff and keeps the boot session exit status even if it 
 Cloud gates and paired trials use this boot script.
 GPU size trials use their own boot script and prepared system.
 The live `gate_box.GUEST` program contains the bootstrap code.
-The bootstrap downloads or clones the candidate and verifies its requested tree.
+For an ordinary public-clone gate, the boot script downloads the guest and request before it starts the source copy.
+The guest starts the public clone and optional bundle download and fetch as `gate-trial` in the private box directory.
+The copy uses the pinned Git while the boot script links and binds the profile and checks `bwrap` and tool versions.
+The boot script checks the hash of the complete guest program before it runs the supervisor as root.
+A saved guest with a different hash uses the serial path.
+Large user data uses a compressed copy of the same boot script to keep the overlap within the EC2 limit.
+The boot supervisor stops and reaps the copy process group on boot failure or SIGTERM.
+A tool check error cancels the copy before the guest starts the failure uploads.
+A copy that exits before it writes a record reports its exit status.
+The guest joins the copy before it sets the base ref, checks out and verifies the tree, and sets the origin URL.
+It records `source ready` after these steps.
+When a timing file is available, the public-clone guest starts its download before it joins the source copy.
+The candidate reads and checks the downloaded JSON after the bootstrap verifies the source and finds the entry point.
+If the early download fails, the candidate uses the original timing URL.
 It prepares the environment and calls the candidate's `scripts.aws_target.gate_box.run_guest` entry point.
 The entry point accepts the box directory, links, and mutable result dictionary.
 The candidate supplies its own suite, timing, and record code.
@@ -1158,7 +1185,7 @@ It names each refused bucket and returns an error after it checks all regional b
 
 The guest reads the NixOS metadata cache or the cloud-init metadata cache without network requests.
 It omits `instance_running_at` when the cache is absent or invalid.
-The current source checkout occurs after `nix_ready_at`, so results omit `source_ready_at`.
+Results omit `source_ready_at`. The boot log records the `source ready` stage.
 All regions use one spend ledger and the existing caps.
 Gate costs use bill rates for the recorded region and UTC day.
 A day with its own completed bill keeps that day's rate when newer bills arrive.
@@ -1800,9 +1827,49 @@ It makes no quota request, paid API call, or local state write.
 The plan identity policy grants both read actions in `ReadSetupInputs`.
 `down` searches configured regions and regions in the saved manifest and stack records.
 It terminates boxes before it deletes their regional stacks.
-Then it deletes copied images and their snapshots.
-`remove-images` changes the home image and keeps regional stacks and copied images.
+Then it deletes copied images, the Ohio CPU gate image, and their snapshots.
+`remove-images` switches the home gates to the official image and deletes the Ohio CPU image and snapshot.
+It keeps regional stacks and copied images. The next approved `up` removes those CPU copies unless it selects replacements.
 Copied image records permit cleanup after an interrupted deployment.
+
+### Deploy the CPU gate image
+
+Build the disposable image from this checkout on the deployment host.
+The build uses the same Nixpkgs revision and package outputs as the gate tool shell.
+The image adds the CPU gate profile and fonts to the headless NixOS Amazon image.
+
+```sh
+revision=$(scripts/lib/py -c 'from scripts.aws_target.aws_trial import host_nixpkgs_revision; print(host_nixpkgs_revision())')
+packages=$(scripts/lib/py -c 'import json; from scripts.aws_target import cloud_gate; print(json.dumps(cloud_gate.settings().words("packages")))')
+nix --extra-experimental-features 'nix-command flakes' build --impure --file scripts/aws_target/gate-image.nix \
+  --argstr revision "$revision" --argstr packagesJson "$packages" image --out-link result-cpu-gate
+scripts/lib/py scripts/aws_target/deploy.py gate-image --image result-cpu-gate --approve-resources
+scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources
+```
+
+`gate-image` registers one AMI in Ohio and saves its identity in `cpu-gate-image.json`.
+It records the Ohio snapshot cost in the fixed inventory at registration.
+Approved `up` reads the source snapshot's full stored bytes and the current Standard snapshot rate for each configured region.
+It prints the monthly cost of one full copy in each region before it requests a copy.
+It stops if a copy costs more than USD 0.50 per month or the required size or price is unavailable.
+It checks the account spending guard before each copy request.
+It records each regional snapshot cost when AWS confirms the copy request.
+This estimate covers Standard snapshot storage.
+The source snapshot size comes from `FullSnapshotSizeInBytes`.
+The AWS Price List provides each regional rate.
+
+Approved `up` uses the existing regional image copy path for each configured region outside Ohio.
+The scaler policy permits both sets of AMIs until the regional stacks are ready and the launch record names the new AMIs.
+Then the command removes the old permissions, deregisters superseded CPU AMIs, and deletes their snapshots.
+The command keeps the cost of the previous snapshots in the fixed inventory until cleanup.
+Run the same approved `up` command again if a copy or deletion stops before completion.
+Running instances retain their own root volumes during this cleanup.
+The launch templates keep the official image for paired trials, GPU trials, and CPU gates without a recorded copy.
+If the package list changes, CPU gates fetch the configured tools until the new image is deployed.
+The CPU image supplies local tool paths at boot.
+Both CPU boot paths run the same bubblewrap probe and tool version checks.
+
+### Retire gate regions
 
 `deploy.py retire-gate-regions` lists the saved regional stacks outside the configured gate regions.
 With `--approve-destroy`, it takes the account stack lock and prompts once for the administrator passphrase.

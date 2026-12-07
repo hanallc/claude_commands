@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cached_property, partial
 from hashlib import sha256
-from io import StringIO
+from io import StringIO, TextIOWrapper
 import base64
 import errno
 import faulthandler
@@ -2067,6 +2067,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             for size in ('m7a.8xlarge', 'm7a.4xlarge') for zone in ('a', 'b', 'us-west-2a', 'us-west-2b')]
         self.deployment['regions'] = [{**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'ami-' + suffix,
             'template': 'template-' + suffix} for region, suffix in (('us-east-2', 'home'), ('us-west-2', 'west'))]
+        ledger.rows(self.deployment, 'regions')[0]['cpu_image'] = 'ami-cpu-home'
+        self.deployment['cpu_gate_packages'] = list(cloud_gate.settings().words('packages'))
+        cloud_gate.save(self.state / 'gate-deployment.json', self.deployment)
         self.fake.refusals = ['InsufficientInstanceCapacity'] * 4
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
             self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
@@ -2076,6 +2079,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual([command[command.index('--region') + 1] for command in launches], ['us-east-2'] * 4 + ['us-west-2'])
         self.assertEqual([row['InstanceType'] for row in self.fake.launches],
                          ['m7a.8xlarge'] * 2 + ['m7a.4xlarge'] * 2 + ['m7a.8xlarge'])
+        self.assertEqual([row['ImageId'] for row in self.fake.launches], ['ami-cpu-home'] * 4 + ['ami-west'])
+        for row in self.fake.launches[:-1]:
+            self.assertIn('/etc/gate-tools/profile/bin', ledger.text(row, 'UserData'))
+            self.assertNotIn('nix-command flakes', ledger.text(row, 'UserData'))
+        self.assertIn('#git', ledger.text(self.fake.launches[-1], 'UserData'))
         later = [command for command in self.fake.commands if 'terminate-instances' in command or 'describe-instances' in command]
         self.assertTrue(all(command[command.index('--region') + 1] == 'us-west-2' for command in later))
         transfers = [command for command in self.fake.commands if 's3api' in command]
@@ -2400,35 +2408,60 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(self.fake.terminated)
 
     def test_box_end_uses_result_receipt_only_with_a_valid_final_result(self) -> None:
-        for result_state in ('valid', 'absent', 'invalid'):
+        for result_state in ('valid', 'absent', 'invalid', 'receipt write failed', 'receipt warning failed'):
             with self.subTest(result_state=result_state):
+                stderr_closed = result_state == 'receipt warning failed'
+                receipt_write_failed = result_state == 'receipt write failed' or stderr_closed
+                valid_result = result_state == 'valid' or receipt_write_failed
                 attempt = 'end-' + result_state
                 folder = self.root / attempt
                 folder.mkdir()
                 request = {**self.request, 'attempt': attempt, 'source_key': ''}
                 cloud_gate.save(folder / 'request.json', request)
                 self.fake = FakeGateAws()
-                self.fake.result = {**self.result(), 'attempt': attempt}
+                self.fake.result = {**self.result(1 if receipt_write_failed else 0), 'attempt': attempt}
                 ledger.mapping(self.fake.result['record'])['id'] = 'gate-' + attempt
                 self.fake.has_result = result_state != 'absent'
                 if result_state == 'invalid':
                     self.fake.result['tree'] = 'other-tree'
                 self.fake.state = 'shutting-down'
                 received_at = int(self.now)
+                if receipt_write_failed:
+                    self.fake.result['result_put_started_at'] = received_at - 1
 
                 def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
                     if 'terminate-instances' in arguments:
                         self.advance(16)
                     return self.fake(arguments, **options)
 
+                def write(path: Path, content: str) -> None:
+                    if path == folder / cloud_gate.RESULT_FILE:
+                        raise OSError(errno.ENOSPC, 'fixture receipt write')
+                    atomic_file.write_text_atomic(path, content)
+
                 worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
                     self.book, self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
-                outcome = worker.execute(folder, request, self.deployment)
-                self.assertEqual(outcome['status'], 'complete' if result_state == 'valid' else 'fallback')
+                with redirect_stderr(StringIO()) as errors, ExitStack() as fault:
+                    if receipt_write_failed:
+                        _ = fault.enter_context(mock.patch.object(cloud_gate, 'write_text_atomic', side_effect=write))
+                    if stderr_closed:
+                        reader, writer = os.pipe()
+                        os.close(reader)
+                        pipe = fault.enter_context(TextIOWrapper(os.fdopen(writer, 'wb', buffering=0), write_through=True))
+                        _ = fault.enter_context(redirect_stderr(pipe))
+                    outcome = worker.execute(folder, request, self.deployment)
+                self.assertEqual(outcome['status'], 'complete' if valid_result else 'fallback')
                 reservation = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
                 self.assertEqual(reservation.state, ledger.GateTerminated(
-                    received_at if result_state == 'valid' else received_at + 16, 'i-fixture'))
+                    received_at if valid_result else received_at + 16, 'i-fixture'))
                 self.assertTrue(self.fake.terminated)
+                if result_state == 'receipt write failed':
+                    self.assertIn('Cannot save the cloud gate result receipt.', errors.getvalue())
+                    self.assertIn('fixture receipt write', errors.getvalue())
+                if receipt_write_failed:
+                    self.assertEqual(cloud_gate.outcome_result(folder, outcome), self.fake.result)
+                    self.assertEqual((folder / 'gate.log').read_text(), self.fake.log)
+                    self.assertEqual(self.book.launches()[-1]['result'], 'finished')
 
     def test_saved_image_changes_only_the_launch_image(self) -> None:
         self.assertEqual(self.execute()['status'], 'complete')
