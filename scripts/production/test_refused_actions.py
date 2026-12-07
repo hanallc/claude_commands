@@ -401,6 +401,46 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(file.call_count, 2)
         self.assertEqual(errors.getvalue().count("The old Studio filing failed."), 2)
 
+    def test_scan_gives_studio_repair_its_own_time_after_slow_notices(self) -> None:
+        with patch.object(answer_sources, "file_saved_question"):
+            for tool in ("old-one", "old-two"):
+                self.call(tool, "mv old archive", NOW - MINUTE)
+                self.file(tool)
+            self.scan()
+        keys = [review_items.question_record_key(record) for record in self.questions()]
+        self.assertEqual(len(keys), 2)
+        self.alerts.clear()
+        clock = 0.0
+        send = refused_actions._send_notices  # pyright: ignore[reportPrivateUsage]
+        file = answer_sources.file_saved_question
+
+        def monotonic() -> float:
+            return clock
+
+        def slow_notices(job: refused_actions.RefusalScan, notices: list[refused_actions.RefusalNotice]) -> None:
+            nonlocal clock
+            send(job, notices)
+            clock += 11
+
+        def slow_repair(record: update_registration.QuestionRecord, members: staff.StaffSnapshot,
+                        *, required: bool = False) -> None:
+            nonlocal clock
+            file(record, members, required=required)
+            clock += 11
+
+        with (patch.object(time, "monotonic", monotonic),
+              patch.object(refused_actions, "_send_notices", side_effect=slow_notices),
+              patch.object(answer_sources, "file_saved_question", side_effect=slow_repair)):
+            for count in (1, 2):
+                moment = NOW + count * MINUTE
+                tool = f"new-{count}"
+                self.call(tool, "mv draft archive", moment - 1)
+                self.scan(moment)
+                self.assertEqual([words[words.index("--key") + 1] for words in self.alerts[-2:]],
+                                 [self.identity(tool)] * 2)
+                self.assertEqual(sum(isinstance(the_list.exchange_reservation(key), the_list.ExchangeDestination)
+                                     for key in keys), count)
+
     def test_resume_retries_studio_filing_after_the_source_closes(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         self.file("move")
@@ -481,6 +521,52 @@ class RefusedActionTests(RefusedActionFixture):
         assert isinstance(route, the_list.ExchangeDestination)
         self.assertIs(the_list.load(route.destination.keeper, f"L{route.destination.number}").state,
                       the_list.ItemState.CLOSED)
+
+    def test_resume_closes_the_source_and_studio_item_with_a_broken_old_link(self) -> None:
+        self.call("old", "mv old new", NOW - MINUTE)
+        self.file("old")
+        self.run_command("resumed", self.identity("old"))
+        old, = self.questions()
+        self.call("new", "mv draft archive", NOW - 30)
+        self.file("new")
+        new, = [record for record in self.questions() if record.path != old.path]
+        old.path.unlink()
+        old.path.symlink_to(old.path.with_name("missing.md"))
+
+        self.file("new")
+        with redirect_stderr(io.StringIO()) as errors:
+            self.run_command("resumed", self.identity("new"))
+
+        self.assertIn(f"cannot read a refusal question at {old.path}", errors.getvalue())
+        self.assertTrue(old.path.is_symlink())
+        self.assertEqual(update_registration.read_question_record(new.path, new.owner).status, "closed")
+        self.assertEqual(self.pending(), "")
+        route = the_list.exchange_reservation(review_items.question_record_key(new))
+        assert isinstance(route, the_list.ExchangeDestination)
+        self.assertIs(the_list.load(route.destination.keeper, f"L{route.destination.number}").state,
+                      the_list.ItemState.CLOSED)
+
+    def test_resume_keeps_the_pending_refusal_when_its_question_is_unreadable(self) -> None:
+        self.call("move", "mv draft archive", NOW - 30)
+        self.file("move")
+        requested, = self.questions()
+        pending = self.pending()
+        self.assertIn(self.identity("move"), pending)
+
+        for selection in (self.identity("move"), "--all"):
+            with (self.subTest(selection=selection), staff.supplied_snapshot(self.members),
+                  patch.object(time, "time", return_value=NOW),
+                  patch.object(update_registration, "read_question_record",
+                               side_effect=PermissionError("Cannot read the requested refusal.")),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(refused_actions.main(["resumed", selection]), 1)
+                self.assertIn("Cannot read the requested refusal.", errors.getvalue())
+            self.assertEqual(self.questions(), [requested])
+            self.assertEqual(self.pending(), pending)
+
+        self.run_command("resumed", self.identity("move"))
+        self.assertEqual(self.questions()[0].status, "closed")
+        self.assertEqual(self.pending(), "")
 
     def test_file_requires_the_action_why_and_two_answers_on_one_error_line(self) -> None:
         valid = self.file_words("move")

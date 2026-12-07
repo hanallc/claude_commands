@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -1548,14 +1549,43 @@ def file_refusal_question(asker: staff.StaffRow, now: datetime, draft: RefusalQu
     return record
 
 
-def _refusal_paths_by_owner(asker: staff.StaffId) -> Iterator[tuple[staff.StaffId, list[Path]]]:
+def _matching_question_paths(folders: tuple[Path, ...], accepts: Callable[[str], bool]) -> Iterator[Path]:
+    """Select question names before checking if their files are readable."""
+    def matches(name: str) -> bool:
+        return name.endswith(".md") and accepts(name)
+
+    for folder in folders:
+        try:
+            yield from (path for path in folder.iterdir() if matches(path.name))
+        except FileNotFoundError:
+            continue
+
+    def check_archive(error: OSError) -> None:
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
+    for archive in record_store.archive_folders(folders):
+        for folder, _, filenames in archive.walk(on_error=check_archive):
+            yield from (folder / filename for filename in filenames if matches(filename))
+
+
+def _refusal_paths_by_owner(asker: staff.StaffId) -> Iterator[tuple[staff.StaffId, tuple[Path, ...]]]:
     prefix = f"question-{asker}-refusal-"
     folders = record_store.owner_state_paths(state_root(), "questions", "archive", strict=True)
+
+    def prefix_match(name: str) -> bool:
+        return name.startswith(prefix)
+
     for owner in dict.fromkeys(staff.StaffId(folder.parent.name) for folder in folders):
-        paths = [path for path in record_store.stored_paths((record_store.default_question_folder(owner),), strict=True)
-                 if path.name.startswith(prefix)]
+        paths = tuple(dict.fromkeys(_matching_question_paths((record_store.default_question_folder(owner),), prefix_match)))
         if paths:
             yield owner, paths
+
+
+def _read_refusal_question(path: Path, owner: staff.StaffId) -> QuestionRecord:
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise OSError(f"{path}: expected a question file")
+    return read_question_record(path, owner)
 
 
 def _covers_refusal(record: QuestionRecord, asker: staff.StaffId, identity: str | None) -> bool:
@@ -1565,11 +1595,18 @@ def _covers_refusal(record: QuestionRecord, asker: staff.StaffId, identity: str 
 
 
 def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionRecord | None:
+    unreadable: Exception | None = None
     for owner, paths in _refusal_paths_by_owner(asker):
         for path in paths:
-            record = read_question_record(path, owner)
+            try:
+                record = _read_refusal_question(path, owner)
+            except (OSError, ValueError, RegistrationFailure) as error:
+                unreadable = error
+                continue
             if _covers_refusal(record, asker, identity):
                 return record
+    if unreadable is not None:
+        raise OSError(f"Cannot check for a saved refusal question. {unreadable}") from unreadable
     return None
 
 
@@ -1630,21 +1667,29 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime,
                             identity: str | None = None) -> RefusalQuestionClose:
     """Close matching refusal cards, including cards saved under former owners."""
     outcome = RefusalQuestionClose.ABSENT
+    unreadable = False
+    open_question_failed = False
     for owner, paths in _refusal_paths_by_owner(asker.id):
         closed_records: list[tuple[QuestionRecord, bool]] = []
         with wrap_question_locks(owner, wait=False):
             for path in paths:
                 try:
-                    record = read_question_record(path, owner)
-                    if not _covers_refusal(record, asker.id, identity):
-                        continue
-                    events = review_events.decode(record.item.get("review_log", ""))
-                except (OSError, ValueError, TypeError, KeyError, RegistrationFailure) as error:
+                    record = _read_refusal_question(path, owner)
+                except (OSError, ValueError, RegistrationFailure) as error:
+                    unreadable = True
                     print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)
                     continue
+                if not _covers_refusal(record, asker.id, identity):
+                    continue
+                if record.status != "open" and outcome is RefusalQuestionClose.ABSENT:
+                    outcome = RefusalQuestionClose.ALREADY_CLOSED
+                try:
+                    events = review_events.decode(record.item.get("review_log", ""))
+                except (ValueError, TypeError, KeyError) as error:
+                    open_question_failed |= record.status == "open"
+                    print(f"refused-actions: cannot read the review log at {path}: {error}", file=sys.stderr)
+                    continue
                 if record.status != "open":
-                    if outcome is RefusalQuestionClose.ABSENT:
-                        outcome = RefusalQuestionClose.ALREADY_CLOSED
                     if events and events[-1].words == "work resumed":
                         closed_records.append((record, False))
                     continue
@@ -1658,6 +1703,9 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime,
                 outcome = RefusalQuestionClose.CLOSED
         for closed, just_closed in closed_records:
             _finish_refusal_studio_close(closed, required=just_closed)
+    # A filename identifies the asker. Only its contents identify the refusal.
+    if open_question_failed or (unreadable and (identity is None or outcome is RefusalQuestionClose.ABSENT)):
+        raise OSError("Cannot confirm that the requested refusal questions are closed.")
     return outcome
 
 
@@ -2885,7 +2933,9 @@ def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staf
                               ) -> QuestionRecord | MissingStaffQuestion:
     """Find the source question by its filing key."""
     document = record_store.local_document(members.by_id(owner))
-    paths = [path for path in _known_question_paths(owner, document=document, strict=True) if path.name == filename]
+    folders = record_store.known_folders(record_store.RecordKind.QUESTION, owner, document=document, strict=True)
+    candidates = dict.fromkeys(_matching_question_paths(folders, lambda name: name == filename))
+    paths = [path for path in candidates if stat.S_ISREG(path.stat().st_mode)]
     records = selected_question_records(paths, (), None, owner=owner, strict=True)
     if len(records) > 1:
         raise ValueError(f"Cannot find one source question for {owner}/{filename}.")
