@@ -1016,11 +1016,15 @@ def lsof_paths(prefix: str | tuple[str, ...], *, require_complete: bool = False,
 def removal_process_paths(prefix: str, *, ignored_self_fds: frozenset[int] = NO_IGNORED_FDS,
                           read_runner_uses: Callable[[str, int], None] | None = None,
                           ) -> ProcessUsesKnown | ProcessUsesUnavailable:
-    """Read process paths for build folder removal."""
+    """Read process paths for build folder removal.
+
+    Build folders belong to this user, so the Linux scan reads this user's processes only.
+    The proc table hides the paths of system processes, so a scan of all users is never complete.
+    """
     if sys.platform == "darwin":
         return lsof_paths(prefix, require_complete=True, ignored_self_fds=ignored_self_fds)
-    return process_paths(PROC_DIR, prefix, ignored_self_fds=ignored_self_fds, classify_fd_access=False,
-                         read_runner_uses=read_runner_uses)
+    return process_paths(PROC_DIR, prefix, require_readable_user_processes=True, ignored_self_fds=ignored_self_fds,
+                         classify_fd_access=False, read_runner_uses=read_runner_uses)
 
 
 def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...]) -> ProcessUsesKnown | ProcessUsesUnavailable:
@@ -1032,12 +1036,19 @@ def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...]) -> ProcessU
 
 
 def removal_process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
-    """Explain why the process scan cannot verify build folder use."""
+    """Explain why the process scan cannot verify build folder use.
+
+    A process with more capabilities than the caller does not count, as in worktree migration.
+    Desktop services such as systemd and kwin are always such processes.
+    """
     if isinstance(uses, LsofScanFailed):
         return uses.reason
-    if isinstance(uses, ProcessUsesIncomplete):
+    if isinstance(uses, ProcessUsesUnavailable):
+        return PROCESS_SCAN_INCOMPLETE if isinstance(uses, ProcessUsesIncomplete) else NO_PROC
+    hidden = {process.pid for process in uses.kernel_hidden}
+    if uses.unreadable_process_pids or not hidden.issuperset(uses.unreadable_cwd_pids):
         return PROCESS_SCAN_INCOMPLETE
-    return process_scan_failure(uses)
+    return ""
 
 
 def process_scan_failure(uses: ProcessUsesKnown | ProcessUsesUnavailable) -> str:
