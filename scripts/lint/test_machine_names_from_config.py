@@ -347,7 +347,7 @@ class MachineNamesFromConfigTests(unittest.TestCase):
         # The Builds page keeps the names for saved rows, colors, and state paths.
         legacy_literals.update(("scripts/build_queue/memory_feed.py", line) for line in (
             'LOCAL_TARGET = "natedev"',
-            'AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu", *HANA_CPU_MACHINES}',
+            'AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu"}',
             'target: Literal["mac-linux"]',
             'placement.GUEST_GATE_REASON_LABEL: "ssh",',
             'return placement.GUEST_GATE_REASON_LABEL',
