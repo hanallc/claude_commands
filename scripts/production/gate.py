@@ -2064,13 +2064,7 @@ def record_gate_run(ledger: PassedTreeLedger, executions: Sequence[GateJobResult
     end = gate_run_end(status)
     try:
         slow_test_s = gate_record.slow_test_s()
-        recorded_executions = [
-            gate_record.Execution(job.suite, job.module, job.seconds, job.cpu_seconds,
-                                  job.peak_mib, job.returncode, job.restart, job.times, job.output,
-                                  wall_clock=job.wall_clock)
-            for job in executions
-            if job.outcome is not ModuleOutcome.STOPPED
-        ]
+        recorded_executions = [job.execution_record() for job in executions]
         modules = gate_record.module_runs(recorded_executions, slow_test_s)
         suites: list[gate_record.SuiteRun] = [
             {"suite": suite, "wall_s": suite_finished.get(suite, began) - began,
@@ -2656,19 +2650,19 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 and not isinstance(suite_location, GateBoxParent)):
                             _record_gate_time_stop(time_limit.history_factor, f"{mode.value} {sha[:12]}".rstrip())
                         reason = "time limit"
-                        positions = {(job.kind, job.suite, job.module): i for i, job in enumerate(results)}
+                        resolved = {(job.kind, job.suite, job.module) for job in results}
+                        attempted = {(job.kind, job.suite, job.module): job for job in executions}
                         for request in (*pending, *retries):
                             name = (request.suite, request.module)
                             if request.kind is GateJobKind.TEST_MODULE and name not in started_modules:
                                 deadline_waiting.append(ModuleDidNotRun(f"{request.suite}/{request.module}"))
                                 continue
-                            position = positions.get((request.kind, *name), len(results))
-                            if position == len(results):
-                                results.append(GateJobResult(*name, 124, 0, time_limit_report,
-                                                             time_limit_report, kind=request.kind))
-                            else:
-                                previous = results[position]
-                                results[position] = replace(previous, killed_for=time_limit_report)
+                            key = (request.kind, *name)
+                            if key not in resolved:
+                                previous = attempted.get(key)
+                                results.append(previous if previous is not None else GateJobResult(
+                                    *name, 124, 0, time_limit_report, time_limit_report, kind=request.kind))
+                                resolved.add(key)
                         pending.clear()
                         retries.clear()
                         failed.clear()
@@ -2855,7 +2849,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
             print(f"basedpyright: {'RED' if result.returncode else 'OK'}\n{result.output}", flush=True)
     if isinstance(run.red_stop, GateStoppedOnRed) and not isinstance(suite_location, MacLinuxGuestGateParent):
         print(run.red_stop.report(), flush=True)
-    if not run.passed and not isinstance(suite_location, MacLinuxGuestGateParent):
+    if (not run.passed or first_runs) and not isinstance(suite_location, MacLinuxGuestGateParent):
         if outcomes := run.module_outcomes():
             print(report_module_outcomes(outcomes), flush=True)
     for slow in slow_modules:
@@ -3924,20 +3918,20 @@ def _main_red_team(repo: Path, commit: str, job: GateJobResult, receipts: Sequen
 
 
 def _main_run(repo: Path, run: GateRun, commit: str, parent: str) -> MainRun:
-    jobs = [job for job in run.jobs if job.kind is GateJobKind.TEST_MODULE]
+    outcomes = run.module_outcomes()
+    failed = [job for job in run.jobs if outcomes.get(job.name) is ModuleOutcome.RED]
     red: list[MainRunRed] = []
-    if any(job.returncode for job in jobs):
+    if failed:
         members = staff.snapshot()
         owner_id = nightly_owner(GateArguments(merge_branch="main"))
         owner = members.by_id(staff.StaffId(owner_id))
         receipts = _nightly_merge_receipts()
         limit = conf.read("gate").whole("nightly.type_line_bytes")
-        for job in jobs:
-            if job.returncode:
-                team, change = _main_red_team(repo, commit, job, receipts, members, owner, owner_id)
-                red.append(MainRunRed(f"{job.suite}/{job.module}", team, change, _main_red_lines(job.output, limit)))
+        for job in failed:
+            team, change = _main_red_team(repo, commit, job, receipts, members, owner, owner_id)
+            red.append(MainRunRed(job.name, team, change, _main_red_lines(job.output, limit)))
     return MainRun(commit, parent, checked_git(repo, "rev-parse", f"{commit}^{{tree}}"),
-                   tuple(f"{job.suite}/{job.module}" for job in jobs if not job.returncode), tuple(red))
+                   tuple(name for name, outcome in outcomes.items() if outcome is ModuleOutcome.PASSED), tuple(red))
 
 
 def _count_main_run(directory: Path, repo: Path, run: MainRun, *, owner_told: bool = False) -> None:
@@ -4976,12 +4970,12 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                 raise GateSettlementPending(f'Mac Linux guest took no run. {outcome.reason}. '
                                             + f'Cannot save the placement refusal. {error}') from error
             raise MacLinuxTookNoRun(f"Mac Linux guest took no run: {outcome.reason}")
-        first_failures = {(job.suite, job.module): job for job in reversed(outcome.executions)
-                          if job.kind is GateJobKind.TEST_MODULE and job.returncode
-                          and not (job.killed_for or job.tripwire_tripped or job.restart)}
+        first_failures = {job.name: job for job in reversed(outcome.executions)
+                          if job.kind is GateJobKind.TEST_MODULE and job.returncode and not job.restart}
+        outcomes = outcome.module_outcomes()
         for job in outcome.jobs:
-            if (job.kind is GateJobKind.TEST_MODULE and job.returncode == 0
-                    and (first := first_failures.get((job.suite, job.module))) is not None):
+            if (outcomes.get(job.name) is ModuleOutcome.FLAKE
+                    and (first := first_failures.get(job.name)) is not None):
                 print(f"--- {job.suite}/{job.module} passed on rerun alone; first run exit={first.returncode} ---"
                       + f"\n{first.output}", flush=True)
         if not outcome.passed:
@@ -4990,7 +4984,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                 print(outcome.time_limit_report, file=sys.stderr, flush=True)
             for job in outcome.jobs:
                 if job.returncode:
-                    first = first_failures.get((job.suite, job.module))
+                    first = first_failures.get(job.name)
                     if first is not None and first != job:
                         print(f"--- {job.suite}/{job.module} first run exit={first.returncode} ---\n{first.output}",
                               file=sys.stderr, flush=True)
@@ -4998,9 +4992,11 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                           file=sys.stderr, flush=True)
             if isinstance(outcome.red_stop, GateStoppedOnRed):
                 print(outcome.red_stop.report(), file=sys.stderr, flush=True)
-            if outcomes := outcome.module_outcomes():
+            if outcomes:
                 print(report_module_outcomes(outcomes), file=sys.stderr, flush=True)
         else:
+            if first_failures and outcomes:
+                print(report_module_outcomes(outcomes), flush=True)
             modules = sum(job.kind is GateJobKind.TEST_MODULE for job in outcome.jobs)
             minutes, seconds = divmod(round(outcome.seconds), 60)
             head = checked_git(repo, "rev-parse", "HEAD")[:10]
@@ -5110,8 +5106,9 @@ def gate_output_path() -> str:
 def time_limit_notice(run: GateRun, output: str) -> str:
     """Give the owner the limit, a count and the first names of each group, and where the full report is."""
     header = run.time_limit_report.split("\n", 1)[0].split("; running modules:", 1)[0]
-    groups = (("Stopped at the limit", [job.name for job in run.jobs if job.killed_for and job.seconds]),
-              ("Did not start", [job.name for job in run.jobs if job.killed_for and not job.seconds]
+    started = {job.name for job in run.executions}
+    groups = (("Stopped at the limit", [job.name for job in run.jobs if job.killed_for and (job.seconds or job.name in started)]),
+              ("Did not start", [job.name for job in run.jobs if job.killed_for and not job.seconds and job.name not in started]
                + [module.name for module in run.unstarted_modules]),
               ("Failed", [job.name for job in run.jobs if job.ordinary_failure]))
     # The notice names this many modules in each group; the gate output keeps the full report.

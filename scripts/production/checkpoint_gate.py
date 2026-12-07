@@ -343,6 +343,8 @@ def failed_tests(output: str) -> frozenset[str]:
 
 # A failed module in the gate output: `--- accounts/test_accounts.py exit=1 ---`.
 GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(-?\d+) ---$", re.MULTILINE)
+GATE_FIRST_FAILURE = re.compile(r"^--- (\S+) first run exit=(-?\d+) ---$", re.MULTILINE)
+GATE_RETRY_FAILURE = re.compile(r"^--- (\S+) rerun alone exit=(-?\d+) ---$", re.MULTILINE)
 # A module that passed when the gate ran it again alone.
 GATE_GREEN_ALONE = re.compile(
     r"^(?:--- (\S+) passed on rerun alone; first run exit=|Rerun alone: (\S+) passed \(first run exit )",
@@ -374,6 +376,16 @@ def red_names(command: Sequence[str], output: str) -> frozenset[str]:
     return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] not in ("0", "124")) - green
 
 
+def confirmed_gate_red(output: str) -> frozenset[str]:
+    """Require a confirmed result before assigning a red to main."""
+    if outcomes := read_module_outcomes(output):
+        return frozenset(name for name, outcome in outcomes.items() if outcome is ModuleOutcome.RED)
+    red, _ = read_red_report(output)
+    first = {match[1] for match in GATE_FIRST_FAILURE.finditer(output) if match[2] == "1"}
+    retry = {match[1] for match in GATE_RETRY_FAILURE.finditer(output) if match[2] == "1"}
+    return red | (first & retry)
+
+
 def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[str],
                  names: frozenset[str]) -> bool:
     """Require a Mac guest result with named test failures."""
@@ -385,7 +397,7 @@ def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[s
         return False
     guest_jobs = "\n".join(lines[lines.index("Mac Linux guest gate failed") + 1:])
     outcomes = read_module_outcomes(guest_jobs)
-    if ModuleOutcome.STOPPED in outcomes.values():
+    if any(outcome in (ModuleOutcome.STOPPED, ModuleOutcome.UNCONFIRMED) for outcome in outcomes.values()):
         return False
     confirmed = red_names(step.command, guest_jobs)
     failures = [(match[1], match[2]) for match in GATE_RED.finditer(guest_jobs) if match[2] != "0"]
@@ -401,6 +413,8 @@ def gate_rerun_red(command: Sequence[str], output: str) -> frozenset[str]:
     """Read modules that failed before passing a rerun."""
     if not runs_gate(command):
         return frozenset()
+    if outcomes := read_module_outcomes(output):
+        return frozenset(name for name, outcome in outcomes.items() if outcome is ModuleOutcome.FLAKE)
     return frozenset(match[1] or match[2] for match in GATE_GREEN_ALONE.finditer(output))
 
 

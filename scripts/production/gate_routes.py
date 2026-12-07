@@ -96,11 +96,13 @@ ALL_MODULES = AllModules()
 class ModuleOutcome(StrEnum):
     PASSED = "passed"
     RED = "red"
+    UNCONFIRMED = "unconfirmed"
+    FLAKE = "flake"
     STOPPED = "stopped"
     DID_NOT_RUN = "did-not-run"
 
 
-MODULE_OUTCOME_LINE = re.compile(r"Module outcome: (\S+) (passed|red|stopped|did-not-run)")
+MODULE_OUTCOME_LINE = re.compile(r"Module outcome: (\S+) (" + "|".join(ModuleOutcome) + ")")
 GATE_STOPPED_ON_RED = re.compile(r"^((?:Red module: \S+\n)+)(\d+) modules did not run$", re.MULTILINE)
 
 
@@ -152,14 +154,27 @@ class GateJobResult:
         return f"{self.suite}/{self.module}"
 
     @property
+    def stop_reason(self) -> str:
+        if self.restart:
+            return "natedev hold"
+        if self.tripwire_tripped:
+            return "tripwire"
+        return self.killed_for or ("memory limit" if self.memory_stopped else "")
+
+    @property
     def outcome(self) -> ModuleOutcome:
-        if self.killed_for or self.tripwire_tripped or self.memory_stopped or self.restart:
+        if self.stop_reason:
             return ModuleOutcome.STOPPED
-        return ModuleOutcome.RED if self.returncode else ModuleOutcome.PASSED
+        return ModuleOutcome.UNCONFIRMED if self.returncode else ModuleOutcome.PASSED
 
     @property
     def ordinary_failure(self) -> bool:
-        return self.kind is GateJobKind.TEST_MODULE and self.outcome is ModuleOutcome.RED
+        return self.kind is GateJobKind.TEST_MODULE and self.outcome is ModuleOutcome.UNCONFIRMED
+
+    def execution_record(self) -> gate_record.Execution:
+        return gate_record.Execution(self.suite, self.module, self.seconds, self.cpu_seconds,
+                                     self.peak_mib, self.returncode, self.restart, self.times, self.output,
+                                     wall_clock=self.wall_clock, stop_reason=self.stop_reason)
 
 
 class GateStop(Enum):
@@ -210,8 +225,26 @@ class GateRun:
         return tuple(f"scripts/{name}" for name in names)
 
     def module_outcomes(self) -> dict[str, ModuleOutcome]:
-        return ({job.name: job.outcome for job in self.jobs if job.kind is GateJobKind.TEST_MODULE}
-                | {module.name: ModuleOutcome.DID_NOT_RUN for module in self.unstarted_modules})
+        first_attempt: dict[str, ModuleOutcome] = {}
+        failures: dict[str, int] = {}
+        for job in self.executions:
+            if job.kind is GateJobKind.TEST_MODULE and not job.restart:
+                _ = first_attempt.setdefault(job.name, job.outcome)
+                if job.ordinary_failure:
+                    failures[job.name] = failures.get(job.name, 0) + 1
+        outcomes = {module.name: ModuleOutcome.DID_NOT_RUN for module in self.unstarted_modules}
+        for job in self.jobs:
+            if job.kind is not GateJobKind.TEST_MODULE:
+                continue
+            outcome = job.outcome
+            first = first_attempt.get(job.name)
+            if first is ModuleOutcome.UNCONFIRMED:
+                if outcome is ModuleOutcome.PASSED:
+                    outcome = ModuleOutcome.FLAKE
+                elif outcome is ModuleOutcome.UNCONFIRMED and failures[job.name] >= 2:
+                    outcome = ModuleOutcome.RED
+            outcomes[job.name] = outcome
+        return outcomes
 
     @property
     def passed(self) -> bool:

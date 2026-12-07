@@ -67,6 +67,7 @@ class ModuleRun(TypedDict):
     folder_scans: NotRequired[list[str]]
     content_reads: NotRequired[list[str]]
     used_reads: NotRequired[list[str]]
+    stop_reason: NotRequired[str]
     suite: str
     module: str
     attempt: int
@@ -378,6 +379,7 @@ class Execution:
     times: ModuleTimes | NoModuleTimes | TimingNotApplicable
     output: str
     wall_clock: WallClockSpan | WallClockNotRecorded = field(default=WallClockNotRecorded("not recorded"), kw_only=True)
+    stop_reason: str = field(default="", kw_only=True)
 
 
 def _fields(value: object) -> dict[str, object]:
@@ -478,6 +480,8 @@ def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[Mod
         if isinstance(job.wall_clock, WallClockSpan):
             module["started_at"] = store.utc_iso(job.wall_clock.started_at)
             module["ended_at"] = store.utc_iso(job.wall_clock.ended_at)
+        if job.stop_reason:
+            module["stop_reason"] = job.stop_reason
         if not isinstance(job.times, (NoModuleTimes, TimingNotApplicable)):
             times = job.times
             reads = module_read_record(times.get("config_reads"), times.get("folder_scans"), times.get("content_reads"))

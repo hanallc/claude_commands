@@ -1362,7 +1362,8 @@ raise SystemExit(1)
                 if move_main and not main:
                     _ = self.push_main_change("src/main-moved.txt", "new main change\n")
                 red = red or survivor_red
-            output = f"--- {RED_MODULE} exit=1 ---\nfixture test failure\n" if red else ""
+            output = (f"--- {RED_MODULE} exit=1 ---\nfixture test failure\n"
+                      f"Module outcome: {RED_MODULE} red\n") if red else ""
             return subprocess.CompletedProcess(command, int(red), output, "")
 
         return run
@@ -1477,7 +1478,8 @@ raise SystemExit(1)
                 main_probes.append(folder)
                 if len(main_probes) == 2:
                     # A test that reads the clock turns red on main after the first main probe.
-                    return subprocess.CompletedProcess(command, 1, f"--- {RED_MODULE} exit=1 ---\nclock fault\n", "")
+                    output = f"--- {RED_MODULE} exit=1 ---\nclock fault\nModule outcome: {RED_MODULE} red\n"
+                    return subprocess.CompletedProcess(command, 1, output, "")
             return result
 
         with self.mock_row_drop_gate(turn_main_red):

@@ -19,7 +19,7 @@ import subprocess
 from scripts.lib.process_group import process_group_signal_source
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.production.gate_routes import (
-    GateJobKind, GateJobResult, GateRun, GateStop, GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome, SuiteMode,
+    GateJobKind, GateJobResult, GateRun, GateStop, GateStoppedOnRed, ModuleDidNotRun, SuiteMode,
 )
 
 if TYPE_CHECKING:
@@ -1261,11 +1261,7 @@ def decode_run(value: object) -> GateRun:
 
 def execution_records(value: GateRun) -> list[gate_record.Execution]:
     """Keep every attempt's output for the gate record writer."""
-    from scripts.test_times import gate_record
-    return [gate_record.Execution(job.suite, job.module, job.seconds, job.cpu_seconds, job.peak_mib,
-                                  job.returncode, job.restart, job.times, job.output,
-                                  wall_clock=job.wall_clock)
-            for job in value.executions or value.jobs if job.outcome is not ModuleOutcome.STOPPED]
+    return [job.execution_record() for job in value.executions or value.jobs]
 
 
 def completion_selection(mode: str, *, split: bool) -> Literal["full", "affected", "subset"]:

@@ -2898,8 +2898,11 @@ class MainRed(NamedTuple):
 
 
 def main_red(command: Sequence[str], probe: subprocess.CompletedProcess[str], modules: frozenset[str]) -> MainRed | None:
-    """Read the batch's red modules that fail with an ordinary test failure in a main probe."""
-    failed = checkpoint_gate.red_names(command, probe.stdout + probe.stderr) & modules
+    """Read the modules with a confirmed red in the main probe."""
+    output = probe.stdout + probe.stderr
+    named = (checkpoint_gate.confirmed_gate_red(output) if checkpoint_gate.runs_gate(command)
+             else checkpoint_gate.red_names(command, output))
+    failed = named & modules
     return MainRed(failed) if probe.returncode == 1 and failed else None
 
 

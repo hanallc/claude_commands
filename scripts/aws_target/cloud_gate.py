@@ -60,7 +60,7 @@ from scripts.build_queue import admission_records
 from scripts.production import affected_modules
 from scripts.production.gate_modules import GateRefused, is_test_module
 from scripts.production.gate_routes import (
-    GateStop, GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome, read_module_outcomes, read_red_report,
+    GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome, read_module_outcomes, read_red_report,
     report_module_outcomes,
 )
 from scripts.production import gate
@@ -1913,61 +1913,64 @@ class GateWorker:
 
 def time_limit_result(request: dict[str, object], text: str, elapsed: float,
                       limit: float, vcpus: int) -> dict[str, object]:
-    """Keep a red result when the box does not return its own result."""
+    """Recover attempts when the box reaches the deadline without a result."""
     requested = tuple(path.removeprefix('scripts/') for path in cast(list[str], request['modules']))
     selected = set(requested)
-    log_outcomes = read_module_outcomes(text)
-    failure_logs = {match[1]: match[2] for match in re.finditer(
-        r"(?ms)^--- (\S+) exit=-?\d+ ---\n(.*?)\n--- end module failure ---", text)}
+    failure_logs: dict[str, str] = {}
     completed: dict[str, gate.GateJobResult] = {}
     running: set[str] = set()
     executions: list[gate.GateJobResult] = []
-    failures: dict[str, int] = {}
-    for line in re.finditer(r"(?m)^(?:Starting module: (\S+)|(\S+) exit=(-?\d+) seconds=(\d+\.\d+)( stopped)?)$", text):
-        name = line[1] or line[2]
+    events = re.finditer(
+        r"(?m)^(?:Starting module: (?P<start>\S+)|(?P<finish>\S+) exit=(?P<status>-?\d+)"
+        + r" seconds=(?P<seconds>\d+\.\d+)(?P<stopped> stopped)?|"
+        + r"--- (?P<failure>\S+) exit=-?\d+ ---\n(?P<output>(?s:.*?))\n--- end module failure ---)$", text)
+    for event in events:
+        name = event['start'] or event['finish'] or event['failure']
         if name not in selected:
             continue
-        if line[1]:
+        if event['failure']:
+            failure_logs[name] = event['output']
+            continue
+        if event['start']:
             running.add(name)
             continue
         running.discard(name)
         suite, module = name.split('/', 1)
-        status = int(line[3])
-        killed_for = 'The module stopped on the box.' if line[5] or status == 124 else ''
-        output = gate.failure_log_tail(failure_logs[name]) if status and name in failure_logs else ''
-        result = gate.GateJobResult(suite, module, status, float(line[4]), output, killed_for=killed_for)
+        status = int(event['status'])
+        output = failure_logs.pop(name, '')
+        killed_for = ''
+        if event['stopped'] or status == 124:
+            detail = output.partition('\n')[0]
+            killed_for = detail if detail.startswith(('killed:', 'time limit:')) else 'The module stopped on the box.'
+        result = gate.GateJobResult(suite, module, status, float(event['seconds']),
+                                    gate.failure_log_tail(output) if output else '', killed_for=killed_for)
         completed[name] = result
-        if result.outcome is not ModuleOutcome.STOPPED:
-            executions.append(result)
-        if result.ordinary_failure:
-            failures[name] = failures.get(name, 0) + 1
+        executions.append(result)
     report = (f"time limit: limit {limit:g} s; elapsed {elapsed:.3f} s; "
               f"running modules: {', '.join(sorted(running)) or '(none)'}")
+    for name in sorted(running):
+        suite, module = name.split('/', 1)
+        stopped = gate.GateJobResult(suite, module, 124, 0, failure_logs.get(name) or report, killed_for=report)
+        executions.append(stopped)
+        completed[name] = stopped
     jobs: list[gate.GateJobResult] = []
     waiting: list[ModuleDidNotRun] = []
     for name in requested:
-        suite, module = name.split('/', 1)
-        if name in running or log_outcomes.get(name) is ModuleOutcome.STOPPED:
-            jobs.append(gate.GateJobResult(suite, module, 124, elapsed, report, killed_for=report))
-        elif name in completed:
+        if name in completed:
             jobs.append(completed[name])
         else:
             waiting.append(ModuleDidNotRun(name))
+    run = gate.GateRun(tuple(jobs), elapsed, 0, executions=tuple(executions), time_limit_report=report,
+                       deadline_waiting=tuple(waiting))
+    outcomes = run.module_outcomes()
     confirmed, skipped_count = read_red_report(text)
-    red = tuple(job.name for job in jobs if job.ordinary_failure and job.name in confirmed
-                and failures.get(job.name, 0) >= 2)
-    red_stop: GateStop | GateStoppedOnRed = GateStop.NO_CONFIRMED_RED
+    red = tuple(name for name in requested if name in confirmed and outcomes[name] is ModuleOutcome.RED)
     if red:
         skipped = tuple(waiting) if len(waiting) == skipped_count else ()
-        red_stop = GateStoppedOnRed(red, skipped)
-        if skipped:
-            waiting.clear()
+        run = replace(run, red_stop=GateStoppedOnRed(red, skipped), deadline_waiting=() if skipped else tuple(waiting))
     details = [f"--- {job.suite}/{job.module} exit={job.returncode} ---\n{job.output}"
                for job in jobs if job.ordinary_failure]
-    run = gate.GateRun(tuple(jobs), elapsed, 0, executions=tuple(executions), time_limit_report=report,
-                       red_stop=red_stop, deadline_waiting=tuple(waiting))
-    outcomes = report_module_outcomes(run.module_outcomes())
-    run = replace(run, time_limit_report='\n'.join(line for line in (report, *details, outcomes) if line))
+    run = replace(run, time_limit_report='\n'.join(line for line in (report, *details, report_module_outcomes(outcomes)) if line))
     now = time.time()
     record = gate_box.completion_record(run, ledger.text(request, 'attempt'), ledger.text(request, 'commit'),
                                         ledger.text(request, 'tree'), store.host_name(), now - elapsed, now,
@@ -2073,8 +2076,25 @@ def import_record(folder: Path, row: dict[str, object]) -> None:
         if not _import_already_appended(marker, handle, destination, record_id):
             save(marker, {'id': record_id, 'destination': str(destination), 'offset': offset})
             run = gate_box.decode_run(row['gate'])
-            gate_record.keep_failure_logs(record_id, store.CLOUD_GATE_PLACE, at,
-                cast(list[gate_record.ModuleRun], record['modules']), gate_box.execution_records(run))
+            modules = cast(list[gate_record.ModuleRun], record['modules'])
+            executions = gate_box.execution_records(run)
+            if len(modules) < len(executions):
+                # Restore omitted stop rows and keep the timing data from the box.
+                restored = gate_record.module_runs(executions, gate_record.slow_test_s())
+                kept = (module for module in restored if not module.get('stop_reason'))
+                for module, saved in zip(kept, modules, strict=True):
+                    if (module['suite'], module['module'], module['status']) != (saved['suite'], saved['module'], saved['status']):
+                        raise ValueError('The buildlog record names different attempts')
+                    attempt = module['attempt']
+                    module.update(saved)
+                    module['attempt'] = attempt
+                modules = restored
+                record['modules'] = modules
+                record['tests_run'] = sum(module['tests_run'] for module in modules)
+            for module, job in zip(modules, executions, strict=True):
+                if job.stop_reason:
+                    module['stop_reason'] = job.stop_reason
+            gate_record.keep_failure_logs(record_id, store.CLOUD_GATE_PLACE, at, modules, executions)
             store.append_locked(handle, gate_record.row_with_kept_read_sets(record, destination.parent))
     from scripts.buildlog.record import keep_result
     imported: dict[str, object] = {'id': record_id}
@@ -3040,7 +3060,12 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
         dispatch.outcome = completed
     record = {**box_record, 'selection': selection}
     import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})
-    print((folder / 'gate.log').read_text(), end='', flush=True)
+    log = (folder / 'gate.log').read_text()
+    print(log, end='', flush=True)
+    if not run.passed or any(job.returncode for job in run.executions):
+        outcomes = run.module_outcomes()
+        if outcomes and outcomes != read_module_outcomes(log):
+            print('\n' + report_module_outcomes(outcomes), flush=True)
     return completed
 
 

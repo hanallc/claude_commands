@@ -23,6 +23,7 @@ from scripts.build_hold.test_hold_applies import TemporaryHoldTest
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.gate_test_support import MergeGateFixture, gate_suites, suites_for_case, wait_for_file
+from scripts.test_times import gate_record
 
 
 @final
@@ -285,6 +286,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
         with (mock.patch.object(gate, "start_gate_job", side_effect=start_job),
               mock.patch.object(gate, "local_release_waiter", return_value=events),
               mock.patch.object(events, "wait", side_effect=release),
+              mock.patch.object(gate_record, "write_gate_run") as record,
               redirect_stdout(output)):
             run = gate.run_suites(self.gate.checkout, full=True, max_running_jobs=1)
         log = output.getvalue()
@@ -294,6 +296,12 @@ class MergeGateHoldTests(TemporaryHoldTest):
         self.assertIn("stopped during a natedev hold; queued again", log)
         self.assertIn("Red module: lib/test_first.py\n1 modules did not run", log)
         self.assertNotIn("Red module: hooks", log)
+        record.assert_called_once()
+        saved = cast(gate_record.GateRun, record.call_args.args[0])
+        hooks = [module for module in saved["modules"] if module["suite"] == "hooks"]
+        self.assertEqual([(module["attempt"], module["restart"]) for module in hooks], [(1, "hold"), (2, "")])
+        self.assertEqual(hooks[0].get("stop_reason"), "natedev hold")
+        self.assertNotIn("test_second.py", [module["module"] for module in saved["modules"]])
 
     def test_unreadable_hold_state_refuses_before_any_job(self) -> None:
         self.unreadable()

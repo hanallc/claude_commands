@@ -4502,6 +4502,29 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(len(contents[len(prefix):].splitlines()), 1)
         self.assertEqual(ledger.mapping(cast(object, json.loads(contents[len(prefix):])))['id'], 'gate-attempt')
 
+    def test_import_accepts_an_older_box_record_with_a_memory_stop(self) -> None:
+        stopped = gate.GateJobResult('fixture', 'test_ok.py', -15, 2, 'first attempt used too much memory',
+                                     killed_for='memory limit', memory_stopped=True)
+        passed = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, 'OK')
+        destination = store.host_file('aws', self.now)
+        for with_stop in (True, False):
+            with self.subTest(with_stop=with_stop):
+                row = self.result()
+                saved = ledger.mapping(row['record'])
+                saved['id'] = f'gate-memory-{with_stop}'
+                passed_row, = ledger.rows(saved, 'modules')
+                passed_row['cpu_s'] = 0.25
+                if with_stop:
+                    saved['modules'] = [{**passed_row, 'status': -15}, {**passed_row, 'attempt': 2}]
+                row['gate'] = gate_box.encode_run(gate.GateRun((passed,), 3, 2, executions=(stopped, passed)))
+
+                cloud_gate.import_record(self.folder, row)
+
+                first, second = ledger.rows(list(store.locked_rows(destination))[-1], 'modules')
+                self.assertEqual((first['attempt'], first['status'], first['stop_reason']), (1, -15, 'memory limit'))
+                self.assertTrue(first['log'])
+                self.assertEqual((second['attempt'], second['status'], second['cpu_s']), (2, 0, 0.25))
+
     def test_import_retries_after_append_without_appending_again(self) -> None:
         destination = store.host_file('aws', self.now)
         result_path = self.folder / cloud_gate.RESULT_FILE
@@ -5156,6 +5179,23 @@ wait_for_watchdog()
 
 
 class GateDispatchJournalTests(unittest.TestCase):
+    def test_deadline_fallback_saves_each_attempts_own_failure_output(self) -> None:
+        request: dict[str, object] = {
+            'attempt': 'deadline', 'commit': 'commit', 'tree': 'tree', 'mode': 'gate',
+            'modules': ['scripts/lib/test_red.py', 'scripts/lib/test_busy.py'],
+        }
+        log = ('Starting module: lib/test_red.py\nStarting module: lib/test_busy.py\n'
+               '--- lib/test_red.py exit=1 ---\nfirst traceback\n--- end module failure ---\n'
+               'lib/test_red.py exit=1 seconds=0.50\nStarting module: lib/test_red.py\n'
+               '--- lib/test_red.py exit=1 ---\nretry traceback\n--- end module failure ---\n'
+               'lib/test_red.py exit=1 seconds=0.25\n')
+        row = cloud_gate.time_limit_result(request, log, 10, 9, 2)
+        run = gate_box.decode_run(row['gate'])
+        self.assertEqual([job.output for job in run.executions if job.module == 'test_red.py'],
+                         ['first traceback', 'retry traceback'])
+        self.assertEqual([job.name for job in run.executions], ['lib/test_red.py'] * 2 + ['lib/test_busy.py'])
+        self.assertIn('Stopped at the limit: 1 modules: lib/test_busy.py', gate.time_limit_notice(run, 'gate log'))
+
     def test_deadline_fallback_keeps_red_attempts_and_omits_skipped_modules(self) -> None:
         request: dict[str, object] = {
             'attempt': 'deadline', 'commit': 'commit', 'tree': 'tree', 'mode': 'gate',
@@ -5173,9 +5213,11 @@ class GateDispatchJournalTests(unittest.TestCase):
         self.assertFalse(run.passed)
         self.assertEqual([job.name for job in run.jobs], ['lib/test_red.py', 'lib/test_busy.py'])
         self.assertEqual(run.module_outcomes()['lib/test_busy.py'], 'stopped')
-        self.assertEqual([job.name for job in run.executions], ['lib/test_red.py'] * 2)
+        self.assertEqual([job.name for job in run.executions], ['lib/test_red.py'] * 2 + ['lib/test_busy.py'])
         record = ledger.mapping(row['record'])
-        self.assertEqual([module['module'] for module in ledger.rows(record, 'modules')], ['test_red.py'] * 2)
+        attempts = ledger.rows(record, 'modules')
+        self.assertEqual([module['module'] for module in attempts], ['test_red.py'] * 2 + ['test_busy.py'])
+        self.assertEqual(attempts[-1]['stop_reason'], 'The module stopped on the box.')
         self.assertIn('Module outcome: lib/test_waiting.py did-not-run', run.time_limit_report)
     def test_worker_logs_the_run_word_refusal_before_a_controller_stop_error(self) -> None:
         with TemporaryDirectory() as directory, redirect_stderr(StringIO()) as errors:

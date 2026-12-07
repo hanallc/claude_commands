@@ -10,7 +10,7 @@ import subprocess
 from typing import cast, final
 from contextlib import redirect_stdout
 from unittest import mock
-from scripts.production import gate
+from scripts.production import checkpoint_gate, gate
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.gate_test_support import FIXTURE_FOLDERS, gate_suites, wait_for_file
 from scripts.production.gate_suites_test_support import GateSuitesFixture
@@ -48,6 +48,23 @@ def timed_tests(result: gate.GateJobResult) -> list[str]:
 
 @final
 class MergeGateRerunsTests(GateSuitesFixture):
+    @gate_suites("hooks")
+    def test_memory_recovery_message_does_not_count_as_a_checkpoint_flake(self) -> None:
+        self.configure_gate("gate_memory_limit_gib=4")
+        output = io.StringIO()
+        with (mock.patch.dict(os.environ, self.environment), redirect_stdout(output),
+              mock.patch.object(gate_record, "write_gate_run") as record,
+              self.sampling_module_memory({"hooks/test_first.py": (5120.0, 64.0)})):
+            run = gate.run_suites(self.checkout, full=True, max_running_jobs=1)
+        log = output.getvalue()
+        self.assertTrue(run.passed, log)
+        self.assertIn("Rerun alone: hooks/test_first.py passed", log)
+        self.assertEqual(checkpoint_gate.gate_rerun_red(["gate.py"], log), frozenset())
+        saved = cast(gate_record.GateRun, record.call_args.args[0])
+        first, second = saved["modules"]
+        self.assertEqual((first["attempt"], second["attempt"]), (1, 2))
+        self.assertIn("peak memory", first.get("stop_reason", ""))
+
     @gate_suites("hooks", "lib")
     def test_confirmed_red_finishes_running_modules_and_omits_waiting_modules(self) -> None:
         self.write(self.state / "red-hooks", "red")
@@ -100,6 +117,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         log = output.getvalue()
         self.assertTrue(run.passed, log)
         self.assertIn("Rerun alone: hooks/test_first.py passed", log)
+        self.assertEqual(checkpoint_gate.gate_rerun_red(["gate.py"], log), frozenset({"hooks/test_first.py"}))
         self.assertNotIn("modules did not run", log)
         starts = [f"{row['suite']}/{row['module']}" for row in self.module_events() if row["event"] == "start"]
         self.assertEqual(starts, ["hooks/test_first.py", "hooks/test_first.py", "lib/test_first.py", "lib/test_second.py"])
