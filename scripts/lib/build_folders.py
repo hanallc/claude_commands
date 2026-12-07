@@ -1281,7 +1281,9 @@ def _account_publication_state(host: str, roots: Collection[Path] = (), *, test_
             or os.environ.get(GATE_MODULE_FOLDER_ENV)
             or within_test_limit()):
         named = ", ".join(sorted({str(root) for root in roots}))
-        raise LiveBuildRootInTest(f"publication requires a private test run or fixture configuration: {named}")
+        import sys as _debug_sys
+        detail = {name: os.environ.get(name) for name in (TEST_RUN_FOLDER_ENV, GATE_MODULE_TEMP_DIR, TEST_LIVE_BUILD_ROOT_ENV, GATE_MODULE_FOLDER_ENV, "CONF_DIR", "TMPDIR", "HOME", "GATE_PARENT_PID")}
+        raise LiveBuildRootInTest(f"publication requires a private test run or fixture configuration: {named} DEBUG {detail} inherited={_publication_inherited_run} mark={_test_run_folder} limit={within_test_limit()} argv={_debug_sys.argv[:3]}")
     account_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     if Path(home).resolve() != account_home:
         raise LiveBuildRootInTest("publication requires private state when HOME differs from the process account home")
