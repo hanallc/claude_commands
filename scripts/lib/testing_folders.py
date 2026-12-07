@@ -67,7 +67,13 @@ def run_environment() -> dict[str, str]:
     """Give a child with a new environment the run marker and private roots of this test run."""
     names = (RUN_FOLDER_ENV, build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_LIVE_BUILD_ROOT_ENV,
              SESSION_ROOT_ENV, SESSION_FORMER_ROOT_ENV, STATE_ROOT_ENV)
-    return {name: os.environ[name] for name in names if name in os.environ}
+    kept = {name: os.environ[name] for name in names if name in os.environ}
+    # A test that cleared its environment still runs in this process's run folder.
+    run = build_folders.active_test_run_folder()
+    if run is not None:
+        derived = private_roots(run)
+        kept.update({name: derived[name] for name in names if name in derived and name not in kept})
+    return kept
 
 
 @contextmanager

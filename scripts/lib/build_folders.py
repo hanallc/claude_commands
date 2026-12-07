@@ -1188,12 +1188,20 @@ def _key_paths(keys: Iterable[PublicationKey]) -> tuple[Path, ...]:
 
 
 def _in_live_test_runs(paths: Collection[Path]) -> bool:
-    """Tell if every name is a test-runs folder, or inside one, below the live build root."""
+    """Tell if every name is a test-runs folder below the live build root, or a direct child of one."""
     if not paths:
         return False
     live = live_build_root()
-    folders = {TEST_RUNS_NAME, GATE_TEST_RUNS_NAME}
-    return all(path.is_relative_to(live) and not folders.isdisjoint(path.relative_to(live).parts) for path in paths)
+
+    def run_level(path: Path) -> bool:
+        if not path.is_relative_to(live):
+            return False
+        parts = path.relative_to(live).parts
+        marks = [index for index, part in enumerate(parts) if part in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME)]
+        # Only the folder, a run folder or a removal stage; a fixture inside a run keeps the strict rule.
+        return bool(marks) and len(parts) - marks[-1] <= 2
+
+    return all(run_level(path) for path in paths)
 
 
 def _publication_state(roots: Collection[Path], *, paths: Collection[Path] = ()) -> Path:
@@ -1244,10 +1252,9 @@ def _account_publication_state(host: str, roots: Collection[Path] = (), *, test_
     """Refuse the account state in a test, except for names in the shared test-runs folders."""
     from scripts.lib.python_startup.sitecustomize import within_test_limit
 
-    account_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     if test_runs:
         # The sweep that removes these names uses the account state, whatever HOME a fixture sets.
-        return account_home / ".local/state/build-publication" / host
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve() / ".local/state/build-publication" / host
     home = os.environ.get("HOME")
     if not home or (active_test_run_folder() is not None or _publication_inherited_run
             or os.environ.get(GATE_MODULE_TEMP_DIR) or os.environ.get(TEST_LIVE_BUILD_ROOT_ENV)
@@ -1255,6 +1262,7 @@ def _account_publication_state(host: str, roots: Collection[Path] = (), *, test_
             or within_test_limit()):
         named = ", ".join(sorted({str(root) for root in roots}))
         raise LiveBuildRootInTest(f"publication requires a private test run or fixture configuration: {named}")
+    account_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     if Path(home).resolve() != account_home:
         raise LiveBuildRootInTest("publication requires private state when HOME differs from the process account home")
     return account_home / ".local/state/build-publication" / host
