@@ -17,14 +17,14 @@ import sys
 import time
 from typing import Literal, TypedDict, cast
 
-from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, role_activity, session_state
+from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, session_state
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings, models_registry, registry_rows, waiting_rows
 from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
-from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
+from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry, usage_store
 from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
@@ -48,6 +48,11 @@ class CreditUseSaveFailed:
 @dataclass(frozen=True)
 class MoveInProgress:
     """An active move blocks a new Move now request."""
+
+
+@dataclass(frozen=True)
+class MoveCapacityRefused(Refused):
+    """The target has an empty quota window for this role."""
 
 
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
@@ -302,19 +307,62 @@ def save_reset_move(group: str, target: str, reset: str, now: datetime | None = 
     return Saved()
 
 
+def _move_capacity_refusal(group: accounts.ClaudeGroup, target: str, weekly_empty: bool,
+                           empty_families: tuple[refusals.ModelFamily, ...],
+                           role_families: frozenset[refusals.ModelFamily | refusals.UnknownFamily],
+                           ) -> MoveCapacityRefused | None:
+    if weekly_empty:
+        return MoveCapacityRefused(f"{target} has 0% left this week. The {group} cannot move to it now.")
+    for family in empty_families:
+        if family in role_families:
+            model = family.name.title()
+            return MoveCapacityRefused(f"{target} has no {model} capacity left (0%). "
+                                       + f"The {group} run on {model} and cannot move to it now.")
+    return None
+
+
+def _stored_window_empty(window: usage_store.StoredWindow | None, now: datetime) -> bool:
+    if window is None or window["left"] != 0:
+        return False
+    if not window["resets"]:
+        return True
+    try:
+        reset = datetime.fromisoformat(window["resets"])
+    except ValueError:
+        return False
+    return reset.tzinfo is not None and reset > now
+
+
+def _stored_move_capacity_refusal(group: accounts.ClaudeGroup, target: str,
+                                  directory: Path) -> MoveCapacityRefused | None:
+    identity = accounts.account_identity(directory)
+    if not isinstance(identity, (agent_accounts.NumberedAccount, agent_accounts.UnnotedLogin)):
+        return None
+    usage = usage_store.load().get(usage_store.key("Claude", identity.login), {})
+    now = datetime.now(timezone.utc)
+    weekly_empty = _stored_window_empty(usage.get("weekly"), now)
+    empty_families = (refusals.FABLE_FAMILY,) if _stored_window_empty(usage.get("weekly_fable"), now) else ()
+    role_families: frozenset[refusals.ModelFamily | refusals.UnknownFamily] = (
+        accounts.group_model_families(group) if empty_families and not weekly_empty else frozenset())
+    return _move_capacity_refusal(group, target, weekly_empty, empty_families, role_families)
+
+
 def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | MoveInProgress:
     """Start the accounts hand move outside the request."""
     from scripts.agents import stop_resume
 
-    if group not in ("units", "showrunners", "producers"):
+    move_group = moves.claude_move_group(group)
+    if move_group is None:
         return Refused("Choose units, showrunners, or producers.")
     try:
-        _ = accounts.claude_account_dir(target)
+        directory = accounts.claude_account_dir(target)
     except accounts.AccountsError as error:
         return Refused(str(error))
     try:
         if any(move.active for move in moves.read_move_progress()):
             return MoveInProgress()
+        if refusal := _stored_move_capacity_refusal(move_group, target, directory):
+            return refusal
         _ = next_moves.read_next_moves()
         _ = stop_resume.detach(["console-group-move", group, target], "move",
                                program=Path(accounts.__file__), initiator=moves.MoveInitiator.CONSOLE)
@@ -916,6 +964,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     pair_text = _pair_text(pair) if len(pair) > 1 else ""
     pair_row = f' class="auto-pair"{_pair_tint(colors)}' if pair_text else ""
     targets: list[MoveTarget] = []
+    move_refusals: dict[str, dict[accounts.ClaudeGroup, str]] = {}
+    role_families = {group: accounts.group_model_families(group) for group in accounts.CLAUDE_GROUPS}
     for label, lines in rows_by_account.items():
         row, cells = facts[label], lines[0]["cells"]
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
@@ -997,6 +1047,14 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             "enabled": 1 if credit_use else None,
         }
         if row.tool == "claude":
+            empty_families = (refusals.FABLE_FAMILY,) if fable == 0 else ()
+            denied: dict[accounts.ClaudeGroup, str] = {
+                group: refusal.reason for group in accounts.CLAUDE_GROUPS
+                if (refusal := _move_capacity_refusal(group, label, row.weekly_left_percent == 0,
+                                                      empty_families, role_families[group]))
+            }
+            if denied:
+                move_refusals[label] = denied
             color = accounts.account_color(labels[label].get("color", ""))
             weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
             targets.append((label, "".join(span["text"] for span in left_spans),
@@ -1037,6 +1095,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             labels_in_row_order.append(label)
     steps = "".join(f"<li>{html.escape(note.removeprefix('* '))}</li>" for note in reading.hand_steps)
     targets_json = html.escape(json.dumps(targets), quote=True)
+    refusals_json = html.escape(json.dumps(move_refusals), quote=True)
     first = reading.first_next_moves
     percent = next_moves.format_next_move_percent(next_moves.console_next_move_percent())
     # A reset entry offers the configured percent for the percent choice.
@@ -1059,6 +1118,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     return _split_card("Accounts", "accounts", "account", ACCOUNT_COLUMNS, rows, orders,
                        descending=descending,
                        attributes=(f' data-detail-columns="{ACCOUNT_DETAIL_COLUMNS}"'
+                                   f' data-move-refusals="{refusals_json}"'
                                    f' data-move-percent="{percent}" data-move-targets="{targets_json}" data-next-settings="{settings_json}"'),
                        after=f'<h2>Steps for you</h2><ul class="hand-steps">{steps}</ul>' if steps else "")
 
@@ -2175,10 +2235,12 @@ def page(*, document_jobs: DocumentJobSessions | DocumentJobDisplay = DocumentJo
     profiles = _role_profiles(snapshot.text, profile_revision) if private_move else ""
     move_dialog = MOVE_DIALOG.format(override_fields=MOVE_OVERRIDE_FIELDS if private_move else "",
                                      preview=MOVE_PREVIEW if private_move else "")
+    with snapshot.share():
+        report = _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context)
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
             + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
-            + _board(reading, alerts, accounts.read_role_arrivals(history, reading.checked_at), context)
+            + report
             + profiles + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
@@ -2436,6 +2498,7 @@ background:radial-gradient(circle,var(--accent) 0 3.2px,transparent 3.8px)}
 border-radius:6px;background:var(--bg);color:var(--ink);font:inherit;text-align:right}
 .move-when input::-webkit-inner-spin-button,.move-when input::-webkit-outer-spin-button{appearance:none}
 .move-hint{margin:0 0 12px;padding-top:10px;border-top:1px solid var(--line);color:var(--ink-2);line-height:1.45}
+.move-hint .error{color:var(--error)}
 .move-error{margin:0 0 12px;color:var(--error);overflow-wrap:anywhere}
 .move-actions{display:flex;align-items:center;gap:8px}
 .move-actions button,.move-dialog [data-move-add-override]{padding:5px 14px;border:1px solid var(--line);
@@ -2559,7 +2622,7 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 <label class="move-measure"><input type="radio" name="measure" value="fable">Fable</label></span>
 </div></div>
 </fieldset>
-<p class="move-hint" data-move-instructions><span data-move-hint></span></p>
+<p class="move-hint" data-move-instructions><span data-move-hint aria-live="polite"></span></p>
 {preview}
 <p class="move-error" role="alert" hidden data-move-error></p>
 <div class="move-actions">
@@ -2799,6 +2862,7 @@ const moveReceipts=new Map((moveAdapter?.receipts ?? []).map(receipt=>[receipt.o
 let moveDraft=null, movePreviewRequest=0, moveAccountChosen=false, movePreviewTiming='';
 // The open dialog's targets and the group's saved reset entry.
 let moveButton=null, moveSaving=false, moveTargets=[], moveSaved={target:'',reset:'',resetText:''};
+let moveRefusals={};
 const pendingMoves=new Set();
 const pendingCreditChanges=new Set();
 let loginReading=false, loginReadError='';
@@ -3203,12 +3267,17 @@ function updateMoveWhen(){
 }
 function updateMoveHint(){
  const label=moveChoices.querySelector(':checked')?.value ?? '';
+ const when=moveTiming();
+ const shared=moveDialog.hasAttribute('data-shared-move');
+ const refusal=!shared && when==='now' && moveRefusals[label]?.[moveButton.dataset.moveGroup];
+ moveHint.classList.toggle('error',Boolean(refusal));
+ if(!shared) moveSubmit.disabled=Boolean(refusal) || !moveForm.querySelector('[data-move-unavailable]').hidden;
+ if(refusal){moveHint.textContent=refusal;return;}
  if(!label){moveHint.replaceChildren('Save removes the next move.');return;}
  const name=text=>moveAccountName(text,moveTargets.find(([account])=>account===text)?.[2] ?? '');
- const when=moveWhen.querySelector('input[name=when]:checked')?.value;
  const source=moveWhen.querySelector('[data-move-source]');
  const measure=moveForm.elements.namedItem('measure').value==='fable' ? 'Fable' : 'all models';
- const action=when==='now' && moveDialog.hasAttribute('data-shared-move') ? 'Move' : 'Save moves';
+ const action=when==='now' && shared ? 'Move' : 'Save moves';
  moveHint.replaceChildren(action+' the '+moveButton.dataset.moveGroup+' to ',name(label),
   ...(when==='now' ? [' now.'] : when==='reset' ? [' when ',name(label),' resets.']
    : [' when ',moveAccountName(source.textContent,source.style.color),' has '+movePercent.value+'% left of '+measure+'.']));
@@ -3561,6 +3630,7 @@ function openMoveDialog(button){
  const {moveAccount:account,moveGroup:group,nextTarget:target,moveProfileEntry:entry,moveProfileKey:key}=button.dataset;
  const settings=JSON.parse(card.dataset.nextSettings), unavailable=settings===null;
  const targets=JSON.parse(card.dataset.moveTargets);
+ moveRefusals=JSON.parse(card.dataset.moveRefusals);
  const color=targets.find(([label])=>label===account)?.[2];
  const choices=targets.filter(([label])=>label!==account);
  if(target && !choices.some(([label])=>label===target)) choices.push([target,'','','default','','default','','']);
@@ -3764,7 +3834,7 @@ moveDialog.addEventListener('keydown',event=>{
 });
 function showMoveFailure(now,busy,focus,reason){
  moveError.textContent=busy ? 'Another move is in progress. Try again when it ends.'
-  : now ? 'The move did not start. Try again.' : reason || 'The settings were not saved. Try again.';
+  : reason || (now ? 'The move did not start. Try again.' : 'The settings were not saved. Try again.');
  moveError.hidden=false;positionMoveDialog();focus.focus({preventScroll:true});
 }
 async function submitSharedMove(){
@@ -3841,7 +3911,7 @@ async function submitMoveDialog(){
   const result=await response.json();
   busy=now && response.status===409 && result?.state==='move-in-progress';
   accepted=response.ok && result?.state==='saved';
-  if(!now && !response.ok && typeof result?.reason==='string') reason=result.reason;
+  if(!response.ok && typeof result?.reason==='string') reason=result.reason;
  }catch{
   // Use the action's message for a failed request.
  }finally{

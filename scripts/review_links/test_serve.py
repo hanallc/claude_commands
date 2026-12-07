@@ -19307,6 +19307,46 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         with patch.object(accounts_page, "render_with_facts", return_value=accounts_page.AccountsRender(b"new color", .5, 101)):
             self.assertEqual(self.request(accounts_page.PAGE_PATH).body, b"new color")
 
+    def test_accounts_move_now_refuses_the_latest_empty_quota_for_the_roles_model(self) -> None:
+        from scripts.accounts import accounts, next_moves
+        from scripts.agents import stop_resume
+
+        directory = self.root / ".claude2"
+        registry = self.root / "models.conf"
+        usage_file = self.root / "usage.json"
+        checked_at = datetime.now(timezone.utc)
+        weekly = usage_store.StoredWindow(left=60, at=checked_at.isoformat(),
+                                          resets=(checked_at + timedelta(days=1)).isoformat())
+        store_key = usage_store.key("Claude", "fixture-login")
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              patch.object(accounts, "claude_account_dir", return_value=directory),
+              patch.object(accounts, "account_identity",
+                           return_value=agent_accounts.NumberedAccount("claude2", directory, "fixture-login")),
+              patch.object(usage_store, "store_file", return_value=usage_file),
+              patch.object(moves, "read_move_progress", return_value=()),
+              patch.object(next_moves, "read_next_moves", return_value=()),
+              patch.object(stop_resume, "detach", return_value=self.root / "move.log") as detach,
+              redirect_stderr(StringIO())):
+            for group, model, left, reason in (
+                ("showrunners", "opus", 0, "claude2 has 0% left this week. The showrunners cannot move to it now."),
+                ("producers", "opus", 60, "claude2 has no Fable capacity left (0%). The producers run on Fable and cannot move to it now."),
+                ("showrunners", "fable", 60, "claude2 has no Fable capacity left (0%). The showrunners run on Fable and cannot move to it now."),
+            ):
+                with self.subTest(group=group, model=model, left=left):
+                    _ = registry.write_text("[claude.families]\nfable=fable\nopus=opus\n\n[roles]\n"
+                                            + f"producer=claude:fable:medium\nshowrunner=claude:{model}:high\n")
+                    usage_store.write({store_key: {"weekly": {**weekly, "left": left},
+                                                   "weekly_fable": {**weekly, "left": 0}}})
+                    status, body = self.post(accounts_page.PAGE_PATH, f"group={group}&move_now=claude2", origin=origin)
+                    self.assertEqual((status, json.loads(body)), (400, {"reason": reason}))
+            detach.assert_not_called()
+
+            _ = registry.write_text("[claude.families]\nfable=fable\nopus=opus\n\n[roles]\nshowrunner=claude:opus:high\n")
+            status, body = self.post(accounts_page.PAGE_PATH, "group=showrunners&move_now=claude2", origin=origin)
+            self.assertEqual((status, json.loads(body)), (200, {"state": "saved"}))
+            detach.assert_called_once()
+
     def test_accounts_reuses_gzip_for_the_same_final_page(self) -> None:
         body = b"<p>Cached Accounts page</p>"
         first = body + b"<p>Owner One</p>"

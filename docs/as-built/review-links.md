@@ -1897,6 +1897,11 @@ An invalid percent keeps the dialog open and shows **The settings were not saved
 A reset time that has passed gets **The reset time has passed. Reload the page.**
 **Save** with **No next move** removes the first entry and keeps later entries.
 **Save** with **now** starts the CLI hand move in a detached process with the selected account as its target.
+The dialog disables **Save** for **now** when the target has 0% left for all models or for a model family the role uses.
+The red note names the target, the role, and the quota window that has 0% left.
+The model registry supplies the role's model families.
+The server checks the current stored quota and model registry before it accepts **now**.
+The reset and percent choices stay available under their usual rules.
 The POST returns when the launcher accepts the request.
 The detached command claims the move before it changes the selected account.
 The Moves card shows the console origin and reports a refusal if another move is active.
