@@ -40,7 +40,7 @@ from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
 from scripts.aws_target.hana_provider import AwsHanaProvider
-from scripts.aws_target.config import (AwsOn, BudgetNotificationAddress, DeploymentSettings, gate_spot_policy, trial_spot_policy,
+from scripts.aws_target.config import (AwsOn, BudgetNotificationAddress, DeploymentSettings, SpendingSettings, gate_spot_policy, trial_spot_policy,
     aws_switch, deployment_record, gate_deployment, gate_regions, money, positive_seconds,
     read_budget_notification_address, read_deployment_settings, read_settings)
 from scripts.lib import conf, process_stop
@@ -2870,7 +2870,12 @@ class Deployment:
             if cpu_gate:
                 if cpu_snapshot_monthly is None:
                     raise DeploymentRefused('The CPU gate snapshot price is missing')
-                _ = self._guard()
+                evidence = self._guard().evidence
+                if not isinstance(evidence.costs, ledger.CostEstimate) or not isinstance(evidence.policy, SpendingSettings):
+                    raise DeploymentRefused('The CPU gate copy needs current spending evidence')
+                monthly = evidence.costs.monthly.usd + evidence.reserved_monthly_fixed_usd + cpu_snapshot_monthly
+                if monthly >= evidence.policy.monthly_limit_usd:
+                    raise DeploymentRefused(f'monthly_limit: CPU gate copy in {region} would reach the monthly spending limit')
                 token = str(row.setdefault('copy_token', uuid4().hex))
                 row.update(cpu_gate=True, release=name)
                 saved[identity] = row

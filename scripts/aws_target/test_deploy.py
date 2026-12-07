@@ -3201,7 +3201,8 @@ sys.exit(7)
                 if any('tag:' in arg for arg in args) and region == east:
                     return subprocess.CompletedProcess(args, 0, '{"Snapshots":[]}', '')
                 if region == west:
-                    token = next(arg.split('Values=', 1)[1] for arg in args if 'CpuGateCopyToken' in arg)
+                    token = next(reversed(attempts))
+                    self.assertEqual(args[args.index('--filters') + 1], 'Name=tag:CpuGateCopyToken,Values=' + token)
                     rows = [{'SnapshotId': 'snap-failed'}] if attempts[token] == 'ami-failed' else []
                     return subprocess.CompletedProcess(args, 0, json.dumps({'Snapshots': rows}), '')
                 if '--snapshot-ids' in args:
@@ -3298,15 +3299,16 @@ sys.exit(7)
             self.assertEqual(remote.read_record(manifest), old)
             rate = '0.05'
             limit = conf.read(self.settings).text('monthly_limit_usd')
-            with self.subTest(interruption='guard refuses the first copy'):
-                before_guard = book.read_snapshot().inventories
-                text_setting(self.settings, 'monthly_limit_usd', '0.01')
-                with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, 'monthly_limit'):
-                    _ = subject.gate_up(approve_resources=True)
-                self.assertNotIn(('copy-image', west), calls)
-                self.assertNotIn(west_cost, costs())
-                self.assertEqual(book.read_snapshot().inventories, before_guard)
-                text_setting(self.settings, 'monthly_limit_usd', limit)
+            for cap, reason in (('0.01', 'monthly_limit'), ('1.50', 'monthly_limit: CPU gate copy')):
+                with self.subTest(monthly_limit=cap):
+                    before_guard = book.read_snapshot().inventories
+                    text_setting(self.settings, 'monthly_limit_usd', cap)
+                    with redirect_stdout(StringIO()), self.assertRaisesRegex(deploy.DeploymentRefused, reason):
+                        _ = subject.gate_up(approve_resources=True)
+                    self.assertNotIn(('copy-image', west), calls)
+                    self.assertNotIn(west_cost, costs())
+                    self.assertEqual(book.read_snapshot().inventories, before_guard)
+            text_setting(self.settings, 'monthly_limit_usd', limit)
             for interruption in ('lost the first copy reply', 'copy failed', 'copy disappeared',
                                  'stops before publishing the CPU images'):
                 with (self.subTest(interruption=interruption), redirect_stdout(StringIO()),
