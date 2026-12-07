@@ -23,6 +23,8 @@ def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
                      targets: Mapping[int, item_links.ItemLinkTarget]) -> list[tuple[str, str]]:
     """Render the requester roles and the link to the action's List item."""
     fields = [(member.kind.capitalize(), names.html(member.id, member.name)) for member in row.requester_chain]
+    if not fields:
+        fields.append(('Requester', html.escape(row.requested_by or 'Not recorded')))
     if isinstance(row.item, ActionListItem):
         label = f'item {row.item.number}'
         target = targets.get(row.item.number)
@@ -79,9 +81,8 @@ def card(row: for_you.ForYouRow, *,
                 if isinstance(member, staff.StaffRow):
                     row = replace(row, requester_chain=for_you.requester_chain(member, names.members))
             fields = requester_fields(row, names, targets)
-            if fields:
-                metadata = '<dl class="for-you-requesters">' + "".join(
-                    f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
+            metadata = '<dl class="for-you-requesters">' + "".join(
+                f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
             if isinstance(row.item, ActionListItem):
                 focus_attr = f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction

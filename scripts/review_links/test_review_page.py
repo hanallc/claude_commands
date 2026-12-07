@@ -53,7 +53,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
 from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
-from scripts.review_links import decision_items, list_page, send_hold, test_change_page
+from scripts.review_links import decision_items, for_you_page, list_page, send_hold, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
@@ -6357,6 +6357,63 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
                           if entry['type'] == 'for-you'],
                          [(owner.id, owner.name)] * 2)
         self.assertEqual(snapshot.page.count(b'data-owner-name="builds"'), 1)
+
+    def test_for_you_cards_keep_the_requester_when_no_chain_resolves(self) -> None:
+        first = replace(self.fixture.unit, name='Shared <name>')
+        second = replace(first, id=staff.StaffId(str(uuid4())), current_session=str(uuid4()))
+        service_collision = replace(second, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
+                                    current_session=str(uuid4()))
+        retired_unit_id = staff.StaffId(str(uuid4()))
+        orphan = staff.StaffRow(staff.StaffId(str(uuid4())), 'worker', 'Former worker',
+                                staff.ReportsTo(retired_unit_id), current_session=staff.StaffId(str(uuid4())))
+        members = staff.StaffSnapshot((first, second, service_collision, orphan))
+        missing_session = str(uuid4())
+        cases = (
+            (PRICE_READ_REQUESTER, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER),
+            (missing_session, missing_session, missing_session),
+            (first.name, first.name, 'Shared &lt;name&gt;'),
+            (retired_unit_id, 'Retired unit', 'Retired unit'),
+            (orphan.id, orphan.name, orphan.name),
+            ('', '', 'Not recorded'),
+        )
+        rows = tuple(for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
+            'natedev', '/fixture', name, 'Confirm the folder.', '', '', 'open', 'manual', '',
+            requester_reference=reference) for reference, name, _ in cases)
+        with (patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot(rows, (), members=members)),
+              patch.object(review_items, 'read', return_value=[])):
+            snapshot = review_page.build_snapshot(self.root)
+        for row, (_, _, expected) in zip(rows, cases, strict=True):
+            for page, card in (('Review', snapshot.body(row.key).decode()),
+                               ('For you', for_you_page.card(row, names=snapshot.names))):
+                with self.subTest(requester=row.requester_reference, page=page):
+                    self.assertEqual(card.count('<dt>Requester</dt>'), 1)
+                    self.assertIn(f'<dt>Requester</dt><dd>{expected}</dd>', card)
+                    self.assertNotIn('<dt>Unit</dt>', card)
+
+    def test_for_you_cards_show_the_units_chain_for_each_worker_role(self) -> None:
+        lead = fixture_member('showrunner', name='Release lead')
+        producer = fixture_member('producer', name='Console producer')
+        unit = replace(self.fixture.unit, name='Console unit', parent=staff.ReportsTo(lead.id))
+        roles: tuple[staff.WorkerRole, ...] = ('impl', 'astra-designer', 'astra-reviewer')
+        workers = tuple(staff.StaffRow(staff.StaffId(str(uuid4())), 'worker', role, staff.ReportsTo(unit.id),
+                                      current_session=staff.StaffId(str(uuid4())), role=staff.KnownWorkerRole(role))
+                        for role in roles)
+        members = staff.StaffSnapshot((unit, lead, producer, *workers))
+        _ = write_config_fixture(self.fixture.temporary / 'config' / 'producer_map.conf',
+                                 f'{unit.id}={producer.id}\n')
+        rows = tuple(for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
+            'natedev', '/fixture', worker.name, 'Confirm the folder.', '', '', 'open', 'manual', '',
+            requester_reference=worker.current_session) for worker in workers)
+        with (patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot(rows, (), members=members)),
+              patch.object(review_items, 'read', return_value=[])):
+            snapshot = review_page.build_snapshot(self.root)
+        for role, row in zip(roles, rows, strict=True):
+            for page, card in (('Review', snapshot.body(row.key).decode()),
+                               ('For you', for_you_page.card(row, names=snapshot.names))):
+                with self.subTest(role=role, page=page):
+                    fields = re.finditer(r'<dt>(Unit|Showrunner|Producer|Worker|Requester)</dt><dd>(.*?)</dd>', card)
+                    self.assertEqual([(field[1], re.sub('<[^>]+>', '', field[2])) for field in fields],
+                                     [('Unit', unit.name), ('Showrunner', lead.name), ('Producer', producer.name)])
 
     def test_for_you_owner_leaves_service_keys_and_combined_rebuild_labels_unresolved(self) -> None:
         cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', 'aws-unit'), ('rebuild', 'alice, bob'))
