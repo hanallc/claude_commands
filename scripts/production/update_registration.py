@@ -42,6 +42,7 @@ from scripts.production.production_doc import (
 from scripts.production import change_routing, delivery_state, showrunners, session_staff, showrunner_tree, staff, unit_lookup
 from scripts.production.proposals_folder import issues_folder
 from scripts.production.store_owner import showrunner_id
+from scripts.console_text import check as console_text
 from scripts.production import investigation, new_item_answer, production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header
@@ -2420,6 +2421,7 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
                                before_list=lambda: record_question_history(outstanding, [entry], now),
                                request=outgoing.request_key if isinstance(outgoing, KeyedStaffQuestion)
                                else reply_proofs.NO_STAFF_REQUEST)
+        console_text.clear_refusal(key)
         if isinstance(outgoing, KeyedStaffQuestion):
             saved = keyed_question(production, identities, outgoing.request_key)
             if saved is None:
@@ -3011,7 +3013,8 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the reply and return a function that checks and saves it."""
     selected, repeated = _submission_reply_target(path, key, words, token, owner)
-    unavailable = None if repeated else review_console_reply(selected, words, key.request_id)
+    review_key = reply_review_key(selected, key.request_id)
+    unavailable = None if repeated else review_console_reply(selected, words, key.request_id, key=review_key)
 
     def save() -> bool:
         with (outstanding_lock(state_root() / "outstanding" / (owner + ".json")),
@@ -3023,6 +3026,7 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
                 raise record_store.SubmissionError("The selected Question changed.")
             record_followup_reply(current.item, words, current.owner, review_unavailable=unavailable)
             write_question_record(current)
+            console_text.clear_refusal(review_key)
             return True
 
     return save
@@ -3063,7 +3067,9 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
         raise RegistrationFailure("reply", "the reply is empty")
     scope = question_scope(record.owner, identities.record)
     selected, exchange = _native_reply_target(record, text, question_id)
-    unavailable = review_console_reply(selected, text, question_id)
+    review_key = reply_review_key(selected, question_id)
+    unavailable = review_console_reply(selected, text, question_id, key=review_key)
+
     def save() -> None:
         with outstanding_lock(outstanding_path(scope)), _question_number_lock(record.owner):
             current, current_exchange = _native_reply_target(record, text, question_id)
@@ -3071,6 +3077,7 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
                 raise RegistrationFailure("reply", "The selected Question changed.")
             record_followup_reply(current.item, text, who, review_unavailable=unavailable)
             _ = _publish_question(current, allow_unnumbered_reply=True)
+        console_text.clear_refusal(review_key)
         _file_list_exchange(current, identities.record)
         report("reply", "ok", f"{scope.name}: {current.item['text']}: back on the open-questions list with the reply")
 
@@ -3220,8 +3227,6 @@ AcceptedQuestion = ReviewedQuestion | ReviewUnavailableQuestion
 
 
 def review_open_question(key: review.QuestionKey, item: QuestionForReview) -> AcceptedQuestion | HeldRegistrationQuestion:
-    # Import the reviewer only when the command files a full question.
-    from scripts.console_text import check as console_text
     from scripts.notify import review
 
     outcome = console_text.check(item.question, "question", key=key, title=item.text)
@@ -3241,14 +3246,20 @@ def question_review_details(outcome: review.QuestionAwaitingFacts | review.Quest
     return reason
 
 
-def review_console_reply(record: QuestionRecord, text: str, exchange: str) -> str | None:
-    """Hold a failed draft or return the reason the reviewer was unavailable."""
-    from scripts.console_text import check as console_text
+def reply_review_key(record: QuestionRecord, exchange: str) -> review.QuestionKey:
+    """Use the saved review identity for a Question reply."""
     from scripts.notify import review
 
     item = open_item_key(record) or record.item["text"]
-    key = review.QuestionKey("reply", f"{record.owner}/{item}/{exchange}")
-    outcome = console_text.check(text, "reply", key=key)
+    return review.QuestionKey("reply", f"{record.owner}/{item}/{exchange}")
+
+
+def review_console_reply(record: QuestionRecord, text: str, exchange: str, *,
+                         key: review.QuestionKey | None = None) -> str | None:
+    """Hold a failed draft or return the reason the reviewer was unavailable."""
+    from scripts.notify import review
+
+    outcome = console_text.check(text, "reply", key=key or reply_review_key(record, exchange))
     if isinstance(outcome, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
         raise RegistrationFailure("reply", "reply held for review: " + question_review_details(outcome))
     return outcome.reason if isinstance(outcome, review.QuestionReviewUnavailable) else None
@@ -3282,7 +3293,7 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
     now = datetime.now(production.zone)
     since = now.strftime("%Y-%m-%dT%H:%M")
     entries: list[OutstandingItem] = []
-    pending: list[AcceptedQuestion] = []
+    pending: list[tuple[review.QuestionKey, AcceptedQuestion]] = []
     held: list[str] = []
     items_by_text: dict[str, OpenForUserItem] = {}
     for item in replacement.items:
@@ -3318,13 +3329,14 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
         elif isinstance(item, QuestionForReview):
             from scripts.notify import review
 
-            accepted = review_open_question(review.QuestionKey(production.name, item.text), item)
+            key = review.QuestionKey(production.name, item.text)
+            accepted = review_open_question(key, item)
             if isinstance(accepted, ReviewedQuestion):
                 entry["question"], entry["reviewed"] = item.question, accepted.reviewed
-                pending.append(accepted)
+                pending.append((key, accepted))
             elif isinstance(accepted, ReviewUnavailableQuestion):
                 entry["question"], entry["review_unavailable"] = item.question, accepted.reason
-                pending.append(accepted)
+                pending.append((key, accepted))
             else:
                 held.append(f"{item.text}: {accepted.details}")
         entries.append(entry)
@@ -3339,7 +3351,8 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
     with record_store.keep_file_on_error(outstanding.with_suffix(".history.jsonl")):
         write_open_entries(production, entries, identities, last=tuple(entry for entry in added if "question" in entry),
                            before_list=lambda: record_question_history(outstanding, added, now))
-    for item in pending:
+    for key, item in pending:
+        console_text.clear_refusal(key)
         accepted_text = item.reviewed if isinstance(item, ReviewedQuestion) else item.question
         print("reviewed question: " + accepted_text)
 

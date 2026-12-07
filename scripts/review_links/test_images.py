@@ -24,6 +24,7 @@ from typing import ClassVar, Literal, cast, override
 from unittest.mock import call, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from scripts.console_text import check as console_text
 from scripts.console_text.test_support import accepting_console_text
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
 from scripts.review_links.test_staff_names import without_role_colors
@@ -350,13 +351,18 @@ class ImagesTests(ImagesFixture):
         _ = after.write_bytes(PNG)
         failures = (review.RuleFailure("console-standard-11", caption),
                     review.RuleFailure("console-standard-12", caption))
-        key = review.QuestionKey("image caption", caption)
+        def key(layout: str, *paths: Path) -> review.QuestionKey:
+            return console_text.draft_key("image-caption", str(self.root / image_store.IMAGES_FOLDER),
+                                          self.owner_id(), "", layout, *(str(path.resolve()) for path in paths))
+
         with patch.object(review, "review_question", return_value=review.QuestionAccepted(caption)) as reader:
             _ = self.register(caption)
-            reader.assert_called_once_with(key, caption, console_kind="image caption", caption_layout="single picture")
+            reader.assert_called_once_with(key("single picture", self.shot), caption,
+                                           console_kind="image caption", caption_layout="single picture")
             reader.reset_mock()
             _ = images.register(after, caption, self.owner_id(), "Change sdlc/C9", before=self.shot)
-            reader.assert_called_once_with(key, caption, console_kind="image caption", caption_layout="before and after pair")
+            reader.assert_called_once_with(key("before and after pair", after, self.shot), caption,
+                                           console_kind="image caption", caption_layout="before and after pair")
 
         before = images.records(self.root)
         command = ["register", "--image", str(self.shot), "--two-halves", "--owner", self.owner_id(),
@@ -366,9 +372,14 @@ class ImagesTests(ImagesFixture):
                            return_value=review.QuestionReviewFailed(caption, (), failures)) as reader,
               redirect_stderr(errors)):
             self.assertEqual(images.main(command), 1)
+            self.assertEqual(images.records(self.root), before)
+            revised = "Both halves show the current layout."
+            with redirect_stdout(StringIO()):
+                self.assertEqual(images.main([*command[:-1], revised]), 0)
         self.assertRegex(errors.getvalue(), "console-standard-11: .*console-standard-12:")
-        reader.assert_called_once_with(key, caption, console_kind="image caption", caption_layout="picture with two halves")
-        self.assertEqual(images.records(self.root), before)
+        reader.assert_called_once_with(key("picture with two halves", self.shot), caption,
+                                       console_kind="image caption", caption_layout="picture with two halves")
+        self.assertIn(revised, [record["title"] for record in images.records(self.root)])
 
     def test_register_reports_the_limit_and_length_of_a_long_title(self) -> None:
         errors = StringIO()
