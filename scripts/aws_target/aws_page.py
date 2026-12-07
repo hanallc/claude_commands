@@ -344,7 +344,7 @@ def hours_row_data(row: spot_table.MachineHoursRow) -> ComparedHoursRowData | Un
     billed = check.billed_hours
     recorded = round(check.box_hours, 1)
     if billed is None:
-        return {'kind': 'unbilled', 'region': row.region, 'cells': [row.size, row.region, '—', f'{recorded:.1f}', '—', '—']}
+        return {'kind': 'unbilled', 'region': row.region, 'cells': [row.size, row.region, '—', f'{recorded:.1f}', '—']}
     difference = round(billed - check.box_hours, 1)
     limit_result: Literal['within_limit', 'higher_bill', 'lower_bill'] = 'within_limit'
     if check.hours_gap_over:
@@ -353,9 +353,7 @@ def hours_row_data(row: spot_table.MachineHoursRow) -> ComparedHoursRowData | Un
         shown_difference = f'{difference:+.1f}'
     else:
         shown_difference = 'less than 0.1 hours' if check.hours_gap_over else '0.0'
-    reserved = check.hana_reserved_hours
-    cells = [row.size, row.region, f'{billed:.1f}', f'{recorded:.1f}', shown_difference,
-             f'{reserved:.1f}' if billed >= check.box_hours and reserved > 0 else '—']
+    cells = [row.size, row.region, f'{billed:.1f}', f'{recorded:.1f}', shown_difference]
     return {'kind': 'compared', 'region': row.region, 'cells': cells, 'billed': float(billed),
             'recorded': float(check.box_hours), 'difference_tenths': int(difference * 10), 'limit_result': limit_result}
 

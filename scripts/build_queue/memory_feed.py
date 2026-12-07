@@ -50,9 +50,9 @@ from scripts.build_queue import admission_code
 # Preserve the schema check across the imports below.
 ADMISSION_VERSION_AT_IMPORT = admission_code.admission_code_version(installed.code_root / "scripts")
 
-from scripts.aws_target import gate_dispatch, gpu_size_trial, hana_box, ledger, remote, run_cost
+from scripts.aws_target import gate_dispatch, gpu_size_trial, ledger, run_cost
 from scripts.aws_target.aws_target import gpu_price_sizes
-from scripts.aws_target.config import account_settings_path, default_gate_types, money
+from scripts.aws_target.config import default_gate_types, money
 from scripts.aws_target.daily_limit import OutsideDailyLimit, command_daily_limit
 from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, Pinned, command_pin
 from scripts.aws_target.hana_placement_adapter import GpuCargoCommand, gpu_cargo_command, hana_cpu_spot_caps
@@ -765,8 +765,7 @@ class PageOwnerLabels(TypedDict):
 # The target names that the page shows.
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
-HANA_CPU_MACHINES = {"hana-aws", "aws-hana"}
-AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu", *HANA_CPU_MACHINES}
+AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu"}
 EC2_INSTANCE_TYPE = re.compile(r"[a-z0-9-]+\.(?:nano|micro|small|medium|large|[0-9]*xlarge|metal(?:-[0-9]+xl)?)")
 
 
@@ -1194,47 +1193,6 @@ class RunningAwsPrices:
             if fields := self.gate_box(folder, self.directory, expected_instance=instance):
                 return fields
         return self.requested_gate(command)
-
-    @cached_property
-    def hana_setup(self) -> dict[str, object]:
-        try:
-            return remote.read_record(self.directory / "hana" / "setup.json")
-        except (OSError, ValueError, RecursionError):
-            return {}
-
-    @cached_property
-    def hana_lifecycle(self) -> hana_box.HanaLifecycleEvidence | hana_box.HanaUnprovisioned:
-        controller = hana_box.HanaController(self.directory, account_settings_path(),
-                                             conf.path("hana_aws"), hana_box.ProviderNotInstalled())
-        try:
-            return controller.read_saved_lifecycle()
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            return hana_box.HanaUnprovisioned()
-
-    def hana_cpu(self, step: admission_records.RunningStep) -> RunningMachineFields:
-        """Use the setup type when the row identifies the provisioned instance."""
-        size, instance = self.hana_setup.get("instance_type"), self.hana_setup.get("instance")
-        if not isinstance(size, str) or not isinstance(instance, str) or not instance:
-            return {}
-        evidence = step.execution
-        if isinstance(evidence, execution_identity.ObservedExecution) and isinstance(
-                observed := evidence.identity, execution_identity.CloudExecution):
-            same_instance = observed.instance == instance
-        elif ((match := self.assignment(step, "hana-aws", "ssh")) is not None
-              and isinstance(lifecycle := self.hana_lifecycle, hana_box.HanaLifecycleEvidence)):
-            saved, _request = match
-            claim = placement.assigned_claim_reference(saved.assignment)
-            same_instance = (lifecycle.deployment.instance == instance
-                and lifecycle.deployment.deployment == self.hana_setup.get("deployment")
-                and any(work.execution == claim.claim_id and work.active for work in lifecycle.claims))
-        else:
-            same_instance = False
-        if not same_instance:
-            return {}
-        fields: RunningMachineFields = {"machine_name": size}
-        if EC2_INSTANCE_TYPE.fullmatch(size):
-            fields.update(self.hana_kind_fields(size))
-        return fields
 
     def gate_box(self, folder: Path, directory: Path, *, expected_instance: str = "") -> RunningMachineFields:
         try:
@@ -5117,9 +5075,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["assignment_target"] = step.assignment_target or step.assignment_host
                 if remote_row["machine"] == "hana-gpu" or remote_row["assignment_target"] == "hana-gpu":
                     remote_row = {**remote_row, **aws_prices.gpu(step, zone)}
-                elif (remote_row["machine"] in HANA_CPU_MACHINES
-                      or remote_row["assignment_target"] in HANA_CPU_MACHINES):
-                    remote_row = {**remote_row, **aws_prices.hana_cpu(step)}
             if reference := gate_kill_reference(step) or remote_verify_kill_reference(step):
                 remote_row["kill_ref"] = reference
             if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")

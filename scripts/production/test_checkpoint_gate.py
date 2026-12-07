@@ -36,7 +36,7 @@ from scripts.copies import copies
 from scripts.lib import build_folders, process_stat
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process
 from scripts.lib.process_group import signal_descendant
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import config_environment, write_config_fixture, write_private_build_roots
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.mac_test.claim_state import RepositoryScope
 from scripts.production import checkpoint_gate, merge_checkpoint
@@ -143,8 +143,12 @@ class CheckpointGateTests(unittest.TestCase):
 
     def test_publication_refusals_block_a_checkpoint_before_tests_start(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        folder = root / "checkout"
-        folder.mkdir()
+        config = root / "config"
+        environment = config_environment(config)
+        build = root / "build"
+        write_private_build_roots(config / "build_folders.conf", build)
+        folder = build / "checkout"
+        folder.mkdir(parents=True)
         step = checkpoint_gate.CheckpointTestStep("merge test 1", list(GATE), folder)
         log = root / "log"
 
@@ -156,7 +160,7 @@ class CheckpointGateTests(unittest.TestCase):
             self.assertIn("publication name is held", errors.getvalue())
             return subprocess.CompletedProcess(argv, code, "", errors.getvalue())
 
-        with (mock.patch.dict(os.environ, {"SCRATCH_ROOT": str(root)}),
+        with (mock.patch.dict(os.environ, {**environment, "SCRATCH_ROOT": str(root)}),
               build_folders.hold_path_changes((folder,)),
               mock.patch.object(checkpoint_gate, "checkpoint_gate_targets", return_value=("natedev",)),
               mock.patch.object(checkpoint_gate, "run_gate_step_command", supervise),

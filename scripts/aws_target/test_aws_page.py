@@ -525,7 +525,7 @@ class AwsCombinedTableTests(PageCostFixture):
             with redirect_stderr(errors):
                 data = hours()
         self.assertEqual(data['rows'], [{'kind': 'unbilled', 'region': region,
-                                       'cells': [size, region, '—', '2.0', '—', '—']}])
+                                       'cells': [size, region, '—', '2.0', '—']}])
         self.assertIn('AWS bill settlement unavailable', errors.getvalue())
         self.assertIn('cost_explorer_interval_seconds', errors.getvalue())
 
@@ -1027,12 +1027,9 @@ class AwsCombinedTableTests(PageCostFixture):
         self.costs({'billed_hours_gap_max_ratio': '0.15'})
         checks = {
             ('c7a.4xlarge', 'us-east-1'): run_cost.hours_check(Decimal('1.5'), Decimal('1'), Decimal('.15')),
-            ('c7a.4xlarge', 'us-east-2'): run_cost.hours_check(Decimal('1.5'), Decimal('1'), Decimal('.15'),
-                                                             hana_reserved_hours=Decimal('.5')),
-            ('m7a.8xlarge', 'us-west-1'): run_cost.hours_check(Decimal('0'), Decimal('2.1'), Decimal('.15'),
-                                                             hana_reserved_hours=Decimal('1')),
-            ('c7a.4xlarge', 'eu-west-1'): run_cost.hours_check(Decimal('5.7'), Decimal('2'), Decimal('.15'),
-                                                             hana_reserved_hours=Decimal('1')),
+            ('c7a.4xlarge', 'us-east-2'): run_cost.hours_check(Decimal('1.1'), Decimal('1'), Decimal('.15')),
+            ('m7a.8xlarge', 'us-west-1'): run_cost.hours_check(Decimal('0'), Decimal('2.1'), Decimal('.15')),
+            ('c7a.4xlarge', 'eu-west-1'): run_cost.hours_check(Decimal('5.7'), Decimal('2'), Decimal('.15')),
         }
         with mock.patch.object(run_cost, 'hours_checks', return_value=checks):
             self.run_browser_checks('', """
@@ -1048,15 +1045,12 @@ class AwsCombinedTableTests(PageCostFixture):
     const visibleSum = rows().reduce((sum, row) => sum + Number(row.cells[4].textContent), 0);
     check(reported && visibleSum.toFixed(1) === reported[1] && rows().length === Number(reported[2]),
           "The amount and count in the answer match the visible rows");
-    check(cells(table().tHead.rows[0]) === "type|region|AWS billed|our records|difference|Hana reserved", "Hours headings");
-    check(table().tHead.rows[0].cells[5].title ===
-          "The check adds these hours reserved for Hana in this region to our recorded hours when it checks for a higher bill.",
-          "Hana reserved has a tooltip");
+    check(cells(table().tHead.rows[0]) === "type|region|AWS billed|our records|difference", "Hours headings");
     check(rows().map(cells).join("\\n") === [
-      "c7a.4xlarge|eu-west-1|5.7|2.0|+3.7|1.0",
-      "c7a.4xlarge|us-east-1|1.5|1.0|+0.5|—"
+      "c7a.4xlarge|eu-west-1|5.7|2.0|+3.7",
+      "c7a.4xlarge|us-east-1|1.5|1.0|+0.5"
     ].join("\\n"), "The visible rows are the marked higher bills");
-    check([2, 3, 4, 5].every(index => getComputedStyle(rows()[0].cells[index]).textAlign === "right"),
+    check([2, 3, 4].every(index => getComputedStyle(rows()[0].cells[index]).textAlign === "right"),
           "Hours align right");
     check(!details().open && details().querySelector("summary").textContent === "All rows (4)", "Closed by default");
     details().querySelector("summary").click();
@@ -1065,11 +1059,11 @@ class AwsCombinedTableTests(PageCostFixture):
     check(answer() === "Yes. AWS billed 0.5 hours more than our records, in 1 row.", "One marked higher bill");
     toggleRegion("us-east-1");
     toggleRegion("us-west-1");
-    check(answer() === "No. AWS billed 1.5 hours and our records show 1.0 hours. "
-          + "No row is more than 15% above the sum of its recorded hours and the hours reserved for Hana.",
+    check(answer() === "No. AWS billed 1.1 hours and our records show 1.0 hours. "
+          + "No row is more than 15% above its recorded hours.",
           "An in-limit higher bill explains the configured limit");
     check(!table() && details().open, "The region filter leaves only the disclosure open");
-    check(details().querySelector("tbody tr").cells[5].textContent === "0.5", "The in-limit row used Hana reserved");
+    check(cells(details().querySelector("tbody tr")) === "c7a.4xlarge|us-east-2|1.1|1.0|+0.1", "The in-limit row stays in all rows");
     toggleRegion("us-east-2");
     toggleRegion("us-west-1");
     check(answer() === "No. AWS billed 2.1 hours less than our records, in 1 row.", "One marked lower bill");
@@ -1104,8 +1098,7 @@ class AwsCombinedTableTests(PageCostFixture):
         limit = Decimal('.2')
         checks = {
             ('c7a.4xlarge', 'us-west-2'): run_cost.hours_check(None, Decimal('1.25'), limit),
-            ('c7a.4xlarge', 'ca-west-1'): run_cost.hours_check(None, Decimal(0), limit,
-                                                             hana_reserved_hours=Decimal('.5')),
+            ('c7a.4xlarge', 'ca-west-1'): run_cost.hours_check(None, Decimal(0), limit),
         }
         with mock.patch.object(run_cost, 'hours_checks', return_value=checks):
             self.run_browser_checks('', """

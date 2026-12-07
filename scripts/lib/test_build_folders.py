@@ -48,6 +48,12 @@ from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file
 
 
+def _recorded_identities(record: Path) -> dict[str, list[int | str]]:
+    """Read the root record without the boot identity that a tmpfs root adds."""
+    fields = cast(dict[str, list[int | str]], json.loads(record.read_text()))
+    return {key: value[:2] for key, value in fields.items()}
+
+
 def _release_folder(path: Path) -> None:
     release = cast(Callable[[Path], None], getattr(folders, "_release_build_folder"))
     release(path)
@@ -331,7 +337,7 @@ class FolderFormTests(unittest.TestCase):
                             self.fail("the first caller holds the publication name")
         record, = (home / ".local/state/build-publication").glob("*/roots.json")
         info = root.stat()
-        self.assertEqual(json.loads(record.read_text()), {str(root): [info.st_dev, info.st_ino]})
+        self.assertEqual(_recorded_identities(record), {str(root): [info.st_dev, info.st_ino]})
 
     def test_private_config_with_live_build_root_uses_account_publication_state(self) -> None:
         home = self.root / "account-home"
@@ -489,7 +495,7 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             self.assertFalse(restored.exists())
             with folders.hold_publication_names(names):
                 info = output.stat()
-                self.assertEqual(json.loads(restored.read_text()), {str(output): [info.st_dev, info.st_ino]})
+                self.assertEqual(_recorded_identities(restored), {str(output): [info.st_dev, info.st_ino]})
                 self.assertEqual(folders.publication_removal_use(names), "")
 
     def test_gate_restore_excludes_saved_publication_state(self) -> None:
@@ -525,7 +531,7 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             with folders.hold_publication_names(names):
                 record, = publication.glob("*/*/roots.json")
                 info = output.stat()
-                self.assertEqual(json.loads(record.read_text()), {str(output): [info.st_dev, info.st_ino]})
+                self.assertEqual(_recorded_identities(record), {str(output): [info.st_dev, info.st_ino]})
                 self.assertEqual(folders.publication_removal_use(names), "")
 
     def test_gate_child_without_run_markers_shares_the_fixture_publication_state(self) -> None:
@@ -599,7 +605,7 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             with folders.hold_publication_names(names):
                 record = state((root,)) / "roots.json"
                 info = root.stat()
-                self.assertEqual(json.loads(record.read_text()), {str(root): [info.st_dev, info.st_ino]})
+                self.assertEqual(_recorded_identities(record), {str(root): [info.st_dev, info.st_ino]})
 
     def test_a_gate_box_keeps_its_host_record_in_the_box_home(self) -> None:
         box_home = self.root / "box-home"
@@ -636,6 +642,24 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             self.assertIn("Restore the original root", str(refused.exception))
             root.rmdir()
             _ = original.rename(root)
+            with folders.hold_publication_names(names):
+                self.assertTrue(root.is_dir())
+
+    def test_a_tmpfs_root_record_from_an_earlier_boot_gives_way(self) -> None:
+        root = self.root / "memory"
+        root.mkdir()
+        names = (folders.PublicationName(root, root / "repo"),)
+        with (folders.independent_publications(),
+              mock.patch.object(folders, "_memory_root_boot", return_value="boot-a"),
+              mock.patch.object(folders, "_current_boot", return_value="boot-a") as current):
+            with folders.hold_publication_names(names):
+                pass
+            _ = root.rename(self.root / "old-memory")
+            root.mkdir()
+            with (self.assertRaisesRegex(ValueError, "publication root identity changed"),
+                  folders.hold_publication_names(names)):
+                self.fail("a changed tmpfs root in the same boot was accepted")
+            current.return_value = "boot-b"
             with folders.hold_publication_names(names):
                 self.assertTrue(root.is_dir())
 
@@ -2804,6 +2828,23 @@ raise SystemExit(status)
                 self.fail("the host gate prefix was free during module allocation")
         self.assertEqual(list(parent.iterdir()), [])
 
+    def test_test_code_uses_its_fixture_home_under_a_guest_runner(self) -> None:
+        runner_home = (self.root / "runner-home").resolve()
+        fixture_home = (self.root / "fixture-home").resolve()
+        roots = (self.root / "gate",)
+        gate_home = folders._gate_publication_home  # pyright: ignore[reportPrivateUsage]
+        state = folders._publication_state  # pyright: ignore[reportPrivateUsage]
+        token = gate_home.set(runner_home)
+        self.addCleanup(gate_home.reset, token)
+        with (mock.patch.dict(os.environ, {"MAC_LINUX_GUEST_HOME": str(runner_home)}),
+              conf_fixture.host_account_home(fixture_home), folders.host_publications()):
+            with folders.without_guest_publication_home():
+                self.assertTrue(state(roots).is_relative_to(fixture_home))
+                # A gate that the test starts does not inherit the runner home.
+                self.assertNotIn("MAC_LINUX_GUEST_HOME", os.environ)
+            self.assertTrue(state(roots).is_relative_to(runner_home))
+            self.assertEqual(os.environ["MAC_LINUX_GUEST_HOME"], str(runner_home))
+
     def test_gate_child_and_mover_use_the_same_lock_with_different_homes(self) -> None:
         gate = self.root / "gate"
         parent = gate / "suite-parent"
@@ -3013,6 +3054,24 @@ with mock.patch.object(folders.pwd, "getpwuid", return_value=SimpleNamespace(pw_
             self.assertTrue(path.is_dir())
             self.assertIs(folders.folder_lease_fields(path)["released"], True)
 
+
+    def test_a_sandbox_root_uses_the_host_identity_that_the_launcher_saved(self) -> None:
+        gate = self.root / "gate"
+        parent = gate / "test-runs/example"
+        parent.mkdir(parents=True)
+        seen, bound = gate.stat(), parent.stat()
+        host = folders.HostGateRoot(gate, (seen.st_dev + 1, 1))
+        guest = folders.GuestRemovalRoot(parent, (seen.st_dev + 1, bound.st_ino), "bind", host)
+        self.assertEqual(guest.publication_root_identity(gate, seen), host.identity)
+        # The same file system inside and outside the sandbox keeps the identity that the suite sees.
+        same = folders.GuestRemovalRoot(parent, (bound.st_dev, bound.st_ino), "bind", host)
+        self.assertEqual(same.publication_root_identity(gate, seen), (seen.st_dev, seen.st_ino))
+        self.assertEqual(guest.publication_root_identity(self.root, self.root.stat()),
+                         (self.root.stat().st_dev, self.root.stat().st_ino))
+        with mock.patch.dict(os.environ, guest.environment()):
+            self.assertEqual(folders.GuestRemovalRoot.from_environment(), guest)
+        self.assertEqual(folders.HostGateRoot.parse(folders.HostGateRoot(Path("/a:b"), (3, 4)).text()),
+                         folders.HostGateRoot(Path("/a:b"), (3, 4)))
 
     def test_a_build_root_inside_the_guest_root_supports_claims_and_removal(self) -> None:
         build = self.root / "build"

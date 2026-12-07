@@ -35,15 +35,14 @@ class LaneConfigurationTests(unittest.TestCase):
                 + "lanes.natedev.hana=1\n"
                 + "lanes.natedev.hana.gpu_tests=4\n"
                 + "lanes.mac.hana=2\n"
-                + "lanes.mac-linux.claude_commands=unlimited\n"
-                + "lanes.hana-aws.hana=2\n")
+                + "lanes.mac-linux.claude_commands=unlimited\n")
             registry = conf.read(path)
             for repository, expected in (("missing", target_config.ClosedLane()), ("disabled", target_config.ClosedLane()),
                                          ("unlimited", target_config.UnlimitedLane()), ("hana", target_config.CappedLane(1))):
                 with self.subTest(repository=repository):
                     self.assertEqual(target_config.lane_limit(registry, "natedev", repository), expected)
             self.assertEqual(target_config.lane_limit(registry, "natedev", "hana", gpu_tests=True), target_config.CappedLane(4))
-            for target, repo in (("mac", "hana"), ("mac-linux", "claude_commands"), ("hana-aws", "hana")):
+            for target, repo in (("mac", "hana"), ("mac-linux", "claude_commands")):
                 with self.subTest(target=target), self.assertRaisesRegex(conf.Unusable, "expected 0 or 1"):
                     _ = target_config.lane_limit(registry, target, repo)
 
