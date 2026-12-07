@@ -276,6 +276,7 @@ class GateFolderGuardTests(unittest.TestCase):
         root_prefix, gate_name = gate_key.split(".")
         computed_gate_key = re.compile(
             rf'([\'\"]){root_prefix}\.\{{(\w+)\}}\1[^\n]*\n\s*for \2 in \([^\n]*([\'\"]){gate_name}\3')
+        checkout = Path(__file__).resolve().parents[2]
         # List 542 tip B removes these lines.
         move_worker = {
             ("config/build_folders.conf", f"{gate_key}={memory}"),
@@ -286,8 +287,10 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/disks/cleanup_old_folders.py",
              f'text = conf.read_or_repository("build_folders").value("{gate_key}", str, default="")'),
         }
+        guest_key = f"{gate_key}.mac-linux"
+        folder_settings = conf.settings((checkout / "config/build_folders.conf").read_text(encoding="utf-8"))
         guest_parent = {
-            ("config/build_folders.conf", f"{gate_key}.mac-linux=/build"),
+            ("config/build_folders.conf", f"{guest_key}={folder_settings[guest_key].value}"),
             ("scripts/lib/build_folders.py",
              'f"' + gate_key + '.{target}", Path, recover_invalid=False, host_override=conf.HostOverride.IGNORED)'),
             ("scripts/lib/build_folders.py",
@@ -388,7 +391,6 @@ class GateFolderGuardTests(unittest.TestCase):
         allowed = (move_worker | guest_parent | guest_isolation | removal_isolation | move_fixtures
                    | main_fixtures | memory_mentions | aws_box | chrome_mentions | fixed_folders
                    | word_migration | gate_publication)
-        checkout = Path(__file__).resolve().parents[2]
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
         # The /tune order record names each tuned key with its order number. It reads no root.
         order_record = Path("config/settings-orders.json")
