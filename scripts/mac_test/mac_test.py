@@ -612,18 +612,26 @@ class NoAskingSession:
 NO_ASKING_SESSION = NoAskingSession()
 
 
-def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAskingSession = NO_ASKING_SESSION
-                           ) -> OffOnPurpose | MachineInUse:
-    """Suppress the notice when the switch, a hold, or a block stops new work."""
+def machine_switched_off(target: str) -> bool:
+    """Tell whether the machine switch enabled.<target> is off. It is the one switch for a machine (List 2531).
+
+    Off: the queue sends the machine no work, and no sender messages about it. A read fault counts as on.
+    """
     try:
         with conf.diagnostics(report=False):
             # Recover a missing switch from the live checkout's history.
             registry = replace(conf.read("build_targets"), repository_allowed=False)
-            if not target_config.target_enabled(registry, target,
-                                                missing=conf.UseConfiguredValue.CURRENT, recover_missing=True):
-                return OffOnPurpose(f"enabled.{target}=off")
+            return not target_config.target_enabled(registry, target,
+                                                    missing=conf.UseConfiguredValue.CURRENT, recover_missing=True)
     except ConfigError:
-        pass
+        return False
+
+
+def machine_off_on_purpose(target: str, asking_session: AskingSession | NoAskingSession = NO_ASKING_SESSION
+                           ) -> OffOnPurpose | MachineInUse:
+    """Suppress the notice when the switch, a hold, or a block stops new work."""
+    if machine_switched_off(target):
+        return OffOnPurpose(f"enabled.{target}=off")
     try:
         _ = target_config.configured_ssh_target(target)
     except ConfigError:

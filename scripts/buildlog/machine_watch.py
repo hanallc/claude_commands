@@ -497,20 +497,17 @@ def notice_kind(transport: Transport,
     return NoticeKind.MESSAGE
 
 
-# The Mac held but idle and AWS machine watch rows on the Alerts page (scripts/alerts/registry.py).
-# The Machine down row switches with notices.<machine>.
+# The Machine down, Mac held but idle and AWS machine watch rows on the Alerts page (scripts/alerts/registry.py).
+# The machine switch enabled.<machine> is the one switch per machine: a machine that is off sends nothing.
+MACHINE_DOWN_ALERT = 1
 HELD_IDLE_ALERT = 2
 AWS_ALERT = 66
 
 
 def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | UnreachableMacAlert,
-                since: float, now: float, settings: conf.ConfigRead) -> bool:
-    if machine == "aws" and not switch.allowed(AWS_ALERT):
+                since: float, now: float) -> bool:
+    if not switch.allowed(MACHINE_DOWN_ALERT) or machine == "aws" and not switch.allowed(AWS_ALERT):
         return True
-    if kind is NoticeKind.PUSH and not settings.value(
-            f"notices.{machine}", conf.on_off, default=True, recover_invalid=False,
-            host_override=conf.HostOverride.IGNORED):
-        return False
     if isinstance(cause, UnreachableMacAlert):
         return mac_idle.push_outage(cause.alert, now)
     if kind is NoticeKind.PUSH:
@@ -635,7 +632,7 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
         since = reading.since
     sent = not isinstance(kept, NoSavedNotice) and int(kept["since"]) == int(since) and kept["sent"]
     if not sent and now - since >= notice:
-        sent = send_notice(target.name, kind, reading.cause, since, now, settings)
+        sent = send_notice(target.name, kind, reading.cause, since, now)
     mac_idle.write_record(path, SavedNotice(since=since, sent=sent, kind=kind))
 
 

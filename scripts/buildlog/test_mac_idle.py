@@ -840,7 +840,8 @@ done
                 for now in (1180, push_at, push_at + 60):
                     self.watch(now)
                 run.assert_not_called()
-                notify.assert_called_once()
+                # The machine switch is the one switch: enabled.mac=off sends no message either (List 2531).
+                self.assertEqual(notify.call_count, 1 if signal_name == "block" else 0)
                 saved = mac_idle.read_record(self.paths.state / "alert.json")
                 self.assertEqual((saved["state"], self.pushed()), ("unreachable", False))
                 line = mac_idle_alert.alert_line(self.paths.state / "alert.json", push_at + 60, ZoneInfo("UTC"))

@@ -43,9 +43,7 @@
     "lanes.natedev.hana.gpu_tests": 75,
     "needs.claude-aws.claude_commands": 49,
     "needs.hana-gpu.hana": 75,
-    "needs.hana-gpu.hana.gpu_tests": 75,
-    "notices.mac": 32
-  },
+    "needs.hana-gpu.hana.gpu_tests": 75  },
   "cloud_gate": {
     "cap.trial": 80,
     "enabled": 53,

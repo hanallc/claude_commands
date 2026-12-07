@@ -606,6 +606,9 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             if outage_key(kept) == outage_key(saved):
                 saved["messaged"] = kept["messaged"]
         write_record(paths.state / "alert.json", saved)
+        # The machine switch is the one switch: a Mac that is off gets no message (List 2531).
+        if mac_test.machine_switched_off("mac"):
+            return
         if (saved["state"] not in ("idle", "unreachable")
                 or now - saved["since"] < settings.alert_seconds or not calls):
             return
