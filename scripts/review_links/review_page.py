@@ -799,7 +799,8 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
                          zone: ZoneInfo, sources: ReviewSourceStamps) -> PublishedListRecords:
     """Read the List link targets and the missing keys that open List items use."""
     inputs = ReviewSourceStamps()
-    rows = the_list.display_list_records(include_closed=True, sources=inputs,
+    aliases: dict[Path, list[staff.StaffId]] = {}
+    rows = the_list.display_list_records(include_closed=True, sources=inputs, aliases=aliases,
                                         on_read_error=lambda path, error: inputs.skipped(path, '', error))
     keys = {key for row in rows if row.item.state is not the_list.ItemState.CLOSED
             for key in review_detail_keys(row.item)} - records.keys()
@@ -833,7 +834,7 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
     sources.notices.update(inputs.notices)
     return PublishedListRecords({item.key: item for item in items},
                                 frozenset(inputs.before_read.keys() - inputs.entries.keys()),
-                                item_links.item_link_targets(rows, members))
+                                item_links.item_link_targets(rows, members, folder_aliases=aliases))
 
 
 def build_snapshot(root: Path) -> ReviewSnapshot:
@@ -3077,7 +3078,9 @@ const reviewWaiting=entry=>entry.state==='Waiting' && entry.waitingWhy
  ? '<span class="review-waiting-why">'+escapeText(entry.waitingWhy)+'</span>' : '';
 function reviewCardSummary(entry,titleLimit,icon){
  const node=document.createElement('tbody'),panel=detailId(entry.key);
+ node.tabIndex=-1;
  Object.assign(node.dataset,{listItem:'',key:entry.key,cardId:entry.id,number:entry.id.toLowerCase(),title:entry.title.toLowerCase(),
+  listItemFocus:entry.key,
   owner:entry.owner,sourceOwner:entry.sourceOwner,sourceName:entry.sourceName,state:entry.state,type:entry.type,
   order:entry.order,updated:entry.updated,unreadAnswer:entry.unreadAnswer,parked:'false',
   sortValues:JSON.stringify(entrySortValues(entry))});

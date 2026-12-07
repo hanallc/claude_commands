@@ -2,9 +2,10 @@
 
 import html
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import urlencode
 
@@ -77,17 +78,24 @@ type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
 NO_ITEM_TARGETS: Mapping[int, ItemLinkTarget] = MappingProxyType({})
 
 
-def item_link_targets(rows: Iterable[the_list.ScannedListRow],
-                      members: staff.StaffSnapshot) -> dict[int, ItemLinkTarget]:
+def item_link_targets(rows: Iterable[the_list.ScannedListRow], members: staff.StaffSnapshot, *,
+                      folder_aliases: Mapping[Path, Sequence[staff.StaffId]]) -> dict[int, ItemLinkTarget]:
     """Prefer the main List. Link a number from another folder only when it is unique."""
     keeper = record_store.configured_list_producer(conf.read_or_repository('console'), members)
+    main_keepers: set[staff.StaffId] = set()
+    if keeper is not None:
+        main_keepers.add(keeper.id)
+        for aliases in folder_aliases.values():
+            if keeper.id in aliases:
+                main_keepers.update(aliases)
+                break
     main: dict[int, ItemLinkTarget] = {}
     other: dict[int, ItemLinkTarget] = {}
     ambiguous: set[int] = set()
     for row in rows:
         item = row.item
         target = ItemLinkTarget(row.keeper, item.number, item.title, item.state is the_list.ItemState.CLOSED)
-        if keeper is not None and row.keeper == keeper.id:
+        if row.keeper in main_keepers:
             main[item.number] = target
         elif item.number in other:
             ambiguous.add(item.number)
