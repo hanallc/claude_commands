@@ -27,7 +27,7 @@ from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production import add_unit, demote_showrunner as demote, production_lifecycle, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
 from scripts.production.production_doc import Production, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
-from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account, fixture_member
+from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_session
 from scripts.agents import pane_record, remote, shutdown, stop_resume
 
 
@@ -111,7 +111,6 @@ class DemoteShowrunnerTests(StaffTestCase):
         _ = self.git("init", "--bare", "-q", str(self.root / "origin.git"))
         _ = self.git("remote", "add", "origin", str(self.root / "origin.git"))
         _ = self.worker
-        from scripts.production.staff_test_support import fixture_session
         fixture_session(self.child.current_session, staff.ClaudeBackend())
         self.events = []
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "state"),
@@ -1012,8 +1011,10 @@ class ProfileDemotionTests(unittest.TestCase):
         for direction, stop_at in (("demote", "registry"), ("demote", "staff"), ("restore", "registry"),
                                    ("restore", "staff"), ("demote", "collision"), ("restore", "later edit"),
                                    ("restore", "legacy destination"), ("restore", "no registry change"),
-                                   ("demote", "operator edit"), ("restore", "operator edit")):
+                                   ("demote", "operator edit"), ("restore", "operator edit"),
+                                   ("demote", "session change"), ("restore", "session change")):
             with self.subTest(direction=direction, stop_at=stop_at), self.fixture() as case:
+                session = case.child.current_session
                 names = (case.child_name + "-alpha", case.child_name + "-beta")
                 children = tuple(case.retired_unit(name, "missing-" + name) for name in names)
                 neighbor = fixture_member("showrunner", name=case.child_name + "-neighbor")
@@ -1100,9 +1101,15 @@ class ProfileDemotionTests(unittest.TestCase):
                     self.assertEqual(code, 1, errors)
                     self.assertIn(f"interrupt after {stop_at}", errors)
                     self.assert_group_profile_pending(children, old_keys, new_keys, control)
+                    if stop_at == "session change":
+                        session = staff.native_id(str(uuid4()))
+                        _ = staff.update_current_session(case.child.current_session, session)
+                        case.start.side_effect = None
+                        case.start.return_value = 0
                     self.assertEqual(case.run_command()[0], 0)
                     self.assertEqual(case.run_command()[0], 2)
                     case.start.assert_called_once()
+                    self.assertIn(session, cast(list[str], case.start.call_args.args[0]))
                     self.assert_group_profiles(case, children, new_keys, old_keys, triples, case.parent.id)
                 else:
                     with (mock.patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(case.child.current_session)) as stop,
@@ -1127,12 +1134,22 @@ class ProfileDemotionTests(unittest.TestCase):
                             _ = demote.restore(case.journal())
                         launch.assert_not_called()
                         self.assert_group_profile_pending(children, new_keys, old_keys, control)
+                        if stop_at == "session change":
+                            journal = case.journal().read_bytes()
+                            code, _, errors = case.run_command()
+                            self.assertEqual(code, 2, errors)
+                            self.assertIn(demote.restore_line(case.journal()), errors)
+                            self.assertEqual(case.journal().read_bytes(), journal)
+                            session = staff.native_id(str(uuid4()))
+                            fixture_session(session, staff.ClaudeBackend())
+                            _ = staff.update_current_session(case.child.current_session, session)
                         self.assertEqual(demote.restore(case.journal()), 1)
                         self.assert_group_profiles(case, children, old_keys, new_keys, triples, case.child.id)
                         self.assertEqual(demote.restore(case.journal()), 0)
                         self.assertEqual(launch.call_count, 2)
+                        self.assertIn(session, cast(list[str], launch.call_args.args[6]))
                     self.assert_group_profiles(case, children, old_keys, new_keys, triples, case.child.id)
-                    self.assertEqual(staff.by_id(case.child.id), case.child)
+                    self.assertEqual(staff.by_id(case.child.id), replace(case.child, current_session=session))
                 self.assertEqual(staff.by_id(case.worker.id), case.worker)
                 self.assertEqual(staff.by_id(namesake.id), namesake)
                 saved = registry_rows.values(models.read_text())
@@ -1149,6 +1166,33 @@ class ProfileDemotionTests(unittest.TestCase):
             self.assertEqual(case.run_command()[0], 0)
             self.assertEqual(staff.by_id(child.id), replace(child, parent=staff.ReportsTo(case.parent.id)))
             self.assertEqual(models.read_text(), text)
+
+    def test_promote_unit_keeps_the_named_profile_for_a_test_unit(self) -> None:
+        for named in (True, False):
+            with self.subTest(named=named), self.fixture(named=named) as case:
+                name = f"{case.parent_name}-promoted"
+                candidate = fixture_member("unit", name=name, parent=case.parent.id)
+                worker = fixture_member("worker", name="review", parent=candidate.id)
+                path = models_registry.registry_path()
+                old, new = f"unit.{case.parent_name}/{name}", f"showrunner.{name}"
+                value = "claude:sonnet:medium"
+                text = path.read_text() + f"\n[roles]\n{old}={value}\n"
+                write_text_atomic(path, text)
+                doc = staff.LiveDoc("natedev", case.root / "promoted.md")
+                with case.machine("mac"):
+                    promoted = staff.promote_unit(candidate.id, name=name, parent=case.parent.id, doc=doc)
+                self.assertEqual(promoted, replace(candidate, kind="showrunner", doc=doc, unit_type=staff.NotUnit()))
+                self.assertEqual(staff.by_id(candidate.id), promoted)
+                self.assertEqual(staff.by_id(worker.id), worker)
+                if named:
+                    rows = registry_rows.values(path.read_text())
+                    self.assertEqual(rows["roles", new], value)
+                    self.assertNotIn(("roles", old), rows)
+                    owner = models_registry.resolve_profile_owner("showrunner", candidate.id, staff.snapshot())
+                    profile = models_registry.resolve_owned_profile(owner, models_registry.launch_snapshot())
+                    self.assertEqual((profile.key, profile.triple.value()), (new, value))
+                else:
+                    self.assertEqual(path.read_text(), text)
 
     def assert_group_profile_conflict_retry(self, case: DemoteShowrunnerTests, direction: str,
                                             children: tuple[staff.StaffRow, ...], key: str) -> None:

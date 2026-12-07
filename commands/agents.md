@@ -176,7 +176,7 @@ A retirement refusal keeps both rows and prints the refusal text.
 The migration then continues with the next worker.
 An undecided prefix prints `/agents rename <id> <bare>`.
 A repeated run keeps completed changes and reports only unresolved rows.
-Repeat an interrupted rename to complete its saved move.
+Retry the same command to complete an interrupted rename.
 Show each anomaly and the final output.
 See `docs/as-built/production-rename.md` and `docs/as-built/unit-rename.md`.
 

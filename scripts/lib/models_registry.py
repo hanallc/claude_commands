@@ -427,11 +427,11 @@ def _test_profile_key(key: str) -> bool:
 
 def _require_available_profile(keys: Sequence[str], staff_id: str = "", *, test_member: bool = False,
                                selector: str = "", operation: str = "") -> None:
-    from scripts.production import staff
-
     test_keys = tuple(key for key in keys if _test_profile_key(key))
     if not (test_keys or test_member):
         return
+    from scripts.production import staff
+
     pending = staff.pending_profile_owner(test_keys, staff.StaffId(staff_id), selector, operation=operation)
     if pending:
         raise ProfileChangePending(f"profile change pending for {', '.join(pending)}")
@@ -1231,7 +1231,8 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
 
     last_error = ""
     for attempt in range(3):
-        with local_edit(), waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
+        with local_edit(), ExitStack() as journal_lock:
+            journal = journal_lock.enter_context(waiting_rows.locked_journal(waiting_rows.journal_path()))
             journal.restore(repo, "HEAD")
             base = _git(repo, "rev-parse", "HEAD")
             previous = _git(repo, "show", f"{base}:{REGISTRY_PATH}", strip_output=False)
@@ -1244,6 +1245,8 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
                     return PublishedRegistryUpdate(False, base)
             else:
                 contents = registry_text(path)
+            if local_lock is None:
+                journal_lock.close()
             if not registry_rows.changes(previous, contents):
                 return PublishedRegistryUpdate(False, base)
             commit = _registry_commit(repo, base, registry_rows.space_groups(contents), description)

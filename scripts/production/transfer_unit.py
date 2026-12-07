@@ -30,6 +30,11 @@ def build(from_name: str, given: str, to_name: str) -> UnitTransfer:
     record = staff.snapshot()
     giving = read_production(from_name, record=record)
     receiving = read_production(to_name, record=record)
+    selected = record.by_id(staff.StaffId(given))
+    if (selected is not None and selected.kind == "unit"
+            and (selected.reports_to(giving.owner.id) or selected.reports_to(receiving.owner.id))
+            and all(is_test_role(row.name) for row in (selected, giving.owner, receiving.owner))):
+        return UnitTransfer(selected, receiving.owner, receiving, selected.name)
     found = staff_sources.member(staff_sources.UnitMember(giving.name, given), record)
     if isinstance(found, staff_sources.NoSuchMember):
         found = staff_sources.member(staff_sources.UnitMember(receiving.name, given), record)
@@ -52,22 +57,23 @@ def _test_transfer_parents(from_name: str, to_name: str, record: staff.StaffSnap
 
 
 def apply(from_name: str, unit: str, to_name: str) -> UnitTransfer:
-    selectors = None
-    if is_test_role(unit):
-        record = staff.snapshot()
-        parents = _test_transfer_parents(from_name, to_name, record)
-        recovered = None if parents is None else staff.recover_profile_transfer(parents[0].id, unit, parents[1].id)
-        if recovered is None:
-            with staff.supplied_snapshot(record):
-                request = build(from_name, unit, to_name)
-        else:
-            assert parents is not None
-            receiving = parents[1]
-            request = UnitTransfer(recovered.member, receiving, read_production(receiving), recovered.member.name)
-        if parents is not None and is_test_role(request.member.name):
-            selectors = parents[0].id, request.member.id, request.parent.id
+    record = staff.snapshot()
+    selected = record.by_id(staff.StaffId(unit))
+    name = selected.name if selected is not None and selected.kind == "unit" else unit
+    parents = _test_transfer_parents(from_name, to_name, record) if is_test_role(name) else None
+    recovered = None if parents is None else staff.recover_profile_transfer(parents[0].id, unit, parents[1].id)
+    if recovered is None:
+        with staff.supplied_snapshot(record):
+            request = build(from_name, unit, to_name)
     else:
-        request = build(from_name, unit, to_name)
+        assert parents is not None
+        receiving = parents[1]
+        request = UnitTransfer(recovered.member, receiving, read_production(receiving), recovered.member.name)
+    if parents is None and is_test_role(request.member.name):
+        parents = _test_transfer_parents(from_name, to_name, record)
+    selectors = None
+    if parents is not None and is_test_role(request.member.name):
+        selectors = parents[0].id, request.member.id, request.parent.id
     with staff.row_operation(str(request.member.id)):
         saved = staff.recover_profile_transfer(*selectors) if selectors is not None else None
         changed = saved is None and request.member.parent != staff.ReportsTo(request.parent.id)
@@ -83,8 +89,6 @@ def apply(from_name: str, unit: str, to_name: str) -> UnitTransfer:
         notified = saved is not None and saved.notice == staff.ProfileNoticeState.ACCEPTED
         notify = changed if saved is None else not notified
         if notify:
-            if saved is not None and saved.notice == staff.ProfileNoticeState.UNSENT:
-                staff.record_profile_transfer_delivery(saved.operation, staff.ProfileNoticeState.STARTED)
             delivery = {"delivery_id": f"profile-transfer:{saved.operation}"} if saved is not None else {}
             notice = showrunners.send_to_address(
                 str(request.member.id), f"transfer:{request.member.id}:{request.parent.id}",

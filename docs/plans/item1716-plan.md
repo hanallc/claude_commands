@@ -137,6 +137,13 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 8. Run `agents rename 'ops#1=on' 'ops=2#on'`. Verify the old encoded showrunner and child keys disappear on disk. Resolve the new keys in a fresh process. Keep a literal percent-escape namesake separate.
 9. Interrupt `transfer_unit.py apply GIVING UNIT RECEIVING` after registry publication and after the parent write. Retry through `apply` and `verify`. Require the new parent key, original triple, one live unit and one notice. Prove the next launch follows the destination row. Test a destination collision, a foreign namesake and the existing parent-only case.
 10. Demote a showrunner with no override and two eligible retired units with different qualified triples. Use the normal demotion command. In the restore case, fail the unit restart and run the printed restore command. In each direction, interrupt after registry publication and after the staff write, before receipt completion. Check pending reads before recovery. Retry twice. From a fresh process, resolve both children by staff ID. Require the expected parents, original triples and no stale keys. Preserve a foreign namesake and the workers’ parents. Reject a collision on the second child before moving either child.
+11. Keep these refusals. Each protects a saved operation.
+    - `run rename on <machine>`: a showrunner rename runs on the document host, for the document checks and log cleanup. A unit rename runs on the worktree host, for the folders and branch.
+    - `restore is pending`: a demotion does not start while a restore journal is open.
+    - `ambiguous profile`: a registry row stays in place until its owner is known.
+    - `multiple pending renames`: recovery does not select one of two open receipts.
+    A resume, restart or native session change is never refused during an open receipt.
+12. Two races stay open after this phase. A launch during a rename publication can read the role default; wednesday phase 5 closes it with the launch read of the named row. A `set_model` write on the Mac during a rename can leave a second row; Phase 8 closes it when it rejects stale writes against earlier revisions.
 
 **Files:**
 
@@ -360,7 +367,9 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 3. Replace role syntax throughout command parsing, status, help, examples and maintained guides. Use `agents set-model` for role edits and the current CLI settings for CLI choices. Use the resolved worker key for new Claude pass records and missing-effort diagnostics. See `scripts/direct/assign_claude.py:224` and `scripts/direct/test_assign_claude_effort.py:25`. Keep catalog and tier operations. Regenerate installed skills from the command sources. Keep historical work receipts readable.
 4. Delete fixtures and positive tests used only by the old reader. Convert fixtures shared with other tests to the new form. Use short invalid strings inside the refusal test. The shared loader and its old sample are at `scripts/lib/test_models_registry.py:30,107`. Retain coverage for the same launch, family, effort, tier and publication behaviors. Write `worker.implement` as `--called-task` in all three verification fixtures. Preserve the `impl` pass kind and existing wait and history checks.
 5. Test an old-only file and a mixed file through the Python reader, shell resolver and public command. Require a nonzero exit naming the file, rejected section and required `[roles]` form. For example, report `models.conf: obsolete section [production.claude]. Use [roles]`. Verify zero writes, publication, launches and sends. Then test a valid new file through the same entries.
-6. Deploy only the reader, callers and generated instructions. Compare the live hashes immediately before and after deployment on each machine. Preserve the current profiles and any later valid publication. Use only test staff for live probes. If a probe fails, restore the compatible executable against the migrated configuration. Verify pugsley phase 4’s two cutover receipts before deployment. Preserve its completed job evidence. Repeat the edit and completion hook checks in private fixtures.
+6. Remove completed profile operation receipts from the `staff.json-profiles` folder and the demotion journals they link. Keep open receipts. Test that recovery still finds an open receipt after the cleanup.
+7. Reject a `set_model` write on the Mac whose base revision is earlier than a rename publication. Test a rename and a Mac `set_model` edit on the same row, and require one row.
+8. Deploy only the reader, callers and generated instructions. Compare the live hashes immediately before and after deployment on each machine. Preserve the current profiles and any later valid publication. Use only test staff for live probes. If a probe fails, restore the compatible executable against the migrated configuration. Verify pugsley phase 4’s two cutover receipts before deployment. Preserve its completed job evidence. Repeat the edit and completion hook checks in private fixtures.
 
 **Files:**
 
@@ -452,6 +461,8 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 - `scripts/production/add_showrunner.py` — remove the old role lookup or edit.
 - `scripts/production/add_unit.py` — remove the old role lookup or edit.
 - `scripts/production/add_unit_test_support.py` — convert the test setup or assertion.
+- `scripts/production/demote_showrunner.py` — remove the demotion journals that completed receipts link.
+- `scripts/production/staff.py` — remove completed profile operation receipts.
 - `scripts/production/test_add_unit.py` — convert the test setup or assertion.
 - `scripts/production/test_add_unit_accounts.py` — convert the test setup or assertion.
 - `scripts/production/test_unit_effort.py` — convert the test setup or assertion.

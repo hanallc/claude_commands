@@ -181,8 +181,12 @@ def move_questions(request: Demotion) -> None:
 
 
 def launch(request: Demotion) -> int:
-    session = request.claude.session_id
-    match live_session(session, staff.snapshot()):
+    from scripts.production.development_roles import is_test_role
+
+    record = staff.snapshot()
+    row = record.by_id(request.child.owner.id) if is_test_role(request.child.name) else None
+    session = row.current_session if row is not None else request.claude.session_id
+    match live_session(session, record):
         case unit_lookup.ProvedAbsentUnit():
             flag = "--resume"
         case unit_lookup.ProvedLiveUnit(owner=unit_lookup.LabeledSession(claude=unit_lookup.LiveClaude())):
@@ -219,25 +223,29 @@ def restore(path: Path) -> int:
     with staff.operation():
         from scripts.production.development_roles import is_test_role
 
-        test_group = is_test_role(source.name) and staff.test_director_group(
+        test_group = bool(profile_operation) or is_test_role(source.name) and staff.test_director_group(
             staff.authority_snapshot(), source, source.parent.id, children)
-        if profile_operation and not test_group:
-            raise staff.StaffRefused(f"{source.id}: the saved test director group changed")
+        session = source.current_session
         if test_group:
             _ = staff.restore_profile_directors(profile_operation, source, children, validate_only=True)
-        result = stop_resume.stop(source.current_session)
+            member = staff.authority_snapshot().by_id(source.id)
+            if member is not None:
+                session = member.current_session
+        result = stop_resume.stop(session)
         if not isinstance(result, (stop_resume.Stopped, stop_resume.NotRunning)):
             return 1
         if test_group:
             fields["profile_restore_started"] = True
             save(path, fields, saved_step(fields))
-            _ = staff.restore_profile_directors(profile_operation, source, children)
+            session = staff.restore_profile_directors(profile_operation, source, children).current_session
         else:
             _ = staff.change_director(source.id, staff.ShowrunnerRole(source.name, source.parent.id, source.doc,
                                                                      source.showrunner_log))
             for identity in children:
                 _ = staff.move(identity, staff.ReportsTo(source.id))
         entry = pane_record.resume_launch(cast(pane_launch.PaneLaunch, fields["launch"]))
+        if test_group:
+            entry["session_id"] = session
         from scripts.agents import member_launch
 
         configured = member_launch.configured_launch(source.id)
@@ -357,6 +365,8 @@ def _main(argv: list[str]) -> int:
     if path.exists():
         add_unit.require_merge_branch(parent)
         fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+        if fields.get("profile_restore_started"):
+            raise Refusal(f"{name}: restore is pending. Run {restore_line(path)}")
         if saved_step(fields) == Step.PLACED:
             source = staff.StaffRow.from_json(fields["source"])
             row = record.by_id(source.id)
@@ -364,8 +374,6 @@ def _main(argv: list[str]) -> int:
                 path.unlink()
                 fields = {}
     if fields:
-        if fields.get("profile_restore_started"):
-            raise Refusal(f"{name}: restore is pending. Run {restore_line(path)}")
         saved_branch = fields.get("parent_branch", parent.merge_branch)
         if saved_branch != parent.merge_branch:
             raise Refusal(f"{parent.checkout}: the pending demotion requires branch {saved_branch}")

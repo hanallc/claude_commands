@@ -3871,7 +3871,6 @@ ProfileStage = ProfilePrepared | ProfilePublished | ProfileComplete | ProfileRej
 
 class ProfileNoticeState(StrEnum):
     UNSENT = "unsent"
-    STARTED = "started"
     ACCEPTED = "accepted"
     PLACED = "placed"
 
@@ -4025,14 +4024,13 @@ class ProfileOperationReceipt:
                 stage = ProfileRejected(str(fields["rejection"]))
             case _:
                 raise ValueError("invalid profile stage")
-        notice = ProfileNoticeState.PLACED if fields.get("transfer_reconciled") is True else (
-            ProfileNoticeState.ACCEPTED if fields.get("transfer_notified") is True else ProfileNoticeState.UNSENT)
+        notice = fields.get("notice", ProfileNoticeState.UNSENT)
         return cls(str(fields["identity"]), destination, members, parents, str(fields["staff_revision"]),
                    Path(str(fields["registry"])), str(fields["registry_revision"]),
                    tuple(ProfileRowTransition(section, key, profile_row_presence(before), profile_row_presence(after))
                          for section, key, before, after in
                          cast(list[tuple[str, str, str | None, str | None]], fields["profiles"])),
-                   stage, ProfileNoticeState(str(fields.get("notice", notice))))
+                   stage, ProfileNoticeState.UNSENT if notice == "started" else ProfileNoticeState(str(notice)))
 
 
 def _profile_receipt_directory() -> Path:
@@ -4111,10 +4109,10 @@ def pending_profile_owner(keys: Sequence[str], identity: StaffId, selector: str 
 
 
 def _profile_staff_fields(row: StaffRow) -> StaffRow:
-    """Keep the fields that can change the owner or its profile address."""
-    return StaffRow(row.id, row.kind, row.name, row.parent, current_session=row.current_session, worktree=row.worktree,
+    """Compare profile ownership by staff ID. Ignore native session changes."""
+    return StaffRow(row.id, row.kind, row.name, row.parent, current_session=row.id, worktree=row.worktree,
                     doc=row.doc, showrunner_log=row.showrunner_log, unit_type=row.unit_type,
-                    former_names=row.former_names, ownership=row.ownership)
+                    former_names=row.former_names)
 
 
 def _profile_staff_revision(rows: Sequence[StaffRow]) -> str:
@@ -4139,6 +4137,7 @@ def _require_unfenced_staff(previous: Sequence[StaffRow], proposed: Sequence[Sta
     changed = {row.id: row for row in proposed}
     if not any((before := current.get(identity)) != (after := changed.get(identity))
                and any(row is not None and is_test_role(row.name) for row in (before, after))
+               and (before is None or after is None or _profile_staff_fields(before) != _profile_staff_fields(after))
                for identity in current.keys() | changed.keys()):
         return
     for receipt in _profile_receipts():
@@ -4475,19 +4474,19 @@ def recover_profile_transfer(giving: StaffId, unit: str, receiving: StaffId) -> 
                 or receipt.notice == ProfileNoticeState.PLACED or original.parent != ReportsTo(giving)
                 or original.kind != "unit" or unit not in (original.id, *original.current_and_former_names)):
             continue
+        if isinstance(receipt.stage, ProfileComplete) and not _profile_state(record.all_rows, receipt, after=True):
+            continue
         member = record.by_id(original.id)
         if member is not None and is_test_role(member.name):
             matches.append(receipt)
     if not matches:
         return None
     receipt = max(matches, key=lambda item: _profile_receipt_path(item.identity).stat().st_mtime_ns)
-    if isinstance(receipt.stage, ProfileComplete):
-        _require_profile_state(record.all_rows, receipt, after=True)
     return TransferProfileRecovery(_recover_profile_operation(receipt), receipt.identity, receipt.notice)
 
 
 def record_profile_transfer_delivery(operation: str, state: ProfileNoticeState) -> None:
-    """Record a transfer notice attempt, acceptance, or placement."""
+    """Record transfer notice acceptance or placement."""
     if not is_owner():
         _ = _remote(["profile-operation", "transfer-delivery"], input_text=json.dumps([operation, state]))
         return
@@ -4608,19 +4607,20 @@ def _plan_legacy_test_restore(original: StaffSnapshot, source: StaffRow,
         return original, head
     ids = (source.id, *children)
     if (head.kind != "unit" or head.name != source.name or head.parent != source.parent
-            or head.current_session != source.current_session or head.ownership != source.ownership
             or _profile_children(original.rows, source.id)
             or any((child := original.by_id(identity)) is None or child.kind not in ("unit", "showrunner")
                    or child.parent != source.parent for identity in children)):
         raise StaffRefused(f"legacy demotion ownership changed: {', '.join(ids)}")
-    desired = StaffSnapshot(tuple(source if row.id == source.id else replace(row, parent=ReportsTo(source.id))
+    restored = replace(head, kind=source.kind, worktree=source.worktree, doc=source.doc,
+                       showrunner_log=source.showrunner_log, unit_type=source.unit_type)
+    desired = StaffSnapshot(tuple(restored if row.id == source.id else replace(row, parent=ReportsTo(source.id))
                                   if row.id in children else row for row in original.all_rows))
     values = registry_rows.values(_profile_registry().registry_text())
     for member in _profile_member_changes(original, desired, ids):
         keys = set(member.old_keys).symmetric_difference(member.new_keys)
         if any((section, key) in values for key in keys for section in ("roles", "role_service_tiers")):
             raise StaffRefused(f"legacy journal cannot prove the ownership of the profile rows for {', '.join(ids)}")
-    return desired, source
+    return desired, restored
 
 
 def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *,
@@ -4635,10 +4635,10 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *
                             "--machine", location.machine, "--path", str(location.path)]
         if isinstance(destination, UnitRole):
             arguments.extend(("--unit-type", destination.unit_type))
+            if profile_operation:
+                arguments.extend((f"--profile-id={profile_operation}", f"--profile-children={','.join(profile_children)}"))
         elif isinstance(destination.log, ShowrunnerLog):
             arguments.append(f"--showrunner-log={destination.log.path.as_posix()}")
-        if profile_operation:
-            arguments.extend((f"--profile-id={profile_operation}", f"--profile-children={','.join(profile_children)}"))
         return _remote_row(arguments)
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, identity)
@@ -6167,9 +6167,9 @@ def _parser() -> argparse.ArgumentParser:
         _ = director.add_argument("--machine", required=True)
         _ = director.add_argument("--path", required=True)
         _ = director.add_argument("--json", action="store_true")
-        _ = director.add_argument("--profile-id", default="", help=argparse.SUPPRESS)
-        _ = director.add_argument("--profile-children", default="", help=argparse.SUPPRESS)
         if command == "demote-showrunner":
+            _ = director.add_argument("--profile-id", default="", help=argparse.SUPPRESS)
+            _ = director.add_argument("--profile-children", default="", help=argparse.SUPPRESS)
             _ = director.add_argument("--unit-type", choices=UNIT_TYPES, default="direct")
         else:
             _ = director.add_argument("--showrunner-log", default="")
@@ -6391,8 +6391,7 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         assert arguments.parent is not None
         return change_director(StaffId(arguments.target),
                                ShowrunnerRole(arguments.name, StaffId(arguments.parent),
-                                              LiveDoc(arguments.machine, Path(arguments.path)), arguments.log_binding()),
-                               profile_operation=arguments.profile_id)
+                                              LiveDoc(arguments.machine, Path(arguments.path)), arguments.log_binding()))
     if arguments.verb == "demote-showrunner":
         assert arguments.parent is not None
         return change_director(StaffId(arguments.target), UnitRole(arguments.name, StaffId(arguments.parent),

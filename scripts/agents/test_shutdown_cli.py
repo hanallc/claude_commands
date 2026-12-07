@@ -20,6 +20,7 @@ import unittest
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import datetime, timezone
 from functools import cached_property
 from enum import Enum
 from pathlib import Path
@@ -29,7 +30,7 @@ from unittest import mock
 from scripts.accounts import accounts
 from scripts.lib.state_home_test_support import isolate_state_home
 from scripts.herdr import herdr_types
-from scripts.agents import set_model, shutdown_record, status_entry, test_stop_resume, worker_lifecycle
+from scripts.agents import code_mode, set_model, shutdown_record, status_entry, test_stop_resume, worker_lifecycle
 from scripts.build_queue import admission_records
 from scripts.direct import progress_history
 from scripts.copies import copies
@@ -5147,6 +5148,7 @@ print(json.dumps(profiles))
         self.assertEqual(self.registry.read_bytes(), before)
 
     def test_showrunner_rename_recovers_the_profile_and_log_after_a_staff_write_failure(self) -> None:
+        _ = write_config_fixture(self.registry.parent / "machines.conf")
         checkout = self.root / "checkout"
         checkout.mkdir()
         _ = subprocess.run(["git", "init", "-q"], cwd=checkout, check=True, timeout=TEST_HANG_GUARD_SECS)
@@ -5156,6 +5158,8 @@ print(json.dumps(profiles))
         old, new = self.prefix + "log-source", self.prefix + "log-target"
         owner = fixture_member("showrunner", name=old, doc=staff.LiveDoc("natedev", document),
                                showrunner_log=staff.ShowrunnerLog(Path(log.name)))
+        owner = staff.publish_owner(owner, owner.current_session, "claude", "natedev",
+                                    started_at=datetime.now(timezone.utc))
         control = fixture_member("showrunner", name="control-old")
         _ = write_registry(self.registry, {"roles": {
             f"showrunner.{old}": "claude:opus:high", "showrunner.control-old": "claude:haiku:low",
@@ -5202,6 +5206,15 @@ print(json.dumps(profiles))
         self.assertEqual(staff.by_id(owner.id), owner)
         self.assertIn(f"showrunner.{new}=claude:opus:high", self.registry.read_text(encoding="utf-8"))
         self.assertEqual({path: path.read_text() for path in review_lists.glob("*.md")}, review_lists_before)
+        session = staff.native_id(fixture_runtime_id(self.prefix + "resumed-showrunner"))
+        home = self.root / "claude-home"
+        opening = stop_resume.code_mode_opening(owner, staff.snapshot(), checkout, home,
+                                                code_mode.CodeModeSwitch(home / "old.jsonl"))
+        _ = opening.before_prompt(herdr.SessionTranscript(home, session))
+        resumed = staff.by_id(owner.id)
+        assert resumed is not None and isinstance(owner.ownership, staff.RecordedOwnership)
+        self.assertEqual(resumed.current_session, session)
+        self.assertEqual(resumed.ownership, staff.RecordedOwnership(owner.ownership.generation + 1, "claude", "natedev"))
         with mock.patch.object(change_review, "rename_list", side_effect=OSError("interrupted the review rename")):
             interrupted = self.invoke_rename(old, new)
         self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout)
@@ -5210,6 +5223,10 @@ print(json.dumps(profiles))
         self.assertEqual(change_review.list_file(old).read_text(), review_lists_before[change_review.list_file(old)])
         result = self.invoke_rename(owner.id, new)
         self.assertEqual(result.returncode, 0, result.stderr)
+        renamed = staff.by_id(owner.id)
+        assert renamed is not None
+        self.assertEqual((renamed.name, renamed.current_session, renamed.ownership, renamed.home),
+                         (new, session, resumed.ownership, staff.SessionHome(home)))
         for previous, target in ((old, new), (control.name, "control-new")):
             result = self.invoke_rename(previous, target)
             self.assertEqual(result.returncode, 0, result.stderr)
