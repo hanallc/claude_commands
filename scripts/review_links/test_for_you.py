@@ -26,10 +26,10 @@ from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStor
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib import atomic_file
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import staff, update_registration
+from scripts.production import staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.rebuild import need
-from scripts.review_links import change_browser, change_page, console, for_you, for_you_page, review_items, review_page, staff_names
+from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, for_you_page, page_frame, review_items, review_page, staff_names
 from scripts.statusline import for_you_count, rebuild_row
 from scripts.whoami import github_unlock
 
@@ -77,6 +77,7 @@ class ForYouTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.store.folder),
                                                "REBUILD_NEEDS_DIR": str(self.root / "needs"),
                                                "SHOWRUNNER_STATE_DIR": str(self.root / "production"),
+                                               "STAFF_FILE": str(self.root / "staff.json"),
                                                "NOTIFY_STATE_DIR": str(self.root / "notify"),
                                                "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
                                                "CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}))
@@ -86,39 +87,74 @@ class ForYouTests(unittest.TestCase):
         _ = self.enterContext(patch("scripts.accounts.accounts.role_colors", return_value={}))
         _ = self.enterContext(patch("subprocess.run", side_effect=AssertionError("The reader executed a command.")))
 
+    def file_refusal(self, unit: staff.StaffRow, now: datetime) -> update_registration.QuestionRecord:
+        draft = update_registration.RefusalQuestion(
+            f"{unit.id}/session/reset", "it cannot move the file", "mv old new", "The permission check refused the command.",
+            "The archive needs the file.", (("Move it", "The archive gets the file."), ("Keep it", "The file stays here.")))
+        return update_registration.file_refusal_question(unit, now, draft)
+
     def test_refusal_question_supplies_the_link_until_it_closes(self) -> None:
         owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("owner")), "showrunner", "release", staff.StaffRoot(),
                                current_session=staff.StaffId(fixture_runtime_id("owner-session")))
         unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("unit")), "unit", "report", staff.ReportsTo(owner.id),
                               current_session=staff.StaffId(fixture_runtime_id("unit-session")),
                               unit_type=staff.UnitDetails("direct"))
-        members = staff.StaffSnapshot((owner, unit))
+        keeper = staff.StaffRow(staff.StaffId(fixture_runtime_id("keeper")), "producer", "keeper", staff.StaffRoot(),
+                                current_session=staff.StaffId(fixture_runtime_id("keeper-session")))
+        members = staff.StaffSnapshot((owner, unit, keeper))
+        _ = write_config_fixture(self.root / "console.conf", f"page.list.owner={keeper.id}\n")
+        staff_file = self.root / "staff.json"
+        _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [member.to_json() for member in members.rows]}))
         now = datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles"))
-        saved = update_registration.file_refusal_question(
-            owner, unit, now, {f"{unit.id}/{unit.current_session}/reset": "Bash git reset --hard"}, ready=True)
-        question = saved.open_question
-        assert isinstance(question, update_registration.QuestionRecord)
+        with (patch.object(staff, "snapshot", return_value=members),
+              patch.object(answer_sources, "file_saved_question")):
+            old = self.file_refusal(unit, now)
+        waiting = for_you.read(self.config, members=members, include_running_revision=False)
+        self.assertEqual(waiting.open_count, for_you.KnownOpenCount(1))
+        self.assertEqual(waiting.unavailable, ())
+        markup = for_you_page._render(waiting, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
+        self.assertIn('data-count="1" data-count-confirmed', markup)
+        self.assertIn('The Studio question is not ready.', markup)
+        self.assertIn('data-for-you-partial role="status" hidden', markup)
+        self.assertIn('data-for-you-sources role="status" hidden', markup)
+        with patch.object(staff, "snapshot", return_value=members):
+            question = self.file_refusal(unit, now)
+        self.assertEqual(question, old)
         snapshot = for_you.read(self.config, members=members, include_running_revision=False)
         row, = snapshot.open_rows
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
-        self.assertIn(question.path.name, row.question_href)
+        self.assertEqual(row.key, review_items.question_record_key(question))
+        route = the_list.exchange_reservation(row.key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        self.assertEqual(row.question_href, page_frame.STUDIO_PAGE_PATH
+                         + page_frame.list_item_fragment(route.destination.keeper, route.destination.number, only_item=True))
         self.assertEqual(self.store.list(), ())
         with self.assertRaisesRegex(ValueError, "Answer the question"):
             for_you.clear_card(row.clear_id)
-        update_registration.write_question_record(replace(question, status="closed"))
+        with patch.object(staff, "snapshot", return_value=members):
+            self.assertIs(update_registration.close_refusal_questions(unit, now),
+                          update_registration.RefusalQuestionClose.CLOSED)
         self.assertEqual(for_you.read(self.config, members=members, include_running_revision=False).open_rows, ())
+        item = the_list.load(route.destination.keeper, f"L{route.destination.number}")
+        self.assertIs(item.state, the_list.ItemState.CLOSED)
 
     def test_unreadable_refusal_source_marks_the_badge_partial(self) -> None:
         owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("review-owner")), "showrunner", "release",
-                               staff.StaffRoot(), current_session=staff.StaffId(""))
+                               staff.StaffRoot(), current_session=staff.StaffId(fixture_runtime_id("review-owner-session")))
         unit = staff.StaffRow(staff.StaffId(fixture_runtime_id("review-unit")), "unit", "report",
-                              staff.ReportsTo(owner.id), current_session=staff.StaffId(""),
+                              staff.ReportsTo(owner.id), current_session=staff.StaffId(fixture_runtime_id("review-unit-session")),
                               unit_type=staff.UnitDetails("direct"))
-        saved = update_registration.file_refusal_question(
-            owner, unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")),
-            {f"{unit.id}/session/reset": "- The permission check refused the tool."}, ready=True)
-        question = saved.open_question
-        assert isinstance(question, update_registration.QuestionRecord)
+        keeper = staff.StaffRow(staff.StaffId(fixture_runtime_id("keeper")), "producer", "keeper", staff.StaffRoot(),
+                                current_session=staff.StaffId(fixture_runtime_id("keeper-session")))
+        members = staff.StaffSnapshot((owner, unit, keeper))
+        _ = write_config_fixture(self.root / "console.conf", f"page.list.owner={keeper.id}\n")
+        staff_file = self.root / "staff.json"
+        _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [member.to_json() for member in members.rows]}))
+        with patch.object(staff, "snapshot", return_value=members):
+            question = self.file_refusal(unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
         unreadable = question.path.parent.parent.parent / "second-owner" / "questions"
         unreadable.mkdir(parents=True)
         damaged = unreadable / "question-second-refusal-damaged.md"
@@ -139,9 +175,11 @@ class ForYouTests(unittest.TestCase):
         for target, method, failure in ((Path, "iterdir", entries),
                                         (update_registration, "read_question_record", read_record)):
             with self.subTest(method=method), patch.object(target, method, autospec=True, side_effect=failure):
-                snapshot = for_you.read(self.config, members=staff.StaffSnapshot((owner, unit)))
+                snapshot = for_you.read(self.config, members=members)
                 row, = snapshot.open_rows
-                self.assertIn(question.path.name, row.question_href)
+                self.assertEqual(row.key, key)
+                self.assertEqual(row.question_href, page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+                    route.destination.keeper, route.destination.number, only_item=True))
                 self.assertEqual(snapshot.open_count, for_you.PartialOpenCount(
                     1, (for_you.ForYouCountPart.REFUSAL_QUESTIONS,)))
                 markup = for_you_page._render(snapshot, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]

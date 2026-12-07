@@ -3796,17 +3796,37 @@ class ActionTest(unittest.TestCase):
                 self.assertEqual(code, 0, errors)
                 self.assertIn("Keep the icons visible", self.path.read_text())
 
-    def test_change_add_refusals_use_the_request_id_and_keep_the_review_key(self) -> None:
+    def test_change_add_accepts_a_repeat_after_model_feedback(self) -> None:
+        command = ("add", "--production", DOC, "--list", str(self.path), "--image", fixture_image(),
+                   "--change", "Keep the icons visible", "--see", "Both icons stay visible.")
+        check = "Open the panel."
+        refused = review.QuestionReviewFailed("", ("Name the panel.",))
+        with mock.patch.object(review, "review_question", return_value=refused) as reader:
+            for retry in (check, "Open the layout panel."):
+                with self.subTest(retry=retry):
+                    original = self.path.read_bytes()
+                    reader.reset_mock()
+                    code, _, errors = run(*command, "--check", check)
+                    self.assertEqual(code, 1)
+                    self.assertIn("Name the panel.", errors)
+                    self.assertEqual(self.path.read_bytes(), original)
+                    code, output, errors = run(*command, "--check", retry)
+                    self.assertEqual(code, 0, errors)
+                    reader.assert_called_once()
+                    row = next(row for row in change_review.pending(self.path) if row["#"] == output.strip())
+                    self.assertIn(retry, row[change_review.CHECK])
+
+    def test_change_add_refusals_use_the_explicit_request_id_and_keep_the_review_key(self) -> None:
         command = ("add", "--production", DOC, "--list", str(self.path),
                    "--change", "Keep the icons visible", "--see", "Both icons stay visible.")
         original = self.path.read_bytes()
         refused = review.QuestionReviewFailed("", ("Name the panel.",))
         with mock.patch.object(review, "review_question", return_value=refused) as reader:
-            code, _, errors = run_with_image(*command, "--check", "Open the panel.")
+            request = "a" * 32
+            code, _, errors = run_with_image(*command, "--check", "Open the panel.", "--request-id", request)
             self.assertEqual(code, 1)
             self.assertIn("Name the panel.", errors)
-            request = errors.partition("--request-id ")[2].split(".", 1)[0]
-            self.assertRegex(request, r"^[0-9a-f]{32}$")
+            self.assertIn(f"Repeat the add with --request-id {request}.", errors)
             other = "1" * 32
             code, _, errors = run_with_image(*command, "--check", "Open the other panel.", "--request-id", other)
             self.assertEqual(code, 1)

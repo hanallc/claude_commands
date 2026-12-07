@@ -2655,7 +2655,7 @@ expiry_timeout_s=30
 gpu_size_trial_lifetime_minutes=60
 """)
         override_fixture_settings(conf.path('build_targets'), 'cap.hana-gpu.hana.gpu_tests=0.98')
-        override_fixture_settings(conf.path('hana_aws'), '# range: 0.001..\ngp3_usd_per_gib_month=0.08\n')
+        override_fixture_settings(conf.path('cloud_gate'), '# range: 0.001..\ngpu_size_trial_gp3_usd_per_gib_month=0.08\n')
         self.costs({'ipv4_usd_per_month': '3.65'})
         candidates = conf.read('cloud_gate').words('spot_candidate_regions')
         region = candidates[0]

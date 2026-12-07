@@ -24,7 +24,7 @@ from scripts.notify.user_action import NoActionRequired
 from scripts.direct.assign_launcher_test_support import backend_fixture_command
 from scripts.direct import test_claude_worker
 from scripts.accounts import accounts
-from scripts.lib import nix_env
+from scripts.lib import nix_env, session_folder
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
 from scripts.production.production_doc import Production
@@ -283,6 +283,7 @@ class ShellLaunchTests(NixFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        self.env[session_folder.ROOT_ENV] = str(self.root / "session")
         self.scripts = copy_helpers(self.home, *VERIFY_HELPERS, "scripts/accounts", "scripts/maintenance",
                                     "scripts/astra", "scripts/usage", "scripts/cli_agent", "scripts/make_a_worktree")
         _ = (self.scripts / "agents/claude_account.sh").write_text('claude_launch_environment() { return 0; }\n')

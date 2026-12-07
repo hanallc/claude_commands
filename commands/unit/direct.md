@@ -172,8 +172,7 @@ Other prompts carry the Three Gods and Type Design Contract under <WritePromptCo
 <CoreContract>
 - Never modify unrelated files. The unit director creates a separate worktree with `worktrees.py make <repo word> <unit> <short-name>`.
   The unit's staff row keeps its home worktree. The run record keeps the worker's checkout.
-  When the work ends, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>`.
-  Send the reported paths to the showrunner as a removal list.
+  When the merge notice says the work is on main, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` (<PhaseEnd/> step 5).
   In the home worktree, create only the branch that <PushCheckpoint/> pushes.
   Never switch to an existing branch.
 - The unit director does not write implementation code unless the user explicitly asks.
@@ -256,10 +255,11 @@ The closed list:
   question being asked.
 - **blocked** — Stop for a structural checkpoint block, a refused action or
   a launch failure after <WorkerLaunchFailure/>'s retry.
-  File a For you question at once when a refused action stops work.
-  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file`.
-  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when you solve the refusal another way.
-  Use `pending` in place of `file` to show the refusal IDs.
+  Use `~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+  Use `resumed --all` when all work continues.
+  File a For you question when a refusal stops work and you need Nate.
+  Run `~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
   With no showrunner, report the action if auto mode refused it.

@@ -166,6 +166,7 @@ class AdmissionTiming:
     """The timing limits control admission starts and estimate updates."""
     recovery_start_seconds: int
     estimate_refresh_seconds: int
+    # Installed clients decode this name from the snapshot; the config key is next_step_gap_seconds.
     slot_gap_seconds: int
     fresh_test_seconds: float
 
@@ -2283,8 +2284,10 @@ def read_memory_config(*, report: bool = True,
 
         try:
             running_interval = number("running_pass_seconds")
-            timing = AdmissionTiming(*(whole(key) for key in (
-                "recovery_start_seconds", "estimate_refresh_seconds", "slot_gap_seconds")), fresh_test_seconds=running_interval)
+            timing = AdmissionTiming(
+                recovery_start_seconds=whole("recovery_start_seconds"),
+                estimate_refresh_seconds=whole("estimate_refresh_seconds"),
+                slot_gap_seconds=whole("next_step_gap_seconds"), fresh_test_seconds=running_interval)
             pressure = PressurePolicy(*(number(key) for key in (
                 "full_pressure_limit", "some_pressure_limit")))
             kinds = {key.removeprefix("peak_hold_seconds."): whole(key)

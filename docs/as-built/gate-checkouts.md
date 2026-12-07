@@ -401,13 +401,8 @@ The guard counts these processes as outside every worktree.
 Other scan failures let worktree creation proceed.
 It skips the main checkout, staff home worktrees, other units' checkouts, and checkouts with unreadable ownership records.
 A retry for a registered checkout can proceed.
-The refusal lists the finished paths and the manual removal steps.
-
-1. Get the showrunner's approval for each exact path.
-2. Write each removal record in `~/.local/state/removal-lists/by-hand.log`.
-3. Run the printed `git worktree remove` command for each path.
-
-The [removal procedure](removal-by-hand.md) supplies a separate process check.
+The refusal prints `worktrees.py finish <path>` for each finished path.
+`worktrees.py make` runs the same check. [Worktrees](worktrees.md) describes finish.
 Record its result before you remove the worktree.
 
 `config/copies.conf` permits both original-worktree helpers.

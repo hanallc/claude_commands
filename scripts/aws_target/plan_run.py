@@ -245,25 +245,6 @@ class PlanRun:
         if identity.get('Account') != owner.account or identity.get('Arn') != owner.user_arn:
             raise PlanRefused('STS did not confirm the plan identity.')
 
-    def scaler(self, api: AwsCli, name: str) -> str:
-        identity = api.call('get-caller-identity', service='sts')
-        owner = self.credential.owner
-        arn = ledger.text(identity, 'Arn')
-        if (identity.get('Account') != owner.account or arn == owner.user_arn
-                or not arn.startswith(owner.iam('user/')) or arn.rsplit('/', 1)[1] != name):
-            raise PlanRefused('STS did not confirm the configured Hana scaler user.')
-        return arn
-
-    def scaler_policy(self, api: AwsCli, stack: str, proposed: object, parameters: dict[str, str],
-                      bucket: str) -> ScalerPolicyPlan:
-        arn = self.managed_policy_arn(api, stack, 'ScalerPolicy')
-        properties = ledger.mapping(ledger.mapping(proposed)['Properties'])
-        if properties.get('Users') != [{'Ref': 'ScalerUser'}]:
-            raise PlanRefused('The proposed Hana scaler policy targets a different user.')
-        document = resolve_template(properties['PolicyDocument'], self.template_refs(api.region, parameters),
-                                    {'ControlBucket.Arn': self.s3(bucket)})
-        return ScalerPolicyPlan((arn,), (json.dumps(document, separators=(',', ':')),))
-
     def managed_policy_arn(self, api: AwsCli, stack: str, logical_id: str) -> str:
         reply = api.call('describe-stack-resource', '--stack-name', stack, '--logical-resource-id', logical_id,
                          service='cloudformation')
@@ -285,91 +266,9 @@ class PlanRun:
     def s3(self, path: str) -> str:
         return f'arn:{self.credential.owner.partition}:s3:::{path}'
 
-    def bucket_policy(self, region: str, template: dict[str, object], parameters: dict[str, str],
-                      bucket: str) -> BucketPolicyKnown | BucketPolicyNotSimulated:
-        resources = ledger.mapping(template['Resources'])
-        outputs = ledger.mapping(template['Outputs'])
-        bucket_value = ledger.mapping(outputs.get('ControlBucket', {})).get('Value')
-        refs = self.template_refs(region, parameters)
-        attributes: dict[str, str] = {}
-        if isinstance(bucket_value, dict):
-            logical_id = ledger.mapping(cast(object, bucket_value)).get('Ref')
-            if isinstance(logical_id, str) and ledger.mapping(resources.get(logical_id, {})).get('Type') == 'AWS::S3::Bucket':
-                refs[logical_id] = bucket
-                attributes[f'{logical_id}.Arn'] = self.s3(bucket)
-        unresolved = False
-        for logical_id, resource in resources.items():
-            row = ledger.mapping(resource)
-            if row.get('Type') != 'AWS::S3::BucketPolicy':
-                continue
-            try:
-                properties = ledger.mapping(row['Properties'])
-                if resolve_template(properties['Bucket'], refs, attributes) != bucket:
-                    continue
-                if 'Condition' in row:
-                    raise ValueError('The bucket policy has a template condition.')
-                document = ledger.mapping(resolve_template(properties['PolicyDocument'], refs, attributes))
-            except (KeyError, ValueError):
-                print(f'plan note: bucket policy not simulated ({logical_id})', flush=True)
-                unresolved = True
-                continue
-            return BucketPolicyKnown(json.dumps(document, separators=(',', ':')))
-        if not unresolved:
-            print('plan note: no bucket policy in the stack template', flush=True)
-        return BucketPolicyNotSimulated()
-
-    def probe_scaler(self, api: AwsCli, principal: str, replacement: ScalerPolicyPlan, instance: str,
-                     deployment: str, bucket: str, bucket_policy: BucketPolicyKnown | BucketPolicyNotSimulated) -> None:
-        def simulate(action: str, resource: str = '*', *, context: Mapping[str, str] | None = None,
-                     policy: str = '') -> None:
-            self._simulate(api, principal, replacement, action, resource, context or {}, policy)
-
-        expected = {'HanaDeployment': deployment, 'Workload': 'hana'}
-        reply = api.call('describe-instances', '--instance-ids', instance)
-        rows = [row for group in ledger.rows(reply, 'Reservations') for row in ledger.rows(group, 'Instances')]
-        if len(rows) != 1 or rows[0].get('InstanceId') != instance:
-            raise PlanRefused('The live Hana scaler probe instance differs.')
-        tags = {ledger.text(row, 'Key'): ledger.text(row, 'Value') for row in ledger.rows(rows[0], 'Tags')}
-        if any(tags.get(key) != value for key, value in expected.items()):
-            raise PlanRefused('The live Hana instance tags differ from the setup record.')
-        simulate('ec2:DescribeInstances')
-        for action in ('ec2:DescribeSpotInstanceRequests', 'ec2:DescribeInstanceAttribute'):
-            simulate(action)
-            print(f'plan Hana scaler: {action} simulation only', flush=True)
-        context = {'ec2:ResourceTag/' + key: tags[key] for key in tags}
-        owner = self.credential.owner
-        resource = f'arn:{owner.partition}:ec2:{api.region}:{owner.account}:instance/{instance}'
-        simulate('ec2:ModifyInstanceAttribute', resource, context=context | {'ec2:Attribute': 'userData'})
-        for action in ('ec2:StartInstances', 'ec2:StopInstances'):
-            simulate(action, resource, context=context)
-        policy = bucket_policy.document if isinstance(bucket_policy, BucketPolicyKnown) else ''
-        key = f'control/{deployment}/setup-probe.json'
-        for action in ('s3:PutObject', 's3:GetObject'):
-            simulate(action, self.s3(f'{bucket}/{key}'), policy=policy)
-        print('plan guard: Hana instance tags passed', flush=True)
-
-    def probe_hana_replacement(self, api: AwsCli, principal: str, policy: ScalerPolicyPlan) -> None:
-        """Check each resource in the proposed root replacement grant."""
-        for action in ('ec2:DescribeImages', 'ec2:DescribeVolumes', 'ec2:DescribeReplaceRootVolumeTasks'):
-            self._simulate(api, principal, policy, action, '*', {}, '')
-        document = ledger.mapping(cast(object, json.loads(policy.proposed_documents[0])))
-        action = 'ec2:CreateReplaceRootVolumeTask'
-        for statement in ledger.rows(document, 'Statement'):
-            if statement['Action'] != action:
-                continue
-            condition = ledger.mapping(statement.get('Condition', {}))
-            values = ledger.mapping(condition.get('StringEquals', {}))
-            context = {key: ledger.text(values, key) for key in values}
-            scope = statement['Resource']
-            resources = cast(list[str], scope) if isinstance(scope, list) else [ledger.text(statement, 'Resource')]
-            for resource in resources:
-                # The task and replacement volume IDs exist only after creation.
-                resource = resource.removesuffix('*') + '00000000000000000' if resource.endswith('*') else resource
-                self._simulate(api, principal, policy, action, resource, context, '')
-
     @staticmethod
     def _simulate(api: AwsCli, principal: str, replacement: ScalerPolicyPlan, action: str, resource: str,
-                  context: Mapping[str, str], policy: str, *, label: str = 'Hana', show: bool = True) -> None:
+                  context: Mapping[str, str], policy: str, *, label: str, show: bool = True) -> None:
         entries = {'aws:RequestedRegion': api.region, 'aws:PrincipalArn': principal, **context}
         request: dict[str, object] = {
             'PolicySourceArn': principal,

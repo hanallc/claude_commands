@@ -50,12 +50,12 @@ from scripts.accounts.home_test_support import clear_notes_directory_cache, scra
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.accounts import accounts, next_moves, refusal_watch, refusals, role_map, session_state
 from scripts.accounts.nix_env_fake import FakeShellRefusal, fake_nix_loader, imports_with_nix_loader, installed_program
-from scripts.lib import atomic_file, conf, file_lock, process_start, unit_runs
+from scripts.lib import atomic_file, conf, file_lock, process_start, session_folder, unit_runs
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import models_registry
 from scripts.production import codex_hard_stop, showrunners, staff
-from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_worker
+from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_worker, private_publication_peer
 from scripts.agents import stop_resume
 from scripts.agents import remote, stop_results
 from scripts.agents.test_support import write_machine_config
@@ -697,6 +697,8 @@ class AccountsTests(unittest.TestCase):
         )
         del environment_context
         write_machine_config(Path(os.environ["CONF_DIR"]))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "staff.conf")
+        _ = self.enterContext(private_publication_peer(self.root))
         _ = self.enterContext(patch.object(unit_runs, "ASTRA_RUN_ROOT", self.root / "astra-runs"))
         counts_cache = session_counts_cache()
         counts_cache.parent.mkdir(parents=True, exist_ok=True)
@@ -9625,7 +9627,7 @@ class PaneWorkerMoveTests(unittest.TestCase):
         write_session_retries_fixture(config)
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
                                      config / "accounts.conf")
-        for name in ("detached_runs.conf", "postmaster.conf"):
+        for name in ("detached_runs.conf", "postmaster.conf", "staff.conf"):
             _ = write_config_fixture(config / name)
         _ = (config / "direct.conf").write_text("# range: 0.1..0.9\nworker_split_ratio=0.667\n"
                                                + "# whole: 1..\nunit_compact_above_tokens=43000\n"
@@ -10491,6 +10493,7 @@ class PickerTests(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         _ = cast(object, self.enterContext(scratch_account_home(self.home, {
             "AGENT_NOTES_DIR": str(self.home / "notes"), "USER_ZONE": "UTC",
+            session_folder.ROOT_ENV: str(self.home / "session"),
         }, clear=True)))
         write_machine_config(Path(os.environ["CONF_DIR"]))
         (self.home / "notes").mkdir()

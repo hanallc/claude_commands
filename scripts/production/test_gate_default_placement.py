@@ -30,7 +30,7 @@ from scripts.build_queue.admission_test_support import AdmissionFixture
 from scripts.build_queue.queue_fixture import write_memory_config
 from scripts.build_targets import mac_linux
 from scripts.build_targets import target_config
-from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED, caller_gate_targets
+from scripts.build_targets.gate_targets import PARENT_RESERVATION, TARGET_NOT_CONFIGURED, caller_gate_targets
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.direct.wait_for_test_state import wait_until
@@ -966,9 +966,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 "sendall": send,
                 "connect": connect,
             })
-            reason = "the gate uses its parent reservation"
             request = wire.ParentGateTargets(parent.reservation,
-                placement.GateTargets(("natedev",), (("mac-linux", reason), ("aws", reason))))
+                placement.GateTargets(("natedev",), (("mac-linux", PARENT_RESERVATION), ("aws", PARENT_RESERVATION))))
 
             def run(_args: gate.GateArguments, _mode: gate.SuiteMode, target: gate.GateTarget) -> int:
                 self.assertEqual(target, "natedev")

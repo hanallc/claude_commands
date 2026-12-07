@@ -31,7 +31,8 @@ from scripts.production import gate
 from scripts.lib import build_folders, conf
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_steps import (
-    CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, command_job, gate_target_kind,
+    CLAIM_FAILURE_SUFFIX, GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS,
+    command_job, gate_target_kind,
 )
 from scripts.mac_test import claim_state
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -56,11 +57,10 @@ def forbid_admission_calls() -> AbstractContextManager[object]:
 def gate_source(fixture: PlacementFixture, repository: str, *, enabled: str = "on") -> Path:
     """Give the gate a private registry and repository origin."""
     _ = write_config_fixture(fixture.root / "build_targets.conf",
-        "targets=mac-linux,natedev,mac,hana-aws\n"
+        "targets=mac-linux,natedev,mac\n"
         + f"enabled.mac-linux={enabled}\n")
     _ = write_config_fixture(fixture.root / "mac_linux.conf",
         "ssh.hops=fixture-mac fixture-guest\nguest.user=fixture\n")
-    _ = write_config_fixture(fixture.root / "hana_aws.conf")
     source = fixture.root / (".claude" if repository == "claude_commands" else repository)
     source.mkdir()
     for command in (("init", "-q"), ("remote", "add", "origin", f"https://example.invalid/{repository}.git"),
@@ -307,7 +307,8 @@ class FirstStepTests(unittest.TestCase):
                             (GATE_PRELAUNCH_REFUSED_STATUS, "no capacity", "no capacity"),
                             (GATE_PRELAUNCH_REFUSED_STATUS, "AWS gate took no run. The Spot interruption retry limit is reached",
                              "The Spot interruption retry limit is reached"),
-                            (GATE_UNSETTLED_LAUNCH_STATUS, "no capacity", "no capacity")):
+                            (GATE_UNSETTLED_LAUNCH_STATUS, "no capacity", "no capacity"),
+                            (GATE_MACHINE_FAILURE_STATUS, "no capacity", "no capacity")):
                         with (self.subTest(exit_code=exit_code, reason=reason),
                               first_step.admitted_run(GATE_COMMAND, source) as admitted):
                             admitted.handoff(source)
@@ -334,19 +335,19 @@ class FirstStepTests(unittest.TestCase):
                             self.assertEqual(local.sidecar, sidecar)
                             self.assertEqual(run.call_count, 2)
                             self.assertEqual(decline.call_count, int(exit_code == GATE_PRELAUNCH_REFUSED_STATUS))
-                            if exit_code == GATE_UNSETTLED_LAUNCH_STATUS:
+                            if exit_code != GATE_PRELAUNCH_REFUSED_STATUS:
                                 settle.assert_called_once()
                                 sent = cast(object, settle.call_args.args[0])
                                 assert isinstance(sent, wire.SettlementRequest)
                                 self.assertEqual(sent.assignment, original)
                             else:
                                 settle.assert_not_called()
-                            if exit_code == GATE_UNSETTLED_LAUNCH_STATUS:
+                            if exit_code != GATE_PRELAUNCH_REFUSED_STATUS:
                                 could_not_settle = wire.AdmissionUnavailable("the queue is unavailable")
                                 run = mock.Mock(return_value=subprocess.CompletedProcess(GATE_COMMAND, exit_code))
                                 with mock.patch.object(client, "request_settlement", side_effect=could_not_settle):
                                     blocked = admitted.run_gate(run)
-                                self.assertEqual(blocked.returncode, GATE_UNSETTLED_LAUNCH_STATUS)
+                                self.assertEqual(blocked.returncode, exit_code)
                                 self.assertIn("launch settlement", blocked.stderr)
                                 run.assert_called_once()
 
@@ -889,7 +890,7 @@ class FirstStepTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
             configured = conf.read("build_targets").text("targets").split(",")
-            expected = tuple(name for name in configured if name not in ("mac", "hana-aws"))
+            expected = tuple(name for name in configured if name != "mac")
             with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "", client.RESERVED_STEP_ENV: ""}):
                 if use_default:
                     targets = first_step.gate_targets(command, source=source)
@@ -903,7 +904,7 @@ class FirstStepTests(unittest.TestCase):
                     for explicit in (modules, promote):
                         self.assertEqual(first_step.gate_targets(explicit, source=source, requested="natedev").names,
                                          ("natedev",))
-                    _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=natedev,mac,hana-aws\n")
+                    _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=natedev,mac\n")
                     self.assertEqual(first_step.gate_targets(GATE_COMMAND, source=source).names, ("natedev",))
                     _ = write_config_fixture(fixture.root / "build_targets.conf", "targets=" + ",".join(configured) + "\n")
                 else:

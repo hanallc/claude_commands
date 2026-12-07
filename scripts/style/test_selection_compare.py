@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Literal, cast, override
 from unittest import mock
 
+from scripts.copies import copies
 from scripts.lib import conf_reads
 from scripts.lib.git_blob import git_blob_id
 from scripts.production import staff
@@ -420,7 +421,7 @@ class SelectionCompareTests(SelectionCompareFixture):
         self.assertIn("table rust_only\n  python: None\n", changes)
         self.assertIn(f"file {archive}\n  python: b'# Closed\\n'\n  rust: None\n", changes)
 
-    def test_both_trials_see_the_live_staff_file_under_tmp_read_only(self) -> None:
+    def test_both_trials_see_the_captured_staff_copy_read_only(self) -> None:
         run_selection = selection_compare.run_selection
         selection_process = selection_compare.selection_process
         with tempfile.TemporaryDirectory(prefix="selection-staff-", dir="/tmp") as temporary:
@@ -435,7 +436,8 @@ class SelectionCompareTests(SelectionCompareFixture):
                     replacement = record.with_suffix(".new")
                     _ = replacement.write_bytes(contents + b"\n")
                     _ = replacement.replace(record)
-                expected = record.read_bytes()
+                # The Rust trial reads the captured copy, not the replaced live record.
+                expected = contents
                 private = folder / source.value
 
                 def probe(command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -464,7 +466,7 @@ class SelectionCompareTests(SelectionCompareFixture):
                 self.assertTrue(self.command().endswith(" same\n"))
             self.assertEqual(seen, [style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST])
 
-    def test_a_difference_after_staff_replacement_keeps_its_evidence(self) -> None:
+    def test_a_staff_replacement_during_the_trials_leaves_a_difference(self) -> None:
         run_selection = selection_compare.run_selection
         record = self.root / "staff.json"
 
@@ -479,6 +481,35 @@ class SelectionCompareTests(SelectionCompareFixture):
             return result
 
         with mock.patch.object(selection_compare, "run_selection", new=changed_reply):
+            output = self.command()
+        live = style_ledger.ledger_location(self.repo).database.parent
+        self.assertTrue(output.endswith(" differ\n"), output)
+        self.assertEqual((live / selection_compare.COMPARE_LOG).read_text(), output)
+        self.assertIn("different Rust reply", (live / selection_compare.DIFFERENCES_LOG).read_text())
+
+    def test_a_staff_replacement_during_the_capture_counts_as_staff_changed(self) -> None:
+        run_selection = selection_compare.run_selection
+        record = self.root / "staff.json"
+
+        snapshot = selection_compare.snapshot
+
+        def replaced_during_capture(capture: copies.LiveWorktreeCapture, repo: Path, unit: str,
+                                    live: style_ledger.LedgerLocation, staff_file: Path) -> selection_compare.SelectionSnapshot:
+            saved = snapshot(capture, repo, unit, live, staff_file)
+            replacement = record.with_suffix(".new")
+            _ = replacement.write_bytes(record.read_bytes())
+            _ = replacement.replace(record)
+            return saved
+
+        def changed_reply(saved: selection_compare.SelectionSnapshot, folder: Path,
+                          source: style_config.ReaderSource, bwrap: str) -> selection_compare.SelectionRun:
+            result = run_selection(saved, folder, source, bwrap)
+            if source is style_config.ReaderSource.RUST:
+                result = replace(result, effects=replace(result.effects, output="different Rust reply\n"))
+            return result
+
+        with (mock.patch.object(selection_compare, "snapshot", new=replaced_during_capture),
+              mock.patch.object(selection_compare, "run_selection", new=changed_reply)):
             output = self.command()
         live = style_ledger.ledger_location(self.repo).database.parent
         self.assertTrue(output.endswith(" staff changed\n"), output)

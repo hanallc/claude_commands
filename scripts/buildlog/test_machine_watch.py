@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import cast, final, override
 from unittest import mock
 
-from scripts.aws_target import hana_box, hana_placement
+from scripts.aws_target import hana_placement
 from scripts.build_targets import mac_linux, target_config, targets
 from scripts.build_queue import admission_protocol, admission_records, placement, queue_snapshot
 from scripts.build_targets.target_config import RegisteredTarget, Target
@@ -45,21 +45,6 @@ def write_block(path: Path, block: mac_test.ActiveMacBlock) -> None:
     mac_test.write_block(path, block)
 
 
-class FakeController:
-    """A read-only Hana controller whose image is current or stale."""
-
-    def __init__(self, current: bool) -> None:
-        self.current: bool = current
-
-    def inspect(self) -> object:
-        snapshot = mock.Mock(spec=hana_box.HanaLifecycleEvidence)
-        snapshot.deployment = "deployment"
-        return snapshot
-
-    def image_is_current(self, _deployment: object) -> bool:
-        return self.current
-
-
 @final
 class MachineWatchTests(NotificationGuardedTestCase):
     def __init__(self, methodName: str = "runTest") -> None:
@@ -68,7 +53,6 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.paths = machine_watch.WatchPaths(Path(), mac_idle.MacIdlePaths(Path(), Path(), Path()))
         self.commands: list[list[str]] = []
         self.texts: list[str] = []
-        self.image_current = True
         self.gpu: tuple[str, ...] | hana_placement.HanaStepRefused = ("g6.xlarge",)
         self.ssh_state: targets.TargetState = targets.Free()
         self.refused: set[str] = set()
@@ -89,19 +73,15 @@ class MachineWatchTests(NotificationGuardedTestCase):
             "BUILDLOG_DIR": str(self.root / "buildlog"),
             "BUILD_HOLD_DIR": str(self.root / "holds"),
         }))
-        for stem in ("build_targets", "mac_test", "mac_linux", "hana_aws", "cloud_gate", "lint", "user_zone"):
+        for stem in ("build_targets", "mac_test", "mac_linux", "cloud_gate", "lint", "user_zone"):
             _ = write_config_fixture(config / f"{stem}.conf")
         (self.root / "mac-state").mkdir()
         self.paths = machine_watch.watch_paths()
         _ = self.enterContext(mock.patch.object(ci, "check_runner_losses"))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.fake_run))
         _ = self.enterContext(mock.patch.object(send_budget, "seconds", return_value=30.0))
-        _ = self.enterContext(mock.patch.object(hana_placement, "controller_for", side_effect=self.controller))
         _ = self.enterContext(mock.patch.object(hana_placement, "gpu_setup", side_effect=self.gpu_setup))
         _ = self.enterContext(mock.patch.object(targets, "ssh_target_state", side_effect=self.read_ssh_state))
-
-    def controller(self, *_args: object, **_kwargs: object) -> FakeController:
-        return FakeController(self.image_current)
 
     def gpu_setup(self, _transport: object) -> tuple[str, ...] | hana_placement.HanaStepRefused:
         return self.gpu
@@ -167,8 +147,6 @@ class MachineWatchTests(NotificationGuardedTestCase):
     def make_unusable(self, name: str) -> None:
         if name == "mac-linux":
             self.ssh_state = targets.Unreachable("failed probe")
-        elif name == "hana-aws":
-            self.image_current = False
         elif name == "hana-gpu":
             self.gpu = hana_placement.HanaStepRefused("Hana GPU setup is required.")
 
@@ -185,14 +163,13 @@ class MachineWatchTests(NotificationGuardedTestCase):
         settings = conf.read("build_targets")
         self.assertEqual(machine_watch.notice_seconds("mac", settings), self.notice("mac"))
         shared = self.notice("natedev")
-        for name in ("natedev", "mac-linux", "hana-aws", "hana-gpu"):
+        for name in ("natedev", "mac-linux", "hana-gpu"):
             with self.subTest(machine=name):
                 self.assertEqual(machine_watch.notice_seconds(name, settings), shared)
 
     def test_an_unusable_machine_sends_one_notice_to_its_receivers_after_its_notice_time(self) -> None:
         sessions = ["bob", "builds"]
-        for name, receivers in (("mac", ["nate"]), ("mac-linux", ["nate"]),
-                                ("hana-aws", sessions), ("hana-gpu", sessions)):
+        for name, receivers in (("mac", ["nate"]), ("mac-linux", ["nate"]), ("hana-gpu", sessions)):
             with self.subTest(machine=name):
                 notice = self.notice(name)
                 self.commands.clear()
@@ -259,7 +236,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
     def test_steps_that_wait_on_an_idle_machine_message_bob_and_builds_once(self) -> None:
         """A machine that takes no work is ours to repair, so no machine sends a phone push for it."""
-        for name in ("natedev", "mac", "mac-linux", "hana-aws", "hana-gpu"):
+        for name in ("natedev", "mac", "mac-linux", "hana-gpu"):
             with self.subTest(machine=name):
                 notice = self.notice(name)
                 self.commands.clear()
@@ -303,7 +280,6 @@ class MachineWatchTests(NotificationGuardedTestCase):
                 ("natedev", lambda: write_config_fixture(config / "build_targets.conf", "enabled.natedev=off\n")),
                 ("mac", lambda: write_config_fixture(config / "build_targets.conf", "enabled.mac=off\n")),
                 ("mac-linux", lambda: block("mac-linux")),
-                ("hana-aws", lambda: write_config_fixture(config / "build_targets.conf", "enabled.hana-aws=off\n")),
                 ("hana-gpu", lambda: write_config_fixture(config / "build_targets.conf", "enabled.hana-gpu=off\n"))):
             with self.subTest(machine=name):
                 _ = turn_off()
@@ -319,14 +295,14 @@ class MachineWatchTests(NotificationGuardedTestCase):
                 self.assertFalse((self.paths.state / f"{name}.json").exists())
                 self.assertIsInstance(mac_test.machine_off_on_purpose(name), mac_test.OffOnPurpose)
 
-    def test_hana_blocked_by_a_unit_is_off_on_purpose(self) -> None:
+    def test_a_gpu_machine_blocked_by_a_unit_is_off_on_purpose(self) -> None:
         since = datetime.fromtimestamp(START, timezone.utc)
-        write_block(target_config.ssh_target_state_directory("hana-aws") / "block.json", mac_test.ActiveMacBlock(
+        write_block(target_config.ssh_target_state_directory("hana-gpu") / "block.json", mac_test.ActiveMacBlock(
             "research", "image work", since, since + timedelta(hours=4), mac_test.HolderQueue("research"),
             mac_test.NO_SHOWRUNNER, "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED))
-        self.assertEqual(mac_test.machine_off_on_purpose("hana-aws"),
+        self.assertEqual(mac_test.machine_off_on_purpose("hana-gpu"),
                          mac_test.OffOnPurpose("research blocks it: image work"))
-        self.assertIs(mac_test.machine_off_on_purpose("hana-aws", mac_test.AskingSession("research")),
+        self.assertIs(mac_test.machine_off_on_purpose("hana-gpu", mac_test.AskingSession("research")),
                       mac_test.MACHINE_IN_USE)
 
     def publish_view(self, waiting: tuple[float, ...], running: tuple[str, ...] = (), *,
@@ -335,7 +311,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         """Register claude-aws and publish a queue view: one claude-aws candidate for each wait start, and the target
         of each running step. The config fixture leaves the scaler out of the targets."""
         _ = write_config_fixture(self.root / "config/build_targets.conf",
-                                 "targets=claude-aws,hana-aws,mac,mac-linux,natedev\n")
+                                 "targets=claude-aws,mac,mac-linux,natedev\n")
         candidate = SimpleNamespace(destination=SimpleNamespace(target="claude-aws"), eligibility=eligibility)
         local = SimpleNamespace(destination=SimpleNamespace(target="natedev"),
             eligibility=placement.AllowedHost() if backup_ready else placement.TemporaryExclusion("off"))
@@ -583,8 +559,8 @@ class MachineWatchTests(NotificationGuardedTestCase):
                                          (states.WAITING_SSH, "mac-linux", {"mac-linux"}),
                                          (states.WAITING_SSH, "", set[str]())):
             with self.subTest(state=state, selected=selected):
-                self.step("waiting", state, ("natedev", "mac", "mac-linux", "hana-aws"), selected=selected)
-                self.assertEqual({name for name in ("natedev", "mac", "mac-linux", "hana-aws")
+                self.step("waiting", state, ("natedev", "mac", "mac-linux", "hana-gpu"), selected=selected)
+                self.assertEqual({name for name in ("natedev", "mac", "mac-linux", "hana-gpu")
                                   if machine_watch.waiting_steps(self.step_target(name))}, counted)
 
     def test_a_natedev_hold_in_force_is_off_on_purpose(self) -> None:
@@ -822,16 +798,15 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
     def test_a_failed_machine_check_does_not_stop_the_other_machines(self) -> None:
         self.make_unusable("mac-linux")
-        self.make_unusable("hana-aws")
-        broken = [OSError("fixture"), machine_watch.Outage(machine_watch.Unusable("x"), machine_watch.FIRST_SEEN),
-                  machine_watch.USABLE, machine_watch.Outage(machine_watch.Unusable("y"), machine_watch.FIRST_SEEN)]
-        # The Mac has its own reading, so the four results go to hana-aws, mac-linux, natedev and hana-gpu.
+        broken = [machine_watch.Outage(machine_watch.Unusable("x"), machine_watch.FIRST_SEEN), OSError("fixture"),
+                  machine_watch.Outage(machine_watch.Unusable("y"), machine_watch.FIRST_SEEN)]
+        # The Mac has its own reading, so the three results go to mac-linux, natedev and hana-gpu.
         self.assertEqual([target.name for target in machine_watch.machines() if target.name != "mac"],
-                         ["hana-aws", "mac-linux", "natedev", "hana-gpu"])
+                         ["mac-linux", "natedev", "hana-gpu"])
         with mock.patch.object(machine_watch, "unusable", side_effect=broken), \
              mock.patch.object(mac_idle, "watch_once"), redirect_stderr(io.StringIO()) as errors:
             machine_watch.watch_once(self.paths, START)
-        self.assertIn("hana-aws check failed: fixture", errors.getvalue())
+        self.assertIn("natedev check failed: fixture", errors.getvalue())
         saved = sorted(path.stem for path in self.paths.state.glob("*.json"))
         self.assertEqual(saved, ["hana-gpu", "mac-linux"])
 

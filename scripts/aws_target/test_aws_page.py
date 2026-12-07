@@ -1,6 +1,6 @@
 """Check the published AWS table and quota case instructions."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -20,13 +20,14 @@ from unittest import mock
 
 from scripts.aws_target import (
     aws_page, aws_target, cloud_gate, console_help, ledger, ledger_test_support, machines, quota_requests, run_cost, spot_table,
+    teardown,
 )
 from scripts.aws_target import spend as aws_spend
 from scripts.aws_target.test_machines import machine_entries
-from scripts.aws_target.aws_cli import AwsCli
+from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
 from scripts.lib import conf, conf_reads
 from scripts.review_links import page_frame, record_table
-from scripts.review_links.browser_test_support import chrome_page_dom
+from scripts.review_links.browser_test_support import Chrome, chrome_page_dom
 
 
 class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
@@ -104,6 +105,258 @@ lifetime_minutes=30
 # whole: 1..
 gpu_spot_quota_request_vcpus=32
 """)
+
+
+class AwsImageStorageTests(PageCostFixture):
+    def fixture_images(self, *, failing_regions: set[str] | None = None) -> tuple[int, AwsCli, list[tuple[str, ...]]]:
+        now = ledger_test_support.instant('2026-02-02T12:00:00Z')
+        if failing_regions is None:
+            failing_regions = {'eu-west-1'}
+        self.configure_gate('spot_candidate_regions=us-east-2 us-west-2 eu-west-1\n')
+        (self.state / 'hana').mkdir()
+        _ = (self.state / 'hana/image.json').write_text(json.dumps({'image': 'ami-hana-new'}))
+        _ = (self.state / 'gate-deployment.json').write_text(json.dumps(
+            {'regions': [{'region': 'us-west-2', 'cpu_image': 'ami-gate'}]}))
+        rows = (
+            ('us-east-2', 'hana-old', 'nixos-hana-old', '2026-01-31T10:00:00Z', 10),
+            ('us-east-2', 'hana-new', 'nixos-hana-new', '2026-02-01T10:00:00Z', 8),
+            ('us-west-2', 'gate', 'nixos-cpu-gate-new', '2026-01-30T09:00:00Z', 9),
+        )
+        book = ledger.CostLedger(self.state)
+        book.record_inventory(ledger.ResourceInventory(now, (
+            ledger.PricedResource(teardown.cpu_snapshot_cost_name('us-west-2', 'nixos-cpu-gate-new'), Decimal('0.62')),
+            ledger.PricedResource(teardown.hana_snapshot_cost_name('us-east-2', 'nixos-hana-old'), Decimal('0.28')),
+        ), 'Private snapshot costs'))
+        calls: list[tuple[str, ...]] = []
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            calls.append(tuple(arguments))
+            profile, region, service, operation = arguments[2], arguments[4], arguments[5], arguments[6]
+            self.assertEqual((profile, service), ('build-scaler', 'ec2'))
+            options = tuple(arguments[7:-2])
+            regional = [row for row in rows if row[0] == region]
+            if operation == 'describe-images':
+                if region == 'us-west-2' and 'Name=image-id,Values=ami-gate' in options:
+                    self.assertEqual(options, ('--owners', 'self', '--filters', 'Name=image-id,Values=ami-gate'))
+                else:
+                    self.assertEqual(options, ('--owners', 'self', '--filters', 'Name=tag:Project,Values=fixture-build'))
+                    if region in failing_regions:
+                        return subprocess.CompletedProcess(arguments, 1, '', 'Private error')
+                    if region == 'us-west-2':
+                        regional = []
+                reply = {'Images': [
+                    {'Name': name, 'ImageId': 'ami-' + image, 'State': 'available', 'CreationDate': created,
+                     'BlockDeviceMappings': [{'Ebs': {'SnapshotId': 'snap-' + image}}]}
+                    for _, image, name, created, _ in regional]}
+            else:
+                self.assertEqual(operation, 'describe-snapshots')
+                snapshots = sorted(('snap-' + row[1], row[4]) for row in regional)
+                self.assertEqual(options, ('--owner-ids', 'self', '--snapshot-ids', *(name for name, _ in snapshots)))
+                reply = {'Snapshots': [{'SnapshotId': name, 'State': 'completed', 'StorageTier': 'standard',
+                                        'FullSnapshotSizeInBytes': size * 2**30}
+                                       for name, size in snapshots]}
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        return now, AwsCli('build-scaler', 'us-east-2', 1, execute), calls
+
+    def record_hana_removal(self) -> None:
+        path = self.state / 'hana' / teardown.CREATED_HANA_IMAGE_REMOVALS / '000000000000-us-east-2.json'
+        path.parent.mkdir()
+        _ = path.write_text(json.dumps({'ami-hana-old': {
+            'image': 'ami-hana-old', 'region': 'us-east-2', 'snapshots': ['snap-hana-old'],
+            'name': 'nixos-hana-old', 'created': '2026-01-31T10:00:00Z',
+        }}))
+
+    def read_storage(self, now: int, api: AwsCli) -> aws_page.ImageStorageData:
+        return aws_page.image_storage(self.state, now, ('us-east-2', 'us-west-2', 'eu-west-1'),
+                                      conf.read(self.settings), api)
+
+    def test_publisher_reads_image_copies_and_uses_recorded_snapshot_prices(self) -> None:
+        now, api, calls = self.fixture_images(failing_regions=set())
+        self.record_hana_removal()
+
+        def publish(at: int, *, force: bool = False) -> aws_page.ImageStorageData:
+            page = aws_page.publish(self.state, at, self.root / 'page', settings_path=self.settings,
+                                    image_api=api, force_image_read=force)
+            raw = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
+            data = cast(aws_page.PageData, json.loads(raw.split('</script>', 1)[0]))
+            assert 'image_storage' in data
+            return data['image_storage']
+
+        data = publish(now)
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(data['errors'], [])
+        self.assertEqual(data['periods']['month'], ['2026-01-01', '2026-02-01'])
+        self.assertEqual(data['periods']['week'], ['2026-01-26', '2026-02-02'])
+        current, replaced, gate = data['rows']
+        self.assertEqual([(row['region'], row['name'], row['size_gib'], row['replaced']) for row in data['rows']],
+                         [('us-east-2', 'hana', '8', False), ('us-east-2', 'hana', '10', True),
+                          ('us-west-2', 'claude_commands', '9', False)])
+        self.assertEqual(current['costs']['month'], None)
+        self.assertEqual(replaced['costs']['month'], [1, 2])
+        self.assertEqual(gate['costs']['month'], [4, 4])
+        self.assertEqual(data, publish(now + 1))
+        self.assertEqual(len(calls), 6)
+        updated = publish(now + 2, force=True)
+        self.assertEqual(len(calls), 12)
+        self.assertEqual(updated['last_read_at'], '2026-02-02T12:00:02+00:00')
+        _ = (self.state / 'hana/image.json').write_text(json.dumps({'image': 'ami-hana-old'}))
+        updated = publish(now + 3)
+        self.assertEqual(len(calls), 18)
+        self.assertFalse(any(row['replaced'] for row in updated['rows']))
+
+    def test_hana_image_needs_a_removal_record_to_show_as_replaced(self) -> None:
+        now, api, _ = self.fixture_images()
+        self.assertFalse(any(row['replaced'] for row in self.read_storage(now, api)['rows']))
+        self.record_hana_removal()
+        marked, = [row for row in self.read_storage(now + 1, api)['rows'] if row['replaced']]
+        self.assertEqual((marked['name'], marked['size_gib']), ('hana', '10'))
+
+    def test_failed_cpu_removal_marks_a_copy_after_the_official_image_replaces_it(self) -> None:
+        now, api, _ = self.fixture_images()
+        region = 'us-west-2'
+        manifest = self.state / 'gate-deployment.json'
+        _ = manifest.write_text(json.dumps({'regions': [{'region': region, 'image': 'ami-official'}]}))
+        saved = self.state / 'regional-images.json'
+        _ = saved.write_text(json.dumps({'copy': {
+            'region': region, 'image': 'ami-gate', 'cpu_gate': True, 'snapshots': ['snap-gate'],
+        }}))
+        self.assertFalse(any(row['replaced'] for row in self.read_storage(now, api)['rows']))
+
+        def fail_removal(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(tuple(arguments[6:-2]), ('deregister-image', '--image-id', 'ami-gate'))
+            return subprocess.CompletedProcess(arguments, 1, '', 'fixture refusal')
+
+        admin = AwsCli('fixture', 'us-east-2', 1, fail_removal)
+        scope = teardown.SupersededCpuImages(frozenset({(region, 'ami-official')}))
+        with self.assertRaisesRegex(AwsUnavailable, 'fixture refusal'):
+            _ = teardown.remove_regional_images(admin, self.state, scope)
+        replaced, = [row for row in self.read_storage(now + 1, api)['rows'] if row['replaced']]
+        self.assertEqual((replaced['region'], replaced['name']), (region, 'claude_commands'))
+        _ = manifest.write_text(json.dumps({'regions': [{'region': region, 'cpu_image': 'ami-gate'}]}))
+        self.assertFalse(any(row['replaced'] for row in self.read_storage(now + 2, api)['rows']))
+
+    def test_failed_image_read_retries_only_that_region_and_keeps_other_expiry_times(self) -> None:
+        failing = {'eu-west-1'}
+        now, api, calls = self.fixture_images(failing_regions=failing)
+        first = self.read_storage(now, api)
+        self.assertEqual(first['errors'], [{'region': 'eu-west-1', 'text': 'Image storage read failed.'}])
+        self.assertEqual(len(calls), 6)
+        calls.clear()
+        failed = self.read_storage(now + 1, api)
+        self.assertEqual(failed['errors'], first['errors'])
+        self.assertEqual([call[4] for call in calls], ['eu-west-1'])
+        calls.clear()
+        failing.clear()
+        recovered = self.read_storage(now + 2, api)
+        self.assertEqual(recovered['errors'], [])
+        self.assertEqual(recovered['rows'], first['rows'])
+        self.assertEqual([call[4] for call in calls], ['eu-west-1'])
+        calls.clear()
+        _ = self.read_storage(now + 86400, api)
+        self.assertEqual(sorted(call[4] for call in calls), ['us-east-2'] * 2 + ['us-west-2'] * 3)
+
+    def test_image_costs_use_the_same_cents_for_each_period(self) -> None:
+        _, api, _ = self.fixture_images(failing_regions=set())
+        now = ledger_test_support.instant('2026-02-28T12:00:00Z')
+        book = ledger.CostLedger(self.state)
+        book.record_inventory(ledger.ResourceInventory(now, (
+            ledger.PricedResource(teardown.hana_snapshot_cost_name('us-east-2', 'nixos-hana-new'), Decimal('0.12')),
+            ledger.PricedResource(teardown.hana_snapshot_cost_name('us-east-2', 'nixos-hana-old'), Decimal('0.10')),
+        ), 'Fixture snapshot prices'))
+        storage = self.read_storage(now, api)
+        daily, weekly, monthly, annual = (
+            [sum(cents) for row in storage['rows'] if (cents := row['costs'][period]) is not None]
+            for period in cast(tuple[aws_page.ImagePeriod, ...], ('day', 'week', 'month', 'year')))
+        self.assertEqual(daily, [12, 10])
+        self.assertEqual((weekly, monthly, annual), (daily, daily, daily))
+
+    @unittest.skipUnless(shutil.which('google-chrome'), 'Chrome is required for the image table check')
+    def test_image_storage_period_controls_show_totals_and_missing_prices(self) -> None:
+        now, api, _ = self.fixture_images()
+        page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings, image_api=api)
+        proof = """
+<script>
+const card = document.getElementById("image-storage");
+const cells = selector => [...card.querySelectorAll(selector)].map(cell => cell.textContent);
+const monthly = cells("tfoot td").join() === "$0.05,$0.06" &&
+  cells("thead th").join() === "Region,Name,Image,Size,Age,Cost Jan 2026,Cost Feb 2026";
+const row = cells("tbody tr:first-child td").join();
+card.querySelector('[data-period="year"]').click();
+const annual = cells("tfoot td").join() === "$0.11" && cells("thead th").at(-1) === "Cost 2026";
+const errors = card.querySelector("tbody tr:last-child").textContent.includes("Image storage read failed");
+document.body.dataset.imageTest = String(monthly && annual && errors &&
+  row === "us-east-2,US East (Ohio),hana,8 GiB,1 d,no price,no price" && !card.hidden);
+</script>
+"""
+        _ = page.write_text(page.read_text().replace('</body>', proof + '</body>', 1))
+        result = chrome_page_dom('google-chrome', page.as_uri(), (1920, 1080),
+                                 arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
+        result.check_returncode()
+        self.assertIn('data-image-test="true"', result.stdout)
+
+    @unittest.skipUnless(shutil.which('google-chrome'), 'Chrome is required for the image table check')
+    def test_image_read_now_refreshes_the_table_and_keeps_the_period(self) -> None:
+        now, api, _ = self.fixture_images()
+        self.record_hana_removal()
+        with mock.patch.dict(os.environ, {'USER_ZONE': 'America/New_York'}):
+            page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings, image_api=api)
+            _ = (self.state / 'hana/image.json').write_text(json.dumps({'image': 'ami-hana-old'}))
+            refreshed = aws_page.publish(self.state, now + 120, self.root / 'new', settings_path=self.settings,
+                                         image_api=api, force_image_read=True)
+        browser = Chrome(self.root)
+        self.addCleanup(browser.close)
+        session = browser.session
+        _ = browser.command('Network.enable', {}, session)
+        _ = browser.command('Network.setBlockedURLs', {'urls': ['http://*', 'https://*']}, session)
+        browser.navigate(page.as_uri())
+        expression = r"""
+(async refreshed => {
+  const button = document.getElementById("image-read-now");
+  const status = document.getElementById("image-read-status");
+  const card = document.getElementById("image-storage");
+  const stamp = card.querySelector("time");
+  const require = (condition, reason) => { if (!condition) throw new Error(reason); };
+  const click = () => new Promise(resolve => {
+    const observer = new MutationObserver(() => {
+      if (!button.disabled) { observer.disconnect(); resolve(); }
+    });
+    observer.observe(button, {attributes: true, attributeFilter: ["disabled"]});
+    button.focus();
+    button.click();
+    require(button.disabled && !status.hidden, "The read must show its progress.");
+    button.click();
+  });
+  const calls = [];
+  let fail = true;
+  window.fetch = async (path, options) => {
+    calls.push([path, options.method || "GET"]);
+    if (options.method === "POST") {
+      require(String(options.body) === "read_images=now", "The request must name the read action.");
+      return fail ? Response.json({reason: "Fixture read failure"}, {status: 503}) : Response.json({state: "read"});
+    }
+    return new Response(refreshed);
+  };
+  require(stamp.textContent === "Feb 02, 2026, 07:00 EST", "Show the saved time in EST.");
+  require(card.querySelector(".replaced"), "Show the saved replacement mark.");
+  card.querySelector('[data-period="year"]').click();
+  await click();
+  require(status.textContent === "Fixture read failure", "Show the server error.");
+  require(stamp.textContent === "Feb 02, 2026, 07:00 EST", "Keep the saved time on failure.");
+  fail = false;
+  await click();
+  require(status.hidden && !button.disabled, "Clear the error and enable Read now.");
+  require(document.activeElement === button, "Keep focus on Read now.");
+  require(stamp.textContent === "Feb 02, 2026, 07:02 EST", "Show the new read time.");
+  require(!card.querySelector(".replaced"), "Show the new image rows.");
+  require(card.querySelector('[data-period="year"]').getAttribute("aria-pressed") === "true", "Keep Year selected.");
+  return calls;
+})(""" + json.dumps(refreshed.read_text()) + ')'
+        result = browser.command('Runtime.evaluate', {'expression': expression, 'awaitPromise': True,
+                                                       'returnByValue': True}, session)
+        self.assertNotIn('exceptionDetails', result, result)
+        self.assertEqual(cast(dict[str, object], result['result'])['value'],
+                         [['/console/aws/image-read', 'POST'], ['/console/aws/image-read', 'POST'], [page.as_posix(), 'GET']])
 
 
 class AwsGpuQuotaSummaryTests(PageCostFixture):
@@ -283,11 +536,19 @@ class AwsPageLaunchStateTests(PageCostFixture):
         snapshot = self.state / 'spot-prices.json'
         _ = snapshot.write_text(json.dumps({'regions': [reading], 'prices': [price]}))
         output = StringIO()
+
+        def read_images(operation: str, *args: str, service: str = 'ec2') -> dict[str, object]:
+            self.assertEqual((service, operation), ('ec2', 'describe-images'))
+            self.assertEqual(args, ('--owners', 'self', '--filters', 'Name=tag:Project,Values=fixture-build'))
+            return {'Images': []}
+
         with (redirect_stdout(output),
               mock.patch.object(time, 'time', return_value=stamp),
               mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state),
               mock.patch.object(AwsCli, 'call', side_effect=AssertionError('The page must use saved readings'))):
-            self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
+            with mock.patch.object(AwsCli, 'call', side_effect=read_images) as image_read:
+                self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
+            image_read.assert_called_once()
             self.assertNotIn(size, leaf.read_text())
             self.configure_gate(f'test_machines=g6.2xlarge gpu 8, {size} gpu 16')
             with conf_reads.record_reads(read_log):
@@ -525,7 +786,7 @@ class AwsCombinedTableTests(PageCostFixture):
             with redirect_stderr(errors):
                 data = hours()
         self.assertEqual(data['rows'], [{'kind': 'unbilled', 'region': region,
-                                       'cells': [size, region, '—', '2.0', '—', '—']}])
+                                       'cells': [size, region, '—', '2.0', '—']}])
         self.assertIn('AWS bill settlement unavailable', errors.getvalue())
         self.assertIn('cost_explorer_interval_seconds', errors.getvalue())
 
@@ -1027,12 +1288,9 @@ class AwsCombinedTableTests(PageCostFixture):
         self.costs({'billed_hours_gap_max_ratio': '0.15'})
         checks = {
             ('c7a.4xlarge', 'us-east-1'): run_cost.hours_check(Decimal('1.5'), Decimal('1'), Decimal('.15')),
-            ('c7a.4xlarge', 'us-east-2'): run_cost.hours_check(Decimal('1.5'), Decimal('1'), Decimal('.15'),
-                                                             hana_reserved_hours=Decimal('.5')),
-            ('m7a.8xlarge', 'us-west-1'): run_cost.hours_check(Decimal('0'), Decimal('2.1'), Decimal('.15'),
-                                                             hana_reserved_hours=Decimal('1')),
-            ('c7a.4xlarge', 'eu-west-1'): run_cost.hours_check(Decimal('5.7'), Decimal('2'), Decimal('.15'),
-                                                             hana_reserved_hours=Decimal('1')),
+            ('c7a.4xlarge', 'us-east-2'): run_cost.hours_check(Decimal('1.1'), Decimal('1'), Decimal('.15')),
+            ('m7a.8xlarge', 'us-west-1'): run_cost.hours_check(Decimal('0'), Decimal('2.1'), Decimal('.15')),
+            ('c7a.4xlarge', 'eu-west-1'): run_cost.hours_check(Decimal('5.7'), Decimal('2'), Decimal('.15')),
         }
         with mock.patch.object(run_cost, 'hours_checks', return_value=checks):
             self.run_browser_checks('', """
@@ -1048,15 +1306,12 @@ class AwsCombinedTableTests(PageCostFixture):
     const visibleSum = rows().reduce((sum, row) => sum + Number(row.cells[4].textContent), 0);
     check(reported && visibleSum.toFixed(1) === reported[1] && rows().length === Number(reported[2]),
           "The amount and count in the answer match the visible rows");
-    check(cells(table().tHead.rows[0]) === "type|region|AWS billed|our records|difference|Hana reserved", "Hours headings");
-    check(table().tHead.rows[0].cells[5].title ===
-          "The check adds these hours reserved for Hana in this region to our recorded hours when it checks for a higher bill.",
-          "Hana reserved has a tooltip");
+    check(cells(table().tHead.rows[0]) === "type|region|AWS billed|our records|difference", "Hours headings");
     check(rows().map(cells).join("\\n") === [
-      "c7a.4xlarge|eu-west-1|5.7|2.0|+3.7|1.0",
-      "c7a.4xlarge|us-east-1|1.5|1.0|+0.5|—"
+      "c7a.4xlarge|eu-west-1|5.7|2.0|+3.7",
+      "c7a.4xlarge|us-east-1|1.5|1.0|+0.5"
     ].join("\\n"), "The visible rows are the marked higher bills");
-    check([2, 3, 4, 5].every(index => getComputedStyle(rows()[0].cells[index]).textAlign === "right"),
+    check([2, 3, 4].every(index => getComputedStyle(rows()[0].cells[index]).textAlign === "right"),
           "Hours align right");
     check(!details().open && details().querySelector("summary").textContent === "All rows (4)", "Closed by default");
     details().querySelector("summary").click();
@@ -1065,11 +1320,11 @@ class AwsCombinedTableTests(PageCostFixture):
     check(answer() === "Yes. AWS billed 0.5 hours more than our records, in 1 row.", "One marked higher bill");
     toggleRegion("us-east-1");
     toggleRegion("us-west-1");
-    check(answer() === "No. AWS billed 1.5 hours and our records show 1.0 hours. "
-          + "No row is more than 15% above the sum of its recorded hours and the hours reserved for Hana.",
+    check(answer() === "No. AWS billed 1.1 hours and our records show 1.0 hours. "
+          + "No row is more than 15% above its recorded hours.",
           "An in-limit higher bill explains the configured limit");
     check(!table() && details().open, "The region filter leaves only the disclosure open");
-    check(details().querySelector("tbody tr").cells[5].textContent === "0.5", "The in-limit row used Hana reserved");
+    check(cells(details().querySelector("tbody tr")) === "c7a.4xlarge|us-east-2|1.1|1.0|+0.1", "The in-limit row stays in all rows");
     toggleRegion("us-east-2");
     toggleRegion("us-west-1");
     check(answer() === "No. AWS billed 2.1 hours less than our records, in 1 row.", "One marked lower bill");
@@ -1104,8 +1359,7 @@ class AwsCombinedTableTests(PageCostFixture):
         limit = Decimal('.2')
         checks = {
             ('c7a.4xlarge', 'us-west-2'): run_cost.hours_check(None, Decimal('1.25'), limit),
-            ('c7a.4xlarge', 'ca-west-1'): run_cost.hours_check(None, Decimal(0), limit,
-                                                             hana_reserved_hours=Decimal('.5')),
+            ('c7a.4xlarge', 'ca-west-1'): run_cost.hours_check(None, Decimal(0), limit),
         }
         with mock.patch.object(run_cost, 'hours_checks', return_value=checks):
             self.run_browser_checks('', """
