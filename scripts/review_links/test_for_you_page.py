@@ -180,6 +180,17 @@ class ForYouPageTests(unittest.TestCase):
                 self.assertEqual(markup.count("<h3>Answers</h3>"), 1)
                 self.assertIn("<h3>Why the unit ran the command</h3>", markup)
 
+    def test_refusal_does_not_open_a_block_at_an_inline_triple_backtick_span(self) -> None:
+        reason = "```example``` remains in the text.\n\nAnswers\n\n```\nKeep the draft.\n```"
+        row = for_you.ForYouRow("question/fixture", "action", "Check the example", "", "", "",
+                               "fixture", reason, "", "", "open", "automatic", "")
+
+        markup = for_you_page.card(row)
+
+        self.assertIn("<h3>Answers</h3>", markup)
+        self.assertIn(page_frame.copy_code_block("Keep the draft."), markup)
+        self.assertEqual(markup.count('data-copy-code'), 1)
+
     def test_each_kind_shows_its_close_line_next_to_clear(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Restore GitHub access", "github-warmup", "mac", "",
                                "fixture", "GitHub access expired on the Mac.", "", "", "open", "manual", "")

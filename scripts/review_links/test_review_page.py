@@ -435,7 +435,7 @@ class ReviewPageTests(unittest.TestCase):
         snapshot = review_page.build_snapshot(self.root)
         self.assertIn(f'data-review-item-link="" aria-haspopup="dialog" href="{href}"'.encode(), snapshot.body(key))
 
-    def test_studio_end_actions_close_the_native_refusal(self) -> None:
+    def test_studio_actions_keep_or_close_the_native_refusal(self) -> None:
         source = the_list.PAGE_SOURCE
         now = the_list.now()
         until = now + timedelta(days=1)
@@ -465,10 +465,11 @@ class ReviewPageTests(unittest.TestCase):
                     _ = the_list.park(keeper, identity, until, source=source)
 
                 saved = update_registration.read_question_record(question.path, question.owner)
-                self.assertEqual(saved.status, 'closed')
-                self.assertFalse(any(row.key == key for row in for_you.read().open_rows))
+                stays_open = action in ('Mark read', 'Later')
+                self.assertEqual(saved.status, 'open' if stays_open else 'closed')
+                self.assertEqual(any(row.key == key for row in for_you.read().open_rows), action == 'Mark read')
                 item = the_list.load(keeper, identity)
-                self.assertFalse(the_list.has_open_question_to_nate(item))
+                self.assertEqual(the_list.has_open_question_to_nate(item), stays_open)
                 if action == 'Close':
                     self.assertIs(item.state, the_list.ItemState.CLOSED)
                 elif action == 'Later':
@@ -490,6 +491,23 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(update_registration.read_question_record(question.path, question.owner), question)
         self.assertTrue(any(row.key == key for row in for_you.read().open_rows))
 
+    def test_studio_can_close_a_refusal_after_later_expires(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        key = review_items.question_record_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        keeper, identity = route.destination.keeper, f'L{route.destination.number}'
+        until = the_list.now() + timedelta(days=1)
+        _ = the_list.park(keeper, identity, until, source=the_list.PAGE_SOURCE)
+        self.assertFalse(any(row.key == key for row in for_you.read().open_rows))
+        with patch.object(the_list, 'now', return_value=until):
+            self.assertTrue(any(row.key == key for row in for_you.read().open_rows))
+            notice = the_list.PageItemNotice('close-refusal', 'Studio: nate closed the item.', 'remove', '')
+            _ = the_list.close(keeper, identity, 'Closed in Studio.', source=the_list.PAGE_SOURCE, notice=notice)
+            self.assertFalse(any(row.key == key for row in for_you.read().open_rows))
+        self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, 'closed')
+        self.assertIs(the_list.load(keeper, identity).state, the_list.ItemState.CLOSED)
+
     def test_refusal_scan_files_a_saved_studio_close_after_filing_fails(self) -> None:
         question = self.file_refusal(self.fixture.unit)
         key = review_items.question_record_key(question)
@@ -498,10 +516,12 @@ class ReviewPageTests(unittest.TestCase):
         destination = route.destination
         identity = f'L{destination.number}'
         until = the_list.now() + timedelta(days=1)
+        _ = the_list.park(destination.keeper, identity, until, source=the_list.PAGE_SOURCE)
         errors = io.StringIO()
         with (patch('scripts.production.the_list._save_linked_exchanges', side_effect=OSError('Cannot file close.')),
               redirect_stderr(errors)):
-            _ = the_list.park(destination.keeper, identity, until, source=the_list.PAGE_SOURCE)
+            _ = the_list.make_work_item(destination.keeper, identity, the_list.WorkItemKind.BUG,
+                                        source=the_list.PAGE_SOURCE)
         self.assertIn('Cannot file close.', errors.getvalue())
         saved = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(saved.status, 'closed')

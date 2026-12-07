@@ -456,6 +456,7 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
     from scripts.production import the_list
 
     rows: list[ForYouRow] = []
+    now = the_list.now()
     for path in _refusal_question_paths(sources, unavailable):
         try:
             question = update_registration.read_question_record(path, path.parent.parent.name)
@@ -467,10 +468,11 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         key = update_registration.staff_question_source_key(question)
         href = ""
         try:
-            saved = update_registration.refusal_studio_item(question, sources=sources, require_receipt=False)
+            saved = the_list.refusal_studio_item(question, sources=sources, require_receipt=False)
             if saved is not None:
                 destination, item = saved
-                if item.state is the_list.ItemState.CLOSED:
+                if (item.state is the_list.ItemState.CLOSED
+                        or the_list.parking_active(item.parked_until, now)):
                     continue
                 exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
                 episode = update_registration.staff_question_exchange_id(question.item)

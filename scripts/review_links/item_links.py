@@ -38,7 +38,9 @@ _REFERENCE = re.compile(
     | (?<![\w#&])(?:
         item[ \t]+[0-9]+[ \t]+of[ \t]+(?:the[ \t]+)?[0-9]+(?!\w)
         | list[ \t]+[0-9]+[ \t]+times\b
-        | (?:color|pr|attempt)[ \t]+\#[0-9]+(?!\w)
+        | (?:color|pr|attempt|issues?|tickets?|pull[ \t]+requests?)[ \t]+\#[0-9]+(?!\w)
+        | (?:background|color|border(?:-[\w-]+)?|outline|fill|stroke|column-rule
+            | box-shadow|text-(?:shadow|decoration|emphasis)|[\w-]+-color|--[\w-]+)[ \t]*:[ \t]*\#[0-9]+(?!\w)
         | (?<![.-])[\w-]+(?:\.[\w-]+)+[ \t]+l[0-9]+(?!\w)
         | l[0-9]+[ \t]+cache\b
         | items[ \t]+(?P<sequence>[0-9]+(?!\w)

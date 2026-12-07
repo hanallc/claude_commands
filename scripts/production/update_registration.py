@@ -63,7 +63,6 @@ from scripts.agents.remote import local_machine
 
 if TYPE_CHECKING:
     from scripts.notify import review
-    from scripts.production import the_list
 
 
 class InputError(Exception):
@@ -1610,30 +1609,6 @@ def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionReco
     return None
 
 
-def refusal_studio_item(record: QuestionRecord, *, sources: list[Path] | None = None, require_receipt: bool = True
-                       ) -> tuple[investigation.ListDestination, the_list.ListItem] | None:
-    """Find the Studio item and check its filing receipt."""
-    from scripts.production import the_list
-
-    key = staff_question_source_key(record)
-    route = the_list.exchange_reservation(key)
-    if not isinstance(route, the_list.ExchangeDestination):
-        return None
-    destination = route.destination
-    identity = f"L{destination.number}"
-    path = the_list.folder(destination.keeper) / f"{identity}.md"
-    if sources is not None:
-        sources.append(path)
-    if not record_store.saved_path_exists(path):
-        return None
-    item = the_list.load(destination.keeper, identity, sources=sources)
-    exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
-    if not exchanges or (require_receipt and
-                         the_list.confirmed_exchanges(key, destination, exchanges, sources=sources) != exchanges):
-        return None
-    return destination, item
-
-
 def staff_question_exchange_id(item: OutstandingItem) -> str:
     """Identify the current opening of the source question."""
     return staff_question_episode_id(item.get("permission_refusal_reopened_by", ""))
@@ -1669,27 +1644,9 @@ def file_studio_refusal_end(record: QuestionRecord, members: staff.StaffSnapshot
 
 def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
     """File an open refusal or finish a saved Studio close."""
-    from scripts.production import list_exchange, the_list
-
-    if "permission_refusals" not in record.item:
-        return
-    if record.status == "open":
-        if refusal_studio_item(record) is None:
-            _file_list_exchange(record, members, required=True)
-        return
-    if record.item.get("closed_by") not in (the_list.PAGE_SOURCE, list_exchange.Nate.USER):
-        return
-    linked = refusal_studio_item(record, require_receipt=False)
-    if linked is None:
-        return
-    destination, item = linked
-    key = staff_question_source_key(record)
-    episode = staff_question_exchange_id(record.item)
-    prompt = next((exchange for exchange in item.filed_exchanges
-                   if exchange.source_key == key and exchange.exchange_id == episode
-                   and exchange.direction is list_exchange.Direction.QUESTION_TO_NATE), None)
-    if prompt is not None and (prompt.answer is list_exchange.QuestionWithoutAnswer.OPEN
-                               or not the_list.confirmed_exchanges(key, destination, (prompt,))):
+    needs_filing = cast(Callable[[QuestionRecord], bool],
+                        import_module("scripts.production.the_list").refusal_needs_filing)
+    if needs_filing(record):
         _file_list_exchange(record, members, required=True)
 
 
@@ -1764,11 +1721,10 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime,
 
 def _finish_refusal_studio_close(record: QuestionRecord, *, required: bool) -> None:
     """Update a Studio item that still shows the resumed refusal as open."""
-    from scripts.production import the_list
-
+    has_open_prompt = cast(Callable[[QuestionRecord], bool],
+                           import_module("scripts.production.the_list").refusal_still_open_in_studio)
     try:
-        saved = refusal_studio_item(record, require_receipt=False)
-        if saved is not None and the_list.has_open_question_to_nate(saved[1]):
+        if has_open_prompt(record):
             _file_list_exchange(record, staff.snapshot(), required=True)
     except (OSError, ValueError, RegistrationFailure) as error:
         if required:
