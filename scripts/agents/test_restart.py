@@ -1363,6 +1363,7 @@ class RestartTests(RestartTestCase):
                                                      "AGENT_NOTES_DIR": str(self.root / "notes"),
                                                      "CODEX_HOME": str(self.root / ".codex"),
                                                      "CLAUDE_CONFIG_DIR": str(config)})))
+        _ = os.environ.pop(code_mode.CODE_MODE_ENV, None)
         seed_restart_accounts(self.root)
         settings = config / ".claude.json"
         fields = cast(dict[str, object], json.loads(settings.read_text()))
@@ -3447,8 +3448,6 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 self.assertEqual(errors.getvalue(), "")
 
     def test_start_row_uses_the_target_account_environment(self) -> None:
-        _ = cast(object, self.enterContext(patch.dict(os.environ)))
-        _ = os.environ.pop(code_mode.CODE_MODE_ENV, None)
         source, target = self.root / ".claude3", self.root / ".claude4"
         create_staff_launch_claude_account("claude4", "claude4@example.invalid")
         role_map.write_role_map(role_map.RoleMapChange("units", "claude4", "fixture selection",
