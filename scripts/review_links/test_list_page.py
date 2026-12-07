@@ -4548,7 +4548,8 @@ window.fetch=()=>new Promise(resolve=>{
         read = the_list.load(MORTY.id, item.id)
         self.assertFalse(the_list.unread_reply_times(read))
         receipt, = (entry for entry in read.log if isinstance(entry.what, the_list.MarkedRead))
-        self.assertEqual(receipt.time, stamp)
+        # The read logs its own time and keeps the last reply time that the page showed.
+        self.assertEqual((receipt.time, receipt.what), (NOW, the_list.MarkedRead(stamp)))
 
     def test_mark_read_refuses_an_unseen_reply_from_a_new_link(self) -> None:
         item = self.add('Check the layout')
@@ -11651,7 +11652,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertIn(question_row + '<p>What changed in &lt;List&gt;?</p></div></li>', log)
         self.assertIn(answer_row + '<p>The &lt;filter&gt; changed.</p></div></li>', log)
         self.assertEqual(log.count(answer_row), 1)
-        self.assertIn(logged_time + '<div>Marked read <small>', log)
+        read_time = f'<time datetime="{NOW.isoformat()}">Nov 16 13:00 EST</time>'
+        self.assertIn(read_time + '<div>Marked read <small>', log)
         self.assertNotIn('12:35 EST', log)
         self.assertLess(log.index(answer_row), log.index(question_row))
 
