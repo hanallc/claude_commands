@@ -112,7 +112,7 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 - An active first Stop leaves no receipt.
 - The installer guard misses the login home when `HOME` points elsewhere.
 
-### Phase 2 — Keep named profiles through rename and transfer  · status: todo
+### Phase 2 — Keep named profiles through rename and transfer  · status: done
 
 **Depends on:** none
 **Waits for:** wednesday phase 1 and pugsley phase 1 on `familyplan-worktree`.
