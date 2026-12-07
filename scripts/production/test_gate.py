@@ -1857,6 +1857,43 @@ gate.run_gate_suites = fail_suites
         self.assertEqual(lines[pending + 1], "did not start before the time limit")
         self.assertEqual(lines.count("did not start before the time limit"), 1, lines)
 
+    @gate_suites("hooks")
+    def test_gate_module_uses_private_temp_and_drops_the_caller_session(self) -> None:
+        caller = {
+            "BASH_ENV": "/session/caller/shell-env",
+            "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1",
+            "CLAUDE_CODE_SESSION_ID": "caller",
+            "CLAUDE_SESSION_FOLDER": "/session/caller",
+            "HERDR_PANE_ID": "caller-pane",
+            "SESSION_TEMP_ROOT": "/session",
+            "SESSION_FORMER_ROOT": "/session/former",
+            "TMP": "/session/caller",
+            "TEMP": "/session/caller",
+        }
+        self.write(self.checkout / "scripts/hooks/test_first.py", dedent("""\
+            import os
+            from pathlib import Path
+            import tempfile
+            import unittest
+
+            class ModuleEnvironmentTest(unittest.TestCase):
+                def test_private_environment(self):
+                    for name in ("BASH_ENV", "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", "CLAUDE_CODE_SESSION_ID",
+                                 "CLAUDE_SESSION_FOLDER", "HERDR_PANE_ID", "TMP", "TEMP"):
+                        self.assertNotIn(name, os.environ)
+                    root = Path(os.environ["TMPDIR"]).resolve()
+                    self.assertEqual(root, Path(os.environ["GATE_MODULE_TEMP_DIR"]))
+                    self.assertEqual(root, Path(tempfile.gettempdir()).resolve())
+                    self.assertTrue(root.is_relative_to(Path(os.environ["GATE_FIXTURE_TMP"]).resolve()))
+                    self.assertEqual(Path(os.environ["SESSION_TEMP_ROOT"]).resolve(), root / "session")
+                    self.assertEqual(Path(os.environ["SESSION_FORMER_ROOT"]).resolve(), root / "former-session")
+                    (Path(os.environ["GATE_TEST_STATE"]) / "environment-checked").touch()
+            """))
+        with mock.patch.dict(self.environment, caller):
+            result = self.run_gate("--tests-only", "--module", "hooks/test_first.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.state / "environment-checked").is_file())
+
     def test_module_folders_are_removed_after_success_and_preparation_error(self) -> None:
         prepare = gate.test_module_environment
         for fails in (False, True):
