@@ -829,6 +829,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             delivered = the_list.load(MORTY.id, item.id)
             list_page.deliver(list_page.submit(root, urlencode(fields)))
             self.assertEqual(the_list.load(MORTY.id, item.id), delivered)
+            delivered = the_list.mark_read(MORTY.id, item.id, source="nate")
             fields = self.fields(delivered, "unpark")
             list_page.deliver(list_page.submit(root, urlencode(fields)))
             saved = the_list.load(MORTY.id, item.id)
@@ -1594,6 +1595,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             owner_receipt.result(timeout=TEST_HANG_GUARD_SECS)
             producer_receipt.result(timeout=TEST_HANG_GUARD_SECS)
             self.studio_wait(f"{status}===''")
+            self.assertIs(self.studio_evaluate(
+                f'Boolean(recordDetails({row}).querySelector(\'[value="not works"]\')?.getClientRects().length)'
+            ), True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_late_undo_reports_pending_until_confirmation(self) -> None:
@@ -2134,7 +2138,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_not_fixed_keeps_the_draft_until_delivery_is_confirmed(self) -> None:
-        repaired = self.file_repaired_report("Fix the menu")
+        repaired = self.file_repaired_report("Improve the menu", kind=the_list.ReportKind.ENHANCEMENT)
         root = self.root / "reviews"
         before = self.render_card_fixture(root, include_counts=False).decode()
         words = "The last choice is missing."
@@ -2214,7 +2218,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
         for scenario in ("temporary failure", "lost hold result", "tell"):
             with self.subTest(scenario=scenario):
-                item = self.file_repaired_report(f"Fix the menu in case {scenario}")
+                item = self.file_repaired_report(f"Improve the menu in case {scenario}",
+                                                 kind=the_list.ReportKind.ENHANCEMENT)
                 self.check_not_fixed_retry_after_reload(root, item, words, scenario=scenario)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -2423,6 +2428,78 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertEqual(retry.call_args.kwargs["key"], previous_key)
                 self.assertIn("Nate's words:\nCheck the notes.", cast(str, retry.call_args.args[2]))
                 self.assertIs(the_list.load(MORTY.id, item.id).parked_until, the_list.NoTimestamp.UNSET)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_closed_bug_offers_retry_after_works_words_fail(self) -> None:
+        root = self.root / "reviews"
+        words = "The menu shows the choice again."
+        reason = "The owner is still offline."
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
+        # Reload the detail while the card retains its notice.
+        script = (list_page.SCRIPT.removesuffix("})();")
+                  + "\nwindow.reloadLinkedListDetail=()=>loadListDetail(activeListCard().item,activeListCard().view);\n})();")
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                item = self.add("Fix the menu", item_type=the_list.ItemType.BUG)
+                submission = list_page.submit(root, urlencode(self.fields(item, "works", words=words)))
+                with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}),
+                      patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")),
+                      patch.object(change_page, "alert_delivery_failures", return_value=True)):
+                    self.assertIsInstance(list_page.deliver_with_outcome(submission), change_page.FailedDelivery)
+                self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.CLOSED)
+
+                selector = f'[data-number="{item.number}"]'
+                source = self.add("Check the menu layout") if linked else None
+                if source is not None:
+                    _ = the_list.update(MORTY.id, source.id, {"related_to": (item.number,)}, source="morty")
+                    selector = f'[data-list-linked-overlay] {selector}'
+                row = f"document.querySelector({json.dumps(selector)})"
+                retry = f"""recordDetails({row})?.querySelector('[data-action-words-retries] button')"""
+                status = f"""recordDetails({row})?.querySelector('[data-send-status]')"""
+                visible = f"!{status}.hidden && Boolean({status}.getClientRects().length)"
+                failure = f"{status}?.textContent==={json.dumps(f'Delivery failed: {reason}')} && {visible}"
+                with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}),
+                      patch.object(change_page, "send_to_staff") as send,
+                      patch.object(change_page, "alert_delivery_failures", return_value=False),
+                      patch.object(list_page, "SCRIPT", script),
+                      self.studio_review_server() as origin):
+                    if source is not None:
+                        self.open_studio_review_fixture(origin)
+                        source_row = f"""document.querySelector('[data-number="{source.number}"]')"""
+                        self.studio_click(f'{source_row}.querySelector(".list-toggle")')
+                        link = f"""recordDetails({source_row})?.querySelector('[data-list-linked-card]')"""
+                        self.studio_wait(link)
+                        self.studio_click(link)
+                    else:
+                        self.open_studio_review_fixture(origin, "?show=closed")
+                        self.studio_wait(f'Boolean({row}?.getClientRects().length)')
+                        self.studio_click(f'{row}?.querySelector(".list-toggle")')
+                    self.studio_wait(f'{retry}?.textContent==="Retry words"')
+                    self.assertIs(self.studio_evaluate(
+                        f'{retry}.closest("li").querySelector("[data-words-retry-text]")?.textContent==={json.dumps(words)}'
+                    ), True)
+                    if linked:
+                        send.side_effect = RuntimeError(reason)
+                        _ = self.studio_evaluate(f"globalThis.beforeWorksRetry={retry}")
+                        self.studio_click(retry)
+                        self.studio_wait(f"{retry}?.matches(':enabled') && {retry}!==globalThis.beforeWorksRetry")
+                        send.assert_called_once()
+                        self.studio_wait(failure)
+                        self.assertIs(self.studio_evaluate(
+                            f"(async()=>{{const previous={status};"
+                            + "await reloadLinkedListDetail();"
+                            + f"return Boolean({status} && {status}!==previous);}})()"
+                        ), True)
+                        self.studio_wait(failure)
+                        send.reset_mock(side_effect=True)
+                    self.studio_click(retry)
+                    self.studio_wait(f'!({retry})')
+                    if linked:
+                        self.studio_wait(f"{status}?.textContent==='Sent the saved words.' && {visible}")
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0], OWNER.id)
+                self.assertIn(words, cast(str, send.call_args.args[2]))
+                self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.CLOSED)
 
     def test_park_words_stay_retryable_when_the_keepers_send_is_pending(self) -> None:
         root = self.root / "reviews"

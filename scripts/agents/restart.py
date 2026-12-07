@@ -40,7 +40,6 @@ from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
 from scripts.agents import code_mode, member_account, member_launch, shutdown_record, pane_record
 from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, shutdown_state_root
-from scripts.agents.codex_trust import trust_arguments
 from scripts.herdr import pane_launch
 from scripts.whoami import agent_accounts
 from scripts.whoami.account import UnknownAccountName, named_account_environment
@@ -954,7 +953,10 @@ def _saved_launch(entry: pane_record.PaneLaunch, identity: str, name: str, *,
     if isinstance(home, staff.HomeUnknown):
         print(f"anomaly: {identity}: session home is unknown; select the normal account", file=sys.stderr)
         return kind, environment, arguments
-    environment.update({"CODEX_HOME": str(home.path)} if kind == "codex" else named_account_environment(home.path))
+    if kind == "codex":
+        command = member_launch.codex_command(arguments, environment=environment, codex_home=home.path)
+        return kind, command.environment, command.arguments
+    environment.update(named_account_environment(home.path))
     return kind, environment, arguments
 
 
@@ -970,7 +972,7 @@ def producer_arguments(name: str, settings: models_registry.LaunchSettings,
                        mode: staff.CodeMode | staff.NoCodeMode = pane_record.NORMAL_CLAUDE_RESUME) -> list[str]:
     """Build arguments for a producer from one launch configuration."""
     if settings.kind == "codex":
-        arguments = models_registry.codex_model_arguments(settings)
+        arguments = member_launch.codex_command(settings=settings).arguments
     else:
         naming = (code_mode.launch_form(mode, name, remote_control=True) if isinstance(mode, staff.CodeMode)
                   else ["--name", name, "--remote-control", name])
@@ -986,11 +988,14 @@ def producer_launch(row: staff.StaffRow, *, configuration: models_registry.Launc
     """Resume the producer's current conversation with its configured settings."""
     configuration = models_registry.launch_snapshot() if configuration is None else configuration
     settings = models_registry.producer_launch_settings(configuration=configuration)
-    mode = code_mode.resume_mode(row, row.current_session, {}) if settings.kind == "claude" else staff.NoCodeMode()
+    if settings.kind == "codex":
+        command = member_launch.codex_command(operation="resume", identity=row.current_session, settings=settings)
+        return settings.kind, command.environment, command.arguments
+    mode = code_mode.resume_mode(row, row.current_session, {})
     arguments = producer_arguments(row.name, settings, configuration, mode=mode)
-    environment = configuration.environment({}) if settings.kind == "claude" else {}
+    environment = configuration.environment({})
     environment = code_mode.launch_environment(mode, environment)
-    return settings.kind, environment, ["resume" if settings.kind == "codex" else "--resume", str(row.current_session), *arguments]
+    return settings.kind, environment, ["--resume", str(row.current_session), *arguments]
 
 
 def producer_resume(row: staff.StaffRow, entry: pane_record.PaneLaunch, *,
@@ -1032,7 +1037,8 @@ def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"]
                 "--resume", identity, *naming]
     for directory in codex_transcript_homes():
         if transcript_paths(directory / "sessions", f"**/rollout-*{identity}.jsonl"):
-            return "codex", {"CODEX_HOME": str(directory)}, ["resume", identity]
+            command = member_launch.codex_command(operation="resume", identity=identity, codex_home=directory)
+            return "codex", command.environment, command.arguments
     raise OSError(f"no transcript for {identity}")
 
 
@@ -1341,7 +1347,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             environment = named_account_environment(selected.dir)
             environment.update(configuration_environment)
         else:
-            environment = {"CODEX_HOME": str(selected.home)}
+            environment = member_launch.codex_command(codex_home=selected.home).environment
         if projected is not None:
             environment = {**names.environment(projected), **environment}
         remove = herdr.NO_ENVIRONMENT_REMOVALS
@@ -1505,8 +1511,10 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             if isinstance(switch, code_mode.CodeModeSwitch):
                 lookup = {"agent": row.current_session, "agent_name": row.name}
             try:
+                if kind == "codex":
+                    arguments = member_launch.codex_command(arguments, trust_folder=folder).arguments
                 result = herdr.launch_prepared_agent(client.session, target, prepared, kind,
-                    trust_arguments(kind, str(folder), arguments),
+                    arguments,
                     opening if kind == "claude" else NO_RESTART_MESSAGE,
                     int(allowed * 1000), **lookup,
                     reported_unknown=(current.reason if isinstance(current, herdr.UnknownConversation) else

@@ -111,6 +111,11 @@ NEXT_FRAME_SCRIPT = r"""function nextFrame(count=1){
   frame=requestAnimationFrame(advance);
  });
 }
+// Under load a frame can take longer than the fallback, so a check of a saved state waits for it here.
+async function frameUntil(test,limitMs=10000){
+ for(const end=performance.now()+limitMs;!test() && performance.now()<end;) await nextFrame();
+ return test();
+}
 """.replace('FALLBACK_MS', str(NEXT_FRAME_FALLBACK_MS))
 
 BODY_READY_SCRIPT = NEXT_FRAME_SCRIPT + r"""async function waitForReview(ready){
@@ -343,6 +348,127 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIn('.list-table .record-id{white-space:nowrap;overflow-wrap:normal;width:1%}', body)
         self.assertIn('.list-toggle{white-space:nowrap}', body)
         self.assertIn('<col style="width:17%">', body)
+
+    def test_refusal_question_keeps_its_native_review_answer(self) -> None:
+        members = staff.snapshot()
+        owner = next(row for row in members.rows if row.name == 'page-owner')
+        unit = self.fixture.unit
+        saved = update_registration.file_refusal_question(owner, unit, datetime.now(user_zone()),
+            {f'{unit.id}/{unit.current_session}/refusal': '- The permission check refused the tool.'}, ready=True)
+        question = saved.open_question
+        assert isinstance(question, update_registration.QuestionRecord)
+        key = review_items.question_record_key(question)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
+        self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
+        self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
+
+    def test_refusal_question_answer_reaches_a_standalone_unit(self) -> None:
+        producer = fixture_member('producer', name='standalone-producer')
+        unit = replace(self.fixture.unit, parent=staff.ReportsTo(producer.id))
+        rows = tuple(unit if row.id == unit.id else row for row in staff.snapshot().rows)
+        self.enterContext(staff.supplied_snapshot(staff.StaffSnapshot(rows)))
+        owner = next(row for row in rows if row.name == 'page-owner')
+        saved = update_registration.file_refusal_question(owner, unit, datetime.now(user_zone()),
+            {f'{unit.id}/{unit.current_session}/refusal': '- The permission check refused the tool.'}, ready=True)
+        question = saved.open_question
+        assert isinstance(question, update_registration.QuestionRecord)
+        key = review_items.question_record_key(question)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
+        words = 'Keep both files.'
+        delivery, _ = review_page.submit(self.root, self.card_body(snapshot, key, 'answer', words),
+                                         self.status, snapshot=snapshot)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        self.assertEqual(delivery.recipients, (unit.id,))
+        with patch.object(change_page, 'send_to_staff') as send:
+            change_page.deliver(delivery, self.status)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], unit.id)
+        self.assertIn(words, cast(str, send.call_args.args[2]))
+
+    def test_reopened_refusal_moves_after_transfer_and_keeps_both_answers(self) -> None:
+        unit = self.fixture.unit
+        moments = datetime.now(user_zone())
+        words = 'Keep both files.'
+        owner = update_registration.RefusalOwnerFromStaff.CURRENT
+        first = update_registration.file_refusal_question(
+            owner, unit, moments, {f'{unit.id}/{unit.current_session}/first': '- The first tool failed.'},
+            ready=True).open_question
+        assert isinstance(first, update_registration.QuestionRecord)
+
+        def answer(question: update_registration.QuestionRecord) -> None:
+            key = review_items.question_record_key(question)
+            snapshot = review_page.build_snapshot(self.root)
+            self.assertIn('value="answer"', snapshot.linked_card(self.root, key).decode())
+            delivery, _ = review_page.submit(self.root, self.card_body(snapshot, key, 'answer', words),
+                                             self.status, snapshot=snapshot)
+            assert isinstance(delivery, change_page.MessageDelivery)
+            self.assertEqual(delivery.recipients, (unit.id,))
+            with patch.object(change_page, 'send_to_staff') as send:
+                change_page.deliver(delivery, self.status)
+            self.assertEqual(send.call_args.args[0], unit.id)
+
+        answer(first)
+        closed = update_registration.read_question_record(first.path, first.owner)
+        destination = self.fixture.production.with_name('destination.md')
+        _ = destination.write_text(self.fixture.production.read_text())
+        runner = fixture_member('showrunner', name='destination', doc=staff.LiveDoc(local_machine(), destination))
+        with staff.row_operation(unit.id):
+            _ = staff.move(unit.id, staff.ReportsTo(runner.id))
+        before_transfer = staff.snapshot()
+        current = replace(before_transfer, pending_retire=(first.owner,))
+        second_id = f'{unit.id}/{unit.current_session}/second'
+        with staff.supplied_snapshot(current):
+            reasons = {second_id: '- The second tool failed.'}
+            reopened = update_registration.file_refusal_question(owner, unit, moments, reasons, ready=True).open_question
+            assert isinstance(reopened, update_registration.QuestionRecord)
+            retry = update_registration.file_refusal_question(owner, unit, moments, reasons, ready=True).open_question
+            self.assertEqual(retry, reopened)
+            self.assertEqual(reopened.owner, runner.id)
+            self.assertEqual(reopened.item.get('review_id'), first.item.get('review_id'))
+            self.assertEqual(reopened.item.get('review_log'), closed.item.get('review_log'))
+            self.assertFalse(first.path.exists())
+            rows = for_you.read(members=current).open_rows
+            link, = [row.question_href for row in rows if row.question_href]
+            self.assertIn(runner.id, link)
+            self.assertIn(reopened.path.name, link)
+            answer(reopened)
+            update_registration.record_review_log(reopened.path, 'answer: ' + words, owner=reopened.owner)
+
+        saved = update_registration.read_question_record(reopened.path, reopened.owner)
+        events = review_events.decode(saved.item.get('review_log', ''))
+        answers = [event for event in events if event.words == 'answer: ' + words]
+        self.assertEqual([event.feedback_request_id for event in answers], ['', second_id])
+
+    def test_refusal_answers_in_the_question_queue_keep_the_reopening_id(self) -> None:
+        unit = self.fixture.unit
+        moments = datetime.now(user_zone())
+        words = 'Keep both files.'
+        owner = update_registration.RefusalOwnerFromStaff.CURRENT
+        second_id = f'{unit.id}/{unit.current_session}/second'
+        def answer(identity: str) -> change_browser.WaitingQuestion:
+            record = update_registration.file_refusal_question(
+                owner, unit, moments, {identity: '- The permission check refused the tool.'}, ready=True).open_question
+            assert isinstance(record, update_registration.QuestionRecord)
+            row = staff.snapshot().by_id(record.owner)
+            assert row is not None
+            question = change_browser.WaitingQuestion(change_browser.question_key(record), row.name, record, row,
+                                                      record.owner, unit.id)
+            delivery, _ = change_browser.submit_question(question, 'answer', words, self.status)
+            self.assertEqual(delivery.recipients, (unit.id,))
+            with patch.object(change_page, 'send_to_staff'):
+                change_page.deliver(delivery, self.status)
+            return question
+
+        _ = answer(f'{unit.id}/{unit.current_session}/first')
+        question = answer(second_id)
+        with self.assertRaises(change_page.QuestionAnswerRefused):
+            _ = change_browser.submit_question(question, 'answer', words, self.status)
+        saved = update_registration.read_question_record(question.record.path, question.owner)
+        events = review_events.decode(saved.item.get('review_log', ''))
+        answers = [event for event in events if event.words == 'answer: ' + words]
+        self.assertEqual([event.feedback_request_id for event in answers], ['', second_id])
 
     def test_staff_owners_sources_and_log_names_have_role_colors(self) -> None:
         _ = self.question()
@@ -704,10 +830,15 @@ window.fetch=(url,options)=>{
  const motion=copy(id)?.getAnimations()[0];
  if(!motion || !posts.has(row.dataset.key)) throw new Error('The Response save must start the fade.');
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>saveReply});
- motion.finish();await nextFrame(2);
+ motion.finish();
+ const settled=await frameUntil(()=>{
+  const row=rows().find(item=>item.dataset.key===id);
+  return action==='question' ? row?.dataset.state==='Waiting' : !row;
+ });
  const current=rows().find(item=>item.dataset.key===id);
- check(postCount===1 && (action==='question' ? current?.dataset.state==='Waiting' : !current),
-  'A follow-up stays under Answers in Open. Got it removes the row.');
+ check(postCount===1 && settled,
+  'A follow-up stays under Answers in Open. Got it removes the row. '+
+  JSON.stringify({postCount,present:Boolean(current),state:current?.dataset.state}));
  check(place()===before && filterControl.ownerId(selected('owner'))===row.dataset.owner &&
   selected('type')===responses && selected('show')===chip('show',show) && words.value==='which layout',
   'The Response submit keeps each filter and the sort. '+JSON.stringify({
@@ -11597,13 +11728,13 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  halfway(exit);
  const position=top(clip);
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'later',words_saved:false,state:'Open',later:Date.now()+3600000})});
- await nextFrame(2);
+ await frameUntil(()=>!rows().length);
  check(selected()===owner && !owner.hidden,'The last owner stays selected and visible during the fade.');
  check(copy(panel)===clip && near(top(clip),position) && !rows().length,
   'The fading card keeps its position and the other owner’s card stays out of view.');
  if(CANCEL) document.querySelector('[data-sort="3"]').click();
  else exit.finish();
- await nextFrame(2);
+ await frameUntil(()=>!copy(panel));
  check(!copy(panel) && selected()===owner && !owner.hidden,
   'The Owner filter stays selected after the fade.');
  check(!rows().length && posts.size===1,'Later hides the last card in this view.');
@@ -11639,7 +11770,8 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  if(!posts.has(row.dataset.key) || (staysOpen ? !recordIsOpen(row) : !motion))
   throw new Error('The save did not start with the expected row state.');
  posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:Boolean(form.elements.feedback.value.trim()),state:action.state,later:0})});
- motion?.finish();await nextFrame(2);
+ motion?.finish();
+ await frameUntil(()=>action.state!=='Done' || !rows().some(item=>item.dataset.key===row.dataset.key));
  if(action.state==='Done') check(!rows().some(item=>item.dataset.key===row.dataset.key),
   'The completed item leaves Review.');
  const place=new URLSearchParams(location.hash.slice(1));
@@ -12196,7 +12328,7 @@ window.fetch=async(url,options)=>{
  const height=firstClip.getBoundingClientRect().height,opacity=Number(getComputedStyle(firstClip).opacity);
  const following=top(next);
  posts.get(first.dataset.key)({headers:new Headers(),ok:false,json:async()=>({reason:'Try again.'})});
- await nextFrame(2);
+ await frameUntil(()=>copy(firstPanel) && copy(firstPanel)!==firstClip);
  const restored=copy(firstPanel);
  check(restored && restored!==firstClip,'The refused card reverses its fade.');
  check(restored?.getAnimations()[0]?.effect.getTiming().duration===
@@ -12219,7 +12351,7 @@ window.fetch=async(url,options)=>{
  const secondClip=copy(secondPanel),secondExit=secondClip.getAnimations()[0];
  halfway(secondExit);
  posts.get(firstKey)({headers:new Headers(),ok:false,json:async()=>({reason:'Try again.'})});
- await nextFrame(2);
+ await frameUntil(()=>{const fade=copy(firstPanel)?.getAnimations()[0];return fade && fade!==firstExit;});
  const returning=copy(firstPanel),returnFade=returning.getAnimations()[0];
  check(returnFade!==firstExit,'The refused card starts its return fade.');
  const jumped=()=>rows().find(row=>row.dataset.key===firstKey)?.querySelector('[data-record-highlight]');
@@ -12228,7 +12360,7 @@ window.fetch=async(url,options)=>{
  await changed;await nextFrame(2);
  check(copy(firstPanel)===returning && copy(secondPanel)===secondClip && !jumped(),
   'The link waits while both cards fade.');
- returnFade.finish();await returnFade.finished;await nextFrame(2);
+ returnFade.finish();await returnFade.finished;await frameUntil(()=>!copy(firstPanel));
  check(!copy(firstPanel) && copy(secondPanel)===secondClip && !jumped(),
   'The link waits for the second card after the first card returns.');
  if(secondClip.isConnected) secondExit.finish();
@@ -12279,7 +12411,7 @@ window.fetch=async(url,options)=>{
  await nextFrame(2);
  check(copy(panel)===clip && near(top(clip),position),'The saved card keeps its position during the fade.');
  check(near(top(next),following),'The next card keeps its position when the save completes.');
- exit.finish();await exit.finished;await nextFrame(2);
+ exit.finish();await exit.finished;await frameUntil(()=>!copy(panel) && top(next)<following);
  check(!copy(panel) && top(next)<following,'The next card fills the gap when the fade ends.');
 """)
 
@@ -12309,11 +12441,11 @@ window.fetch=async(url,options)=>{
  const form=await readyReviewCard(remounted);
  check(form.dataset.sending==='true','The remounted form shows the pending save.');
  posts.get(key)({headers:new Headers(),ok:true,json:async()=>({answer:'works',words_saved:true,state:'Done',later:0})});
- await nextFrame(2);
+ await frameUntil(()=>!current());
  check(!current(),'The completed row leaves the table.');
  const exit=copy(panel)?.getAnimations()[0];
  if(!exit) throw new Error('The remounted row must animate when it leaves.');
- exit.finish();await exit.finished;await nextFrame(2);
+ exit.finish();await exit.finished;await frameUntil(()=>!current() && !document.querySelector('[data-record-motion]'));
  check(!current() && !document.querySelector('[data-record-motion]'),'The animation leaves no row or spacer.');
 """)
 

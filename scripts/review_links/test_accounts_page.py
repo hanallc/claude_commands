@@ -11,7 +11,6 @@ import fcntl
 import html
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
-from importlib import import_module
 import io
 from io import StringIO
 import json
@@ -43,6 +42,7 @@ from scripts.message import session_records
 from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
 from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
@@ -2452,8 +2452,6 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.review_root.parent / "agents")})):
             page = accounts_page.page()
-        switch_tests = import_module("scripts.review_links.test_setting_controls")
-        assert_shared_switches = cast(Callable[[unittest.TestCase, bytes], None], getattr(switch_tests, "assert_shared_switches"))
         assert_shared_switches(self, page)
         source = page.decode()
         setup = r"""<script>

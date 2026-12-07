@@ -8,6 +8,7 @@ import io
 import subprocess
 import unittest
 from pathlib import Path
+from threading import Barrier
 from typing import cast, override
 from unittest import mock
 
@@ -112,7 +113,7 @@ class UnitWorktreeAvailabilityTests(StaffTestCase):
         _ = (folder / 'held.py').write_text('private change\n')
         parent_doc.unlink()
         with (style_ledger.open_ledger(folder) as ledger,
-              mock.patch.object(ledger, 'ticket_open', return_value=({'files': ['ticket.py']},)) as tickets,
+              mock.patch.object(ledger, 'open_ticket_files', return_value=frozenset({'ticket.py'})) as tickets,
               redirect_stderr(io.StringIO()) as errors):
             holders = unit_files.unit_file_holders(folder, child_doc, ledger)
         tickets.assert_called_once_with(str(held.id))
@@ -154,13 +155,37 @@ class UnitWorktreeAvailabilityTests(StaffTestCase):
         owner = recorded_showrunner('style', doc)
         standby = fixture_member('unit', name='standby', parent=owner.id)
         with (style_ledger.open_ledger(self.source_root) as ledger,
-              mock.patch.object(ledger, 'ticket_open', return_value=({'files': ['ticket.py']},)) as tickets,
+              mock.patch.object(ledger, 'open_ticket_files', return_value=frozenset({'ticket.py'})) as tickets,
               redirect_stderr(io.StringIO()) as errors):
             holders = unit_files.unit_file_holders(self.source_root, doc, ledger)
         tickets.assert_called_once_with(str(standby.id))
         self.assertEqual(holders, {'standby': frozenset({'ticket.py'})})
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertIn('staff worktree is unfilled', errors.getvalue())
+
+    def test_file_holders_read_each_checkout_once_and_read_distinct_checkouts_concurrently(self) -> None:
+        doc = self.source_root / 'production.md'
+        _ = doc.write_text('# Production\n')
+        _ = recorded_showrunner('style', doc)
+        first, second = (self.root / name for name in ('first', 'second'))
+        for checkout in (first, second):
+            (checkout / '.git').mkdir(parents=True)
+        rows = tuple(unit_files.UnitFilesWithoutBranches(staff.StaffId(name), name, checkout)
+                     for name, checkout in (('first', first), ('alias', first), ('second', second)))
+        started = Barrier(2, timeout=10)
+
+        def changed(checkout: Path) -> frozenset[str]:
+            _ = started.wait()
+            return frozenset({checkout.name + '.rs'})
+
+        with (style_ledger.open_ledger(self.source_root) as ledger,
+              mock.patch.object(ledger, 'open_ticket_files', return_value=frozenset()),
+              mock.patch.object(unit_files, '_unit_file_sources', return_value=rows),
+              mock.patch.object(unit_files, 'changed_files', side_effect=changed) as status):
+            holders = unit_files.unit_file_holders(self.source_root, doc, ledger)
+        self.assertEqual(holders, {'first': frozenset({'first.rs'}), 'alias': frozenset({'first.rs'}),
+                                   'second': frozenset({'second.rs'})})
+        self.assertCountEqual(status.call_args_list, [mock.call(first), mock.call(second)])
 
     def test_file_holders_use_the_staff_parent_document(self) -> None:
         parent_doc = self.source_root / 'parent-production.md'

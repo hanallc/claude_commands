@@ -23,6 +23,7 @@ from scripts.lib import atomic_file, autocompact, conf, file_lock, live_settings
 from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
+from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
 from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
 # The alias keeps the module apart from this page's quota_state() path function.
@@ -50,12 +51,6 @@ class MoveInProgress:
 
 
 QUOTA_CLEAR_FILE = ".accounts-quota-cleared.json"
-
-
-class QuotaLevel(StrEnum):
-    NONE = "none"
-    WARNING = "warning"
-    URGENT = "urgent"
 
 
 @dataclass(frozen=True)
@@ -209,13 +204,6 @@ def clear_quota(root: Path, label: str, level: str, reset: str) -> Saved | Refus
     except (OSError, ValueError):
         return SaveFailed("The cleared quota could not be saved.")
     return Saved()
-
-
-QUOTA_ICONS = {QuotaLevel.WARNING: "triangle-alert", QuotaLevel.URGENT: "octagon-alert"}
-
-
-def quota_icon(level: QuotaLevel) -> str:
-    return page_frame.icon_svg(QUOTA_ICONS[level])
 
 
 def _quota_button(label: str, alert: QuotaAlert) -> str:
@@ -1354,9 +1342,8 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     if not context_column:
         return _split_card("Roles", "roles", "role", ROLE_COLUMNS, rows, orders, descending=ROLE_COUNT_COLUMNS,
                            unsorted=(BUSY_LINE_HEADING,), attributes=' data-detail-columns="0,1,2"')
-    from scripts.review_links import list_page
     heading = ('<button type="button" data-context-edit aria-label="Edit max context"'
-               + ' title="Edit max context" aria-pressed="false">' + list_page.TITLE_PENCIL + '</button> max context')
+               + ' title="Edit max context" aria-pressed="false">' + page_frame.EDIT_PENCIL + '</button> max context')
     columns = (*ROLE_COLUMNS[:2], MAX_CONTEXT_COLUMN, *ROLE_COLUMNS[2:])
     return _split_card("Roles", "roles", "role", columns, rows, orders, descending=ROLE_COUNT_COLUMNS,
                        unsorted=(BUSY_LINE_HEADING, MAX_CONTEXT_COLUMN["key"]), attributes=' data-detail-columns="0,1,2,3"',

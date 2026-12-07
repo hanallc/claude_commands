@@ -66,6 +66,7 @@
       "Read(~/Library/Application Support/**)",
       "Read(~/rust/**)",
       "Read(//tmp/**)",
+      "Read(//build/**)",
       "Read(//var/folders/rf/twhh0jfd243fpltn5k0w1t980000gn/T/**)",
       "Read(/private/tmp*)",
       "mcp__brp",
@@ -229,6 +230,7 @@
       "~/Library",
       "~/rust",
       "~/worktrees",
+      "/build",
       "/tmp",
       "/tmp/claude/",
       "~/.claude/projects",
@@ -323,12 +325,12 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent",
+        "matcher": "Bash|Write|NotebookEdit",
         "hooks": [
           {
             "type": "command",
             "command": "\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/hooks/hook_dispatch.py\" pre_tool_use",
-            "timeout": 3060
+            "timeout": 3050
           }
         ]
       },
