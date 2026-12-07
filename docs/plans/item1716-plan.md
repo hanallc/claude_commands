@@ -218,7 +218,7 @@ Native transcript formats and retention locks already exist.
 
 **Acceptance gate:** Read the oldest, middle and final records with Read, Grep and Glob after compaction and restart. Reverse on day 61. Test shared ancestry, retirement, compression, torn bytes and remote access. Run `./scripts/lib/py -m unittest scripts.usage.test_transcript_retention scripts.lib.test_transcripts` and the affected gate.
 
-### Phase 4 — Use one Accounts move form  · status: todo
+### Phase 4 — Use one Accounts move form  · status: done
 
 **Depends on:** none
 
@@ -271,11 +271,13 @@ gomez phase 2 supplies the shared controller. Phase 4 supplies the form, its req
 2. Validate the action before mutation. For a continuing member, require its ID, preview ID and original request ID. For a named ad hoc profile, use its exact role key and the same request IDs. Allow an idle ad hoc profile to resolve without a staff row. Reject profile or account fields on removal. Return the inherited source, desired and actual values, revision and operation ID.
 3. Use native proof to clear a continuing member’s pending move. A saved ad hoc profile applies to the next fresh job. Test a stale preview, delayed proof and retry through HTTP. Test the two-host integration in isolated deployments. Use a private copy of the published schema for the HTTP proof.
 4. Remove an override through HTTP. Restart the reader and verify the row is absent. Change the role default and verify the next launch inherits it. Confirm an account schedule and another member’s override survive.
+5. Fix the seven form defects moved from Phase 4 before other form work: Add override label 7 px (9 px floor); the mobile Change and Remove group 6 px right of its row; "The peer is stale" names no unit and no reason; "MOVE TO" in all caps; "Override for" without its colon; the Cancel outline at 1.38:1 (3:1 floor); a proved receipt calls the original account "Current" (use "Before move"; keep "Current" in the preview). First write one table row per control and state (Change, the open member picker and the combined move included). Check each row against every design rule at 1400 × 900 and 390 × 844 and record the measurement or exact words.
 
 **Files:**
 
 - `scripts/review_links/serve.py` — impl owns routing and field validation.
 - `scripts/review_links/console.py` — impl owns actual and desired state.
+- `scripts/review_links/accounts_page.py` — impl owns the form controls, styles and receipt words.
 - `scripts/review_links/test_accounts_page.py` — test owns shared form and receipt assertions.
 - `scripts/review_links/test_serve.py` — test owns HTTP integration regressions.
 
@@ -286,7 +288,7 @@ gomez phase 2 supplies the shared controller. Phase 4 supplies the form, its req
 
 **Constraints from prior phases:** Use the controller from gomez phase 2 and the shared form from Phase 4. Their request and proof fields form the integration boundary. These are on `familyplan-worktree` before this phase starts: gomez phase 2.
 
-**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Exercise every target and the existing account-only submission through HTTP.
+**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.review_links.test_serve scripts.review_links.test_accounts_page` and the affected gate. Exercise every target and the existing account-only submission through HTTP. Recheck the full control table on one revision through the private HTTP deployments, with evidence for every row; shots 07 and 08 stay the baseline for existing account controls.
 
 ### Phase 6 — Run the six-role acceptance pilot  · status: todo
 
