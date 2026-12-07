@@ -32,7 +32,7 @@ from functools import cache, partial
 from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, Literal, cast, final
 
-from scripts.accounts import role_map
+from scripts.accounts import role_map, session_state
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr import herdr_types
 from scripts.lib import conf, file_lock, models_registry, nix_env, unit_runs
@@ -316,6 +316,19 @@ class Closed:
 @dataclass(frozen=True)
 class CloseAllowed:
     """The close checks permit closure; the pane remains open."""
+
+
+class CloseCompletedPane(Enum):
+    CLOSE = "close the completed pane"
+
+
+class KeepCompletedPane(Enum):
+    KEEP = "refresh the saved reply for an explicit retry"
+
+
+@dataclass(frozen=True)
+class ReuseCompletedPane:
+    held_role: str
 
 
 class CompletionRecovery(Enum):
@@ -871,6 +884,45 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
             selected = runs.default_run
         found[row.id] = tuple(dict.fromkeys((selected, *shared, *((dispatched,) if dispatched is not None else ()))))
     return unit_runs.LauncherRunDirectories(found, scanned)
+
+
+def assignment_status_evidence(record: staff.StaffSnapshot, worker_id: StaffId, runs: Iterable[Path], *,
+                               scanned: dict[str, list[str]] | None = None,
+                               ) -> tuple[session_state.RunningDetachedWork, progress_history.VerifyAssignmentStatusOwnership]:
+    """Find the recorders and detached runs that can own an assignment status file."""
+    directories = worker_run_directories(record, scanned=scanned)
+    known_runs = {run.resolve() for run in runs}
+    known_runs.update(Path(run).resolve() for folders in directories.by_session.values() for run in folders)
+    known_runs.update(run.resolve() for folders in directories.by_worker.values() for run in folders)
+    known_runs.update(row.run.path.resolve() for row in record.rows if isinstance(row.run, staff.OpenRun))
+    status_runs = tuple(sorted(known_runs))
+    detached_directories = unit_runs.LauncherRunDirectories(
+        {**directories.by_worker, worker_id: status_runs}, directories.by_session)
+    detached = session_state.running_detached_work(record, worker_runs=detached_directories)
+    return detached, progress_history.VerifyAssignmentStatusOwnership(
+        status_runs, detached.staff_ids | detached.unreadable_workers)
+
+
+def release_interrupted_assignment_statuses(row: staff.StaffRow, runs: Sequence[Path], *,
+                                            lock: WorkerLockHold | WorkerLockAtUse = WorkerLockAtUse.ACQUIRE,
+                                            read: Callable[[Path], dict[str, object]] = run_state) -> None:
+    """Release stale status files under the worker lock."""
+    stale_runs = [run for run in runs if any(progress_history.running_ended_assignment_statuses(
+        read(run), row.id, interrupted_only=True))]
+    if not stale_runs or not isinstance(row.parent, staff.ReportsTo):
+        return
+    with ExitStack() as operations:
+        hold = (operations.enter_context(worker_lock(row.parent.id, WorkerName.parse(row.name)))
+                if isinstance(lock, WorkerLockAtUse) else lock)
+        if isinstance(hold, Kept):
+            return
+        record = staff.initial_snapshot()
+        current = record.by_id(row.id)
+        if current is None or not hold.owns(current) or current.current_session != row.current_session:
+            return
+        _, ownership = assignment_status_evidence(record, row.id, runs)
+        for run in stale_runs:
+            _ = progress_history.release_ended_assignment_statuses(run, row.id, ownership, interrupted_only=True)
 
 
 @final
