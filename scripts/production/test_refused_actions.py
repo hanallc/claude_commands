@@ -307,11 +307,13 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(output.getvalue(), "")
         self.assertIn(self.identity("move"), self.pending())
         saved, = self.questions()
+        expected = saved.item.copy()
+        self.assertEqual(expected.pop("studio_filing_error"), "Cannot read the List.")
 
         self.file("move")
         self.file("move")
 
-        self.assertEqual(self.questions(), [saved])
+        self.assertEqual(self.questions(), [replace(saved, item=expected)])
         route = the_list.exchange_reservation(review_items.question_record_key(saved))
         assert isinstance(route, the_list.ExchangeDestination)
         filed, = the_list.records(route.destination.keeper, include_closed=True)
@@ -334,6 +336,8 @@ class RefusedActionTests(RefusedActionFixture):
                 questions = self.questions()
                 saved, = [record for record in questions
                           if record.item.get("permission_refusals") == [self.identity(repair)]]
+                expected = saved.item.copy()
+                self.assertEqual(expected.pop("studio_filing_error"), "Cannot save the exchange receipt.")
                 key = review_items.question_record_key(saved)
                 route = the_list.exchange_reservation(key)
                 assert isinstance(route, the_list.ExchangeDestination)
@@ -350,8 +354,30 @@ class RefusedActionTests(RefusedActionFixture):
 
                 self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges),
                                  frozenset(item.filed_exchanges))
-                self.assertEqual(self.questions(), questions)
+                self.assertEqual(self.questions(), [replace(record, item=expected) if record == saved else record
+                                                    for record in questions])
                 self.assertEqual(the_list.records(destination.keeper, include_closed=True), rows)
+
+    def test_file_skips_an_unreadable_refusal_from_the_same_asker(self) -> None:
+        self.call("old", "mv old archive", NOW - MINUTE)
+        self.file("old")
+        old, = self.questions()
+        missing = old.path.with_name("missing.md")
+        old.path.unlink()
+        old.path.symlink_to(missing)
+        self.call("new", "mv new archive", NOW - 30)
+
+        with redirect_stderr(io.StringIO()) as errors:
+            self.file("new")
+
+        self.assertIn(f"cannot read a refusal question at {old.path}", errors.getvalue())
+        self.assertIn("cannot assign a question number", errors.getvalue())
+        self.assertEqual(old.path.readlink(), missing)
+        path, = [path for path in old.path.parent.glob("question-*-refusal-*.md") if path != old.path]
+        new = update_registration.read_question_record(path, old.owner)
+        self.assertEqual(new.item.get("permission_refusals"), [self.identity("new")])
+        self.assertNotIn("review_id", new.item)
+        self.assertIsNotNone(update_registration.refusal_studio_item(new))
 
     def test_scan_files_an_old_open_question_once(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
@@ -371,6 +397,33 @@ class RefusedActionTests(RefusedActionFixture):
         filed, = the_list.records(route.destination.keeper, include_closed=True)
         self.assertEqual(filed.number, route.destination.number)
         self.assertTrue(the_list.has_open_question_to_nate(filed))
+
+    def test_scan_closes_a_stale_studio_question_after_the_source_closes(self) -> None:
+        self.call("move", "mv old archive", NOW - MINUTE)
+        self.file("move")
+        opened, = self.questions()
+        key = review_items.question_record_key(opened)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        keeper, identity = route.destination.keeper, f"L{route.destination.number}"
+        with (patch.object(answer_sources, "file_saved_question",
+                           side_effect=OSError("Cannot close the Studio question.")),
+              staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(refused_actions.main(["resumed", self.identity("move")]), 1)
+        closed, = self.questions()
+        self.assertEqual(closed.status, "closed")
+        self.assertTrue(the_list.has_open_question_to_nate(the_list.load(keeper, identity)))
+
+        with patch.object(answer_sources, "file_saved_question", wraps=answer_sources.file_saved_question) as file:
+            self.scan()
+            self.scan()
+
+        file.assert_called_once_with(closed, self.members, required=True)
+        repaired = the_list.load(keeper, identity)
+        self.assertFalse(the_list.has_open_question_to_nate(repaired))
+        self.assertIs(repaired.state, the_list.ItemState.CLOSED)
+        self.assertEqual(self.questions(), [closed])
 
     def test_scan_sends_new_notices_before_a_slow_studio_filing_fails(self) -> None:
         self.call("old", "mv old new", NOW - MINUTE)

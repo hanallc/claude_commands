@@ -439,18 +439,18 @@ def scan(job: RefusalScan, members: staff.StaffSnapshot) -> None:
             return
         _scan_members(job, members, notices)
     _send_notices(job, notices)
-    _file_open_questions(members, time.monotonic() + job.repair_seconds)
+    _repair_studio_questions(members, time.monotonic() + job.repair_seconds)
 
 
-def _file_open_questions(members: staff.StaffSnapshot, deadline: float) -> None:
-    """Complete Studio filing for open refusal records."""
+def _repair_studio_questions(members: staff.StaffSnapshot, deadline: float) -> None:
+    """Repair Studio filing for saved refusal records."""
     for folder in record_store.owner_state_paths(record_store.state_root(), "questions"):
         for path in folder.glob("question-*-refusal-*.md"):
             if time.monotonic() >= deadline:
                 return
             try:
                 record = update_registration.read_question_record(path, folder.parent.name)
-                update_registration.file_open_refusal_in_studio(record, members)
+                update_registration.repair_refusal_in_studio(record, members)
             except (OSError, ValueError, update_registration.RegistrationFailure) as error:
                 print(f"refused-actions: cannot file an open refusal in Studio: {error}", file=sys.stderr)
 

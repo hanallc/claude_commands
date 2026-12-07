@@ -114,7 +114,8 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(waiting.unavailable, ())
         markup = for_you_page._render(waiting, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
         self.assertIn('data-count="1" data-count-confirmed', markup)
-        self.assertIn('The Studio question is not ready.', markup)
+        self.assertIn('Studio has not added this question yet. The next refusal scan tries again.', markup)
+        self.assertNotIn('data-review-item-link=""', markup)
         self.assertIn('data-for-you-partial role="status" hidden', markup)
         self.assertIn('data-for-you-sources role="status" hidden', markup)
         with patch.object(staff, "snapshot", return_value=members):

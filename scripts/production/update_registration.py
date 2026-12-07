@@ -316,12 +316,15 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
         check_keys(fields, {"since", "text", "after", "question", "parts", "reviewed", "review_unavailable", "urgency",
                             "due", "marked", "follows", "asked_by", "followup", "followups", "review_id", "review_log", "waiting_why",
                             "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal",
-                            "closed_by", "permission_refusals", "permission_refusals_settled", "permission_refusal_reopened_by"}, where)
+                            "closed_by", "permission_refusals", "permission_refusals_settled", "permission_refusal_reopened_by",
+                            "studio_filing_error"}, where)
         refusals = fields.get("permission_refusals", [])
         if not isinstance(refusals, list) or any(not isinstance(key, str) for key in cast(list[object], refusals)):
             raise InputError(f"{where}.permission_refusals: expected a list of refusal IDs")
         if "permission_refusal_reopened_by" in fields and fields["permission_refusal_reopened_by"] not in refusals:
             raise InputError(f"{where}.permission_refusal_reopened_by: expected a covered refusal ID")
+        if "studio_filing_error" in fields and (not refusals or not isinstance(fields["studio_filing_error"], str)):
+            raise InputError(f"{where}.studio_filing_error: expected an error for a refusal question")
         settled = fields.get("permission_refusals_settled", [])
         if not isinstance(settled, list) or any(key not in refusals for key in cast(list[object], settled)):
             raise InputError(f"{where}.permission_refusals_settled: expected covered refusal IDs")
@@ -459,6 +462,7 @@ class OutstandingItem(TypedDict):
     permission_refusals: NotRequired[list[str]]
     permission_refusals_settled: NotRequired[list[str]]
     permission_refusal_reopened_by: NotRequired[str]
+    studio_filing_error: NotRequired[str]
     waiting_why: NotRequired[str]
     review_id: NotRequired[str]
     review_log: NotRequired[str]
@@ -1428,9 +1432,12 @@ def _publish_question(record: QuestionRecord, *, record_history: Callable[[], No
         if not identity:
             try:
                 identity = numbers.next_id(record.path.parent)
-            except UnreadableQuestionNumber:
-                if not allow_unnumbered_reply:
+            except OSError as error:
+                refusal = "permission_refusals" in record.item
+                if not refusal and not (allow_unnumbered_reply and isinstance(error, UnreadableQuestionNumber)):
                     raise
+                if refusal:
+                    print(f"refused-actions: cannot assign a question number: {error}", file=sys.stderr)
                 _write_question_text(record, _question_text(record), numbers, closed=closed)
                 return ""
         numbered = replace(record, item={**record.item, "review_id": identity})
@@ -1595,18 +1602,15 @@ def _covers_refusal(record: QuestionRecord, asker: staff.StaffId, identity: str 
 
 
 def _saved_refusal_question(asker: staff.StaffId, identity: str) -> QuestionRecord | None:
-    unreadable: Exception | None = None
     for owner, paths in _refusal_paths_by_owner(asker):
         for path in paths:
             try:
                 record = _read_refusal_question(path, owner)
             except (OSError, ValueError, RegistrationFailure) as error:
-                unreadable = error
+                print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)
                 continue
             if _covers_refusal(record, asker, identity):
                 return record
-    if unreadable is not None:
-        raise OSError(f"Cannot check for a saved refusal question. {unreadable}") from unreadable
     return None
 
 
@@ -1636,8 +1640,49 @@ def refusal_studio_item(record: QuestionRecord, *, sources: list[Path] | None = 
 
 def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
     """Finish filing an open refusal in Studio."""
-    if record.status == "open" and "permission_refusals" in record.item and refusal_studio_item(record) is None:
-        _file_list_exchange(record, members, required=True)
+    if record.status != "open" or "permission_refusals" not in record.item:
+        return
+    try:
+        if refusal_studio_item(record) is None:
+            _file_list_exchange(record, members, required=True)
+    except (OSError, ValueError, RegistrationFailure) as error:
+        _save_refusal_studio_error(record, str(error))
+        raise
+    if "studio_filing_error" in record.item:
+        _save_refusal_studio_error(record, "")
+
+
+def _save_refusal_studio_error(record: QuestionRecord, reason: str) -> None:
+    """Save the filing error without changing the question or its status."""
+    try:
+        with wrap_question_locks(record.owner, wait=False):
+            current = _read_refusal_question(record.path, record.owner)
+            if (current.status != "open" or current.owner != record.owner or current.asker != record.asker
+                    or current.item.get("permission_refusals") != record.item.get("permission_refusals")):
+                return
+            if current.item.get("studio_filing_error", "") != reason:
+                item = current.item.copy()
+                if reason:
+                    item["studio_filing_error"] = reason
+                else:
+                    _ = item.pop("studio_filing_error", None)
+                _ = _write_registration(current, item)
+            if reason:
+                record.item["studio_filing_error"] = reason
+            else:
+                _ = record.item.pop("studio_filing_error", None)
+    except (OSError, ValueError, RegistrationFailure) as error:
+        print(f"refused-actions: cannot save the Studio filing error for {record.path}: {error}", file=sys.stderr)
+
+
+def repair_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
+    """File the open question or close a stale question in Studio."""
+    if "permission_refusals" not in record.item:
+        return
+    if record.status == "closed":
+        _finish_refusal_studio_close(record, required=False)
+    else:
+        file_open_refusal_in_studio(record, members)
 
 
 def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: datetime,
@@ -1710,7 +1755,7 @@ def close_refusal_questions(asker: staff.StaffRow, now: datetime,
 
 
 def _finish_refusal_studio_close(record: QuestionRecord, *, required: bool) -> None:
-    """Update a Studio item that still shows the resumed refusal as open."""
+    """Update a Studio item that still shows a closed refusal as open."""
     from scripts.production import the_list
 
     try:
