@@ -8833,8 +8833,16 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
         converted = replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING,
                             item_type=typed,
                             native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
-        if source == PAGE_SOURCE and is_refusal_question(item):
+        refusal_prompt = _refusal_prompt(item) if source == PAGE_SOURCE else None
+        if refusal_prompt is not None:
             converted = _with_marks(converted, converted.marks - {ItemMark.NEEDS_ME})
+            if refusal is None:
+                exchanges = tuple(
+                    replace(exchange, answer=list_exchange.QuestionWithoutAnswer.CLOSED)
+                    if (exchange.source_key, exchange.exchange_id) == refusal_prompt
+                    and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN else exchange
+                    for exchange in converted.filed_exchanges)
+                converted = replace(converted, filed_exchanges=exchanges)
         return converted
 
     def event(item: ListItem) -> FieldChange:
