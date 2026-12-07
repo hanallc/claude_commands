@@ -9337,7 +9337,7 @@ class RoomAndSlotTests(unittest.TestCase):
 
     def test_older_request_keeps_the_timed_hold(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(slot_gap_seconds=10)
+            fixture.configure(next_step_gap_seconds=10)
             request = fixture.request(run=fixture.run_owner())
             raw = wire.encode_request(request)
             self.assertNotIn('"plan"', raw)
@@ -14880,7 +14880,7 @@ class CutoverServiceTests(unittest.TestCase):
 class VerifyRunSlotTests(unittest.TestCase):
 
     def configure(self, fixture: AdmissionFixture, maximum: int) -> None:
-        fixture.configure(slot_gap_seconds=60)
+        fixture.configure(next_step_gap_seconds=60)
         _ = write_config_fixture(fixture.root / "build_targets.conf", f"lanes.natedev.fixture={maximum}\n")
 
     def test_zero_lane_and_disabled_target_hold_exempt_admission(self) -> None:
