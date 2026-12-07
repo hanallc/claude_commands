@@ -1900,6 +1900,8 @@ class WaitRow(RowQueueNotes, NamedQueueRow, WaitingMachineFields):
     fits: bool
     why: str
     free: NotRequired[float]
+    # A queued copies.py run has the same Kill as a running row (I451).
+    kill_ref: NotRequired[str]
 
 
 class MemoryWaitRow(WaitRow):
@@ -4770,6 +4772,20 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             return ""
         return target.candidate.reference if isinstance(target, kill_action.GateKillTarget) else ""
 
+    def waiting_kill_reference(step: admission_records.WaitingStep) -> str:
+        """A queued copies.py run gets Kill: TERM makes it leave the queue and free its copy (I451)."""
+        nonlocal processes
+        run = kill_action.waiting_candidate(step, machine, names)
+        if not isinstance(run, kill_action.GateRunCandidate):
+            return ""
+        try:
+            if processes is None:
+                processes = gate.process_table(PROC)
+            target = kill_action.waiting_target(run, members.members, processes)
+        except (OSError, ValueError):
+            return ""
+        return target.candidate.reference if isinstance(target, kill_action.GateKillTarget) else ""
+
     def local_call_notes(step: admission_records.RunningStep | admission_records.WaitingStep) -> CallNotes:
         nonlocal processes
         if isinstance(step.verify, admission_records.VerifyCall):
@@ -5260,6 +5276,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["job_start"] = job_start_text(waiter.ci_job_start, explanation.now, zone)
         if member is not None:
             waiters[place]["move"] = member
+        if reference := waiting_kill_reference(waiter):
+            waiters[place]["kill_ref"] = reference
     for place, wait_row in waiters.items():
         step = parsed.view.waiting[place - 1]
         if numbered_places.get((step.pid, step.since), 0) in wait_reason_places:

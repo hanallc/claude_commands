@@ -945,31 +945,66 @@ def queued_target(run: KillCandidate, members: staff.StaffSnapshot, processes: d
     return target
 
 
+def waiting_candidate(step: admission_records.WaitingStep, machine: str,
+                      names: StepNames) -> GateRunCandidate | NoKillCandidate:
+    """A queued copies.py run: the waiting process is the copies.py run itself (I451)."""
+    run = step.run
+    if (machine != "natedev" or step.ci_runner or not step.session_id or not isinstance(run, LiveBuildRun)
+            or run.pid != step.pid or run.pid <= 1 or not run.start_time.isdecimal()):
+        return NoKillCandidate()
+    shown = names.shown(step.job.step if isinstance(step.job, StepJob) else step.step)
+    return GateRunCandidate(run.pid, run.start_time, step.session_id, shown)
+
+
+def waiting_target(run: GateRunCandidate, members: staff.StaffSnapshot,
+                   processes: dict[int, memory_admit.ProcessIdentity]) -> GateKillTarget | NoStopRoute:
+    """TERM to a queued copies.py run makes it leave the queue and free its copy (I451)."""
+    caller = session_caller(members, run.session)
+    if (caller is None or not process_stop.supported() or not live(run.row_pid, run.row_start)
+            or program(run.row_pid, processes) != "copies.py"):
+        return NoStopRoute()
+    return GateKillTarget(run, GateChild(run.row_pid, run.row_start, "copies.py"), *notice_recipient(members, caller))
+
+
 def live_gate_targets() -> dict[str, GateKillTarget]:
     machine = store.host_name()
     if machine != "natedev":
         return {}
-    return gate_targets((entry.step for entry in admission_client.view().explanation.running), machine,
-                        staff.snapshot, lambda: memory_admit.process_table(PROC))
+    reading = admission_client.view()
+    return gate_targets((entry.step for entry in reading.explanation.running), machine,
+                        staff.snapshot, lambda: memory_admit.process_table(PROC), waiting=reading.view.waiting)
 
 
 def gate_targets(steps: Iterable[admission_records.RunningStep], machine: str,
                  read_members: Callable[[], staff.StaffSnapshot],
-                 read_processes: Callable[[], dict[int, memory_admit.ProcessIdentity]]) -> dict[str, GateKillTarget]:
-    """Resolve each test run row once; the staff and process reads happen only when a row is a candidate."""
+                 read_processes: Callable[[], dict[int, memory_admit.ProcessIdentity]],
+                 *, waiting: Iterable[admission_records.WaitingStep] = ()) -> dict[str, GateKillTarget]:
+    """Resolve each test run row and each queued copies.py run once.
+
+    The staff and process reads happen only when a row is a candidate.
+    """
     names = read_step_names()
     candidates: dict[str, GateRunCandidate] = {}
     for step in steps:
         run = gate_candidate(step, machine, names)
         if isinstance(run, GateRunCandidate):
             _ = candidates.setdefault(run.reference, run)
-    if not candidates:
+    queued: dict[str, GateRunCandidate] = {}
+    for step in waiting:
+        run = waiting_candidate(step, machine, names)
+        if isinstance(run, GateRunCandidate) and run.reference not in candidates:
+            _ = queued.setdefault(run.reference, run)
+    if not candidates and not queued:
         return {}
     members = read_members()
     processes = read_processes()
     result: dict[str, GateKillTarget] = {}
     for reference, run in candidates.items():
         target = gate_target(run, members, processes)
+        if isinstance(target, GateKillTarget):
+            result[reference] = target
+    for reference, run in queued.items():
+        target = waiting_target(run, members, processes)
         if isinstance(target, GateKillTarget):
             result[reference] = target
     return result
@@ -1672,7 +1707,8 @@ class KillActions:
                     return NoStopRoute()
             if isinstance(target, GateKillTarget):
                 # Use the same source that offered the route.
-                current_gate = (live_gate_targets() if target.route.program == "gate.py" else live_targets()).get(reference)
+                current_gate = (live_gate_targets() if target.route.program in {"gate.py", "copies.py"}
+                                else live_targets()).get(reference)
                 if current_gate is None or self.handle(current_gate, kill_number) != handle:
                     return NoStopRoute()
             route = target.route

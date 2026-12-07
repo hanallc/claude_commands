@@ -2673,6 +2673,11 @@ The server sends one TERM to the checked `gate.py` child through its pidfd.
 `gate.py` settles its AWS claim, and `copies.py` returns its copy and ends.
 The row shows **Stopping** until the `copies.py` run ends, then **Stopped**, and the server sends the notice.
 A `copies.py` run that ends before TERM shows **Run already ended**.
+A queued `copies.py` run in the Waiting table offers the same Kill (I451).
+The waiting process must be the `copies.py` run itself, live, with no CI runner, and its session must match one staff row.
+The server sends one TERM to `copies.py`, which leaves the queue and frees its copy.
+The queued row and its later running row have one Kill reference, so a Kill holds across admission.
+The Kill dialog shows **Queued** and the wait time in place of **Progress**.
 The Kill notice names the job, such as "test all", and never the gate program.
 A detached run's `copies.py` keeps the PID of its gate shell, so the supervisor watcher is also its child; the check does not count that watcher.
 A Verify call that `copies.py` runs has no detached record of its own, so it stops through its `copies.py` run (List 1010).

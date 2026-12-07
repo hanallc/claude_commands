@@ -4369,14 +4369,17 @@ document.addEventListener("click", event => {
   const reference = control.closest("td").dataset.killRef;
   const offer = killInfo?.offers[reference];
   const running = latest?.walk.find(row => row.kill_ref === reference);
+  const queued = running ? null : latest?.waiters?.find(row => row.kill_ref === reference);
   const outside = latest?.outside_queue?.find(row => row.kill_ref === reference);
-  if (!offer || (!running && !outside) || killConfirmation) return;
-  const unit = running ? queueRowLabels(running).unit : outside.unit;
+  if (!offer || (!running && !queued && !outside) || killConfirmation) return;
+  const unit = running || queued ? queueRowLabels(running || queued).unit : outside.unit;
   const unitLabel = unit ? `<strong>${unitName(unit)}</strong>` : "";
   $("kill-name").innerHTML = [unitLabel, offer.step ? esc(offer.step) : ""].filter(Boolean).join(" · ");
   $("kill-pid").textContent = `${offer.pid} and its child processes`;
-  $("kill-progress-label").textContent = running ? "Progress" : "Age";
-  if (running) {
+  $("kill-progress-label").textContent = running ? "Progress" : queued ? "Queued" : "Age";
+  if (queued) {
+    $("kill-progress").textContent = `Waiting for ${ago(queued.since, latest.read_at)}`;
+  } else if (running) {
     const duration = running.started_at ? ago(running.started_at, latest.read_at) : "";
     const done = doneText(running);
     $("kill-progress").textContent = done !== "—"
@@ -4661,7 +4664,7 @@ function renderWalk(d) {
     const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
       w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
     const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name);
+    cells(place, labels, ago(w.since, d.read_at), w.pid, target, null, tip, rowClass, "—", w.name, w.kill_ref);
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
@@ -5447,7 +5450,8 @@ async function tick(supersede=false,current=()=>true) {
           body.classList.remove("memory-first-paint");
         }
       }
-      if (performance.now() >= nextKillRead && (!killRead || d.walk.some(row => row.kill_ref) || d.outside_queue?.some(row => row.kill_ref)
+      if (performance.now() >= nextKillRead && (!killRead || d.walk.some(row => row.kill_ref) || d.waiters?.some(row => row.kill_ref)
+          || d.outside_queue?.some(row => row.kill_ref)
           || killInfo?.results.length || killItems.size)) void refreshKill();
       const lv=level(d);
       $("pill").className=`pill ${lv}`;

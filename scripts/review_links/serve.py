@@ -106,8 +106,8 @@ def listed_kill_rows() -> ListedKillRows:
     reading = cast(dict[str, object], data)
     queued: set[str] = set()
     outside: set[str] = set()
-    for table, references in (("walk", queued), ("outside_queue", outside)):
-        rows = reading.get(table, []) if table == "outside_queue" else reading.get(table)
+    for table, references in (("walk", queued), ("waiters", queued), ("outside_queue", outside)):
+        rows = reading.get(table) if table == "walk" else reading.get(table, [])
         if not isinstance(rows, list):
             raise ValueError(f"the Builds reading has no {table} list")
         for row in cast(list[object], rows):

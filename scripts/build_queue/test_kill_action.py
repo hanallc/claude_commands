@@ -987,6 +987,41 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertEqual(kill_action.gate_targets((step,), "mac", read_members, read_processes), {})
             self.assertEqual(reads, [])
 
+    def test_a_queued_copies_run_stops_by_term_to_copies(self) -> None:
+        """I451: a queued copies.py run gets Kill, and TERM goes to copies.py itself."""
+        names = read_step_names()
+        run = LiveBuildRun(40, "100", 0.0)
+        waiter = records.WaitingStep(40, "session", "caller", "gate", "/private/tree", 0, 1,
+                                     records.ReadyForAdmission(), run=run, job=StepJob("test-all"))
+        candidate = kill_action.waiting_candidate(waiter, "natedev", names)
+        # The queued row and its running row share one reference, so a Kill holds across admission.
+        self.assertEqual(candidate, kill_action.gate_candidate(self.gate_step(run), "natedev", names))
+        for name, changed in (("waiter below the run", replace(waiter, pid=41)),
+                              ("CI runner", replace(waiter, ci_runner="runner")),
+                              ("no session", replace(waiter, session_id="")),
+                              ("no run", replace(waiter, run=NoLiveBuildRun()))):
+            with self.subTest(name):
+                self.assertIsInstance(kill_action.waiting_candidate(changed, "natedev", names),
+                                      kill_action.NoKillCandidate)
+        self.assertIsInstance(kill_action.waiting_candidate(waiter, "mac", names), kill_action.NoKillCandidate)
+        assert isinstance(candidate, kill_action.GateRunCandidate)
+        members = staff.StaffSnapshot((staff.StaffRow(staff.StaffId("unit"), "unit", "report", staff.StaffRoot(),
+                                                      current_session=staff.StaffId("session")),))
+        expected = kill_action.GateKillTarget(candidate, kill_action.GateChild(40, "100", "copies.py"),
+                                              staff.StaffId("unit"), "report, a unit director", "report", "unit director")
+        for shown, live, offered in (("copies.py", True, True), ("verify.sh", True, False), ("copies.py", False, False)):
+            with (self.subTest(program=shown, live=live),
+                  patch.object(process_stop, "supported", return_value=True),
+                  patch.object(kill_action, "live", return_value=live),
+                  patch.object(kill_action, "program", return_value=shown)):
+                target = kill_action.waiting_target(candidate, members, {})
+                if offered:
+                    self.assertEqual(target, expected)
+                    self.assertEqual(kill_action.gate_targets((), "natedev", lambda: members, dict, waiting=(waiter,)),
+                                     {candidate.reference: expected})
+                else:
+                    self.assertIsInstance(target, kill_action.NoStopRoute)
+
     def test_a_failed_target_read_leaves_the_other_rows_their_kill(self) -> None:
         run = kill_action.GateRunCandidate(40, "100", "session", "test all")
         target = kill_action.GateKillTarget(run, kill_action.GateChild(41, "101"), staff.StaffId("unit"),
