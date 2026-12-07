@@ -1824,7 +1824,10 @@ class GateWorker:
                 watch_silence = request.get('task') != 'paired'
                 seen_log_etag = ''
                 last_answer = time.monotonic()
-                while self.clock() < ledger.instant(request, 'expires'):
+                expires = ledger.instant(request, 'expires')
+                while True:
+                    # Read the artifacts once at expiry in case the last poll missed the result.
+                    expired = self.clock() >= expires
                     now = time.monotonic()
                     result_deadline_reached = now >= result_deadline
                     stop_reason = ''
@@ -1832,7 +1835,7 @@ class GateWorker:
                     silent_s = 0.0
                     ec2_error: AwsUnavailable | None = None
                     transfer_error: AwsUnavailable | subprocess.TimeoutExpired | None = None
-                    if result_deadline_reached or now >= next_instance_check:
+                    if not expired and (result_deadline_reached or now >= next_instance_check):
                         next_instance_check = now + instance_check_s
                         try:
                             regional_api = self.regional_api(self.box_region)
@@ -1861,7 +1864,8 @@ class GateWorker:
                             last_answer = now
                         elif watch_silence:
                             silent_s = now - last_answer
-                        if boot_error_key in etags and self.download(bucket, boot_error_key, folder / 'boot-error.json'):
+                        if (not expired and boot_error_key in etags
+                                and self.download(bucket, boot_error_key, folder / 'boot-error.json')):
                             reason = ledger.text(read(folder / 'boot-error.json'), 'error')
                             if log_changed:
                                 try:
@@ -1901,7 +1905,8 @@ class GateWorker:
                                                gate_s=float(str(result['gate_s'])))
                             self.publish_log(folder)
                             break
-                        if result_key not in etags and log_changed and self.download(bucket, log_key, folder / 'gate.log'):
+                        if (not expired and result_key not in etags and log_changed
+                                and self.download(bucket, log_key, folder / 'gate.log')):
                             downloaded_log_etag = log_etag
                             self.publish_log(folder)
                             if request.get('task') != 'paired' and (notice_code := spot_notice_code((folder / 'gate.log').read_text())):
@@ -1920,9 +1925,11 @@ class GateWorker:
                         transfer_error = error
                     except AwsUnavailable as error:
                         last_answer = now
-                        if not s3_outage.retry_after_failure(error, self.clock()):
+                        if not expired and not s3_outage.retry_after_failure(error, self.clock()):
                             raise
                         transfer_error = error
+                    if expired:
+                        break
                     if ec2_error is not None:
                         raise ec2_error
                     if stop_reason:

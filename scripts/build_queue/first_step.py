@@ -149,10 +149,12 @@ class FirstStepAdmission:
         client.write_assignment(self.assignment_file, self.grant.grant)
         self._hand_gate(self.grant)
 
-    def run_gate(self, run: Callable[[], subprocess.CompletedProcess[str]]) -> subprocess.CompletedProcess[str]:
+    def run_gate(self, run: Callable[[], subprocess.CompletedProcess[str]], *,
+                 machine_failure_only: bool = False) -> subprocess.CompletedProcess[str]:
         """Run the gate and retry only when the queue permits a new attempt."""
         grant = self.grant
-        result = (run_gate_with_placement(run, self.assignment_file, grant.request, self.place_again)
+        result = (run_gate_with_placement(run, self.assignment_file, grant.request, self.place_again,
+                                         machine_failure_only=machine_failure_only)
                   if isinstance(grant, OwnedGatePlacement) else run())
         self.preserve_exit_status = is_gate_placement_exit(result.returncode)
         return result
@@ -266,6 +268,8 @@ def run_gate_with_placement(
     assignment_file: Path,
     request: wire.PlacementRequest,
     place_again: Callable[[wire.PlacementRequest], None],
+    *,
+    machine_failure_only: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Retry a gate within the scope that owns its original placement request.
 
@@ -273,7 +277,8 @@ def run_gate_with_placement(
     """
     while True:
         result = run()
-        if not is_gate_placement_exit(result.returncode):
+        if (not is_gate_placement_exit(result.returncode)
+                or machine_failure_only and result.returncode != GATE_MACHINE_FAILURE_STATUS):
             return result
         try:
             previous = read_assignment(assignment_file).assignment

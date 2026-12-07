@@ -1344,6 +1344,44 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual((expired['attempt'], expired['instance_type']), ('expires', launched['instance_type']))
         self.assertGreaterEqual(float(str(expired['time'])), ledger.instant(request, 'expires'))
 
+    def test_final_poll_keeps_a_verdict_uploaded_before_box_expiry(self) -> None:
+        folder = self.root / 'expiry-result'
+        folder.mkdir()
+        expires = int(self.now) + 60
+        upload_at = expires - 1
+        request = {**self.request, 'attempt': folder.name, 'source_key': '', 'expires': expires}
+        fake = FakeGateAws()
+        fake.has_result = False
+        fake.log = 'Runner: 1 module, whole machine, 32 CPUs\n'
+        fake.result = {**self.result(), 'attempt': folder.name}
+        ledger.mapping(fake.result['record'])['id'] = 'gate-' + folder.name
+        numeric_settings(self.root / 'cloud_gate.conf', {'result_poll_s': '11'})
+        artifact_reads: list[float] = []
+
+        def advance(seconds: float) -> None:
+            if self.now < upload_at <= self.now + seconds:
+                self.assertFalse(fake.terminated)
+                fake.has_result = True
+            self.advance(seconds)
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'list-objects-v2' in arguments:
+                artifact_reads.append(self.now)
+            return fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=advance)
+        with mock.patch.object(time, 'monotonic', side_effect=lambda: self.now), redirect_stdout(StringIO()):
+            outcome = worker.execute(folder, request, self.deployment)
+        self.assertLess(artifact_reads[-2], upload_at)
+        self.assertEqual([at for at in artifact_reads if at >= expires], [expires + 6])
+        self.assertTrue(fake.terminated)
+        self.assertEqual(outcome['status'], 'complete')
+        result = cloud_gate.outcome_result(folder, outcome)
+        cloud_gate.validate_result(result, request)
+        self.assertTrue(gate_box.decode_run(result['gate']).passed)
+        self.assertEqual(self.lifetime_stops(), [])
+
     def test_result_upload_can_finish_after_the_guest_time_limit(self) -> None:
         attempt = 'late-result'
         folder = self.root / attempt

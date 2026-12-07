@@ -863,15 +863,15 @@ class CheckpointGatePlacementTests(unittest.TestCase):
               mock.patch.object(build_folders, "tool_folder", side_effect=tool_folder),
               mock.patch.object(admission_client, "_connect", side_effect=FileNotFoundError("fixture socket is gone")),
               mock.patch.object(admission_client, "acquire_placement",
-                  side_effect=[admission_wire.Assignment(fixture.guest), admission_protocol.AdmissionUnavailable("no socket")]) as acquire,
+                  return_value=admission_wire.Assignment(fixture.guest)) as acquire,
               mock.patch.object(checkpoint_gate, "run_test_command", side_effect=run) as runner,
               redirect_stdout(io.StringIO())):
             _ = os.environ.pop("BUILDLOG_PLACEMENT_FILE", None)
             with self.assertRaises(checkpoint_gate.Stop) as stopped:
                 _ = checkpoint_gate.run_test_steps(fixture.production, [fixture.step], frozenset(), frozenset(), fixture.log)
         self.assertEqual(stopped.exception.state, "blocked")
-        fixture.report_failure.assert_called_once_with(fixture.refusal)
-        self.assertEqual(acquire.call_args_list, [mock.call(fixture.request)] * 2)
+        fixture.report_failure.assert_not_called()
+        acquire.assert_called_once_with(fixture.request)
         runner.assert_called_once_with(COMMAND, fixture.step.folder, merge_head="")
         output = fixture.log.read_text()
         self.assertIn("Gate cleanup failed. no socket", output)
@@ -894,7 +894,7 @@ class CheckpointGatePlacementTests(unittest.TestCase):
               mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": ""}, clear=False),
               mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("mac-linux",), ())),
               mock.patch.object(first_step, "_gate_request", return_value=fixture.request),
-              mock.patch.object(first_step, "_placement_grant", return_value=admission_wire.Assignment(fixture.guest)),
+              mock.patch.object(first_step, "_placement_grant", return_value=admission_wire.Assignment(fixture.guest)) as place,
               mock.patch.object(admission_records, "process_start_time", return_value="456"),
               mock.patch.object(build_folders, "tool_folder", side_effect=tool_folder),
               mock.patch.object(admission_client, "_connect", side_effect=FileNotFoundError("fixture socket is gone")) as connect,
@@ -905,7 +905,8 @@ class CheckpointGatePlacementTests(unittest.TestCase):
                                                    frozenset(), fixture.log)
         self.assertEqual(stopped.exception.state, "blocked")
         self.assertIn("launch settlement", stopped.exception.detail)
-        self.assertEqual(connect.call_count, 2)
+        place.assert_called_once_with(fixture.request)
+        connect.assert_called_once()
         runner.assert_called_once_with(COMMAND, fixture.step.folder, merge_head="")
         output = fixture.log.read_text()
         self.assertIn("guest end unproven", output)

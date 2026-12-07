@@ -1015,7 +1015,7 @@ A confirmed Spot interruption before a final result starts another cloud attempt
 A lost box or a result with the wrong attempt, commit, or tree uses the same retry budget.
 A result transfer fault or a deadline without a complete result uses the same retry budget.
 After the guest test deadline, the controller allows `result_margin_s` for the final log and result.
-The box lifetime still limits result collection.
+At box expiry, the controller checks once for a final result before it records machine loss.
 A post-launch progress write fault uses the same retry budget.
 `spot_interruption_retries=2` permits two retries, which can reach another zone and then another region.
 The retry uses the next choice in the saved launch order.
@@ -1057,6 +1057,7 @@ The queue also checks deployment and Spot quota evidence from local files.
 The worker checks the current spending caps before each fresh assigned launch.
 A wrapper that owns the placement can request settlement after status 75 or 80.
 It asks for replacement placement in the same episode.
+A prepared checkpoint requests replacement placement only after status 75.
 After a confirmed machine fault, the queue offers the next open target.
 The same AWS target can take a new assignment after the decline wait and a new availability reading.
 The wrapper preserves the status if the settlement request or replacement fails.

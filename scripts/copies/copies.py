@@ -4199,7 +4199,7 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
         with (admission_client.declared_step(admission_records.StepPlan(1, 1)),
               first_step.admitted_run(command, source, targets=targets) as admitted):
             admitted.handoff(source)
-            result = admitted.run_gate(run)
+            result = admitted.run_gate(run, machine_failure_only=True)
     if result.stderr:
         _ = sys.stderr.write(result.stderr)
     return result.returncode if result.returncode >= 0 else 128 - result.returncode
