@@ -708,6 +708,44 @@ def apply_profile_edit(edit: ConditionalProfileEdit,
     return _apply_profile_rows(edit.rows, edit.key, lambda: _require_profile_owner(edit.owner, current_owner))
 
 
+def apply_pilot_profile_edit(edit: ConditionalProfileEdit,
+                             current_owner: Callable[[], ProspectiveUnitOwner]) -> SavedRegistry:
+    """Publish only a new test unit profile on the shared branch."""
+    owner, pilot = _pilot_profile_edit(edit)
+    change = pilot.row
+    path, target = _pilot_repository(edit.rows.snapshot.path)
+    expected = _profile_preconditions(edit.rows.snapshot.text, edit.rows.scope)
+
+    def revalidate(latest: str) -> str:
+        _require_profile_owner(owner, current_owner)
+        if _profile_preconditions(latest, edit.rows.scope) != expected:
+            raise ValueError(f"configuration for {edit.key} changed after preview")
+        return _edit_profiles(latest, (change,))
+
+    return _save_conditional_registry(target, path, pilot.description, revalidate, pilot=pilot)
+
+
+def prepare_pilot_profile_edit(owner: ProspectiveUnitOwner, snapshot: RegistryEditBase,
+                               replacement: RoleProfile) -> ConditionalProfileEdit:
+    """Resolve the candidate and check the target before saving an intent."""
+    edit = prepare_profile_edit("unit", owner, "", snapshot, replacement)
+    _ = _pilot_profile_edit(edit)
+    return edit
+
+
+def _pilot_profile_edit(edit: ConditionalProfileEdit) -> tuple[ProspectiveUnitOwner, PilotProfilePublication]:
+    owner = edit.owner
+    if (not isinstance(owner, ProspectiveUnitOwner)
+            or not (is_test_role(owner.name) and is_test_role(owner.parent))):
+        raise ValueError("pilot publication requires a prospective test unit and test parent")
+    pilot = PilotProfilePublication(owner.key, edit.result.triple, owner.launch_intent)
+    values = registry_rows.values(edit.rows.snapshot.text)
+    if (edit.key != owner.key or edit.rows.changes != (pilot.row,)
+            or any((section, edit.key) in values for section in ("roles", "role_service_tiers"))):
+        raise ValueError(f"{edit.key}: the pilot requires an absent override")
+    return owner, pilot
+
+
 def prepare_group_profile_edit(targets: tuple[RoleDefaultOwner, ...], snapshot: RegistryEditBase,
                                changes: tuple[registry_rows.RowChange, ...], *,
                                role: str) -> ConditionalGroupProfileEdit:
@@ -1188,9 +1226,80 @@ def _catalog_replay(before: str, written: str, catalog: list[registry_rows.RowCh
     return replay
 
 
+class PublishedRegistry(NamedTuple):
+    changed: bool
+    commit_id: str = ""
+
+
+class PilotProfilePublication(NamedTuple):
+    key: str
+    triple: RoleProfile
+    intent_id: str
+
+    @property
+    def description(self) -> str:
+        return f"update role profile {self.key} for pilot intent {self.intent_id}"
+
+    @property
+    def row(self) -> registry_rows.RowChange:
+        return registry_rows.RowChange("roles", self.key, f"{self.key}={self.triple.value()}")
+
+
+def _pilot_repository(registry: Path) -> tuple[Path, SharedRegistry]:
+    path = registry.resolve()
+    target = _publish_repository(path)
+    if (not isinstance(target, SharedRegistry) or path != DEFAULT_PATH.resolve()
+            or os.environ.get("MODELS_CONFIG_PUBLISH") in ("0", "later")):
+        raise ValueError("pilot profile publication requires the shared registry")
+    return path, target
+
+
+def _pilot_commit(repo: Path, tip: str, pilot: PilotProfilePublication) -> str:
+    from scripts.lib import main_publish
+
+    commit = _git(repo, "log", "-1", "--format=%H", "--fixed-strings",
+                  f"--grep={main_publish.REGISTRY_SUBJECT}{pilot.description}", tip, "--", REGISTRY_PATH)
+    if not commit:
+        return ""
+    before = _git(repo, "show", f"{commit}^:{REGISTRY_PATH}", strip_output=False)
+    after = _git(repo, "show", f"{commit}:{REGISTRY_PATH}", strip_output=False)
+    if (_git(repo, "show", "-s", "--format=%s", commit) != main_publish.REGISTRY_SUBJECT + pilot.description
+            or _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", commit) != REGISTRY_PATH
+            or ("roles", pilot.key) in registry_rows.values(before)
+            or registry_rows.changes(before, after) != [pilot.row]):
+        raise ValueError(f"{pilot.key}: the pilot publication receipt is invalid")
+    return commit
+
+
+def pilot_profile_commit(registry: Path, pilot: PilotProfilePublication) -> str:
+    """Return the pilot commit installed on this host."""
+    from scripts.lib import main_push_lock
+
+    _, target = _pilot_repository(registry)
+    if main_push_lock.merge_running(target.repository):
+        raise OSError("pilot profile publication is pending during the running merge")
+    repo = target.repository
+    head = _git(repo, "rev-parse", "HEAD")
+    commit = _pilot_commit(repo, head, pilot)
+    if commit:
+        branch = _git(repo, "symbolic-ref", "HEAD")
+        shared = _git(repo, "ls-remote", "--exit-code", "origin", branch).partition("\t")[0]
+        if shared != head:
+            raise OSError("the host has not received the shared registry revision")
+    return commit
+
+
 def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_rows.RegistryReplay, *,
-             edit_after_fetch: Callable[[str], str] | None = None) -> bool:
+             edit_after_fetch: Callable[[str], str] | None = None,
+             pilot: PilotProfilePublication | None = None) -> PublishedRegistry:
     from scripts.lib import land_main, waiting_rows
+
+    def reconcile(tip: str, expected_head: str) -> None:
+        if pilot is None:
+            _ = _reconcile_shared(repo, path, tip, expected_head)
+        else:
+            _fast_forward(repo, path, tip, expected_head=expected_head, replay_registry=replay_registry)
+
     head_and_branch = _git(repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD").splitlines()
     if len(head_and_branch) != 2 or not head_and_branch[1].startswith("refs/heads/"):
         raise OSError("registry publication refused: HEAD is not on a branch")
@@ -1213,18 +1322,32 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
             journal.restore(repo, "HEAD")
             base = _git(repo, "rev-parse", "HEAD")
             previous = _git(repo, "show", f"{base}:{REGISTRY_PATH}", strip_output=False)
-            if edit_after_fetch is not None:
+            if pilot is not None:
+                assert edit_after_fetch is not None
+                latest = conf_reads.read_text(path)
+                if installed := _pilot_commit(repo, base, pilot):
+                    if any(registry_rows.values(text).get(("roles", pilot.key)) != pilot.triple.value()
+                           for text in (previous, latest)):
+                        raise ValueError(f"{pilot.key}: the published pilot row changed")
+                    return PublishedRegistry(False, installed)
+                if ("roles", pilot.key) in registry_rows.values(latest):
+                    raise ValueError(f"{pilot.key}: the pilot requires an absent override")
+                contents = edit_after_fetch(previous)
+                if registry_rows.changes(previous, contents) != [pilot.row]:
+                    raise ValueError(f"{pilot.key}: only the new pilot row can change")
+            elif edit_after_fetch is not None:
                 latest = conf_reads.read_text(path)
                 contents = edit_after_fetch(latest)
                 if edit_after_fetch(previous) == previous:
                     if contents != latest:
                         raise ValueError("the local configuration differs from the confirmed profile")
-                    return False
+                    return PublishedRegistry(False)
             else:
                 contents = registry_text(path)
         if not registry_rows.changes(previous, contents):
-            return False
-        commit = _registry_commit(repo, base, registry_rows.space_groups(contents), description)
+            return PublishedRegistry(False)
+        commit = _registry_commit(repo, base, contents if pilot is not None else registry_rows.space_groups(contents),
+                                  description)
         try:
             landed = land_main.land(repo, commit, branch)
         except (OSError, land_main.LandError) as error:
@@ -1239,9 +1362,10 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
                 last_error = str(retry_error)
                 break
             if shared:
-                if edit_after_fetch is not None and edit_after_fetch(remote_text) != remote_text:
+                if pilot is None and edit_after_fetch is not None and edit_after_fetch(remote_text) != remote_text:
                     raise ValueError("the shared configuration changed after publication")
-                return _reconcile_shared(repo, path, remote, base)
+                reconcile(remote, base)
+                return PublishedRegistry(True, commit if ancestor == commit else remote)
             try:
                 if attempt < 2:
                     _fast_forward(repo, path, remote, expected_head=base, replay_registry=replay_registry)
@@ -1254,10 +1378,18 @@ def _publish(repo: Path, path: Path, description: str, replay_registry: waiting_
         if edit_after_fetch is not None and isinstance(landed.push, land_main.AlreadyLanded):
             remote = _fetch(repo, branch)
             remote_text = _git(repo, "show", f"{remote}:{REGISTRY_PATH}", strip_output=False)
-            if edit_after_fetch(remote_text) != remote_text:
+            if pilot is not None:
+                published = _pilot_commit(repo, remote, pilot)
+                if not published:
+                    raise ValueError(f"{pilot.key}: no shared pilot publication receipt")
+            elif edit_after_fetch(remote_text) != remote_text:
                 raise ValueError("the shared configuration changed after publication")
-            return _reconcile_shared(repo, path, remote, base)
-        return _reconcile_shared(repo, path, commit, base)
+            else:
+                published = remote
+            reconcile(remote, base)
+            return PublishedRegistry(True, published)
+        reconcile(commit, base)
+        return PublishedRegistry(True, commit)
     state = "is edited but not shared; " if edit_after_fetch is None else ""
     raise OSError(f"{path}: {state}publish failed after at most 3 tries: {last_error}")
 
@@ -1296,7 +1428,7 @@ def publish_pending(registry: Path, *, leave_to_merge: bool = False) -> bool:
                 return False
         lock = locks.enter_context(_publish_lock_path(target, path).open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _publish(target.repository, path, "rows written while main was busy", registry_rows.replay_pending)
+        return _publish(target.repository, path, "rows written while main was busy", registry_rows.replay_pending).changed
 
 
 class RegistryPublication(StrEnum):
@@ -1311,6 +1443,7 @@ class SavedRegistry(NamedTuple):
     changed: bool
     publication: RegistryPublication
     detail: str = ""
+    commit_id: str = ""
 
 
 def store_registry(registry: Path, before: str, after: str, description: str, *,
@@ -1373,7 +1506,7 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             lock = locks.enter_context(lock_path.open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                _ = _publish(target.repository, path, description, replay)
+                publication = _publish(target.repository, path, description, replay)
             except (OSError, subprocess.SubprocessError):
                 if read_after_failed_publish:
                     try:
@@ -1384,26 +1517,48 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
             result = registry_text(path)
     except (OSError, subprocess.SubprocessError) as error:
         return SavedRegistry(result, changed, RegistryPublication.UNCONFIRMED, " ".join(str(error).splitlines()))
-    return SavedRegistry(result, changed, RegistryPublication.SHARED)
+    return SavedRegistry(result, changed, RegistryPublication.SHARED, commit_id=publication.commit_id)
 
 
 def _save_conditional_registry(target: SharedRegistry, path: Path, description: str,
-                               edit_latest: Callable[[str], str]) -> SavedRegistry:
+                               edit_latest: Callable[[str], str], *,
+                               pilot: PilotProfilePublication | None = None) -> SavedRegistry:
     """Validate against the shared tip before committing a conditional row edit."""
     from scripts.lib import main_push_lock
 
+    def merge_pending() -> SavedRegistry:
+        assert pilot is not None
+        commit = _pilot_commit(target.repository, "HEAD", pilot)
+        return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.DEFERRED,
+                             "retry after the running merge", commit_id=commit)
+
     try:
+        if pilot is not None and main_push_lock.merge_running(target.repository):
+            return merge_pending()
         with ExitStack() as locks:
             if _on_main(target):
-                locks.enter_context(main_push_lock.main_push_lock(target.repository))
+                if pilot is None:
+                    locks.enter_context(main_push_lock.main_push_lock(target.repository))
+                else:
+                    locks.enter_context(main_push_lock.main_push_lock(target.repository, wait=False))
             lock = locks.enter_context(_publish_lock_path(target, path).open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
             if main_push_lock.merge_running(target.repository):
+                if pilot is not None:
+                    return merge_pending()
                 return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.UNCONFIRMED,
                                      "retry the same edit after the running merge")
-            changed = _publish(target.repository, path, description, registry_rows.replay_pending,
-                               edit_after_fetch=edit_latest)
-            return SavedRegistry(conf_reads.read_text(path), changed, RegistryPublication.SHARED)
+            result = _publish(target.repository, path, description, registry_rows.replay_pending,
+                              edit_after_fetch=edit_latest, pilot=pilot)
+            return SavedRegistry(conf_reads.read_text(path), result.changed, RegistryPublication.SHARED,
+                                 commit_id=result.commit_id)
+    except BlockingIOError as error:
+        if pilot is not None:
+            commit = _pilot_commit(target.repository, "HEAD", pilot)
+            return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.DEFERRED,
+                                 "the registry publication lock is busy", commit_id=commit)
+        return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.UNCONFIRMED,
+                             " ".join(str(error).splitlines()))
     except (OSError, subprocess.SubprocessError) as error:
         return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.UNCONFIRMED,
                              " ".join(str(error).splitlines()))

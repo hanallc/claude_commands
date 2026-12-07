@@ -39,7 +39,7 @@ from scripts.production.production_doc import (
     read_production, resolve_production_paths,
 )
 
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.production.staff_sources import ensure_staff_showrunner as ensure_staff_showrunner
 
 if TYPE_CHECKING:
@@ -523,8 +523,12 @@ def worktree_on_branch(request: UnitLaunch) -> bool:
     return True
 
 
-def director_agent(request: UnitLaunchConfiguration) -> DirectorAgent:
+def director_agent(request: UnitLaunchConfiguration, *,
+                   intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent =
+                   member_launch.NO_UNIT_LAUNCH_INTENT) -> DirectorAgent:
     """Resolve the unit director in this script's checkout before any writes."""
+    if isinstance(intent, member_launch.UnitLaunchIntent):
+        return verify_unit_profile(request, intent)
     try:
         with chdir(request.production.checkout):
             configuration = models_registry.current_launch_snapshot()
@@ -547,6 +551,29 @@ class UnitProfilePreparation(NamedTuple):
     edit: models_registry.ConditionalProfileEdit | models_registry.ConditionalUnitRekey | NoUnitProfileEdit
 
 
+class PilotLaunchApproval(NamedTuple):
+    """The saved pilot publication. An empty commit means pending."""
+
+    commit_id: str = ""
+
+
+class NoPilotLaunch(NamedTuple):
+    """The launch uses ordinary profile selection."""
+
+
+def read_pilot_approval(path: Path) -> PilotLaunchApproval | NoPilotLaunch:
+    try:
+        fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return NoPilotLaunch()
+    if "pilot_expected_absent" not in fields and "profile_commit" not in fields:
+        return NoPilotLaunch()
+    commit = fields.get("profile_commit")
+    if fields.get("pilot_expected_absent") is not True or not isinstance(commit, str):
+        raise Refusal(f"{path}: invalid pilot publication receipt")
+    return PilotLaunchApproval(commit)
+
+
 def unit_profile_owner(request: UnitLaunchConfiguration, record: staff.StaffSnapshot,
                        intent_id: str) -> models_registry.EnrolledProfileOwner | models_registry.ProspectiveUnitOwner:
     parent_id = request.production.owner.id
@@ -561,11 +588,25 @@ def unit_profile_owner(request: UnitLaunchConfiguration, record: staff.StaffSnap
 
 def prepare_unit_profile(request: UnitLaunchConfiguration, record: staff.StaffSnapshot,
                          snapshot: models_registry.RegistryEditBase, intent_id: str,
-                         candidate: str) -> UnitProfilePreparation:
+                         candidate: str, prior: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent,
+                         pilot: PilotLaunchApproval | NoPilotLaunch) -> UnitProfilePreparation:
     owner = unit_profile_owner(request, record, intent_id)
-    if candidate:
-        change = models_registry.prepare_profile_edit(
-            "unit", owner, "", snapshot, models_registry.parse_role_profile(candidate))
+    if isinstance(pilot, PilotLaunchApproval):
+        if (not isinstance(request.session, NewSession)
+                or not (development_roles.is_test_role(request.unit_id)
+                        and development_roles.is_test_role(owner.parent))):
+            raise Refusal("--profile requires a new test unit and test parent")
+        if isinstance(prior, member_launch.UnitLaunchIntent):
+            if candidate and models_registry.parse_role_profile(candidate) != prior.profile.triple:
+                raise Refusal(f"{request.unit_id}: --profile differs from the saved launch intent")
+            if pilot.commit_id or any(row.section == "roles" and row.key == prior.profile.key for row in snapshot.rows):
+                return UnitProfilePreparation(owner, prior.profile, NoUnitProfileEdit())
+            triple = prior.profile.triple
+        else:
+            triple = models_registry.parse_role_profile(candidate)
+        if not isinstance(owner, models_registry.ProspectiveUnitOwner):
+            raise Refusal(f"{request.unit_id}: --profile requires a new unit")
+        change = models_registry.prepare_pilot_profile_edit(owner, snapshot, triple)
         return UnitProfilePreparation(owner, change.result, change)
     if isinstance(owner, models_registry.ProspectiveUnitOwner):
         rekey = models_registry.prepare_unit_rekey(owner, snapshot)
@@ -610,12 +651,16 @@ def unit_profile_snapshot() -> models_registry.ReadOnlyProfileSnapshot:
     return models_registry.preview_snapshot(environment)
 
 
-def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.UnitLaunchIntent) -> None:
+def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.UnitLaunchIntent) -> DirectorAgent:
     """Check the account and published profile before staff admission."""
     from scripts.accounts import accounts
 
-    accounts.validate_unit_launch_account(intent)
+    pilot = read_pilot_approval(launch_intent_path(request))
+    if isinstance(pilot, NoPilotLaunch):
+        accounts.validate_unit_launch_account(intent)
     record = staff.authority_snapshot()
+    if isinstance(pilot, PilotLaunchApproval) and record.completeness is staff.StaffCompleteness.INCOMPLETE:
+        raise Refusal(f"{request.unit_id}: the staff authority is unverified")
     owner = unit_profile_owner(request, record, intent.intent_id)
     if owner.enrollment_revision != intent.enrollment_revision:
         opening = opening_record(request.production, request.unit_id)
@@ -623,17 +668,36 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
                 and (row := record.by_id(staff.StaffId(owner.staff_id))) is not None
                 and pending_opening(request.production, request.unit_id, row.current_session)):
             raise Refusal(f"{request.unit_id}: enrollment changed after the launch intent")
-    profile = models_registry.resolve_owned_profile(owner, unit_profile_snapshot())
+    snapshot = unit_profile_snapshot()
+    if isinstance(pilot, PilotLaunchApproval):
+        if (intent.parent_id != request.production.owner.id or intent.name != request.unit_id
+                or not (development_roles.is_test_role(intent.name) and development_roles.is_test_role(owner.parent))):
+            raise Refusal(f"{request.unit_id}: the pilot name or parent changed")
+        if not pilot.commit_id or installed_pilot_commit(snapshot.path, intent) != pilot.commit_id:
+            raise Refusal(f"{request.unit_id}: profile publication is pending on this host")
+    profile = models_registry.resolve_owned_profile(owner, snapshot)
     if (profile.key, profile.triple, profile.settings, profile.expanded_model) != (
             intent.profile.key, intent.profile.triple, intent.profile.settings, intent.profile.expanded_model):
         raise Refusal(f"{request.unit_id}: the published profile differs from the launch intent")
+    if isinstance(pilot, PilotLaunchApproval):
+        accounts.validate_unit_launch_account(intent)
+    return DirectorAgent(profile.settings.model, Effort(profile.settings.effort),
+                         models_registry.LaunchModelConfiguration(*snapshot))
+
+
+def installed_pilot_commit(path: Path, intent: member_launch.UnitLaunchIntent) -> str:
+    try:
+        return models_registry.pilot_profile_commit(path, models_registry.PilotProfilePublication(
+            intent.profile.key, intent.profile.triple, intent.intent_id))
+    except OSError as error:
+        raise Refusal(f"{intent.name}: profile publication is pending: {error}") from error
 
 
 def save_director_intent(request: RequestedUnitLaunch, snapshot: models_registry.RegistryEditBase,
                          prepared: UnitProfilePreparation, intent_id: str,
                          selected: ClaudeLaunchAccount | CodexWorkersAccount,
                          previous: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent,
-                         login: str,
+                         login: str, pilot: PilotLaunchApproval | NoPilotLaunch,
                          ) -> member_launch.UnitLaunchIntent:
     from scripts.accounts import accounts
 
@@ -654,21 +718,37 @@ def save_director_intent(request: RequestedUnitLaunch, snapshot: models_registry
     accounts.validate_unit_launch_account(intent)
     if isinstance(previous, member_launch.UnitLaunchIntent) and previous != intent:
         raise Refusal(f"{request.unit_id}: the saved unit launch binding changed; use --drop-launch-intent to clear it")
-    saved = member_launch.save_unit_launch_intent(launch_intent_path(request), intent)
-    match prepared.edit:
-        case models_registry.ConditionalUnitRekey() as rekey:
-            def current_prospective_owner() -> models_registry.ProspectiveUnitOwner:
+    path = launch_intent_path(request)
+    if isinstance(pilot, PilotLaunchApproval):
+        if isinstance(previous, member_launch.NoUnitLaunchIntent):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not create_text_atomic(path, json.dumps(
+                    {**intent.to_file(), "pilot_expected_absent": True, "profile_commit": ""}, sort_keys=True) + "\n"):
+                raise Refusal(f"{request.unit_id}: another launch reserved this name")
+        commit = pilot.commit_id or installed_pilot_commit(snapshot.path, intent)
+        if (not commit and isinstance(prepared.edit, models_registry.ConditionalProfileEdit)
+                and isinstance(prepared.owner, models_registry.ProspectiveUnitOwner)):
+            def current_owner() -> models_registry.ProspectiveUnitOwner:
                 return models_registry.prospective_unit_owner(
                     request.unit_id, request.production.owner.id, intent_id, staff.authority_snapshot())
-            publication = models_registry.apply_unit_rekey(rekey, current_prospective_owner)
-        case models_registry.ConditionalProfileEdit() as change:
-            publication = models_registry.apply_profile_edit(change,
-                lambda: unit_profile_owner(request, staff.authority_snapshot(), intent_id))
-        case NoUnitProfileEdit():
-            publication = models_registry.SavedRegistry(snapshot.text, False, models_registry.RegistryPublication.LOCAL_ONLY)
-    if publication.publication == models_registry.RegistryPublication.UNCONFIRMED:
-        raise Refusal(f"{request.unit_id}: profile publication is unconfirmed: {publication.detail}")
-    verify_unit_profile(request, saved)
+            publication = models_registry.apply_pilot_profile_edit(prepared.edit, current_owner)
+            if publication.publication != models_registry.RegistryPublication.SHARED:
+                raise Refusal(f"{request.unit_id}: profile publication is pending: {publication.detail}")
+            commit = publication.commit_id
+        if not commit:
+            raise Refusal(f"{request.unit_id}: profile publication is pending on this host")
+        if not pilot.commit_id:
+            write_text_atomic(path, json.dumps(
+                {**intent.to_file(), "pilot_expected_absent": True, "profile_commit": commit}, sort_keys=True) + "\n")
+        return intent
+    saved = member_launch.save_unit_launch_intent(path, intent)
+    if isinstance(prepared.edit, models_registry.ConditionalUnitRekey):
+        def current_prospective_owner() -> models_registry.ProspectiveUnitOwner:
+            return models_registry.prospective_unit_owner(
+                request.unit_id, request.production.owner.id, intent_id, staff.authority_snapshot())
+        publication = models_registry.apply_unit_rekey(prepared.edit, current_prospective_owner)
+        if publication.publication == models_registry.RegistryPublication.UNCONFIRMED:
+            raise Refusal(f"{request.unit_id}: profile publication is unconfirmed: {publication.detail}")
     return saved
 
 
@@ -1027,7 +1107,9 @@ def submit_codex_director(pane: VerifiedDirectorPane, text: str, at: datetime, t
 def require_claude_director(request: UnitLaunch, transcript: herdr.SessionTranscript,
                             settings: models_registry.LaunchSettings) -> None:
     """Require the Claude bridge and native profile before publishing the owner."""
-    prove_claude_director(transcript, settings, request.timeout, bridge=isinstance(request.code_mode, staff.NoCodeMode))
+    bridge = (isinstance(request.code_mode, staff.NoCodeMode)
+              and isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch))
+    prove_claude_director(transcript, settings, request.timeout, bridge=bridge)
 
 
 def prove_claude_director(transcript: herdr.SessionTranscript, settings: models_registry.LaunchSettings,
@@ -1056,7 +1138,7 @@ def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscri
                           at: datetime, intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent,
                           ) -> None:
     if isinstance(intent, member_launch.UnitLaunchIntent):
-        verify_unit_profile(request, intent)
+        _ = verify_unit_profile(request, intent)
         if intent.account.tool == "claude":
             require_claude_director(request, transcript, intent.profile.settings)
     namesake_options: UnitAdmissionOptions = {"allow_namesakes": True} if request.allow_namesakes else {}
@@ -1074,7 +1156,9 @@ def launch_codex_director(space: str, name: str, agent: str, folder: Path, promp
                           settings: models_registry.LaunchSettings, environment: dict[str, str],
                           configured: member_launch.ConfiguredLaunch, timeout_ms: int,
                           publish: Callable[[herdr.SessionTranscript], object], *,
-                          resume: str = "") -> herdr.PromptSubmitOutcome:
+                          resume: str = "",
+                          remember_pending: Callable[[herdr.HerdrPlace, datetime], None] | None = None,
+                          ) -> herdr.PromptSubmitOutcome:
     """Start a director and confirm its opening in the native Codex transcript."""
     host = herdr.shared_session()
     at = datetime.now(UTC)
@@ -1087,9 +1171,17 @@ def launch_codex_director(space: str, name: str, agent: str, folder: Path, promp
         timeout_ms=timeout_ms, configured=configured)
     if isinstance(launched, herdr.nix_env.Refused):
         raise Refusal(launched.reason)
+    place = herdr.HerdrPlace(host, launched.pane)
     if isinstance(launched.outcome, herdr.PromptNotSubmitted):
+        if remember_pending is not None and not isinstance(launched.outcome, herdr.AgentNotStarted):
+            remember_pending(place, at)
         return launched.outcome
-    pane = verify_codex_director(herdr.HerdrPlace(host, launched.pane), home, folder, settings)
+    try:
+        pane = verify_codex_director(place, home, folder, settings)
+    except (Refusal, OSError, ValueError, herdr_types.HerdrFailure):
+        if remember_pending is not None:
+            remember_pending(place, at)
+        raise
     if resume and pane.transcript.session_id != resume:
         raise Refusal(f"{resume}: the Codex pane resumed another session")
     _ = publish(pane.transcript)
@@ -1118,7 +1210,7 @@ def launch_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInten
             "launched_at": launched_at.isoformat(), "herdr_session": host, "pane": pane,
             "terminal": client.command_terminal(pane),
         }
-        write_text_atomic(pending, json.dumps(fields) + "\n")
+    write_text_atomic(pending, json.dumps(fields) + "\n")
     options = member_launch.codex_command(settings=intent.profile.settings, trust_folder=prepared.directory).arguments
     if resume:
         options.extend(("resume", resume))
@@ -1156,7 +1248,7 @@ def launch_session(
     launched_at = None
     if isinstance(intent, member_launch.UnitLaunchIntent):
         launched_at = datetime.now(UTC)
-        verify_unit_profile(request, intent)
+        _ = verify_unit_profile(request, intent)
         environment[member_launch.UNIT_LAUNCH_INTENT_ENV] = str(launch_intent_path(request))
 
     if isinstance(selected, accounts.CodexWorkersAccount):
@@ -1196,7 +1288,8 @@ def launch_session(
     if isinstance(request.code_mode, staff.CodeMode):
         # Code Mode has no remote control, so the session keeps only its name.
         environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = "1"
-    else:
+    elif (isinstance(intent, member_launch.NoUnitLaunchIntent)
+          or isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch)):
         arguments.extend(["--remote-control", session_name])
     arguments.extend(["-n", session_name, "--settings", '{"disableAgentView": true}'])
     timeout_ms = int(request.timeout * 1000)
@@ -1828,6 +1921,8 @@ def _main(argv: list[str]) -> int:
         if not test_role and (candidate or drop_intent):
             option = "--drop-launch-intent" if drop_intent else "--profile"
             raise Refusal(f"{option} requires a test unit name")
+        if candidate and (cast(str | None, args.resume) is not None or cast(str | None, args.attach) is not None):
+            raise Refusal("--profile requires a new unit")
         claim = sha256(unit.encode()).hexdigest() if test_role else ""
         if drop_intent:
             try:
@@ -1869,8 +1964,13 @@ def _main(argv: list[str]) -> int:
 
             prior_intent = (member_launch.read_unit_launch_intent(launch_intent_path(request))
                             if named_launch else member_launch.NO_UNIT_LAUNCH_INTENT)
+            pilot = read_pilot_approval(launch_intent_path(request)) if named_launch else NoPilotLaunch()
+            if candidate and isinstance(pilot, NoPilotLaunch):
+                if isinstance(prior_intent, member_launch.UnitLaunchIntent):
+                    raise Refusal(f"{unit}: --profile conflicts with the saved launch intent")
+                pilot = PilotLaunchApproval()
             intent_id = prior_intent.intent_id if isinstance(prior_intent, member_launch.UnitLaunchIntent) else uuid4().hex
-            preparation = (prepare_unit_profile(request, identity_record, snapshot, intent_id, candidate)
+            preparation = (prepare_unit_profile(request, identity_record, snapshot, intent_id, candidate, prior_intent, pilot)
                            if named_launch and snapshot is not None else None)
             director = None
             if preparation is not None and snapshot is not None:
@@ -1891,6 +1991,16 @@ def _main(argv: list[str]) -> int:
                 codex_account = accounts.select_unit_codex_account(target_account)
                 unit_account = accounts.CodexWorkersAccount(codex_account.label, codex_account.home)
                 login = codex_account.login
+            elif isinstance(pilot, PilotLaunchApproval):
+                if target_dir or source_fallback:
+                    raise Refusal("a pilot uses its numbered account")
+                label = accounts.profile_preview_account(accounts.read_authoritative_role_map(), "claude", "units",
+                                                         requested=target_account)
+                unit_account = accounts.NamedAccount(label.label, accounts.claude_account_dir(label.label))
+                problems = accounts.check(unit_account.label)
+                if problems:
+                    raise Refusal(f"unit account {unit_account.label}: {problems[0]}; see Hana console, Accounts")
+                login = accounts.claude_login(unit_account.dir)
             else:
                 unit_account = account_for_launch(request, target_account, target_dir, source_fallback=source_fallback)
                 problems = accounts.check(unit_account.label)
@@ -1917,9 +2027,11 @@ def _main(argv: list[str]) -> int:
 
             outcome = herdr.PromptNotSubmitted("restore reused a session without submit proof")
             ready = preflight(request, unit_account, record=identity_record, director=attach_director or director)
-            intent = (save_director_intent(request, snapshot, preparation, intent_id, unit_account, prior_intent, login)
+            intent = (save_director_intent(request, snapshot, preparation, intent_id, unit_account, prior_intent, login, pilot)
                       if preparation is not None and snapshot is not None else member_launch.NO_UNIT_LAUNCH_INTENT)
             request = ready.launch
+            if isinstance(intent, member_launch.UnitLaunchIntent):
+                ready = ready._replace(director=director_agent(request, intent=intent))
             if isinstance(unit_account, accounts.CodexWorkersAccount):
                 assert isinstance(intent, member_launch.UnitLaunchIntent)
                 reservation = reserve_admission(request, identity_record, publication_scope)

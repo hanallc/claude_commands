@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.agents import member_launch
 from scripts.production import add_unit
+from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch
 from scripts.production import unit_lookup
 from scripts.direct import phase_reservation, recorder_state
 from scripts.message import sessions
@@ -289,6 +290,38 @@ class NativeClaudeUnitTests(StaffTestCase):
 
 @final
 class AddUnitLaunchTests(AddUnitTestCase):
+    def test_pilot_profile_refuses_conflicts_and_leaves_ordinary_launch_available(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        occupied = pilot.name + "-occupied"
+        member = fixture_member("unit", name=occupied, parent=pilot.parent.id)
+        override = pilot.name + "-override"
+        _ = write_registry(pilot.registry, {"roles": {f"unit.{override}": "claude:opus:high"}}, update=True)
+        _ = self.git("commit", "-qam", "Set a private unit override", cwd=pilot.registry.parent.parent)
+        _ = self.git("push", "origin", "main", cwd=pilot.registry.parent.parent)
+        before = self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        for name, profile, flags, problem in (
+            ("fixture-control", PILOT_PROFILE, (), "requires a test unit"),
+            (pilot.name, "codex:astra", (), "<family>:<model>:<effort>"),
+            (pilot.name, PILOT_PROFILE, ("--model", "opus"), "--model requires --resume"),
+            (occupied, PILOT_PROFILE, (), "requires a new unit"),
+            (override, PILOT_PROFILE, (), "override"),
+        ):
+            with self.subTest(name=name, profile=profile, flags=flags):
+                refused = pilot_cli(self, name, "--standby", *flags, profile=profile)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn(problem.casefold(), refused.stderr.casefold())
+                self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()), before)
+                self.assertFalse(add_unit.unit_intent_path(production, name).exists())
+                self.assertFalse(self.unit_tree(name).exists())
+        self.assertEqual(staff.by_id(member.id), member)
+        self.assertEqual(self.herdr_calls(), [])
+        _ = self.successful("fixture-control", "--standby")
+        self.assert_staff_folder("fixture-control", self.unit_tree("fixture-control"))
+        self.assertFalse(add_unit.unit_intent_path(production, "fixture-control").exists())
+        self.assertEqual(pilot.registry.read_bytes(), before[2])
+
     @override
     def setUp(self) -> None:
         super().setUp()
