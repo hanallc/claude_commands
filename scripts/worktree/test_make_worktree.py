@@ -16,7 +16,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.agents.remote import local_machine
-from scripts.lib import conf_fixture
+from scripts.lib import build_folders_test_support
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 
@@ -35,7 +35,7 @@ class MakeWorktreeTests(unittest.TestCase):
         config.mkdir()
         settings = config / "build_folders.conf"
         _ = write_config_fixture(settings, f"roots.workspace={workspace}\n"
-                                 + conf_fixture.worktree_build_root_settings(root / "build"))
+                                 + build_folders_test_support.worktree_build_root_settings(root / "build"))
         _ = settings.write_text("\n".join(line for line in settings.read_text().splitlines()
                                           if not line.startswith("repo_word.claude_commands=")) + "\n")
         _ = (config / "copies.conf").write_text("# range: 0.001..\ngit_timeout_seconds=5\n")
