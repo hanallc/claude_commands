@@ -502,11 +502,13 @@ def notice_kind(transport: Transport,
 MACHINE_DOWN_ALERT = 1
 HELD_IDLE_ALERT = 2
 AWS_ALERT = 66
+# The AWS cloud gate target in build_targets.conf. AWS_ALERT applies to it.
+AWS_TARGET = "claude-aws"
 
 
 def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | UnreachableMacAlert,
                 since: float, now: float) -> bool:
-    if not switch.allowed(MACHINE_DOWN_ALERT) or machine == "aws" and not switch.allowed(AWS_ALERT):
+    if not switch.allowed(MACHINE_DOWN_ALERT) or machine == AWS_TARGET and not switch.allowed(AWS_ALERT):
         return True
     if isinstance(cause, UnreachableMacAlert):
         return mac_idle.push_outage(cause.alert, now)

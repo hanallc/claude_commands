@@ -47,7 +47,6 @@
   },
   "cloud_gate": {
     "cap.trial": 80,
-    "enabled": 53,
     "gpu_instance_types": 79,
     "gpu_size_trial_box_extra_usd": 73,
     "gpu_size_trial_gp3_usd_per_gib_month_by_region": 97,

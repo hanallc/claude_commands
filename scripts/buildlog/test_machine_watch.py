@@ -295,6 +295,25 @@ class MachineWatchTests(NotificationGuardedTestCase):
         self.assertEqual(self.option("--key"), f"machine-watch-claude-aws-{int(START)}")
         self.assertIn("2 steps wait for it, and nobody turned it off.", self.texts[-1])
 
+    def test_the_aws_alert_switch_stops_only_the_aws_notice(self) -> None:
+        """The Alerts row AWS off stops the claude-aws notice; another machine still sends its notice."""
+        notice = self.notice("claude-aws")
+        self.publish_view((START,))
+        def allowed(number: int) -> bool:
+            return number != machine_watch.AWS_ALERT
+
+        with mock.patch.object(switch, "allowed", side_effect=allowed):
+            self.watch("claude-aws", START)
+            self.watch("claude-aws", START + notice)
+            self.assertEqual(self.commands, [])
+            self.assertEqual(machine_watch.read_notice(self.paths.state / "claude-aws.json"),
+                             {"since": START, "sent": True, "kind": machine_watch.NoticeKind.MESSAGE})
+            mac_linux_notice = self.notice("mac-linux")
+            self.make_unusable("mac-linux")
+            self.watch("mac-linux", START)
+            self.watch("mac-linux", START + mac_linux_notice)
+        self.assertNotEqual(self.commands, [])
+
     def test_a_good_aws_start_moves_the_outage_start_and_a_refusal_does_not(self) -> None:
         notice = self.notice("claude-aws")
         self.publish_view((START,))
