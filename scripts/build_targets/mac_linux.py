@@ -4167,7 +4167,7 @@ def run_sandboxed_gate(tmp: Path, jobs: int, request_path: Path, copy: Path, env
     """Forward the gate's reply pipe to SSH. Send the gate's standard output to standard error."""
     with build_folders.authorized_removal_parent(gate_parent / ".gate-root", root=gate_parent) as parent:
         identity = os.fstat(parent.directory)
-        # The sandbox mounts its own /dev/shm, so the suite cannot see a host gate root there.
+        # The sandbox mounts a private tmpfs, so the suite can see another root identity than the host.
         root = build_folders.configured_target_gate_root(TARGET).resolve()
         info = root.stat()
         host_root = build_folders.HostGateRoot(root, (info.st_dev, info.st_ino))
