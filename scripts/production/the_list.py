@@ -9593,8 +9593,13 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
                 return _clear_unread(item)
             # List 2495: a question to nate stays Working only while work is open: an agent's
             # question waits for nate, or Mark read sends words to the agent.
-            work_open = has_open_question_to_nate(item) or (isinstance(page_request, PageRequest)
-                                                            and bool(page_request.words))
+            # A follow-up of nate that still waits for its answer also keeps the item open.
+            work_open = (has_open_question_to_nate(item)
+                         or any(question.answer is None for question in item.questions)
+                         or any(exchange.direction is list_exchange.Direction.ANSWER_TO_NATE
+                                and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN
+                                for exchange in item.filed_exchanges)
+                         or (isinstance(page_request, PageRequest) and bool(page_request.words)))
             state = (ItemState.WORKING if item.question_kind is QuestionItemKind.TO_NATE and work_open
                      else ItemState.CLOSED)
             return _move_question(item, QuestionMove.READ, state, moment, source, closing_words="Read by nate")
