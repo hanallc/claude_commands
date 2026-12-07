@@ -519,8 +519,6 @@ TEST_CONFIG_DEFAULTS = {
         "cleanup.dead.mac=~/tmp/cargo-liner-phase-verify/target, ~/worktrees/claude-prioritize-index-refresh, ~/build/cargo/claude_commands-slot1\n"
         "cleanup.list_only.natedev=/build/sccache\n"
         "cleanup.list_only_reason.natedev=shared tool cache\n"
-        "cleanup.list_only.mac=~/build/slot\n"
-        "cleanup.list_only_reason.mac=bob's hand step\n"
     ),
     "fast_track.conf": (
         "check_time_limit_seconds=30\n"

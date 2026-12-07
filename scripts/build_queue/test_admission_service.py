@@ -79,11 +79,11 @@ from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted,
     real_run_admission_sender,
 )
+from scripts.build_targets.gate_targets import PARENT_RESERVATION
 
 
 TRACE_POLICY = memory_trace.MemoryTracePolicy(2, 100, 8192, 7, 16, 1024,
                                             final_replay_bytes=131072,
-                                            max_pending_commands=8, general_trace_share_percent=50,
                                             scope_loss_grace_seconds=5, seal_retry_count=4, shutdown_timeout_seconds=3)
 
 
@@ -5647,8 +5647,7 @@ class ReplyPublicationTests(unittest.TestCase):
             write_process(fixture.proc.path, os.getpid(), parent=owner.pid)
             request = fixture.request(need=0, owner=owner)
             grant = only_admitted(fixture.server.handle_request(request))
-            parent_reason = "the gate uses its parent reservation"
-            targets = placement.GateTargets((), (("mac-linux", parent_reason), ("aws", parent_reason)))
+            targets = placement.GateTargets((), (("mac-linux", PARENT_RESERVATION), ("aws", PARENT_RESERVATION)))
             report = status_wire.ParentGateTargets(grant.reservation, targets)
 
             def selection() -> placement.GateTargets | None:
@@ -5691,8 +5690,8 @@ class ReplyPublicationTests(unittest.TestCase):
             parent_candidates = tuple(placement.CandidateEligibility(candidate.destination, placement.AllowedHost())
                                       for candidate in candidates)
             fixture.server.assignments[key] = replace(saved, placement_candidates=parent_candidates)
-            reason = "the gate uses its parent reservation"
-            targets = placement.GateTargets(("natedev",), (("mac-linux", reason), ("aws", reason)))
+            targets = placement.GateTargets(("natedev",),
+                                           (("mac-linux", PARENT_RESERVATION), ("aws", PARENT_RESERVATION)))
 
             def row() -> records.RunningStep:
                 _ = fixture.server.run_pass()
@@ -5710,7 +5709,7 @@ class ReplyPublicationTests(unittest.TestCase):
             nested = row()
             notes = memory_feed.gate_placement_notes(nested)
             assert notes is not None
-            self.assertEqual(notes.get("because"), f"mac-linux: {reason} · aws: {reason}")
+            self.assertEqual(notes.get("because"), f"mac-linux: {PARENT_RESERVATION} · aws: {PARENT_RESERVATION}")
             self.assertEqual(notes["targets"], ["natedev"])
             self.assertEqual(nested.placement_candidates, ())
             peer.close()
@@ -8166,6 +8165,124 @@ class PlacementRestartTests(unittest.TestCase):
 
 
 class AwsGateReportingTests(unittest.TestCase):
+    def test_aws_machine_failure_keeps_placement_until_a_gate_reports_a_verdict(self) -> None:
+        from scripts.aws_target import cloud_gate, gate_dispatch, ledger
+        from scripts.build_queue import first_step
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, aws_gate_request, coordinator_holder, local_candidate, placement_request,
+            read_aws_gate_evidence, scaler_launch,
+        )
+        from scripts.lib.build_steps import GATE_MACHINE_FAILURE_STATUS
+        from scripts.production import gate as gate_runner
+
+        for replacement_target in ("natedev", "claude-aws"):
+            with (self.subTest(replacement=replacement_target), PlacementFixture() as fixture,
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}),
+                  mock.patch.object(service.HostEvidenceWorker, "dispatch_pending", return_value=True)):
+                request = aws_gate_request(fixture)
+                local = replacement_target == "natedev"
+                if local:
+                    request = replace(request, route=placement_request(fixture).route,
+                        constraints=replace(request.constraints,
+                                            candidates=(*request.constraints.candidates, local_candidate(fixture))))
+                _ = read_aws_gate_evidence(fixture, request)
+                initial, = fixture.server.handle_request(request)
+                assert isinstance(initial, wire.Assignment), initial
+                assignment = initial.assignment
+                assignment_path = fixture.root / "assignment.json"
+                client.write_assignment(assignment_path, initial)
+                binding, folder = scaler_launch(fixture, request, assignment)
+                holder = coordinator_holder(assignment)
+                book = ledger.CostLedger(binding.directory)
+
+                def settle_launch() -> None:
+                    book.resolve_gate(folder.name, ledger.GateTerminated(int(fixture.clock.now()), "i-ended"))
+
+                # A failed last launch can follow other boxes that used the retry limit.
+                fault = (cloud_gate.CloudMachineFailure("The machine lost its verdict") if local else
+                         cloud_gate.CloudMachineFailure("The Spot interruption retry limit is reached", "aws_closed"))
+                if not local:
+                    cloud_gate.save(folder / "outcome.json", cloud_gate.worker_declined(fault))
+                    settle_launch()
+
+                def report_execution(report: wire.ExecutionReport) -> wire.DispatchStatus:
+                    decoded = wire.parse_request(wire.encode_request(report).encode())
+                    assert isinstance(decoded, wire.ExecutionReport), decoded
+                    reply, = fixture.server.handle_request(decoded)
+                    assert isinstance(reply, wire.DispatchStatus), reply
+                    return reply
+
+                def consume_permission(consume: wire.ConsumePermission) -> wire.FirstAuthorization:
+                    reply, = fixture.server.handle_request(consume)
+                    assert isinstance(reply, wire.FirstAuthorization), reply
+                    return reply
+
+                def request_settlement(settlement: wire.SettlementRequest) -> None:
+                    self.assertEqual(settlement.assignment, assignment)
+                    self.assertEqual(fixture.server.handle_request(settlement), [wire.Ok()])
+
+                def place_again(same_request: wire.PlacementRequest) -> None:
+                    self.assertIs(same_request, request)
+                    waiting, = fixture.server.handle_request(request)
+                    assert isinstance(waiting, wire.PlacementWait), waiting
+                    self.assertEqual((waiting.episode, waiting.since), (request.episode, request.since))
+                    key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+                    if local:
+                        self.assertIsInstance(fixture.server.assignments[key].state, placement.CurrentAssignment)
+                        settle_launch()
+                        self.assertEqual(fixture.server.handle_request(wire.SettlementRequest(assignment)), [wire.Ok()])
+                    saved = fixture.server.assignments[key]
+                    self.assertEqual(saved.state, placement.ClosedAssignment(placement.AWS_GATE_MACHINE_FAILURE.reason))
+                    self.assertEqual(gate_dispatch.GateDispatchJournal(binding.journal).read().state, "launch ended")
+                    if not local:
+                        assert isinstance(saved.retry, placement.RetryAt), saved.retry
+                        fixture.clock.advance(saved.retry.deadline - fixture.clock.now() + 1)
+                    _ = read_aws_gate_evidence(fixture, request)
+                    grant, = fixture.server.handle_request(request)
+                    assert isinstance(grant, (wire.Assignment, wire.LocalPlacementGranted)), grant
+                    self.assertEqual(grant.assignment.destination.target, replacement_target)
+                    client.write_assignment(assignment_path, grant)
+
+                verdict = 1 if local else 0
+                run = gate_runner.GateRun((gate_runner.GateJobResult("fixture", "test_ok.py", verdict, 1, ""),), 1, 2)
+                statuses: list[int] = []
+
+                def run_gate() -> subprocess.CompletedProcess[str]:
+                    grant = client.read_assignment(assignment_path)
+                    placed = grant.assignment
+                    if isinstance(grant, wire.LocalPlacementGranted):
+                        self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest(
+                            "verdict", grant.grant.reservation, verdict)), [wire.Ok()])
+                        status = verdict
+                    else:
+                        if placed == assignment:
+                            dispatch = cloud_gate.AssignedCloudGate(binding, holder)
+                            outcome = fault
+                        else:
+                            next_binding, _ = scaler_launch(fixture, request, placed)
+                            dispatch = cloud_gate.AssignedCloudGate(next_binding, coordinator_holder(placed))
+                            ledger.CostLedger(next_binding.directory).resolve_gate(
+                                placed.attempt, ledger.GateTerminated(int(fixture.clock.now()), "i-replacement"))
+                            outcome = cloud_gate.CloudCompleted(run)
+                        with (mock.patch.object(cloud_gate, "begin_assigned_gate", return_value=dispatch),
+                              mock.patch.object(cloud_gate, "run", return_value=outcome)):
+                            try:
+                                result = cloud_gate.route(fixture.root, mode=gate_runner.SuiteMode.GATE, full=True,
+                                                         module_time_limit_s=10, assignment=placed)
+                            except cloud_gate.AwsGateUnavailable as error:
+                                status = error.status
+                            else:
+                                status = int(not result.passed)
+                    statuses.append(status)
+                    return subprocess.CompletedProcess(request.constraints.command, status, "", "")
+
+                with (mock.patch.object(client, "report_execution", side_effect=report_execution),
+                      mock.patch.object(client, "request_settlement", side_effect=request_settlement),
+                      mock.patch.object(client, "consume_permission", side_effect=consume_permission)):
+                    result = first_step.run_gate_with_placement(run_gate, assignment_path, request, place_again)
+                self.assertEqual(statuses, [GATE_MACHINE_FAILURE_STATUS, verdict])
+                self.assertEqual(result.returncode, verdict)
+
     @staticmethod
     def second_scaler(fixture: PlacementFixture, first: placement.PlacementCandidate
                       ) -> placement.PlacementCandidate:
@@ -9337,7 +9454,7 @@ class RoomAndSlotTests(unittest.TestCase):
 
     def test_older_request_keeps_the_timed_hold(self) -> None:
         with AdmissionFixture() as fixture:
-            fixture.configure(slot_gap_seconds=10)
+            fixture.configure(next_step_gap_seconds=10)
             request = fixture.request(run=fixture.run_owner())
             raw = wire.encode_request(request)
             self.assertNotIn('"plan"', raw)
@@ -14880,7 +14997,7 @@ class CutoverServiceTests(unittest.TestCase):
 class VerifyRunSlotTests(unittest.TestCase):
 
     def configure(self, fixture: AdmissionFixture, maximum: int) -> None:
-        fixture.configure(slot_gap_seconds=60)
+        fixture.configure(next_step_gap_seconds=60)
         _ = write_config_fixture(fixture.root / "build_targets.conf", f"lanes.natedev.fixture={maximum}\n")
 
     def test_zero_lane_and_disabled_target_hold_exempt_admission(self) -> None:
@@ -17256,16 +17373,16 @@ class MemoryTraceCaptureTests(unittest.TestCase):
         with AdmissionFixture() as fixture:
             run = self.grant(fixture, repository="fixture", step="lint")
             worker = self.trace_worker(run)
-            scoped, = worker._commands  # pyright: ignore[reportPrivateUsage]
-            assert isinstance(scoped, memory_trace.TraceGrant)
+            row, = worker._rows.values()  # pyright: ignore[reportPrivateUsage]
+            scoped = row.grant
             capture = worker.capture
-            capture.process(scoped)
+            capture.start(scoped)
             with (redirect_stderr(io.StringIO()) as errors,
                   mock.patch.object(gate, "process_table", side_effect=OSError("fixture process read failed")) as read):
                 capture.sample_due(lambda _identifier: float("inf"), lambda _release: None)
                 read.assert_not_called()
                 for identifier in ("tree-one", "tree-two"):
-                    capture.process(replace(scoped, reservation_id=identifier,
+                    capture.start(replace(scoped, reservation_id=identifier,
                                            trace_sampling=wire.ProcessTreeTraceSampling()))
                 fixture.clock.advance(TRACE_POLICY.sample_seconds)
                 capture.sample_due(lambda _identifier: float("inf"), lambda _release: None)
@@ -17513,7 +17630,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                 running = published.view.reading.explanation.running
                 entry = next(entry for entry in running if entry.step.pid == run.request.owner.pid)
                 self.assertEqual(entry.promise, need_bytes)
-                for _ in range(run.store.policy.max_pending_commands + 1):
+                for _ in range(3):
                     run.reader.record_trace_reserves(published.view.reading.explanation)
 
             def later_read() -> None:
@@ -17526,78 +17643,39 @@ class MemoryTraceCaptureTests(unittest.TestCase):
             assert isinstance(trace, memory_trace.MemoryTrace)
             self.assertEqual(trace.test_start, memory_trace.TestStarted(2000, 9 * GIB))
 
-    def test_trace_worker_reports_queue_saturation(self) -> None:
+    def test_ended_row_stays_until_the_trace_thread_reads_it(self) -> None:
         with AdmissionFixture() as fixture:
-            run = self.grant(fixture, policy=replace(TRACE_POLICY, max_pending_commands=2))
-            worker = self.trace_worker(run)
-            record = fixture.server.reservations[run.request.episode]
-            shape = memory_trace.HanaTraceShape(fixture.server.host, record.repo_identity, run.request.argv,
-                                                records.RequestedTestWidth(8))
-            worker.submit(memory_trace.TraceGrant("excess", shape, service.reservation_row(record),
-                                                  fixture.clock.now(), fixture.clock.monotonic()))
-
-            def release() -> None:
-                for _ in range(3):
-                    worker.release(run.grant.reservation, fixture.clock.now(), 0)
-                command = worker._commands[-1]  # pyright: ignore[reportPrivateUsage]
-                assert isinstance(command, memory_trace.TraceRelease)
-                self.assertIsInstance(command.test_reserve, memory_trace.TestReserveUnavailable)
-
-            error_output = io.StringIO()
-            with mock.patch.object(sys, "stderr", error_output):
-                self.drive(fixture, run, 2, ((1, release),))
-            self.assertIn("command queue is full", error_output.getvalue())
-            self.assertEqual([sample.elapsed_ms for sample in self.sealed(run).compile_samples], [0])
-
-    def test_general_trace_commands_leave_capacity_for_hana(self) -> None:
-        with AdmissionFixture() as fixture:
-            run = self.grant(fixture, repository="fixture", step="lint")
-            worker = self.trace_worker(run)
-            commands = worker._commands  # pyright: ignore[reportPrivateUsage]
-            general, = commands
-            assert isinstance(general, memory_trace.TraceGrant)
-            worker.submit(replace(general, reservation_id="general-2"))
-            worker.submit(replace(general, reservation_id="general-3"))
-            worker.submit(replace(general, reservation_id="general-4"))
-            worker.release("general-2", fixture.clock.now(), 0)
-            worker.submit(replace(general, reservation_id="general-5"))
-            hana = memory_trace.HanaTraceShape("natedev", "hana", ("cargo", "nextest"), records.RequestedTestWidth(8))
-            worker.submit(replace(general, reservation_id="hana", shape=hana))
-            self.assertEqual([entry.reservation_id for entry in commands if isinstance(entry, memory_trace.TraceGrant)],
-                             [run.grant.reservation, "general-2", "hana"])
-
-    def test_general_trace_share_at_64_command_slots(self) -> None:
-        for share, expected in ((50, 16), (25, 8)):
-            with self.subTest(share=share), AdmissionFixture() as fixture:
-                policy = replace(TRACE_POLICY, max_pending_commands=64, general_trace_share_percent=share)
-                run = self.grant(fixture, repository="fixture", step="lint", policy=policy)
-                worker = self.trace_worker(run)
-                commands = worker._commands  # pyright: ignore[reportPrivateUsage]
-                general, = commands
-                assert isinstance(general, memory_trace.TraceGrant)
-                for number in range(1, 33):
-                    worker.submit(replace(general, reservation_id=f"general-{number}"))
-                self.assertEqual(len(commands), expected)
-
-    def test_full_queue_keeps_the_first_test_reserve(self) -> None:
-        with AdmissionFixture() as fixture:
-            run = self.grant(fixture, policy=replace(TRACE_POLICY, max_pending_commands=2))
+            run = self.grant(fixture)
             worker = self.trace_worker(run)
             identifier = run.grant.reservation
-            worker.submit({identifier: 9 * GIB})
+            ended_at = fixture.clock.now()
+            worker.release(identifier, ended_at, 3)
+            end = worker._rows[identifier].end  # pyright: ignore[reportPrivateUsage]
+            assert end is not None
+            self.assertEqual((end.wall, end.status), (ended_at, 3))
+            self.drive(fixture, run, 1, ())
+            self.assertNotIn(identifier, worker._rows)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(list(run.store.root.rglob(f"*{identifier}*")), [])
+
+    def test_first_test_reserve_stays(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = self.grant(fixture)
+            worker = self.trace_worker(run)
+            identifier = run.grant.reservation
+            worker.record_reserves({identifier: 9 * GIB})
 
             def later_reserve() -> None:
                 self.append(run.log, "    Starting 1 test\n")
-                worker.submit({identifier: 12 * GIB})
+                worker.record_reserves({identifier: 12 * GIB})
 
             self.drive(fixture, run, 3, ((2, later_reserve),))
             live = run.store.read_live(identifier)
             assert isinstance(live, memory_trace.MemoryTrace)
             self.assertEqual(live.test_start, memory_trace.TestStarted(2000, 9 * GIB))
 
-    def test_expired_scope_releases_its_queue_capacity(self) -> None:
+    def test_expired_scope_deletes_its_trace_row(self) -> None:
         with AdmissionFixture() as fixture:
-            policy = replace(TRACE_POLICY, max_pending_commands=2, scope_loss_grace_seconds=1)
+            policy = replace(TRACE_POLICY, scope_loss_grace_seconds=1)
             run = self.grant(fixture, policy=policy)
             record = fixture.server.reservations[run.request.episode]
             shape = memory_trace.HanaTraceShape(fixture.server.host, record.repo_identity, run.request.argv,
@@ -17610,7 +17688,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                 write_scope(run.scope, members=(run.request.owner.pid,), current=2 * GIB, anonymous=2 * GIB)
                 stamp = round(fixture.clock.now() * 1_000_000_000)
                 os.utime(run.sidecar, ns=(stamp, stamp))
-                self.trace_worker(run).submit(memory_trace.TraceGrant(
+                self.trace_worker(run).start(memory_trace.TraceGrant(
                     "replacement", shape, service.reservation_row(record), fixture.clock.now(), fixture.clock.monotonic()))
 
             self.drive(fixture, run, 5, ((2, remove_scope), (4, submit_next)))
@@ -17629,7 +17707,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                                    claim_expiry: Callable[[memory_trace.TraceRelease], memory_trace.TraceRelease | None]
                                    ) -> None:
                     if fixture.clock.monotonic() == expiry:
-                        worker.submit({run.grant.reservation: 9 * GIB})
+                        worker.record_reserves({run.grant.reservation: 9 * GIB})
                         if queued_release:
                             worker.release(run.grant.reservation, fixture.clock.now(), 0)
                     sample_due(release_time, claim_expiry)
@@ -17798,7 +17876,7 @@ class MemoryTraceCaptureTests(unittest.TestCase):
                     "reserve-append-failure", run.grant.reservation, 0)), [wire.Ok()])
 
             def reserve() -> None:
-                self.trace_worker(run).submit({run.grant.reservation: 3 * GIB})
+                self.trace_worker(run).record_reserves({run.grant.reservation: 3 * GIB})
 
             with mock.patch.object(memory_trace.TraceWriter, "append", autospec=True, side_effect=append):
                 self.drive(fixture, run, 4, ((2, lambda: self.append(run.log, "    Starting 1 test\n")),

@@ -1293,6 +1293,50 @@ def group_batch_live(record: TrackedMove) -> bool:
 
 
 @dataclass(frozen=True)
+class ActiveMovesOnEitherHost:
+    """Accept active move records from either host."""
+
+
+@dataclass(frozen=True)
+class LocalMovesStartedAfter:
+    """Accept local member moves that started after the cutoff."""
+
+    cutoff: datetime
+
+
+ACTIVE_MOVES_ON_EITHER_HOST = ActiveMovesOnEitherHost()
+
+
+def read_moving_staff_ids(identities: Collection[staff.StaffId], *,
+                          scope: ActiveMovesOnEitherHost | LocalMovesStartedAfter = ACTIVE_MOVES_ON_EITHER_HOST,
+                          ) -> set[staff.StaffId]:
+    """Read staff IDs that are moving now without writing recovery results."""
+    pending = set(identities)
+    if not pending:
+        return set()
+    moving: set[staff.StaffId] = set()
+    for path in _progress_folder().glob("*.json"):
+        try:
+            record = read_tracked_move(path.stem)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record.ended, MoveNotEnded):
+            continue
+        if isinstance(scope, LocalMovesStartedAfter) and (record.progress.machine or record.remote_expires is not None):
+            continue
+        matching = {identity for row in record.progress.members
+                    if row.kind is MoveMemberKind.STAFF and (identity := staff.StaffId(row.member.reference)) in pending
+                    and isinstance(row.state, MemberMoving)
+                    and (isinstance(scope, ActiveMovesOnEitherHost) or row.state.started > scope.cutoff)}
+        if matching and group_batch_live(record):
+            moving.update(matching)
+            pending.difference_update(matching)
+            if not pending:
+                break
+    return moving
+
+
+@dataclass(frozen=True)
 class GroupMemberAdmission:
     reference: str
     identity: str

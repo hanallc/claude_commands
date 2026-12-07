@@ -16,19 +16,22 @@ from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Lock
-from typing import Literal, cast
-from urllib.parse import urlencode
+from typing import TYPE_CHECKING, Literal, cast
 
 from scripts.for_you.action import (
-    PRICE_READ_REQUESTER, REVIEW_PATH, ActionClearCheck, ActionListItem, ActionStore, ActionStoreError,
+    PRICE_READ_REQUESTER, ActionClearCheck, ActionListItem, ActionStore, ActionStoreError,
     NoActionListItem, UserAction, WordDecision, action_id,
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
 from scripts.production import record_store, staff, update_registration
 from scripts.rebuild import need
+from scripts.review_links import page_frame
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
+
+if TYPE_CHECKING:
+    from scripts.production.producer_map import ProducerMapSnapshot
 
 
 @dataclass(frozen=True)
@@ -104,6 +107,11 @@ class ForYouRow:
     item: ActionListItem | NoActionListItem = NoActionListItem.ABSENT
     requester_chain: tuple[ActionRequesterName, ...] = ()
     question_href: str = ""
+
+    @property
+    def is_question_card(self) -> bool:
+        return bool(self.question_href) or self.key.startswith(("question/", "list-go/"))
+
 
     @property
     def clear_id(self) -> str:
@@ -317,7 +325,8 @@ def action_row(record: UserAction, requester: str) -> ForYouRow:
                      item=record.item)
 
 
-def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot) -> tuple[ActionRequesterName, ...]:
+def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot, *,
+                    producers: ProducerMapSnapshot | None = None) -> tuple[ActionRequesterName, ...]:
     """Start a worker's action card at its unit."""
     holder = requester
     if requester.kind == "worker":
@@ -336,7 +345,8 @@ def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot) -> 
         if showrunner.id != holder.id:
             chain.append(showrunner)
         try:
-            producer = producer_map.producer_for(holder.id, members)
+            snapshot = producer_map.read_rows() if producers is None else producers
+            producer = snapshot.producer_for(holder.id, members)
         except conf.Unusable:
             pass
         else:
@@ -418,6 +428,7 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
     paths: list[Path] = []
     root = record_store.state_root()
     sources.append(root)
+    sources.append(root / ".list-exchanges")
     try:
         owners = list(root.iterdir())
     except FileNotFoundError:
@@ -451,13 +462,20 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             continue
         if question.status != "open" or "permission_refusals" not in question.item:
             continue
-        key = f"question/{question.owner}/{path.name}"
-        href = REVIEW_PATH + "?" + urlencode({"body": key, "view": "card"})
-        rows.append(ForYouRow(key, "action", question.item["text"], href, "", "",
+        key = update_registration.staff_question_source_key(question)
+        href = ""
+        try:
+            saved = update_registration.refusal_studio_item(question, sources=sources)
+            if saved is not None:
+                destination, _ = saved
+                href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+                    destination.keeper, destination.number, only_item=True)
+        except (OSError, ValueError):
+            unavailable.append(UnavailableSource("Studio", "The question link could not be read."))
+        rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
                               names.get(question.asker, question.asker), question.item.get("question", ""),
                               "", question.item["since"], "open", "automatic", "",
-                              requester_reference=question.asker, card_kind=CardKind(direction="Open the question in Review."),
-                              question_href=href))
+                              requester_reference=question.asker, question_href=href))
     return rows
 
 
@@ -798,7 +816,7 @@ def read(config: Path | None = None, *,
     count = _open_count(actions_count, requests_count, compared_count)
     if not isinstance(count, UnavailableOpenCount):
         count = replace(count, value=count.value - len(cleared) + len(refusal_rows))
-        if refusal_failures:
+        if any(failure.partial for failure in refusal_failures):
             parts = count.affected_parts if isinstance(count, PartialOpenCount) else (
                 count.kept_parts if isinstance(count, StaleOpenCount) else ())
             count = PartialOpenCount(count.value, (*parts, ForYouCountPart.REFUSAL_QUESTIONS))
