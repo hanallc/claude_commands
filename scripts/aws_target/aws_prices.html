@@ -1002,17 +1002,10 @@ function drawScope() {
 
 function hoursTable(rows) {
   const headers = ["type", "region", "AWS billed", "our records", "difference"];
-  const hasReserved = rows.some(row => row.cells[5] !== "—");
-  if (hasReserved) headers.push("Hana reserved");
-  const table = tableElement([{
+  return tableElement([{
     headers, right: headers.map((_header, index) => index).slice(2),
     rows: rows.map(row => row.cells), region_axis: "type-region-rows",
   }], false);
-  if (hasReserved) {
-    table.querySelector("thead th:last-child").title =
-      "The check adds these hours reserved for Hana in this region to our recorded hours when it checks for a higher bill.";
-  }
-  return table;
 }
 
 function hoursAnswer(compared, higherBills, limitPercent) {
@@ -1032,7 +1025,7 @@ function hoursAnswer(compared, higherBills, limitPercent) {
     ? `No. AWS billed ${difference(lowerBills)} less than our records, in ${rowCount(lowerBills)}.`
     : `No. AWS billed ${billed} hours and our records show ${recorded} hours.`;
   if (Number(billed) > Number(recorded)) {
-    return answer + ` No row is more than ${limitPercent} above the sum of its recorded hours and the hours reserved for Hana.`;
+    return answer + ` No row is more than ${limitPercent} above its recorded hours.`;
   }
   return answer;
 }

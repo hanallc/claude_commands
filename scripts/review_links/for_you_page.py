@@ -4,9 +4,14 @@ from __future__ import annotations
 import hashlib
 import html
 import time
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
 
+from scripts.for_you.action import SERVICE_REQUESTER_KEYS, ActionListItem
 from scripts.lib import conf
-from scripts.review_links import change_page, for_you, page_frame, page_version
+from scripts.production import staff, the_list
+from scripts.review_links import change_page, for_you, item_links, page_frame, page_version, staff_names
 
 PAGE_PATH = "/console/for-you.html"
 CLEAR_PATH = "/console/for-you-clear"
@@ -14,7 +19,40 @@ READ_ERROR = "Some actions could not be read."
 PARTIAL_READ = "At least one record could not be read."
 
 
-def card(row: for_you.ForYouRow) -> str:
+def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
+                     targets: Mapping[int, item_links.ItemLinkTarget]) -> list[tuple[str, str]]:
+    """Render the requester roles and the link to the action's List item."""
+    fields = [(member.kind.capitalize(), names.html(member.id, member.name)) for member in row.requester_chain]
+    if not fields:
+        fields.append(('Requester', html.escape(row.requested_by or 'Not recorded')))
+    if isinstance(row.item, ActionListItem):
+        label = f'item {row.item.number}'
+        target = targets.get(row.item.number)
+        if target is not None:
+            href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(
+                target.keeper, target.number, only_item=True)
+            if target.closed:
+                href += '&reveal=1'
+            label = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog"'
+                     f' href="{html.escape(href)}">{label}</a>')
+        fields.append(('Item', label))
+    return fields
+
+
+def _item_targets(rows: tuple[for_you.ForYouRow, ...],
+                  members: staff.StaffSnapshot) -> Mapping[int, item_links.ItemLinkTarget]:
+    """Read only the List items that the open actions name."""
+    identities = frozenset(f"L{row.item.number}" for row in rows if isinstance(row.item, ActionListItem))
+    if not identities:
+        return item_links.NO_ITEM_TARGETS
+    aliases: dict[Path, list[staff.StaffId]] = {}
+    items = the_list.display_list_records(include_closed=True, only_items=identities, aliases=aliases)
+    return item_links.item_link_targets(items, members, folder_aliases=aliases)
+
+
+def card(row: for_you.ForYouRow, *,
+         names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
+         targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS) -> str:
     """Show the action details and the command in two columns."""
     if (decision := row.decision) is not None:
         sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
@@ -28,22 +66,36 @@ def card(row: for_you.ForYouRow) -> str:
         details = f'<p>{html.escape(reason)}</p>'
     body = f'<div><h2>{html.escape(row.title)}</h2>{details}'
     clear_attr = ""
+    focus_attr = ""
     if row.question_href:
         label = "Open Go ask" if row.key.startswith("list-go/") else "Open question"
         href = html.escape(row.question_href, quote=True)
         body += f'</div><div><a href="{href}" target="_top">{label}</a></div>'
     else:
+        metadata = ""
+        if row.kind == "action":
+            names = staff_names.for_page(names, staff.StaffSnapshot(()))
+            reference = row.requester_reference or row.requested_by
+            if not row.requester_chain and reference not in SERVICE_REQUESTER_KEYS:
+                member = names.members.resolve_member_reference(reference)
+                if isinstance(member, staff.StaffRow):
+                    row = replace(row, requester_chain=for_you.requester_chain(member, names.members))
+            fields = requester_fields(row, names, targets)
+            metadata = '<dl class="for-you-requesters">' + "".join(
+                f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
+            if isinstance(row.item, ActionListItem):
+                focus_attr = f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + for_you.machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
         close_line = html.escape(row.card_kind.close_line(row.machine))
         body += (f'<div class="for-you-close"><span>{close_line}</span>'
                  + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div></div>'
                  + f'<div><p class="for-you-instruction">{html.escape(where)}</p>'
-                 + page_frame.copy_code_block(row.command) + '</div>')
+                 + page_frame.copy_code_block(row.command) + metadata + '</div>')
         clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
     revision = hashlib.sha256((row.clear_id + "\0" + body).encode()).hexdigest()
     return (f'<article class="for-you-card" data-action="{html.escape(row.key, quote=True)}"'
-            + clear_attr
+            + clear_attr + focus_attr
             + f' data-card-revision="{revision}">{body}</article>')
 
 
@@ -70,6 +122,7 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             refresh_seconds: float, request_timeout_seconds: int, clear_token: str = "") -> bytes:
     count_attr, cards = "", ""
     show_empty = show_partial = False
+    sources = dict.fromkeys(source.source for source in snapshot.unavailable) if snapshot is not None else {}
     if snapshot is not None and isinstance(count := snapshot.count_with_current_stores(allow_partial=True),
                                            for_you.KnownOpenCount):
         count_attr = f' data-count="{count.value}"'
@@ -81,11 +134,17 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             show_partial = open_count.affected_parts != (for_you.ForYouCountPart.REBUILD_COMPARISON,)
             if show_partial:
                 count_attr += ' data-count-stale'
-        cards = ''.join(map(card, snapshot.open_rows))
+        rows = snapshot.open_rows
+        try:
+            names = staff_names.StaffNames(snapshot.members)
+        except (OSError, conf.Unusable):
+            sources["staff colors"] = None
+            names = staff_names.StaffNames(snapshot.members, read_colors=False)
+        targets = _item_targets(rows, snapshot.members)
+        cards = ''.join(card(row, names=names, targets=targets) for row in rows)
         show_empty = count.value == 0 and not show_partial
     else:
         heading = heading.replace('data-page-facts', f'data-page-facts data-read-error="{READ_ERROR}"', 1)
-    sources = dict.fromkeys(source.source for source in snapshot.unavailable) if snapshot is not None else {}
     source_notice = f"Unavailable sources · {', '.join(sources)}." if sources else ""
     empty_hidden = "" if show_empty else " hidden"
     partial_hidden = "" if show_partial else " hidden"
@@ -103,12 +162,13 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             + f'<p data-for-you-read-error role="status"{read_error_hidden}>{READ_ERROR}</p>'
             + f'<p data-for-you-sources role="status"{sources_hidden}>{html.escape(source_notice)}</p>'
             + '<button type="button" class="button-outline" data-for-you-retry>Retry</button></div>'
-            + cards + '</div>'
-            + '<script>' + page_frame.REFRESH_SCRIPT + page_frame.HELD_SEND_SCRIPT + SCRIPT + '</script>')
+            + cards + '</div>' + page_frame.LIST_ITEM_DIALOG
+            + '<script>' + page_frame.REFRESH_SCRIPT + page_frame.HELD_SEND_SCRIPT
+            + page_frame.LIST_ITEM_DIALOG_SCRIPT + SCRIPT + '</script>')
     return page_frame.rendered(change_page.document(body, "For you"), started, read_at)
 
 
-STYLE = '''<style>
+STYLE = '<style>' + item_links.NUMBER_STYLE + '''
 main{max-width:none}
 [data-for-you-cards]{display:grid;gap:12px;margin-top:22px;font:15px/1.45 system-ui,sans-serif}
 [data-for-you-cards]>[hidden]{display:none}
@@ -118,6 +178,10 @@ padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var
 .for-you-card p{margin:0;color:var(--ink-2)}
 .for-you-facts{display:grid;gap:5px}
 .for-you-facts strong{color:var(--ink)}
+.for-you-requesters{display:grid;grid-template-columns:90px minmax(0,1fr);gap:5px 16px;
+ margin:12px 0;color:var(--ink);font-size:13px}
+.for-you-requesters dt{color:var(--ink-3)}
+.for-you-requesters dd{margin:0;overflow-wrap:anywhere}
 .for-you-notice{margin:16px 0 0;color:var(--warn,var(--ink))}
 .for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin-top:5px;color:var(--ink-2);font-size:13px}
 .for-you-close button{min-height:0;margin:0;padding:3px 9px;border-radius:9px;line-height:18px;font-family:inherit;font-size:inherit;
@@ -249,4 +313,5 @@ SCRIPT = r'''(() => {
 })();'''
 
 SCRIPT_VERSION = page_version.script_version(change_page.DOCUMENT_ASSETS, STYLE, READ_ERROR, PARTIAL_READ,
-                                             page_frame.REFRESH_SCRIPT, page_frame.HELD_SEND_SCRIPT, SCRIPT)
+                                             page_frame.REFRESH_SCRIPT, page_frame.HELD_SEND_SCRIPT,
+                                             page_frame.LIST_ITEM_DIALOG, page_frame.LIST_ITEM_DIALOG_SCRIPT, SCRIPT)

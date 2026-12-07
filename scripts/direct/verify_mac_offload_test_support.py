@@ -448,6 +448,11 @@ if [ "$#" = 3 ] && [ "$1:$2:$3" = '+nightly:fmt:--version' ]; then
     printf 'cargo fixture 1.0\n'
     exit 0
 fi
+if [ "${TEST_CARGO_LINT_PROOF:-}" = 1 ]; then
+    case "${1:-}" in
+        mend|clippy) python_reply "$@" ;;
+    esac
+fi
 if [ "${1:-}:${2:-}" = nextest:run ] && [ "${TEST_CARGO_HOLD:-}" = 1 ]; then
     python_reply "$@"
 fi

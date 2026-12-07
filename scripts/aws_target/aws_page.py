@@ -28,7 +28,7 @@ from statistics import median
 from typing import Literal, NotRequired, TypedDict
 
 from scripts.aws_target import (
-    admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, ledger,
+    admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger,
     quota_amounts, quota_requests, remote, run_cost, spend as aws_spend, spot_table, teardown,
 )
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, execute_command
@@ -390,7 +390,7 @@ def hours_row_data(row: spot_table.MachineHoursRow) -> ComparedHoursRowData | Un
     billed = check.billed_hours
     recorded = round(check.box_hours, 1)
     if billed is None:
-        return {'kind': 'unbilled', 'region': row.region, 'cells': [row.size, row.region, '—', f'{recorded:.1f}', '—', '—']}
+        return {'kind': 'unbilled', 'region': row.region, 'cells': [row.size, row.region, '—', f'{recorded:.1f}', '—']}
     difference = round(billed - check.box_hours, 1)
     limit_result: Literal['within_limit', 'higher_bill', 'lower_bill'] = 'within_limit'
     if check.hours_gap_over:
@@ -399,9 +399,7 @@ def hours_row_data(row: spot_table.MachineHoursRow) -> ComparedHoursRowData | Un
         shown_difference = f'{difference:+.1f}'
     else:
         shown_difference = 'less than 0.1 hours' if check.hours_gap_over else '0.0'
-    reserved = check.hana_reserved_hours
-    cells = [row.size, row.region, f'{billed:.1f}', f'{recorded:.1f}', shown_difference,
-             f'{reserved:.1f}' if billed >= check.box_hours and reserved > 0 else '—']
+    cells = [row.size, row.region, f'{billed:.1f}', f'{recorded:.1f}', shown_difference]
     return {'kind': 'compared', 'region': row.region, 'cells': cells, 'billed': float(billed),
             'recorded': float(check.box_hours), 'difference_tenths': int(difference * 10), 'limit_result': limit_result}
 
@@ -846,9 +844,9 @@ class ImageScope:
     removal_pending: tuple[str, ...]
 
 
-def _image_scopes(directory: Path, regions: tuple[str, ...]) -> tuple[ImageScope, ...]:
+def _image_scopes(directory: Path, regions: tuple[str, ...], home_region: str) -> tuple[ImageScope, ...]:
     gate = _image_record(directory / 'gate-deployment.json')
-    hana = _image_record(directory / 'hana/image.json')
+    hana = _image_record(directory / hana_image.RECORD)
     cpu = _image_record(directory / 'cpu-gate-image.json')
     known: defaultdict[str, set[str]] = defaultdict(set)
     current: defaultdict[str, set[str]] = defaultdict(set)
@@ -876,16 +874,14 @@ def _image_scopes(directory: Path, regions: tuple[str, ...]) -> tuple[ImageScope
                 registered[region].add(image)
                 if not current[region]:
                     current[region].add(image)
-    with suppress(OSError, ValueError):
-        configuration = conf.read_or_repository('hana_aws')
-        region = configuration.text('region')
-        image = hana.get('image')
-        if isinstance(image, str) and image:
-            registered[region].add(image)
-        setup = _image_record(directory / 'hana/setup.json')
-        for kept in (setup.get('image'), image):
-            if isinstance(kept, str) and kept:
-                current[region].add(kept)
+    # Keep the saved image IDs that the removal command protects in the home region.
+    image = hana.get('image')
+    if isinstance(image, str) and image:
+        registered[home_region].add(image)
+    setup = _image_record(directory / 'hana/setup.json')
+    for kept in (setup.get('image'), image):
+        if isinstance(kept, str) and kept:
+            current[home_region].add(kept)
     for journal in (teardown.CREATED_HANA_IMAGE_REMOVALS, teardown.APPROVED_HANA_IMAGE_REMOVALS):
         for path in (directory / 'hana' / journal).glob('*.json'):
             for saved in _image_record(path).values():
@@ -1044,7 +1040,7 @@ def _image_storage_data(directory: Path, at: int, now: int, scopes: Sequence[Ima
 def image_storage(directory: Path, now: int, regions: tuple[str, ...], configuration: conf.ConfigRead,
                   api: AwsCli, *, force: bool = False) -> ImageStorageData:
     """Read the image inventory once a day or when the published images change."""
-    scopes = _image_scopes(directory, regions)
+    scopes = _image_scopes(directory, regions, api.region)
     tag = f"Name=tag:{configuration.text('cost_explorer_tag_key')},Values={configuration.text('cost_explorer_tag_value')}"
     signature = json.dumps([tag, [(scope.region, scope.current, scope.legacy_cpu_images, scope.registered,
                                    scope.removal_pending)

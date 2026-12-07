@@ -372,7 +372,9 @@ Each registered Codex home must trust the shared `hooks.json` handlers.
 2. Run `scripts/lib/py scripts/hooks/codex_hooks.py check` with the same `CODEX_HOME`.
 
 The installer reports the `turn-end` handler as trusted.
-A worker needs no new launch-line setting to use the installed Stop hook.
+The shared Stop hook needs no worker launch option.
+Private Codex accounts install and trust the additional `role-stop` handler with `install --private-role-home PATH`.
+The private handler applies director pause and continuation rules. The shared `turn-end` handler records worker completion.
 Every Codex session runs the handler at each turn end. A non-worker turn exits as ignored and adds one line to `~/.local/state/herdr/turn-end-ignored.jsonl`.
 A Codex process that started before the Stop hook was installed (2026-11-09 08:27 EST) runs no Stop hook. Measured: such a process finished turns after that time and added no line.
 Close that worker's pane. Its next assign starts a new process that has the hook.

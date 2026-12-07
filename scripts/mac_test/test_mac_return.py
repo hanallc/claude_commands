@@ -460,7 +460,26 @@ fi
     status = mac_queue_worker.main(''', 1))
                 self.sync_fixture()
 
-                result = self.process_command(separate_stderr=True)
+                if reply == "delayed":
+                    delays = self.stub_directory / "verdict-delays"
+                    delays.unlink(missing_ok=True)
+                    offset = 0.0
+
+                    def advance(seconds: float) -> None:
+                        nonlocal offset
+                        if seconds != eligibility.SERVER_ALIVE_INTERVAL_SECONDS:
+                            time.sleep(seconds)
+                            return
+                        with delays.open("a", encoding="utf-8") as recorded:
+                            print(seconds, file=recorded)
+                        offset += seconds
+
+                    clock = mock.Mock(wraps=time, monotonic=lambda: time.monotonic() + offset, sleep=advance)
+                    with mock.patch.object(offload, "time", clock):
+                        result = self.process_command(separate_stderr=True)
+                    self.assertEqual(delays.read_text().splitlines(), [str(eligibility.SERVER_ALIVE_INTERVAL_SECONDS)])
+                else:
+                    result = self.process_command(separate_stderr=True)
 
                 self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
                 self.assert_wire("failed", "")

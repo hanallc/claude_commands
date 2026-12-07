@@ -3,9 +3,8 @@
 ## Current model
 
 AWS runs temporary Spot boxes for gate jobs, paired AWS trials, and the GPU size trial.
-The configured build target order is `hana-aws,mac,natedev`.
-Hana placement has been enabled since 2026-11-17.
-The queue tries `hana-aws` first for eligible Hana check and clippy steps.
+The configured build target order is `claude-aws,mac,mac-linux,natedev`.
+The pinned `hana-gpu` target runs Hana GPU verify steps.
 The former permanent `aws-build` target is absent.
 Cloud gates use `~/.local/state/build-targets/aws` without an `aws` target registration.
 `regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
@@ -22,8 +21,7 @@ The configuration files remain the source for cap values.
 The spending guard reads `notification_recipient` and `notification_timeout_s` for each limit notice it attempts to send.
 The ledger keeps the recipient and timeout from when the guard created the notice.
 Each notice names the day or month that reached the limit.
-A refused gate booking and a refused Hana start also save and send the notice, after the ledger lock is released.
-The Hana daily budget saves its notice with the period `daily Hana`; the notice reads "The daily Hana limit for <day> applies."
+A refused gate booking also saves and sends the notice, after the ledger lock is released.
 One notice is saved for each limit and period, so a second refusal on the same day sends nothing.
 The guard retries a failed notice after its saved retry deadline if the accounting period is still open.
 The guard rounds the saved retry deadline up to a whole second for older readers.
@@ -61,30 +59,22 @@ The AWS target switches and repository lanes are in `config/build_targets.conf`.
   The worker refuses a new gate launch when the switch is off or `lanes.claude-aws.claude_commands` is closed.
   The hourly job reads no placement scores.
   The refusal gives the reason `cloud gates are off (check the switch and lane in build_targets.conf)`.
-- `enabled.hana-aws` switches the Hana box.
-  When the switch is off, placement and the controller give no claim and start no box.
-  The controller makes no AWS call for a box at rest.
 - `enabled.hana-gpu` switches the pinned Hana GPU target.
 
-AWS is off when all three switches are off.
+AWS is off when both switches are off.
 Then `aws-target.service` reads no account charges, and the hourly job reads no prices or quotas.
 The hourly job also skips the hours-gap check, because a bill that no charge refresh updates stays provisional.
 
 `aws_switch()` in `scripts/aws_target/config.py` reads the named target switches for AWS account work.
 Account refresh runs while any AWS target is on.
 An invalid live switch does not enable its target.
-`hana_guest.read_settings()` also reads the Hana key, but only the image build (`hana_render.py`) uses that value, and it refuses an invalid live value.
-So no image holds a switch value that the user did not set, and the image files do not import `config.py`.
 
-With `enabled.hana-aws=off`, the controller can still observe and stop a box with an active claim or cleanup duty.
-A refused AWS key still blocks the API calls.
 With `enabled.claude-aws=off`, the gate route refuses new launches and retries.
 When a gate reservation is due for cleanup, the route starts only the reconcile step, which ends that box and launches no box.
 A reservation is due for cleanup when its worker is dead, or when it has no known worker and its time is up; `cleanup_due()` in `cloud_gate.py` holds this rule.
 A live gate worker ends its own box, and with no reservation due for cleanup the route makes no AWS call.
 An error when the route starts the reconcile step prints its own line, and the route still gives the off reason.
 With `enabled.hana-gpu=off`, `gpu_setup()` refuses the pinned Hana GPU route.
-`deploy.py` reads the Hana key through `aws_switch()` only to print the placement state, and it refuses no command.
 A manual `gpu_size_trial.py` launch checks the Hana GPU switch and lane before it starts.
 
 ## AWS plan identity
@@ -177,32 +167,6 @@ If the private test key is unreadable, run `deploy.py test-identity` with a key 
 
 ## Run a setup plan
 
-Run this command in a terminal on natedev.
-
-```sh
-deploy.py hana-setup --plan
-```
-
-The plan reports whether the deployed Hana image is current or stale.
-The plan checks root replacement for an existing Hana box with a registered image.
-It accepts stack-owned and direct-owned boxes.
-It refuses first-time setup and pending instance or data volume work.
-The plan refuses immediately if the controller lock is busy or another command holds Hana.
-A new replacement requires an idle lifecycle.
-
-For a pending replacement, the plan checks the instance, original data attachment, and registered image.
-For a new replacement, the plan also checks that the instance is stopped.
-The policy preview checks the local credential file and reads the scaler identity with STS.
-It reads the live stack and previews one modification to `ScalerPolicy` through IAM simulation.
-The plan makes read calls only.
-
-The IAM simulation excludes the live `ScalerPolicy` and includes the proposed document.
-The plan simulates the EC2 probes without reading user data or starting the box.
-The S3 simulation uses the control bucket policy from the stack template.
-If the template has no policy or the plan cannot resolve it, the plan prints a note.
-The plan then simulates S3 without a bucket policy.
-Bucket policies added outside the stack are out of scope.
-
 To plan a gate infrastructure update, run this command in a terminal on natedev.
 
 ```sh
@@ -212,9 +176,7 @@ deploy.py up --workload gates --plan
 The plan checks the home StackId, account, region, deployment parameters, and installed scaler credentials.
 The gate plan, approved gate setup, and image removal take the account stack lock at `gate-up/controller.lock`.
 This lock protects the account stack, regional gate stacks, and `gate-deployment.json`.
-Account apply and teardown take the account stack lock before the Hana resource hold.
 A command refuses before it contacts AWS if another command holds the account stack lock.
-The gate commands leave Hana build claims and permit renewal available.
 It builds the same template and parameter values as approved gate setup.
 The plan previews updates in the home region and in each configured gate region.
 It removes each change set and confirms removal before it checks scaler permissions.
@@ -236,179 +198,13 @@ The plan simulates `ec2:GetSpotPlacementScores` in each gate region.
 The plan reports each region in configuration order.
 It passes when every region passes.
 
-## Hana guest safety files
-
-`scripts/aws_target/hana_guest.py` renders safety files for the kept Hana box.
-`config/hana_aws.conf` supplies the image's admission setting, safety timing, and resource values.
-
-`scripts/aws_target/hana_render.py` renders the safety and receiver entry points, settings, and systemd units.
-It applies each rendered file's mode.
-The image keeps `safety.py`, `receiver.py`, `safety.json`, `receiver.json`, and their units.
-It installs the Python closure in `scripts/aws_target/hana_image.files` under `/var/lib/hana-runtime`.
-That closure supplies the root receiver, the safety code, and the unprivileged bootstrap.
-`scripts/aws_target/hana_image.sha256` holds the source hash of that closure.
-[Hana image freshness](#hana-image-freshness) gives the rule for the hash and the runtime ABI.
-NixOS supplies `hana-tools.service`, the runner environment, the compiler version, and the approved slot settings.
-
-The NixOS build runs the renderer from its pinned `claude-commands` input.
-The NixOS image requires these integration changes.
-
-1. Update the `claude-commands` pin to include runtime ABI 2 and the Hana folder changes.
-2. Use `scripts/aws_target/hana_render.files` as the renderer input filter.
-3. Install the rendered `runtime/` at `/var/lib/hana-runtime`.
-4. Append the approved capacity block below to the rendered `runtime/config/build_folders.conf`.
-5. Create the directories below with runner ownership after the data mount.
-6. Remove the old slot, Cargo, mirror, shell, and temporary root settings and directory creation.
-7. Provide Python 3.13 or newer for the bootstrap.
-8. Remove `CONF_DIR` and `TMPDIR` from `runner-environment`.
-
-List `~/rust`, `~/rust/hana`, `~/rust/hana/.git`, `~/rust/hana/.git/hana-payload`, and `~/build` explicitly in the directory command.
-
-```ini
-# whole: 1..
-slots.aws-hana.default_max=1
-# whole: 1..
-slots.aws-hana.hana.max=1
-# whole: 1..
-slots.aws-hana.hana.max_bytes=137438953472
-```
-
-Root and the bootstrap read the installed `build_folders.conf`.
-User data supplies the boot descriptor and signed control access.
-
-Run this command from the repository root:
-
-```sh
-python3 -E -m scripts.aws_target.hana_render --device /dev/sdf <out_dir>
-```
-
-`-E` ignores `PYTHONPATH`.
-
-The boot guard waits for a fresh permit within `guard_grace_seconds` from boot.
-It has no ordering or requirement dependency on the data disk, network, or tool setup.
-Tool setup runs after the guard and requires the bounded data mount.
-A failed setup or missing disk cannot prevent the guard from requesting poweroff.
-The mount bounds both device discovery and mount execution through `mount_timeout_seconds`.
-
-The receiver service runs as root with `UMask=0077`.
-The receiver installs the private, root-owned record `/run/hana-aws/active-work-permit.json`.
-The record holds `expires_at` in UTC epoch seconds, `generation`, and `boot_id`.
-The boot ID must match `/proc/sys/kernel/random/boot_id`.
-The receiver uses a private temporary file and an atomic rename under the shared lock.
-The receiver acknowledges a new permit after the rename succeeds.
-The guard, watchdog, and command admission read the same record for the permit and generation.
-The receiver, guard, and watchdog ignore the legacy `work-permit.json` and `generation` files.
-A folder with only legacy permit files starts with no installed permit and expects a prior generation of zero.
-Missing, unreadable, malformed, expired, or mismatched permits grant no permission.
-`permit_max_seconds=1800` bounds one renewal window.
-A permit beyond that window grants no permission.
-The controller can renew permission for longer steps.
-
-On the first read, safety records the permit's boot-clock deadline in `/run/hana-aws/permit-deadline.json`.
-An unchanged permit retains that deadline across later reads and service restarts.
-A renewal with a changed expiry records a new bounded deadline when safety next reads it.
-The watchdog stops at the earlier of wall-clock expiry and the boot-clock deadline.
-A backward wall-clock change cannot extend the boot-clock deadline.
-Command admission reports disabled guest settings, a missing data mount, or an invalid permit separately.
-The receiver sends a refusal code with the diagnostic text.
-The permit refusal names the failed identity, expiry, or deadline check.
-An invalid or missing expiry field in a permit with valid identity fields gets a specific expiry refusal.
-
-Safety, permit renewal, and command admission share `/run/hana-aws/permit.lock` through `fcntl.flock`.
-Safety holds the lock from the permit read through the shutdown decision.
-Before killing work, safety writes `/run/hana-aws/shutdown.json` under the lock.
-This fence refuses later renewals and command admission for that boot.
-
-The independent watchdog starts after the guard and reads no controller or command state.
-At expiry, it sends SIGKILL to all command cgroups under `hana-work.slice`, then requests poweroff.
-A failed kill request still triggers the poweroff request.
-The watchdog checks at `watchdog_check_seconds` intervals and shortens its next interval to the permit deadline.
-Systemd also requests poweroff if a safety service fails.
-
-`admit_command()` requires enabled configuration, a fresh bounded permit, and a mounted data disk.
-It checks the shutdown fence and starts the command under the shared lock.
-Its start callback spawns the process and returns immediately.
-The caller waits for command completion outside the lock.
-It prepares an unprivileged command with a separate slice under `hana-work.slice`.
-Both the parent slice and each command enforce `step_cpu_limit` and `step_memory_gib` from configuration.
-The initial limits are 4 vCPUs and 24 GiB RAM.
-The receiver checks the actual data mount before it starts the command through this path.
-`test_hana_guest.py` tests the decisions with injected clocks and verifies rendered units when `systemd-analyze` exists.
-No safety test needs AWS or a running systemd manager.
-
-## Hana spending permits
-
-`scripts/aws_target/hana_spend.py` reserves spending before it returns a guest permit.
-`HanaSpending` uses the account ledger lock for starts, renewals, lifecycle observations, and storage deletion.
-It makes no AWS call and delivers no permit to a guest.
-The lifecycle controller delivers permits through signed control and reconciles the box without an active caller.
-
-`reserve_storage()` reserves the root and data volumes before provisioning.
-It checks current account caps and the Hana budget before returning a saved reservation.
-`issue()` reserves compute through the deadline at the configured bid ceiling.
-It includes retained storage when no storage reservation exists.
-Each issued permit has an increasing generation.
-A renewal must name the current generation and extend an unexpired deadline.
-A refused renewal leaves the saved deadline unchanged.
-The guest watchdog then stops the box when its existing permit expires.
-
-The shared ledger checks account policy, account evidence, gate exposure, bills, and the existing daily and monthly caps.
-The account daily limit remains USD 35.
-The Hana daily budget includes Hana compute and storage within that account limit.
-Open compute exposure remains reserved after permit expiry until a lifecycle observation confirms `stopped` or `terminated`.
-Storage remains reserved after stop and termination until volume deletion is confirmed.
-A down run confirms the deletion. The hourly job also confirms it when AWS reports the data disk in `setup.json` absent (`hana_disk_check()` in `aws_target.py`, List 1041).
-The hourly check reads the disk only while a storage row is open and no compute row is open.
-Storage estimates use a 30-day month.
-The ledger reserves the remaining storage cost for every day that a permit reaches.
-With Hana off, a record at rest gets no AWS call, a record that is not at rest (starting, stopping, interrupted, a claim, a stop duty or open compute) is still observed and stopped unless `key_refused.json` holds the calls, and a start from outside the controller is not seen.
-For an automatic restart, `reconcile()` reserves the boot guard interval and retains exposure until a confirmed stop.
-Unknown lifecycle state releases no exposure.
-Each lifecycle observation names the generation that the observer read before its request.
-An observation for an older generation changes no exposure or observation time.
-The ledger saves `hana_lifecycle_fence` with the latest accepted observation or permit issue time.
-An older observation cannot close a newer permit or replace a later running observation.
-The fence survives controller restarts.
-Observations at the same time as the fence leave exposure unchanged.
-
-The ledger reads versions 1 and 2 of `cost-ledger.json` and writes version 2.
-Drain old gate workers and upgrade ledger users before the first version 2 write.
-After that write, a code-only rollback to version 1 makes old reconcile code refuse the ledger.
-Keep version 2 support in all rollbacks.
-The optional `hana_compute` and `hana_storage` collections hold Hana exposure records.
-Older records have no Hana exposure when these collections are absent.
-A missing `hana_lifecycle_fence` remains absent until a fresh observation arrives.
-The first stop confirmation saves the missing fence and retains the compute exposure.
-A newer confirmation for the same generation can then close that exposure without a running observation.
-Missing fields within a Hana exposure record make that record unusable.
-The reader never invents a zero price or deadline.
-Account guards and gate reservations include Hana exposure.
-Ledger estimates include accrued Hana compute and storage.
-
-| New setting | Value | Reason |
-| --- | --- | --- |
-| `region` | `us-east-2` | Use Ohio for the box and retained storage. |
-| `instance_type` | `m7a.4xlarge` | Provide 64 GiB of memory. |
-| `fallback_instance_types` | `c7a.4xlarge,m7i.4xlarge,m6a.4xlarge` | Try these types when the first choice cannot launch. |
-| `spot_max_usd_per_hour` | `0.35` | Bound the compute reservation and skip higher Spot prices during setup. |
-| `spot_ceiling_margin` | `0.25` | Add this positive fraction of the current Spot price when setup suggests a new ceiling. |
-| `root_gib` | `40` | Reserve the retained root volume. |
-| `data_gib` | `300` | Reserve the retained data volume. |
-| `daily_budget_usd` | `6` | Bound Hana spending within the account limit. |
-| `gp3_usd_per_gib_month` | `0.08` | Price standard gp3 storage without extra performance. |
-
-The account configuration has storage totals, but no shared gp3 price per GiB.
-The new rate therefore belongs to the Hana configuration.
-`test_hana_spend.py` uses private files and fake lifecycle observations.
-
-## Hana lifecycle controller
+## Account controller
 
 `aws_target.py serve` supervises bounded `tick` child processes for the existing `aws-target.service`.
-Each child attempts Hana lifecycle recovery before account charge refresh.
-Either operation can fail without suppressing the other operation.
-A refused key is the one exception.
+Each child refreshes the account charges while an AWS target is on.
+`refresh_interval_s` sets the pause between ticks. `refresh_timeout_s` bounds each child.
 When AWS refuses the key itself (`KEY_REFUSED_CODES` in `aws_cli.py`, such as `AuthFailure`), the child writes `key_refused.json` in the account directory and stops.
-While that record exists, each child makes no AWS call: no lifecycle step, no charge refresh, and no stop for a running box.
+While that record exists, each child makes no AWS call.
 The hourly job also makes no AWS call while the record exists.
 The cloud gate route gives `key_refusal.REFUSED_REASON` without an AWS call.
 The record clears only after one child sees every AWS machine off and a later child sees one on.
@@ -422,340 +218,7 @@ Systemd restarts the service with the new code.
 The supervisor continues after a failed or timed-out child.
 It releases all child-owned locks when the child exits.
 
-`hana_box.HanaController` stores its journal in `hana/lifecycle.json` beneath the account directory.
-`controller_lock.py` holds the existing `controller.lock` implementation.
-`aws_target.control_lock` remains available through the same import.
-Claims, lifecycle decisions, and operation intents take that lock before any ledger lock.
-The controller releases both locks before each provider call.
-It checks the saved deployment identity and operation token before applying the response.
-Each tick performs at most one provider step.
-
-The journal stores these lifecycle states:
-
-| State | Meaning |
-| --- | --- |
-| Unprovisioned | No setup has registered a deployment. |
-| Idle-stopped | A confirmed idle or interruption recovery stop permits a later demand start. |
-| Interrupted | Only EC2 can restart the interrupted Spot instance. |
-| Stopped-unknown | An unknown stop cause forbids a manual restart. |
-| Starting | A committed claim owns the unresolved demand start. |
-| Ready | A verified boot can accept a permit for its current claim. |
-| Stopping | A saved stop intent blocks new claims. |
-| Replacement-pending | A terminated instance needs the later replacement path. |
-
-The journal records deployment, instance, Spot request, operation, boot, generation, and execution identities.
-A claim records whether work is committed incoming work or active work.
-The initial controller allows one claim.
-A caller timeout retains an unresolved start claim.
-The controller refuses claim release while a start or provider operation remains unresolved.
-Idle stop and claim creation use the same lock.
-A committed claim prevents idle stop.
-A saved idle-stop intent refuses a later claim until stop confirmation.
-A confirmed interruption takes priority over a pending stop.
-The controller records `INTERRUPTED` and refuses a manual restart.
-A stopped observation with an unknown cause preserves `INTERRUPTED`.
-If the controller stops an unclaimed restart, it saves its stop decision before it calls the provider.
-The decision records the generation and whether an interruption came before the restart.
-Another running observation keeps the stop in progress.
-If the running box enters a new generation, the controller saves a new stop decision for that generation.
-After compute exposure closes, a fresh stopped observation settles the unclaimed stop decision for the same generation.
-The controller records `IDLE_STOPPED` if that decision followed an interruption.
-A stopped observation from a different generation preserves `INTERRUPTED` if the old decision followed an interruption.
-An unclaimed stop with no prior interruption ends at `STOPPED_UNKNOWN`.
-The decision applies whether the controller or the guest stops the box.
-
-The controller cannot use a saved `STOPPED_UNKNOWN` row to infer a Spot interruption from the next compute generation.
-The compute ledger records exposure times, but it lacks the last running observation and the reason for the stop.
-The exposure record does not identify a guard window or a reservation.
-The provider records lack the generation and the acceptance time of a start or stop.
-An EC2 restart and a start in the AWS console can produce the same saved records.
-
-After you confirm Hana is stopped, run `deploy.py hana-release-unknown-stop` to preview the release.
-With `--approve-release`, the command saves a stop decision and records the approval time.
-The command requires `STOPPED_UNKNOWN` and closed compute exposure in the newest ledger generation.
-A claim, pending operation, saved demand start, or replacement duty prevents approval.
-The command makes no AWS call and needs no AWS credentials.
-Hana remains in `STOPPING` and refuses claims until the controller confirms the stop.
-If the controller finds Hana running, it saves a stop decision for the running generation and stops Hana.
-The controller sets `IDLE_STOPPED` after a fresh stopped observation with closed compute exposure for the stop decision.
-Repeat the command to check whether the release waits for confirmation or is already complete.
-Later claims use the usual image, spending, and permit checks.
-
-Phase C reserves compute before the next boot identity exists through `reserve_start()`.
-`check_start()` rechecks current caps before bootstrap, start, and permit publication.
-A cap refusal preserves the pending mutation and its token until the provider confirms the outcome.
-The controller calls the read-only `HanaProvider.recover()` when spending refuses another mutation attempt.
-Recovery continues after a cap refusal or reservation expiry.
-`MutationUnresolved` means the original request can still complete.
-Its stopped observation cannot close the compute exposure or replace the pending mutation.
-`MutationSettled` confirms that the original request cannot produce further changes.
-A settled stopped observation can close exposure and permit claim release.
-An unknown stop cause still forbids a manual restart.
-Recovery records exposure for a running box before it schedules a stop.
-Recovery never starts the box or publishes a permit.
-Each bootstrap, start, or publication attempt still needs accepted spending.
-`bind_start()` checks spending after the provider verifies the boot identity.
-A publication includes the expected prior generation and the current execution identity.
-Command permission requires a current active claim, verified boot, acknowledged permit, and accepted spending.
-Renewal retains the execution identity and advances the permit generation.
-A failed install leaves the active permit unchanged.
-An exact replay can acknowledge the installed permit while it is fresh.
-The controller reserves exposure until stop confirmation through the Phase C ledger.
-With Hana off, a record at rest gets no AWS call, a record that is not at rest (starting, stopping, interrupted, a claim, a stop duty or open compute) is still observed and stopped unless `key_refused.json` holds the calls, and a start from outside the controller is not seen.
-An automatic restart cannot reuse an interrupted execution's boot challenge.
-
-`HanaProvider.step()` defines the typed provider boundary.
-A provider must bound its calls and use the saved operation tokens.
-Its `recover()` method reads status without repeating a mutation.
-It must distinguish a completed request from an unresolved request before reporting `MutationSettled`.
-The provider refreshes bootstrap access before a demand start.
-It must verify root receiver responses against deployment and demand-start identities.
-`hana_provider.AwsHanaProvider` supplies the concrete AWS provider.
-The controller constructs it with the scaler profile and a sanitized credential environment.
-An unprovisioned tick makes no provider call.
-`Deployment.prepare_hana` and `Deployment.hana_setup` in `deploy.py` prepare and provision a separate Hana stack through the existing deployment helpers.
-The user runs `prepare --workload hana`, then `hana-setup --approve-resources`.
-Without approval or `--plan`, `hana-setup` prints a local resource summary.
-The existing preparation writer, preflight verifier, encrypted admin executor, stack waiter, and progress display serve both workloads.
-The separate template is `docs/plans/builds-aws/hana-cloudformation.json`.
-The stack creates the launch template, security group, private control bucket, and scaler policy.
-The launch template uses persistent Spot and stops the instance when AWS interrupts it.
-Before a launch, setup reads Spot prices for the configured type and its fallback types.
-If the instance is already recorded, setup resumes without a Spot price check.
-It checks the registered subnet and each available default subnet in another zone of the same VPC.
-Setup prints one reason for each candidate with no price or a price above the ceiling.
-If the price read fails or no candidate qualifies, setup exits before it changes the stack.
-If all priced candidates exceed the ceiling, setup shows the cheapest candidate.
-Setup shows a `/tune` command when the effective ceiling key is editable.
-If the configuration rejects the command, setup reports the error and the suggested ceiling.
-The suggested ceiling includes `spot_ceiling_margin` and rounds up to a cent.
-It reserves setup costs within both account and workload limits before the stack request.
-`reserve_setup()` reserves compute for approved resource setup.
-Demand starts and guest command admission require their own authorization.
-Setup uses the existing stack after a launch failure.
-After all launch requests receive a refusal, prepared setup can change the ceiling on that stack.
-Setup reserves compute at the new ceiling and saves the launch template version before it attempts the next launch.
-It tries the configured type and registered subnet first if their price qualifies.
-It tries the other candidates in order of price, starting with the lowest.
-Setup prints the type, zone, price, and ceiling for each launch attempt.
-A capacity or price refusal moves setup to the next candidate.
-If all attempts fail, setup reports each reason and keeps the stack for the next run.
-An unexpected error stops setup.
-Setup saves a client token before each launch and reuses it if the outcome is unknown.
-It refuses changed resource inputs or an expired reservation for a pending launch.
-Setup saves the returned instance identity, Spot request identity, and zone in `hana/setup.json` before it waits.
-Setup saves a client token before it creates an encrypted gp3 data disk in the launch zone.
-The AWS CLI makes one attempt per launch or disk creation command.
-Setup clears a new intent when EC2 confirms that it rejected the first request.
-Setup keeps the intent when the outcome of an earlier attempt is unknown.
-Setup saves the disk ID before it waits for the disk to become available.
-Setup reads the instance state again before it attaches the disk at `/dev/sdf`.
-Setup permits attachment when the instance is running or stopped.
-If AWS confirms that the stack is missing, setup checks the record for resources or pending requests.
-If the record names either, setup asks the user to run `down --workload hana --approve-destroy`.
-Otherwise, setup searches the deleted stack history for the saved stack name.
-It uses stacks that AWS created at or after the saved reservation time.
-Setup reads the events of each matching stack by ID to find retained disks and buckets.
-It ends Spot boxes with the saved deployment tag and deletes the retained resources before it clears the reservation and record.
-If it cannot verify cleanup, setup keeps the record and asks the user to run `down --workload hana --approve-destroy`.
-Setup verifies the persistent Spot request before it requests the idle stop.
-It checks the instance state every `stop_poll_seconds` (10 seconds by default).
-Each check reports the state and elapsed time and uses the `aws_timeout_s` command limit.
-Setup starts each check within `stop_wait_timeout_s` (600 seconds by default).
-A check can finish after the wait limit.
-If the wait expires, run `deploy.py hana-setup --approve-resources` again to resume the stop.
-Setup makes no further AWS calls after the stop wait fails.
-Setup keeps the pending stop and accepts expired preparation if the inputs still match.
-It registers the deployment after it confirms the stopped state.
-
-Setup then probes the scaler path with the same credential file and profile as `aws-target.service`.
-It checks credential export and reads the instance, Spot request, and user data.
-It uses EC2 `--dry-run` for the user data change, start, and stop commands.
-AWS confirms permission for these commands with `DryRunOperation`. [AWS CLI dry-run reference](https://docs.aws.amazon.com/cli/latest/reference/ec2/modify-instance-attribute.html#options)
-The user data dry run uses the value from the user data read, or an empty value if the read fails.
-Setup writes a fixed probe object under `control/<deployment>/setup-probe.json` and compares the bytes it reads back.
-It reports each operation as `hana-setup probe: <operation>: pass` or `hana-setup probe: <operation>: fail`.
-When AWS supplies an error code, the failure line includes it in parentheses.
-For a policy-only change, setup probes before and after the update.
-Approved setup waits for an idle-stopped lifecycle with no claim or pending start.
-It makes no AWS write calls while it waits.
-The default setup wait is 1,500 seconds.
-This allows time for work to finish, the 600-second warm idle interval, and the 600-second stop wait.
-Set `setup_idle_wait_timeout_s` above the sum of `idle_stop_seconds` and `stop_wait_timeout_s`.
-The `setup_idle_heartbeat_s` setting reports the lifecycle state every 15 seconds.
-Setup checks the lifecycle again at the wait limit.
-If the box is still busy, setup reports the lifecycle state and the claim holder kind.
-Setup takes exclusive control of the box under the controller lock.
-The setup plan, Hana image registration, and Hana teardown use the same hold.
-Account prepare, Hana prepare, account apply, and account teardown also use the hold.
-The controller skips its tick while a command holds Hana resources.
-A competing command refuses before it calls AWS.
-Build claims and queue evidence report the box as busy during the hold.
-The kernel releases the hold when the command closes it or the process exits.
-It checks the saved stack outputs and confirms the instance is stopped and the disk is attached.
-Setup verifies the live and effective change set parameters against the approved stack parameters.
-The second run starts after CloudFormation confirms the update.
-Setup continues the update if the first probe run fails.
-Setup returns exit status 1 if any operation in the last probe run fails.
-Setup adds no route, target, or slot capacity.
-Setup uses a change set to change the stack.
-For a registered version-1 box, setup reads the original stack template and replaces only `ScalerPolicy`.
-The change set uses the previous value of every live parameter.
-The instance, data disk, and attachment stay in the stack.
-Setup saves the updated template hash and keeps the version-1 record.
-If the policy is current, setup runs the probe without executing a change set.
-Setup refuses a stack-owned box if it cannot confirm the saved resource identities.
-Setup refuses a change set that replaces or removes an instance, volume, or attachment.
-When a policy update fails, setup prints the failed step and the update error.
-When an ordinary stack change fails, setup reads failed stack events from the current change before cleanup.
-The error gives the name, type, status, and AWS reason for each failed resource.
-If setup cannot read the events, it reports that they are unavailable and continues cleanup.
-Setup ends the Spot boxes other than the box in `hana/setup.json`.
-After a failed create, setup requires `ROLLBACK_COMPLETE` or `ROLLBACK_FAILED` before it deletes the stack.
-It waits for stack deletion and reads events by stack ID for disks and buckets marked `DELETE_SKIPPED`.
-It deletes these resources before it closes the spending reservation and removes `hana/setup.json`.
-If the rollback or cleanup is incomplete, setup keeps the record and reservation for `down`.
-For an incomplete setup, `down` also checks deleted stack history for retained resources.
-If that history has no match, `down` reports it and continues with any disk or bucket in the saved record.
-After a failed ordinary setup update, setup deletes resources retained during rollback and keeps the stack and record.
-Run `prepare --workload hana` again before retrying with changed inputs.
-The launch template sets `DeleteOnTermination` on the root disk. AWS deletes each root disk with its box.
-
-### Hana image freshness
-
-The image digest tells whether the box is compatible with main.
-`hana_render` hashes the paths, modes, and bytes of the rendered control files.
-These are the units, the `safety.py` and `receiver.py` entry shims, `safety.json`, `receiver.json`, and `runtime/config/build_folders.conf`.
-The digest also covers `hana_protocol.RUNTIME_ABI`.
-The image receiver refuses a manifest with another runtime ABI.
-The digest does not cover the Python source under `runtime/`. The image still installs that source.
-`hana_render` adds the digest to the rendered `safety.json`.
-Safety settings, receiver settings, the command timeout, and the slot probe settings affect the digest.
-The renderer selects overrides by the Hana alias in `hana_aws.conf` and writes plain keys.
-The renderer rejects invalid slot probe settings before it computes the digest.
-The renderer supplies `roots.build` and includes it in the digest.
-NixOS appends the approved capacity settings.
-NixOS supplies the compiler version and runner environment.
-Those NixOS settings take effect with a new image.
-
-An edit to a runtime-only file leaves the image digest unchanged.
-An edit to a file in `scripts/aws_target/hana_image.files` also leaves the image digest unchanged.
-The receiver still uses `enabled` as an independent image admission switch.
-This split requires one image replacement before the box accepts a combined payload.
-
-`scripts/aws_target/hana_image.sha256` holds the sha256 of the image file list and each listed path and its bytes.
-`test_hana_render` fails when the checked-in hash differs from the computed hash.
-After an edit to an image file, apply this rule.
-
-1. If the edit changes what the receiver accepts or does, bump `hana_protocol.RUNTIME_ABI`.
-2. Write the new hash to `scripts/aws_target/hana_image.sha256`.
-
-No check makes a writer bump the runtime ABI. The test only makes the writer decide.
-A new runtime ABI makes the deployed image stale.
-Known cost: the box can run an older receiver with the same runtime ABI until the next image.
-A receiver fix that the host does not need reaches the box only with the next image.
-An image recorded with the earlier digest formula reads as stale. It needs one replacement.
-
-`hana-image` reads the digest from the renderer output in the built image's Nix derivation closure.
-Registration requires the build derivation and the renderer output to be present in the local store.
-The registered image description and the local registration record carry the same digest.
-Setup records the digest for the instance after EC2 confirms its image identity.
-Registering another image does not refresh the digest of an existing instance.
-A missing or mismatched digest makes the deployed image stale.
-An invalid image setting also makes the deployed image stale.
-
-The queue excludes a stale Hana box before assignment.
-The controller checks the image before accepting a claim, starting the box, or granting command permission.
-A stale image detected after assignment records `HanaCommandAdmissionRefused` with `DoNotRetry`.
-The queue can place that build on another eligible target after it settles the Hana attempt.
-The build and target status report this message.
-
-> The Hana image is stale. Run deploy.py hana-setup --plan to review replacement.
-
-After it saves an effective image setting, `tune.py` reports this message.
-
-> The Hana image is now stale. Build and register a current Hana image.
-
-The root replacement procedure keeps the same instance and data volume. [Replace the Hana root image](#replace-the-hana-root-image)
-
-## Ending persistent Spot boxes
-
-AWS opens a persistent Spot request again when its box is terminated.
-The request then launches a new box with no tags.
-`scripts/aws_target/spot_end.py` ends such boxes in this order:
-1. Read the live boxes by deployment tag.
-2. Cancel every live request of those boxes and every request with the tag.
-3. Read the boxes again by tag and by request id, so a box launched between the read and the cancel is found.
-4. Terminate the boxes and wait until they are terminated.
-5. Read again. `SpotEndIncomplete` names any request or box that stays live.
-A failed cancel raises before any terminate.
-`deploy.py down --workload hana --approve-destroy` cancels the Spot request and confirms that the instance terminates.
-Before deletion, teardown searches for a pending launch by client token and a pending disk creation by tag.
-Teardown repeats each search for up to `intent_lookup_timeout_s` (120 seconds by default).
-If a search expires, teardown preserves the stack, charges, and setup record.
-It deletes the data disk before it deletes the stack.
-It then deletes the retained control bucket.
-For a legacy stack, it deletes the stack first to remove the managed disk attachment.
-It closes the compute and storage charges before it removes the local Hana records.
-The `--approve-destroy` flag authorizes deletion of the disk and bucket data.
-`test_spot_end.py` uses a fake EC2 that relaunches a box when a box under an active persistent request is terminated.
-It shows that a failed create and the Hana `down` each leave no request, box, disk, bucket or stack.
-A failed update keeps only the recorded box and its root disk.
-A template test shows that the Hana root disk has `DeleteOnTermination` true.
-It also shows that each one-time launch uses one-time Spot with terminate.
-
-The provider maps every remote operation through `PROVIDER_OPERATIONS`.
-A policy test derives its required IAM actions from that mapping.
-Start and stop actions require this deployment's Hana instance tags.
-User-data changes also require `ec2:Attribute=userData`.
-EC2 describe actions use the required wildcard resource.
-Object reads and writes apply only to this deployment's control prefix.
-No guest instance role or SSH key is created.
-Small provider requests use `aws_timeout_s`.
-Source uploads and result downloads have separate limits.
-Provider errors expose safe action names rather than cloud identifiers or signed URLs.
-
-The provider persists its operation before dispatch and holds a separate mutation lock.
-Existing writes store the lifecycle generation and UTC epoch seconds for dispatch, acceptance, or cancellation.
-Acceptance writes identify a direct response or a bootstrap observation.
-The scaler gives `StartInstances` one attempt.
-The provider saves a definite service refusal as `start_refusal_code` before returning the error.
-The record contains the code only.
-A later active observation takes precedence over the refusal for accounting.
-Recovery takes that lock without blocking an active mutation.
-Recovery fences an operation that has not reached dispatch.
-A late worker cannot dispatch that fenced operation.
-A successful remote response remains saved when the controller response is lost.
-Recovery verifies lost bootstrap writes through `DescribeInstanceAttribute`.
-A lost start remains unresolved while the observed instance is stopped.
-A pending, running, or stopping instance confirms that the start reached EC2.
-Permit recovery remains unresolved until the permit deadline passes.
-No recovery call starts the instance or publishes another permit.
-
-The root receiver reads signed control objects and writes scoped acknowledgements.
-Each demand start has new signed URLs and a separate control prefix.
-The provider writes those URLs only into private runtime files and EC2 user data.
-The root receiver verifies the deployment, demand start, current boot, prior generation, and permit deadline.
-It acknowledges only an installed permit.
-The guest shutdown fence rejects renewals.
-The image must deny non-root IMDS access because user data contains runtime signed URLs.
-The image must install the guard, watchdog, data mount, receiver, and runtime settings before setup.
-The Natedev owner must provide that reviewed image through the separate `/etc/nixos` workflow.
-The empty image and network settings prevent setup before that image review.
-
-| New setting | Value | Reason |
-| --- | --- | --- |
-| `idle_stop_seconds` | `600` | Retain short bursts before a deliberate idle stop. |
-| `start_timeout_seconds` | `120` | Bound caller waiting while retaining unresolved claims. |
-| `tick_interval_s` | `5` | Reconcile before the independent boot guard expires. |
-| `controller_tick_timeout_s` | `45` | Bound each supervisor child and failed provider step. |
-
-The controller validates these intervals against the guest guard and permit windows.
-Renewal starts with enough margin for two bounded steps and three tick intervals.
-Tests use private journals, injected clocks, and a fake provider.
-They verify that neither the controller lock nor the ledger lock remains held during provider work.
-Regression tests cover expired bootstrap, start, and publication recovery.
-They also cover stale recovery responses, concurrent cap refusals, and interruptions during idle stops.
+Every AWS launch uses a one-time Spot request that terminates its box. `test_one_time_spot.py` checks the gate template and the launch calls.
 
 Fixtures in `scripts/aws_target/fixtures/` supply settings for `aws_target` tests.
 The tests do not read tracked configuration.
@@ -1014,22 +477,36 @@ The queue syncs the ledger directory before it records closure.
 If AWS might have accepted a launch, the worker keeps its first token until it confirms the result.
 An open reservation or an unconfirmed launch keeps the assignment current until local records confirm its end.
 A confirmed Spot interruption before a final result starts another cloud attempt.
+A lost box or a result with the wrong attempt, commit, or tree uses the same retry budget.
+A result transfer fault or a deadline without a complete result uses the same retry budget.
+After the guest test deadline, the controller allows `result_margin_s` for the final log and result.
+At box expiry, the controller checks once for a final result before it records machine loss.
+A post-launch progress write fault uses the same retry budget.
 `spot_interruption_retries=2` permits two retries, which can reach another zone and then another region.
 The retry uses the next choice in the saved launch order.
 The route keeps its cloud slot across retries.
 The route saves the interruption count and the next choice in the claim state before each retry.
 Resume restores both values under the same claim.
-A repeat with a new claim can reset the retry budget until the recovery fix lands.
+A resume can use an unused retry after the ledger confirms the end of the previous box.
+A new AWS assignment gets its own retry budget.
 Each retry gets a new attempt ID and passes the existing spend and attempt checks.
-The worker confirms cleanup of the interrupted box and reservation before the retry.
+The worker confirms cleanup of the previous box and reservation before the retry.
+The ledger can confirm termination after finding the instance by its launch token.
+Only a Spot log tied to the run's launch and source can supply passed modules to the next box.
+The route checks the attempt, commit, and tree again before it restores saved passes.
 The final fallback row includes the interruption count when retries or capacity choices end.
 An assigned gate exits 79 when the journal confirms no launch.
-It exits 80 if a launch remains possible and no test verdict is available.
+It exits 75 when a known machine fault prevents a verdict and the AWS assignment cannot retry.
+A checkpoint without replacement placement stays blocked.
+It exits 80 when the route cannot classify the launch or the missing verdict. The route sends bob one alert per claim.
 A complete gate failure keeps its failed result and gets no retry.
 An uncertain launch or termination keeps its cost reservation until reconciliation confirms the end.
 The route reports pending settlement to the queue while the launch remains uncertain.
 A SIGTERM or SIGINT during permission or execution triggers settlement for the exact claim and holder.
 The route keeps a validated verdict for that claim before it imports the record or prints the log.
+The worker saves the verdict before it requests termination.
+After a termination timeout, the worker checks the instance state and repeats the stop within the cleanup deadline.
+If termination remains unconfirmed, the worker keeps the verdict and sends bob one alert for that attempt.
 If import or log output fails, the route prints the error and keeps the verdict.
 The route omits the fallback launch row when it has a validated verdict.
 The gate defers stop signals from the start of settlement through the report.
@@ -1043,9 +520,12 @@ It continues cleanup for the other bookings.
 The queue reads settlement for the exact claim from its dispatch journal.
 The queue also checks deployment and Spot quota evidence from local files.
 The worker checks the current spending caps before each fresh assigned launch.
-A wrapper that owns the placement can request settlement after status 80.
-It keeps the episode for a replacement when the journal confirms no launch.
-The wrapper preserves status 80 if the settlement request or replacement fails.
+A wrapper that owns the placement can request settlement after status 75 or 80.
+It asks for replacement placement in the same episode.
+A prepared checkpoint requests replacement placement only after status 75.
+After a confirmed machine fault, the queue offers the next open target.
+The same AWS target can take a new assignment after the decline wait and a new availability reading.
+The wrapper preserves the status if the settlement request or replacement fails.
 When cleanup is due, the queue requests the reconcile service for an expired booking in the journal.
 The service uses the ledger directory and account settings from the assignment.
 The request returns before reconciliation completes.
@@ -1333,7 +813,7 @@ Run one `deploy.py up` at a time. Two runs from different state folders can save
 The existing timer uses `OnUnitInactiveSec=3600s` and calls the installed scripts.
 The hourly job refreshes the Spot snapshot and placement scores. It also checks billed hours.
 `python3 scripts/aws_target/aws_target.py snapshot` runs the same operations manually.
-`aws_target.py tick` reconciles the Hana lifecycle and refreshes account charges.
+`aws_target.py tick` refreshes account charges.
 `price_refresh_seconds` limits snapshot attempts to one per configured interval.
 `deploy.py up` runs the same reader with `force=True` after the stack update, so prices fill at once.
 A forced read does not move the interval, so the next hourly read still runs.
@@ -1493,7 +973,7 @@ The day is the UTC day.
 The hourly buildlog run collects AWS readings and publishes the page.
 `/tune`, main synchronization, publish setup and promotion start the AWS page reader when they change its configuration.
 The reader uses saved data for the price, quota and spending tables.
-The reader uses `aws_page.conf`, `aws_target.conf`, `build_steps.conf`, `cloud_gate.conf`, `console.conf`, `hana_aws.conf` and `user_zone.conf`.
+The reader uses `aws_page.conf`, `aws_target.conf`, `build_steps.conf`, `cloud_gate.conf`, `console.conf` and `user_zone.conf`.
 Changes to `aws_target.conf`, `build_steps.conf` and `cloud_gate.conf` also request a Builds report refresh on its next feed cycle.
 After each push to main, `.claude/config/post_push.sh` publishes it again
 when the push changes the page code and the pushing checkout is at the pushed commit, as the promotion step's ~/.claude is.
@@ -1512,8 +992,9 @@ Day, Week, Month and Year show costs by UTC period.
 The estimate divides the monthly snapshot price by the days in each month.
 The estimate counts the image's creation day through the current day.
 All periods use the same rounded daily balances. The Total sums the displayed costs.
-CPU gate deployment and Hana image registration record monthly prices from the AWS Price List in the cost ledger.
-Hana image removal drops the price when it deletes the snapshot.
+CPU gate deployment records monthly prices from the AWS Price List in the cost ledger.
+The table also uses saved prices for old Hana images.
+Hana image removal drops the saved price after it confirms the snapshot is gone.
 A copy with no recorded cost shows `no price` in each cost column.
 The Prices and quotas card follows the Image storage card.
 Each successful regional Spot reading saves all requested instance types in `requested_types`.
@@ -1607,27 +1088,19 @@ It compares the billed Spot hours with the recorded box hours for each type, reg
    Its time runs from each `running` observation in the cost ledger to the next other state.
    A `running` observation with no later state counts to the window end.
    Reason: on 2026-11-08 the builder box ran 8.8 h, and the check reported its Spot hours as a gate gap.
-3. The check counts the first exposure per generation in the configured Hana region and splits its hours at UTC midnight.
-   The check counts open exposures through check time and adds the same regional total to the upper bound for each Hana type.
-   The check uses the gate and builder hours for the original ratio comparison when the bill is below them or the Hana allowance is zero.
-   A positive allowance raises the upper limit to `(box hours + Hana exposure hours) × (1 + limit)`.
-   Both comparisons use `billed_hours_gap_max_ratio` from `aws_target.conf`.
-
-Hana exposure hours can hide that many hours from an unknown box of any configured Hana type in the region on that day.
+3. The gap ratio is `|billed hours - box hours| / box hours`. The limit is `billed_hours_gap_max_ratio` from `aws_target.conf`.
+   With no box hours, any billed hours are over the limit.
 
 `run_cost.day_hours_checks` gives one `HoursCheck` per type, region and day in the window.
 Days run from the window start day up to, but not including, the end day, like the bill split.
 `run_cost.hours_checks` sums the days with a bill read for each type and region, for the billed hours table on the AWS page.
-`HoursCheck` records `billed_hours`, `box_hours`, `hana_reserved_hours`, `hours_gap_ratio`, and `hours_gap_over`.
-The gap ratio is the distance outside the range divided by the bound on that side.
-Without a bill read, the recorded and reserved hours count every day in the window.
+`HoursCheck` records `billed_hours`, `box_hours`, `hours_gap_ratio`, and `hours_gap_over`.
+Without a bill read, the recorded hours count every day in the window.
 `aws_target.hourly` checks the last `run_cost_days` days after its price read.
 `buildlog hourly` and `aws_target.py snapshot` both call it.
-The notices and the table use the same list of gate types and Hana's primary and fallback types.
-If the Hana region or type settings are unavailable, both use the gate types and a zero Hana allowance.
+The notices and the table use the same list of gate types.
 For each type, region, and UTC day above the limit, the check sends a message to bob's fixed staff ID.
 The message gives the billed hours, ledger hours, gap, and limit.
-The message includes exposure hours for the region and day when a Hana allowance applies.
 It asks bob to file an investigation and add it to the list.
 The check saves the key `aws-hours-gap:<type>:<region>:<day>` in `hours-gap-notices.json` after `SENT`, `SKIPPED`, or `QUEUED`.
 After a failure or timeout, the next hourly run tries again.
@@ -1749,7 +1222,6 @@ A region outside the map uses `remote_region_transfer_usd`.
 Equal costs keep configured order.
 Missing or stale prices follow fresh prices.
 
-
 `capacity_cooldown_seconds=1800` sets the cooldown for placement evidence.
 The launch worker ranks fresh offers by price and skips offers that this launch already tried.
 `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow` affect one region, type, and zone.
@@ -1808,7 +1280,7 @@ AWS failures still print the AWS error code and allow the next region's request.
 It uses `spot_quota_request_vcpus` from `cloud_gate.conf`.
 The configured request is 136 Standard Spot vCPUs per gate region.
 `lanes.claude-aws.claude_commands=8` in `build_targets.conf` limits concurrent cloud gates.
-`slots=9` in `cloud_gate.conf` limits the module count for one paired trial.
+`trial_module_limit=9` in `cloud_gate.conf` limits the module count for one paired trial.
 The same command requests G and VT Spot quota (`L-3819A6DF`) in each gate region from `regions`.
 A region in `spot_candidate_regions` only has no gate stack and gets no quota request.
 The GPU quota request uses `gpu_spot_quota_request_vcpus=32` for one GPU box up to 8xlarge.
@@ -2169,313 +1641,11 @@ The service reserves compute at the type's maximum Spot price for the booked lif
 The booking includes the estimated S3 LIST, root disk, and IPv4 costs in the selected region.
 Regions that meet the offer rules remain eligible regardless of these estimated costs.
 
-
-### Hana setup configuration
-
-Existing configuration values remain unchanged.
-
-| New key | Value | Reason |
-| --- | --- | --- |
-| `stack_name` | `hana-build` | Keep Hana resources separate from gate resources. |
-| `availability_zone` | `us-east-2c` | Use this zone for the first launch candidate. |
-| `ami_id` | Empty | Use the reviewed image from the registration. |
-| `ami_owner_id` | Empty | Use the owner from the registration. |
-| `vpc_id` | Empty | Use the VPC from the registration. |
-| `subnet_id` | Empty | Use the subnet from the registration. |
-| `aws_timeout_s` | `10` | Bound small provider and receiver requests. |
-| `result_transfer_timeout_s` | `120` | Allow time to transfer up to 32 MiB of result JSON in either direction. |
-| `control_url_seconds` | `3600` | Bound signed access for one boot. |
-| `control_poll_seconds` | `1` | Read current permission before the watchdog interval ends. |
-
-
-### Replace the Hana root image
-
-The NixOS configuration builds the guest files from its pinned `claude-commands` input.
-Use a reviewed pin that contains the current rendered guest files.
-
-1. Build the image with `nix build /etc/nixos#nixosConfigurations.aws-hana.config.system.build.images.amazon --out-link RESULT`.
-2. Register the image with `scripts/aws_target/deploy.py hana-image --image RESULT --approve-resources`.
-3. Check the registered image with `scripts/aws_target/deploy.py hana-setup --plan`.
-4. Apply the root replacement with `scripts/aws_target/deploy.py hana-setup --approve-resources`.
-
-The plan reports the deployed image freshness before it checks the registration or simulates the policy.
-The replacement plan reads AWS through the plan identity and does not write local state.
-Setup replaces the root volume on the same instance and keeps the data volume.
-
-Before the first attempt, setup checks that the box is stopped and has no claims.
-It checks the lifecycle identity and the retained data attachment.
-Setup requires an image registration for an existing box.
-The registered guest digest must match the current guest files and the EC2 image description.
-A pending attempt requires the same image and guest digest as its saved record.
-On each invocation, setup checks the registered image owner, architecture, virtualization, boot mode, billing platform, and product codes.
-If the image root exceeds `root_gib`, setup refuses before it makes any change.
-
-Approved setup installs the replacement grants in the existing Hana `ScalerPolicy`.
-Setup uses the scaler credentials for EC2 replacement calls.
-Start and stop use the existing Hana deployment and workload tag conditions.
-Task creation grants access to the exact Hana instance, registered AMI, and source snapshot.
-The task and new volume grants cover resources in the Hana account and region.
-EC2 requires wildcard resource scope for describe calls.
-The new describe grants apply only in the Hana region.
-[EC2 IAM actions and resources](https://docs.aws.amazon.com/service-authorization/latest/reference/list_ec2.html)
-
-The replacement record blocks claims, work starts, and permits.
-The controller keeps its stop duty when the compute reservation expires.
-Setup reserves compute through its time limit before it starts the box or continues on a running box.
-It gives the root replacement task a saved client token.
-EC2 deletes the previous root when the task completes.
-An EC2 stop and start can change an automatically assigned public IPv4 address.
-[EC2 root replacement](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/replace-root.html), [EC2 stop and start](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/Stop_Start.html)
-
-If setup stops early, run the approved command again.
-Setup sends the saved token again and polls the task ID that EC2 returns.
-It waits for an active task and refuses to start an interrupted Spot instance.
-A failed task reports its state and the AWS message when one exists.
-The next invocation uses a new token after either task failure state.
-
-Setup completes when EC2 reports the registered image and the same data attachment.
-It requests a stop, closes the reservation, saves the image and guest digest, and removes the hold.
-Approved setup then removes old Hana AMIs and their unshared snapshots in the Hana region.
-It uses the creation records for this deployment, account, and region.
-The `hana-image` command records the snapshot after upload and the AMI after registration.
-It does not record creation for resources that it finds by name.
-It keeps AMIs in use by an EC2 instance, the saved setup image, and the saved registration.
-It also keeps snapshots that a retained image or a pending registration uses.
-If a deletion fails, approved setup uses the creation record to retry cleanup.
-Automatic cleanup keeps legacy resources without a creation record.
-If the box already uses the registered image, approved setup records its verified digest without replacing the root volume.
-The controller completes the stop if EC2 still reports a running box.
-If replacement execution exits early, setup requests a stop and leaves the reservation open.
-If preflight refuses a rerun, only the controller can request a stop.
-
-To remove unused Hana images already in the Hana region, review the plan and approve the same command.
-
-```sh
-scripts/lib/py scripts/aws_target/deploy.py remove-images --workload hana
-scripts/lib/py scripts/aws_target/deploy.py remove-images --workload hana --approve-destroy
-```
-
-The first command uses AWS credentials to list candidates in the Hana region.
-It lists the AMI ID, name, creation date, and snapshot IDs for each candidate.
-It selects unused images in the account with the configured cost tag and a `nixos-hana-` name.
-The list can include images from other deployments that use the same cost tag. Review the list before approval.
-The approved command checks the candidates again and removes them and their unshared snapshots.
-Both commands keep images in use, the saved setup image, and the saved registration.
-
-## Hana source transport
-
-`hana_transport.SourceSender` captures exact source through `copies.capture_source`.
-The copies private index includes staged, unstaged, deleted, and permitted untracked files.
-`apply_changes` uses the same private tree capture.
-The caller's index and refs remain unchanged.
-The existing tree key and a second private capture detect content and executable mode changes.
-Both capture paths refuse new Git links with `NestedRepository`.
-The sender never sends ignored files. A build can read these files, so the source check refuses each ignored file outside `source_allowed_ignored`.
-The refusal names the first path. Remove the file or ask the user to approve a list entry.
-The sender refuses credential paths, Git links, and disallowed environment variables. It omits HOME and target output.
-The sender checks local input paths before it requests a Hana claim.
-The sender refuses the source early only if it confirms that no execution is bound.
-Hana can start if an ignored file appears after the first check. The check after adoption then refuses the file.
-
-When source preparation fails before the command starts, offload reports the cause as a typed admission refusal.
-The queue records `DoNotRetry` and the build runs locally.
-If the runner cannot release the claim, the queue worker releases it after the runner exits and the lifecycle operation ends.
-
-A frozen `SourceManifest` carries the payload digest, signed URL, and runtime ABI.
-It also carries the repository key, private commit, basis commits, command, features, environment, and toolchain digest.
-Its JSON fits the receiver's 65536-byte control limit.
-Each repository retains a bounded list of guest-acknowledged commits.
-Each snapshot commit has no parent, so bundles exclude the caller's Git history and deleted credential blobs.
-Later bundles exclude those commits and their reachable objects.
-A typed `MissingBasis` answer clears that repository's basis before a complete bundle retry.
-`retry_complete` retains the captured commit even when the caller changes working files.
-
-`AwsSourceObjects` implements the typed object boundary through the existing provider.
-It uses conditional `PutObject` and signed `GetObject` access under `source/<deployment>/`.
-The scaler policy grants only `s3:PutObject` and `s3:GetObject` for that deployment's source prefix.
-The sender bounds the 1 GiB payload upload with `source_upload_timeout_s` (300 seconds).
-Credential export uses `aws_timeout_s` (10 seconds).
-The guest receives no AWS credentials.
-
-The bootstrap downloads the payload with curl and verifies its SHA-256.
-The image sets the maximum file size and `source_download_timeout_s` (120 seconds).
-`hana_source.materialize` verifies Git prerequisites, checks the advertised commit, and fetches verified objects.
-The guest retains its main checkout at `~/rust/hana` on the data disk.
-The bootstrap downloads the payload inside the main checkout.
-The bootstrap extracts the runtime under `~/rust/hana/.git/hana-payload`.
-Systemd mounts that path as a bounded filesystem for each command.
-The runner stages the verified bundle in the main checkout's Git directory.
-`build_copies.take_copy` takes the assigned number under `~/build/hana/aws-hana`.
-The maker rescues source edits before reset and retains Cargo output within the configured size limit.
-The copy's `rust-toolchain.toml` digest must equal the manifest before execution.
-The shell cache lives at `~/build/hana/main/shells`.
-
-The guest must use host name `aws-hana`.
-The image selects `roots.build` for the guest and expands `~/` against the runner's home.
-Admission requires a `# whole:` limit above each of `slots.aws-hana.hana.max` and `slots.aws-hana.hana.max_bytes`.
-The image supplies these values and includes Git, curl, and Python.
-The per-run runtime supplies the source, copy maker, rescue, and configuration modules.
-The runner retains the numbered copy lock through command execution.
-Runtime ABI 2 requires an image that probes the numbered copy lock.
-
-## Hana result transport
-
-The command runs in a transient systemd service with `ExitType=main`.
-The runner detects Cargo exit even when a descendant keeps an output pipe open.
-When the runner observes Cargo exit, it measures the bytes pending on each pipe.
-It reads those bytes within the transport size limit, closes both pipes, and returns the Cargo status.
-The payload exits after the runner returns and the payload cleans up its temporary files.
-When the payload exits, systemd stops the service and kills remaining processes with `KillMode=control-group`.
-The receiver requires launcher exit, an empty command cgroup, and a free maker lease before it uploads the result.
-It also requires this evidence before it confirms a fence for a running command.
-The execution journal stores the systemd exit time, first free lease probe, and upload start under `observation.timing`.
-The receiver also records when it first confirms unit exit.
-After a restart, the receiver can read the journal without the original launcher object.
-The receiver retries a missing journal entry on each pass until it records the exit time or confirms departure.
-The systemd exit time is absent if the guest cannot read the matching journal entry.
-Each time uses Unix seconds on the guest.
-
-The guest sends `result.json` with both compiler output streams and the command status.
-A unit timeout takes precedence over a complete result because cleanup can still be in progress.
-The JSON limit is 32 MiB.
-The guest and sender use `result_transfer_timeout_s` for the upload and download.
-The guest uses curl for the upload and keeps the signed URL out of process arguments.
-The receiver starts curl as a child process with `--max-time`.
-It checks the child once per pass while it continues to read permits and fences.
-The controller starts permit renewal with 105 seconds left under the default settings.
-The separate watchdog can stop the guest before a 120-second upload ends.
-The receiver reads and processes the fence before the permit in every pass.
-A control step can fail during a read, a write, decoding, or validation.
-The receiver continues to process the other control requests in the same pass.
-A fence sends SIGKILL to the upload process and reaps it before the receiver acknowledges the fence.
-The fence observation includes the upload start time when the receiver has recorded it.
-During settlement, the controller saves the fence observation when it carries timing.
-The receiver records an upload attempt before the PUT and records its result before it publishes the observation.
-After a restart, the receiver records an unconfirmed upload as `HanaResultUploadFailed` and reports the loss.
-Command and fence documents and execution observations have a 64 KiB protocol limit.
-They use `aws_timeout_s` (10 seconds).
-The guest publishes the terminal observation after the result upload completes or the receiver records a loss.
-The guest checks the expiry of the boot URLs and the attempt URLs before starting an upload.
-The sender reads the boot expiry from the saved bootstrap record.
-The guest and sender reserve 161 seconds under the default settings for fence settlement.
-The sender polls for the exact fence acknowledgement at the control poll interval.
-It polls after every fence PUT attempt, including when S3 returns an error status.
-The sender retains the claim if the window ends before it confirms the fence, command termination, and lease release.
-The offload reports a loss if the transfer cannot fit, times out, or the guest cannot confirm its PUT.
-The offload requires an accepted result before it reports a build verdict.
-The offload publishes the result and saves its exit status before it attempts to report completion.
-If a record, admission report, or diagnostic fails, the offload keeps the published verdict and returns its exit status.
-An interrupt during completion reporting can change the exit status, so the caller rejects the result and repeats the run.
-
-## Hana runtime per run
-
-The sender packages its runner files and the full or delta Git bundle in one uncompressed archive.
-`scripts/aws_target/hana_runtime.files` lists the Python files for the run.
-The archive also holds the runner entry point, resolved config, and the runtime ABI marker.
-The existing conditional PUT sends the archive once.
-The signed GET and SHA-256 cover the entire archive.
-Complete-source repair reuses the captured runtime with a full Git bundle.
-
-The receiver checks the declared ABI before it starts the unit.
-A mismatch reports both versions through `HanaCommandAdmissionRefused`.
-Compatibility with versions that predate the ABI depends on the image freshness guard before command publication.
-Automatic placement can continue locally after settlement.
-A pinned target reports the refusal.
-
-The image bootstrap verifies the payload and its ABI inside the unprivileged command unit.
-It gives the runner the verified local Git bundle.
-The runner reads the per-run shell, disk floor, Git timeout, environment rules, and maker settings.
-The bootstrap applies the image's approved roots, slot capacity, and probe timing.
-It uses the command's runtime workspace for `TMPDIR`.
-The runner uses the image's command timeout.
-The runner sends the reason for an expected refusal.
-If an exception escapes the runner, the entry point sends a refusal that names the exception class.
-It flushes the reply before it tries to print the traceback on the box.
-Systemd removes the per-run runtime filesystem when the unit ends.
-
 ## Hana placement adapter
 
-Hana retains the configured SSH target family and uses signed control instead of an SSH connection.
+`hana_placement.py` exports the GPU route: `read_execution_transport`, `gpu_setup`, `gpu_step` and `run_gpu_assignment`.
+`hana_placement_adapter.py` implements them, with the GPU claims, lane limits, Spot caps and evidence reads.
 `target_config.read_execution_transport()` selects the transport before any connection settings or provider probes.
-`hana_placement.py` exports the shared transport, generation, claim, and waiter types.
-`hana_placement_adapter.py` implements configuration policy, lifecycle evidence, exact claims, and release.
-`hana_generation.py` keeps the canonical boot identity safe for guest imports.
-
-The active `hana-aws` target accepts one assigned step at a time.
-The route accepts check and lint judgments for the normalized Hana repository.
-These judgments run direct `cargo check` or `cargo clippy` commands.
-The command policy rejects repairs, builds, nextest, final steps, path overrides, and unknown wrappers.
-`enabled.hana-aws=on` enables the route in `build_targets.conf` when the Hana lane is open.
-The queue checks the Hana image and capacity before it assigns work.
-A pinned request uses only its requested target.
-
-Provider evidence reads lifecycle and execution records through the existing background worker.
-The adapter checks the spending preview only for an idle, stopped box.
-A ready box with a verified boot generation can pass placement without a spending preview.
-The admission process shares one stopped-box preview across placement probes.
-The preview expires after `preview_max_age_s` seconds, which defaults to two.
-Changes to the ledger, launch history, lifecycle journal, bills, or spending configuration invalidate the preview.
-The cache skips previews that use configuration recovered from Git.
-A full preview uses the account ledger lock and reads the launch history once.
-The preview gives placement evidence only.
-For a stopped box, the controller still performs its full reservation and start checks.
-Guest command admission requires a valid permit.
-The controller alone owns demand starts, spending reservations, and idle-stop serialization.
-One exact lifecycle claim excludes all other Hana worktrees.
-Boot generations include the deployment, demand-start token, and verified boot identity.
-Permit renewals retain that generation.
-
-F1 receives `HanaClaimPending`, `HanaClaimAdopted`, `HanaClaimRefused`, `HanaClaimRetained`, or `HanaClaimResourcesHeld` from `claim_assigned()`.
-`HanaClaimResourcesHeld` means a resource command holds Hana and prevents a new claim.
-Only an adopted claim can request the queue's first launch authorization.
-At authorization, the queue reads the exact Hana claim and lifecycle row from local files.
-These reads take no provider locks and make no AWS calls.
-The queue checks the claim, holder, session, host, boot generation, and active permit.
-The queue also checks the estimated memory peak against the Hana memory limit.
-Before publication, the sender reports a source, holder, authorization, permit, or journal refusal with its cause.
-If the queue refuses authorization, the sender uses the queue's reason.
-The queue reports whether adoption evidence is stale or unavailable and includes the reason.
-If release fails, the sender reports pending settlement and the queue keeps the assignment.
-The runner returns the confirmed guest refusal with its original reason and records that cleanup remains unconfirmed.
-The runner also returns an accepted command result with its output and exit status while claim release remains pending.
-`release_assigned()` requires F1's durable command settlement before lifecycle and target claim release.
-An exact guest observation can settle an accepted execution that ended without a compiler result.
-The observation must confirm termination and lease release, and the sender must have issued no source update.
-The sender uses the guest cause when it is available.
-If the guest requests a source basis or reports a pending result, the sender uses its own cause.
-For other confirmed departures, the sender attempts to release the claim without another fence observation.
-The sender requires a fence acknowledgement after a result transfer loss or when it resumes an unsettled fence.
-The sender uses the refusal code to report `HanaCommandAdmissionRefused`.
-An unsupported runtime ABI uses this same refusal and records `DoNotRetry`.
-The refusal proves the command did not start.
-The sender reports the refusal before claim cleanup.
-The controller checks whether the holder exited in every lifecycle state, including after a Spot interruption.
-An unresolved start still requires provider recovery.
-The next Hana evidence read can remove the detached target claim.
-The admission service checks saved current assignments on each queue pass, including after a restart.
-For a dead local holder, the Hana evidence worker can replay exact terminal proof from the dispatch journal.
-The journal, guest observation, and retained claim must identify the same boot.
-The worker uses the normal settlement path to release the claim and record settlement.
-Recovery preserves a saved pending report's outcome and sends that report as settled after claim release.
-The sender checks the current source when it accepts a result.
-If fencing or claim release remains pending, the sender reports the accepted completion with `DispatchPathPending`.
-Recovery uses the result decision from the journal.
-The queue consumes the settled execution report on its loop thread and closes the assignment.
-If the service restarts after claim release, it can read the settled journal and finish the report.
-If the journal confirms command settlement and the claim is gone, recovery completes any unfinished journal write and sends the report.
-Missing proof or proof for a different dispatch keeps the assignment current.
-The queue excludes Hana for the refused build and continues in the configured candidate order.
-For a different build, the queue needs provider evidence at or after the refusal report before it can assign the same scope.
-For a pinned build, `verify.sh` prints one line with the refusal cause and exits with status 2.
-An ended local holder cannot settle an unresolved Hana dispatch.
-A failed boot needs a terminal `ExecutionReport`; pending settlement retains capacity and the live retry deadline.
-The queue permits fallback only after settlement.
-
-The queue applies worker evidence on its loop thread and invalidates stale read snapshots.
-An exact current assignment and live holder establish the `remote_waiter` hold classification.
-A drain preserves that waiter without granting local memory or a Cargo token.
-Unassigned callers retain the existing drain behavior.
-Phase E adds no stored shape or queue wire field.
 
 ### Pinned Hana GPU verify steps
 
@@ -2540,7 +1710,6 @@ After a failed read, the feed tries again on the next reading.
 
 A CPU gate row shows the box type pin or the only eligible configured type before selection.
 The gate's `launch.json` supplies the selected type before launch and the launched type after launch.
-The kept Hana CPU row uses the type in `hana/setup.json` for the assigned instance.
 The Machine cell shows `—` when the type is unknown.
 
 - `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on a standard Spot box.
@@ -2659,4 +1828,3 @@ The queue gets a settled refusal only after the exact claim is free.
 A `HanaCommandAdmissionRefused` result prevents another attempt on the target for the same placement request.
 A pinned call prints the refusal reason and exits with status 2.
 
-The `hana-aws` target handles check and clippy steps.

@@ -6,7 +6,6 @@ from base64 import b64decode
 from http.client import HTTPConnection
 import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -17,6 +16,7 @@ from collections.abc import Mapping
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Literal, NoReturn, cast, override
 from unittest import mock
@@ -200,17 +200,27 @@ class NewItemTests(ServerFixture):
             _ = self.run_main("chore", "bob", "Check the chart.")
 
     def test_new_item_command_checks_title_before_saving_a_draft(self) -> None:
-        title = "Show the next check ".ljust(200 - len("Enhancement: "), "x")
-        code, output, error = self.run_main("enhancement", "bob", title + "x")
+        title = "Show the next check ".ljust(200, "x")
+        code, output, error = self.run_main("task", "bob", title + "x")
         self.assertEqual((code, output), (new_item.Outcome.FAILED, ""))
         self.assertIn("201 characters. The limit is 200.", error)
-        self.assertIn("An Enhancement title states the new ability.", error)
+        self.assertIn("A title states the work to do.", error)
         self.assertEqual(self.server.posts, [])
         self.assertFalse((self.folder / "state").exists())
         status = "Check " + "the display and " * 40 + "the settings."
-        code, _, error = self.run_main("enhancement", "bob", title + "\n" + status)
+        code, _, error = self.run_main("task", "bob", title + "\n" + status)
         self.assertEqual((code, error), (new_item.Outcome.FILED, ""))
         self.assertEqual(len(self.server.posts), 1)
+
+    def test_new_item_command_sends_a_long_bug_or_enhancement_description(self) -> None:
+        # List 2493: nate's words for a Bug or an Enhancement are the description, not a title.
+        words = "Show the next check ".ljust(305, "x")
+        for count, kind in enumerate(("bug", "enhancement"), 1):
+            with self.subTest(kind=kind):
+                code, _, error = self.run_main(kind, "bob", words)
+                self.assertEqual((code, error), (new_item.Outcome.FILED, ""))
+                self.assertEqual(len(self.server.posts), count)
+                self.assertEqual(self.server.posts[-1]["words"], words)
 
     def test_scheduled_menu_and_custom_rules_save_the_named_owner_and_read_back(self) -> None:
         folder = self.config.parent
@@ -439,26 +449,25 @@ class NewItemTests(ServerFixture):
         reader.assert_not_called()
         self.assertEqual(self.server.posts, [])
 
-    def test_new_item_keeps_refusals_with_their_drafts(self) -> None:
-        commands = (("proposal", "bob", "Keep the preview open."), ("proposal", "bob", "Show the current image."))
-        ids: list[str] = []
+    def test_new_item_accepts_a_repeat_after_model_feedback(self) -> None:
+        words = "Keep the preview open."
         refused = review.QuestionReviewFailed("", ("Name the page.",))
         with mock.patch.object(review, "review_question", return_value=refused) as reader:
-            for command in commands:
-                outcome, _, errors = self.run_main(*command)
-                self.assertEqual(outcome, new_item.Outcome.FAILED)
-                match = re.search(r"--draft-id (r6-[0-9a-f]{32})", errors)
-                assert match is not None, errors
-                ids.append(match[1])
-            self.assertNotEqual(ids[0], ids[1])
-            self.assertEqual(self.server.posts, [])
-            edited = "Keep the image preview open."
-            outcome, _, errors = self.run_main("proposal", "bob", edited, "--draft-id", ids[0])
-            self.assertEqual((outcome, errors), (0, ""))
-            self.assertEqual(reader.call_count, 2)
-        posted, = self.server.posts
-        self.assertEqual(posted["words"], edited)
-        self.assertEqual(posted["request_id"], ids[0])
+            for retry in (words, "Keep the image preview open."):
+                with self.subTest(retry=retry):
+                    before = len(self.server.posts)
+                    reader.reset_mock()
+                    outcome, _, errors = self.run_main("proposal", "bob", words)
+                    self.assertEqual(outcome, new_item.Outcome.FAILED)
+                    self.assertIn("Name the page.", errors)
+                    self.assertEqual(len(self.server.posts), before)
+                    outcome, _, errors = self.run_main("proposal", "bob", retry)
+                    self.assertEqual((outcome, errors), (0, ""))
+                    reader.assert_called_once()
+                    self.assertEqual(len(self.server.posts), before + 1)
+                    self.assertEqual(self.server.posts[-1]["words"], retry)
+        first, second = self.server.posts
+        self.assertNotEqual(first["request_id"], second["request_id"])
 
     def test_a_showrunner_with_a_row_files_nate_extra_words_as_written(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
@@ -897,19 +906,20 @@ class NewItemServerTests(unittest.TestCase):
                     output, errors = io.StringIO(), io.StringIO()
                     start = " Start 2099-11-30T09:00Z." if item_type == "scheduled" else ""
                     reader.reset_mock()
-                    with redirect_stdout(output), redirect_stderr(errors):
-                        refused = new_item.main([item_type, bob.name, draft + start])
-                    self.assertEqual(refused, new_item.Outcome.FAILED)
-                    self.assertIn("Name the screenshot.", errors.getvalue())
-                    self.assertEqual({item.id for item in the_list.records(keeper.id)}, before)
-                    match = re.search(r"--draft-id (r6-[0-9a-f]{32})", errors.getvalue())
-                    assert match is not None, errors.getvalue()
+                    # List 2493: no check refuses nate's words for a Bug or an Enhancement.
+                    described = item_type in new_item.DESCRIPTION_KINDS
+                    if not described:
+                        with redirect_stdout(output), redirect_stderr(errors):
+                            refused = new_item.main([item_type, bob.name, draft + start])
+                        self.assertEqual(refused, new_item.Outcome.FAILED)
+                        self.assertIn("Name the screenshot.", errors.getvalue())
+                        self.assertEqual({item.id for item in the_list.records(keeper.id)}, before)
                     errors = io.StringIO()
                     with redirect_stdout(output), redirect_stderr(errors):
-                        outcome = new_item.main([item_type, bob.name, description, "--draft-id", match[1]])
+                        outcome = new_item.main([item_type, bob.name, description])
                     server.finish_new_item_posts()
                     self.assertEqual(outcome, new_item.Outcome.FILED, errors.getvalue())
-                    reader.assert_called_once()
+                    self.assertEqual(reader.call_count, 0 if described else 1)
                     added, = (item for item in the_list.records(keeper.id) if item.id not in before)
                     self.assertIn(f"List item {added.number}.", output.getvalue())
                     if item_type == "scheduled":
@@ -934,8 +944,7 @@ class NewItemServerTests(unittest.TestCase):
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         cases: tuple[tuple[str, new_item_dialog.SubmissionKind | new_item_dialog.ListKind, str], ...] = (
-            ("list", new_item_dialog.SubmissionKind.BUG, ""),
-            ("review", "enhancement", "Enhancement: "),
+            ("list", "task", ""),
         )
         with (mock.patch.object(server.server, "review_cache", cache),
               mock.patch.object(server.server, "delivery_status", case.status),
@@ -978,12 +987,60 @@ class NewItemServerTests(unittest.TestCase):
                         filed = cast(dict[str, object], json.loads(response.body))
                     number = filed["list_number"]
                     item = the_list.load(keeper.id, f"L{number}")
-                    self.assertEqual(item.title, (prefix + title)[:120])
+                    self.assertEqual(item.title, review_submissions.submission_title(prefix + title))
                     _ = write_config_fixture(conf.path("the_list"), "max_chars.title=199\n")
                     replay = server.new_item_http(body, finished=True)
                     self.assertEqual(replay.status, 200, replay.body)
                     self.assertEqual(json.loads(replay.body)["list_number"], number)
                     _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+
+    def test_submission_title_cuts_a_long_line_at_its_last_full_word(self) -> None:
+        # morty, List 2495: a cut Bug or Enhancement title never ends in a part of a word.
+        title = partial(review_submissions.submission_title, word_cut=True)
+        self.assertEqual(title("Fix the page.\nMore."), "Fix the page.")
+        self.assertEqual(title("a" * 120), "a" * 120)
+        words = ("word " * 30).strip()
+        cut = title(words)
+        self.assertEqual(cut, ("word " * 24).strip() + "…")
+        self.assertLessEqual(len(cut), 120)
+        self.assertEqual(title("x" * 130), "x" * 119 + "…")
+        # A first part of only punctuation keeps its characters.
+        self.assertEqual(title("- " * 59 + "x" * 20), "- " * 59 + "x…")
+        # Other kinds keep the first 120 characters.
+        self.assertEqual(review_submissions.submission_title(words), words[:120].rstrip())
+
+    def test_new_item_send_files_a_long_bug_or_enhancement_description(self) -> None:
+        # List 2493: nate's words for a Bug or an Enhancement are the description, not a title.
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        first_line = "Show the next check ".ljust(305, "x")
+        cases: tuple[tuple[str, new_item_dialog.SubmissionKind | new_item_dialog.ListKind, str], ...] = (
+            ("list", new_item_dialog.SubmissionKind.BUG, ""),
+            ("review", "enhancement", "Enhancement: "),
+        )
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(change_page, "send_to_staff")):
+            for page, kind, prefix in cases:
+                with self.subTest(page=page, kind=kind):
+                    request = new_item_dialog.NewItemRequest(
+                        "r6-" + uuid4().hex, kind, keeper.id, first_line + "\nMore words.",
+                        new_item_dialog.NoEvidence(), page=page, page_recipient=new_item_dialog.PageRecipient.PRODUCER)
+                    response = server.new_item_http(server.new_item_body(request), finished=True)
+                    self.assertEqual(response.status, 200, response.body)
+                    number = cast(dict[str, object], json.loads(response.body))["list_number"]
+                    item = the_list.load(keeper.id, f"L{number}")
+                    # A long first line is cut at its last full word and ends with an ellipsis.
+                    self.assertEqual(item.title, prefix + "Show the next check…")
+                    self.assertIn(first_line, the_list.item_description(item))
 
     def test_scheduled_send_checks_instruction_title_before_filing(self) -> None:
         server = test_serve.ReviewLinksServerTests()
