@@ -143,11 +143,6 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_uncertain_registry_switch_keeps_the_named_route_until_the_weekly_reset",
          '_ = write_registry(conf.path("models"), base_text=REGISTRY)'),
     )),
-    *kept_sites("scripts/aws_target/test_hana_receiver.py", Access.SERVICE, Effect.READ,
-                "Check user manager availability before the fixture starts its unit.", (
-        ("test_command_unit_removes_the_runtime_after_a_hard_kill",
-         "manager = subprocess.run(['systemctl', '--user', 'show-environment'], capture_output=True,"),
-    )),
     *kept_sites("scripts/build_queue/test_admission_client.py", Access.PROCESS, Effect.READ,
                 "Use the runner’s parent PID to exercise marker and reservation mismatch checks.", (
         ("test_stale_outer_markers_do_not_refuse_admission",
@@ -1150,11 +1145,6 @@ class TestCaseScan:
             return frozenset({Origin.QUEUE_FIXTURE})
         if last == "owned_unit" and isinstance(node.func, ast.Attribute):
             if self.value(node.func.value, frame) == frozenset({Origin.SCOPE_GUARD}):
-                return frozenset({Origin.UNIT})
-        if last == "command_unit" and target == "scripts.aws_target.hana_receiver.command_unit":
-            base = frame.bindings.get(dotted(node.args[0])) if node.args else None
-            if (isinstance(base, ast.BinOp) and self.value(base.left, frame) == frozenset({Origin.PRIVATE})
-                    and ast.unparse(base.right) == "uuid.uuid4().hex"):
                 return frozenset({Origin.UNIT})
         if target == "scripts.build_queue.program_start_test_support.PrivateScopeGuard":
             return frozenset({Origin.SCOPE_GUARD})

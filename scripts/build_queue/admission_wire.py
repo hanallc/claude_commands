@@ -24,7 +24,6 @@ from scripts.build_targets import target_config
 if TYPE_CHECKING:
     from scripts.build_queue import admission_records as records
     from scripts.build_queue import placement
-    from scripts.build_targets.execution_transport import ExecutionTransport
 else:
     class _DeferredAdmissionRecords:
         """Load domain types when an annotation or a default needs them."""
@@ -679,10 +678,8 @@ class CancelPlacement(CallerCode):
 
 def placement_configuration_digest(target_name: str, settings: placement.ProviderSettings, *,
                                    targets: Iterable[target_config.Target],
-                                   transport_for: Callable[[target_config.SshTarget], ExecutionTransport],
                                    read_bytes: Callable[[Path], bytes]) -> str:
     """Hash the configuration for placement or an adapter refusal."""
-    from scripts.build_targets.execution_transport import HanaControlTransport
     from scripts.lib import conf
 
     paths = {conf.path("build_targets"), conf.path("build_admission"), conf.path("mac_test")}
@@ -691,14 +688,6 @@ def placement_configuration_digest(target_name: str, settings: placement.Provide
     for target in targets:
         if isinstance(target, target_config.SshTarget) and target.name == target_name:
             paths.add(target.settings)
-            if target.platform != "linux":
-                continue
-            try:
-                transport = transport_for(records.ssh_target_settings(target, settings))
-            except conf.Unusable:
-                continue
-            if isinstance(transport, HanaControlTransport):
-                paths.add(conf.path("aws_target"))
     digest = hashlib.sha256()
     for path in sorted(paths):
         digest.update(str(path).encode())
