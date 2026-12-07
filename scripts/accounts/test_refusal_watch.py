@@ -1271,7 +1271,7 @@ class RefusalWatchTests(unittest.TestCase):
         self.reading("four@example.invalid", 80, at=last_read)
         state_file = self.home / ".local/state/accounts/refusal_watch.json"
         hold = {"account": "claude1", "at": (NOW - timedelta(minutes=40)).isoformat(),
-                "move_id": "", "percent": 1}
+                "move_id": "", "percent": 1, "minutes": 40, "source": {"kind": "fixed"}}
         _ = state_file.write_text(json.dumps({"sessions": {}, "notices": {},
             "auto_move_holds": {first.id: hold, second.id: hold}}))
         with patch.object(accounts, "prepared_account", side_effect=AssertionError("blocked head prepared a target")):
