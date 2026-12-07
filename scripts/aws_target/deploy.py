@@ -55,7 +55,7 @@ QUOTA_PLAN_AUTH_FAILURES = frozenset(('InvalidClientTokenId', 'UnrecognizedClien
                                       'AuthFailure', 'SignatureDoesNotMatch'))
 PROBE_DENIED_CODES = frozenset(('AccessDenied', 'AccessDeniedException', 'UnauthorizedOperation',
                                'Client.UnauthorizedOperation', 'Forbidden', '401', '403'))
-CPU_GATE_IMAGE_PREFIX = 'nixos-cpu-gate-'
+CPU_GATE_IMAGE_PREFIX = teardown.CPU_GATE_IMAGE_PREFIX
 CPU_GATE_IMAGE_REGION = 'us-east-2'
 CPU_GATE_IMAGE_MONTHLY_LIMIT = Decimal('0.50')
 CPU_GATE_IMAGE_STATE = 'cpu-gate-image.json'
@@ -1317,7 +1317,8 @@ class Deployment:
                 if name == hana_image.RECORD and saved.get('state') == 'pending':
                     keep_snapshots.add(ledger.text(saved, 'snapshot'))
             if teardown.remove_hana_images(api, self.directory, scope, keep_images=keep_images,
-                                           keep_snapshots=keep_snapshots, approve_destroy=approve_destroy):
+                                           keep_snapshots=keep_snapshots, approve_destroy=approve_destroy,
+                                           clock=self.clock, pause=self.pause):
                 print(f'{command}: removed the old Hana images and snapshots')
             elif isinstance(scope, teardown.TaggedHanaImages) and approve_destroy:
                 print(f'{command}: no unused Hana images or snapshots to remove')
@@ -1988,12 +1989,8 @@ class Deployment:
                     if row.get('image') and row['image'] != official.get(region):
                         allow_cpu_gate_images(transition, partition, {region: ledger.text(row, 'image')})
             if not cpu_images:
-                book = ledger.CostLedger(self.directory)
-                inventory = book.read_snapshot().inventories
-                resources = tuple(resource for resource in inventory[-1].resources if resource.name != 'gate-shared') if inventory else ()
-                book.record_inventory(ledger.ResourceInventory(int(self.clock()), resources + (
-                    ledger.PricedResource('gate-shared', money(str(values.number('shared_usd_per_month')))),), 'gate deployment',
-                    builder_removed=bool(inventory and inventory[-1].builder_removed)))
+                teardown.record_gate_shared_cost(self.directory, self.clock,
+                    money(str(values.number('shared_usd_per_month'))), pause=self.pause)
             home_template = TEMPLATE.read_bytes()
             known = ledger.mapping(ledger.mapping(cast(object, json.loads(home_template)))['Parameters'])
             changes = gate_update_values(stack, transition, known)
@@ -2538,6 +2535,15 @@ def run_setup_plan(args: DeploymentArguments) -> int:
     return 0
 
 
+def _refresh_image_page(args: DeploymentArguments) -> None:
+    if (args.settings == conf.path('aws_target') and args.directory == target_config.ssh_target_state_directory('aws')):
+        from scripts.lib import main_publish
+
+        started = main_publish.reader_start_notice('aws-page')
+        if not started.started:
+            print(started.notice, file=sys.stderr)
+
+
 def main() -> int:
     if sys.argv[1:2] == ['aws-trial']:
         from scripts.aws_target import aws_trial
@@ -2604,7 +2610,10 @@ def main() -> int:
             with step('secrets', 'saving encrypted credentials', args.settings):
                 admin_secrets.configure(args.settings)
         elif args.command == 'up':
-            return 0 if deploy.gate_up(approve_resources=args.approve_resources) else 1
+            passed = deploy.gate_up(approve_resources=args.approve_resources)
+            if args.approve_resources:
+                _refresh_image_page(args)
+            return 0 if passed else 1
         elif args.command == 'down':
             return 0 if deploy.down(approve_destroy=args.approve_destroy) else 1
         elif args.command == 'retire-gate-regions':
@@ -2621,7 +2630,10 @@ def main() -> int:
         elif args.command == 'gate-image':
             if args.image is None:
                 raise DeploymentRefused('Use gate-image --image RESULT [--approve-resources]')
-            return 0 if deploy.cpu_gate_image(args.image, approve_resources=args.approve_resources) else 1
+            if deploy.cpu_gate_image(args.image, approve_resources=args.approve_resources):
+                _refresh_image_page(args)
+                return 0
+            return 1
         elif args.command == 'prepare':
             prepared = deploy.prepare()
             print(json.dumps({'at': prepared.at, 'fingerprint': prepared.fingerprint, 'output': str(args.output)}))
