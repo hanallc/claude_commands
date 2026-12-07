@@ -290,8 +290,9 @@ Advice reads the saved store.
 ## Manual family selection for test roles
 
 Set `QUOTA_TEST_ROLE` to a test role name that starts with `i1716-` to use this policy.
-The marker applies only when the quota state is private.
-The default quota state path for the login account uses the live policy.
+The marker requires a private `HOME` and a private quota state file.
+The live policy applies if `HOME` resolves to the login account's home directory.
+The live policy also applies if the quota state file resolves to the login account's default quota state file.
 An operator request changes its saved family.
 Quota refusal, credits-off exhaustion, scheduled fallback and recovery keep that family.
 The pass records and closes each pending legacy family change once.

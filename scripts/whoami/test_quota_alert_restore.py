@@ -41,6 +41,26 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             saved = cast(quota_alert.StoredState, json.loads(live_layout.read_text()))
             self.assertNotIn("closed_family_changes", saved)
 
+    def test_marker_with_private_quota_state_and_login_home_preserves_live_refresh(self) -> None:
+        state_dir = self.root / "private-state"
+        state_path = state_dir / "quota_alert.json"
+        login = SimpleNamespace(pw_dir=str(self.root))
+        with (support.manual_quota_role(support.manual_role_name("unit")),
+              mock.patch.dict(os.environ, {"HOME": str(self.root), "XDG_STATE_HOME": str(state_dir)}),
+              mock.patch.object(pwd, "getpwuid", return_value=login),
+              mock.patch.object(quota_alert, "STATE", state_path)):
+            self.assertEqual(quota_state.state_path(), state_path)
+            _ = self.alert([self.note("codex1.md", "active", "0")], self.now)
+            lines = self.block([self.note("codex1.md", "active", "0")], self.now)
+            self.assertTrue(any(line.startswith("switched to claude") for line in lines), lines)
+            self.assertEqual(self.assignments()["direct"], "claude")
+            _ = self.refresh([self.note("codex1.md", "active", "100")], "natedev",
+                             self.now + timedelta(minutes=3))
+            self.assertEqual(self.assignments()["direct"], "codex")
+            self.assertEqual([row["kind"] for row in self.routing_entries()], ["routed to claude", "routed back"])
+            saved = cast(quota_alert.StoredState, json.loads(state_path.read_text()))
+            self.assertNotIn("closed_family_changes", saved)
+
     def test_manual_refresh_reports_allowance_and_closes_legacy_state_silently(self) -> None:
         note = self.note("codex1.md", "active", "80")
         owner = self.alert_readings([note], self.now).selected_account

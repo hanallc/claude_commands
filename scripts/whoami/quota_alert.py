@@ -95,12 +95,15 @@ QUOTA_TEST_ROLE = "QUOTA_TEST_ROLE"
 
 
 def quota_test_role() -> str:
-    """Return the test role only when the quota state is private."""
+    """Return the test role only when HOME and the quota state are private."""
     name = os.environ.get(QUOTA_TEST_ROLE, "")
     if not development_roles.is_test_role(name):
         return ""
     try:
-        live_state = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/quota_alert.json"
+        login_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        if Path.home().resolve() == login_home:
+            return ""
+        live_state = login_home / ".local/state/quota_alert.json"
         if quota_state.state_path().resolve() == live_state.resolve():
             return ""
     except (KeyError, OSError, RuntimeError):
