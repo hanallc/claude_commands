@@ -64,6 +64,10 @@ class CheckpointDocGateTests(unittest.TestCase):
         _ = shutil.copytree(self.seed, self.repo)
         home = self.root / "home"
         home.mkdir()
+        # Folder removal requires readable build folder rules.
+        config = self.root / "config"
+        config.mkdir()
+        _ = shutil.copyfile(HOOK.parents[2] / "config/build_folders.conf", config / "build_folders.conf")
         self.records = home / ".local/state/verify/doc_pass"
         self.records.mkdir(parents=True)
         self.environment = {
@@ -72,7 +76,9 @@ class CheckpointDocGateTests(unittest.TestCase):
         }
         # The gate turns bytecode writes off; the hook starts write to the module folder.
         self.environment.update({"HOME": str(home), "PYTHONPYCACHEPREFIX": BYTECODE.name, "PYTHONDONTWRITEBYTECODE": "",
+                                 "CONF_DIR": str(config),
                                  "XDG_STATE_HOME": str(self.root / "xdg-state"),
+                                 "TMPDIR": tempfile.mkdtemp(dir=self.root),
                                  "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                                  **NO_DETACHED_MAINTENANCE})
 
@@ -204,6 +210,33 @@ class CheckpointDocGateTests(unittest.TestCase):
         before = (self.repo / ".git/index").read_bytes()
         self.assert_allowed(CHECKPOINT, subprocess_cli=True)
         self.assertEqual((self.repo / ".git/index").read_bytes(), before)
+
+    def test_the_next_decision_recovers_a_stopped_decisions_folder(self) -> None:
+        _ = self.record()
+        payload = json.dumps({"tool_name": "Bash", "cwd": str(self.repo), "tool_input": {"command": CHECKPOINT}})
+        stop_after_claim = """\
+import os
+import runpy
+import sys
+from scripts.hooks import checkpoint_gate
+
+git = checkpoint_gate.git
+def stop_at_index(directory, *arguments):
+    if arguments == ("rev-parse", "--git-path", "index"):
+        os._exit(42)
+    return git(directory, *arguments)
+
+checkpoint_gate.git = stop_at_index
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+        stopped = subprocess.run([sys.executable, "-c", stop_after_claim, str(HOOK)], input=payload,
+                                 env=self.environment, capture_output=True, text=True, check=False,
+                                 timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(stopped.returncode, 42, stopped.stdout + stopped.stderr)
+        temporary = Path(self.environment["TMPDIR"])
+        self.assertTrue((temporary / "checkpoint-doc").is_dir())
+        self.assert_allowed(CHECKPOINT)
+        self.assertEqual(list(temporary.iterdir()), [])
 
     def test_staged_subset_requires_its_tree_instead_of_the_whole_working_tree(self) -> None:
         staged_tree = self.git("write-tree")

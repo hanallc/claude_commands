@@ -2147,6 +2147,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             for size in ('m7a.8xlarge', 'm7a.4xlarge') for zone in ('a', 'b', 'us-west-2a', 'us-west-2b')]
         self.deployment['regions'] = [{**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'ami-' + suffix,
             'template': 'template-' + suffix} for region, suffix in (('us-east-2', 'home'), ('us-west-2', 'west'))]
+        ledger.rows(self.deployment, 'regions')[0]['cpu_image'] = 'ami-cpu-home'
+        self.deployment['cpu_gate_packages'] = list(cloud_gate.settings().words('packages'))
+        cloud_gate.save(self.state / 'gate-deployment.json', self.deployment)
         self.fake.refusals = ['InsufficientInstanceCapacity'] * 4
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
             self.settings, self.folder / 'reservation', clock=lambda: self.now, pause=self.advance)
@@ -2156,6 +2159,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual([command[command.index('--region') + 1] for command in launches], ['us-east-2'] * 4 + ['us-west-2'])
         self.assertEqual([row['InstanceType'] for row in self.fake.launches],
                          ['m7a.8xlarge'] * 2 + ['m7a.4xlarge'] * 2 + ['m7a.8xlarge'])
+        self.assertEqual([row['ImageId'] for row in self.fake.launches], ['ami-cpu-home'] * 4 + ['ami-west'])
+        for row in self.fake.launches[:-1]:
+            self.assertIn('/etc/gate-tools/profile/bin', ledger.text(row, 'UserData'))
+            self.assertNotIn('nix-command flakes', ledger.text(row, 'UserData'))
+        self.assertIn('#git', ledger.text(self.fake.launches[-1], 'UserData'))
         later = [command for command in self.fake.commands if 'terminate-instances' in command or 'describe-instances' in command]
         self.assertTrue(all(command[command.index('--region') + 1] == 'us-west-2' for command in later))
         transfers = [command for command in self.fake.commands if 's3api' in command]

@@ -59,7 +59,7 @@ INLINE_TEMPLATE_LIMIT = 51_200
 CHANGE_SET_ABSENT = ('ChangeSetNotFound', 'ChangeSetNotFoundException')
 PLAN_ERRORS = (KeyError, OSError, TypeError, ValueError, AwsUnavailable, subprocess.SubprocessError)
 CHANGE_SET_FINISHED = ('CREATE_COMPLETE', 'FAILED', 'DELETE_COMPLETE', 'DELETE_FAILED')
-GATE_SCALER_POLICY_IDS = ('GateScalerPolicy', 'GateGpuTrialScalerPolicy')
+GATE_SCALER_POLICY_IDS = ('GateScalerPolicy', 'GateGpuTrialScalerPolicy', 'GateImageReadScalerPolicy')
 
 # The installed CLI model predates PolicyExclusionList. Add its documented ARN variant.
 IAM_POLICY_EXCLUSION_MODEL = {'merge': {'shapes': {
@@ -426,7 +426,9 @@ class PlanRun:
         refs['GateBucket'] = bucket
         for key, definition in ledger.mapping(template['Parameters']).items():
             if ledger.mapping(definition).get('Type') == 'CommaDelimitedList':
-                refs[key] = [item.strip() for item in parameters.get(key, '').split(',') if item.strip()]
+                items = [item.strip() for item in parameters.get(key, '').split(',')]
+                # An empty region name matches no request and keeps the IAM condition nonempty.
+                refs[key] = items if key == 'GateImageReadRegions' else list(filter(None, items))
         attributes = {'GateBucket.Arn': self.s3(bucket), 'GateProfile.Arn': profile, 'GateRole.Arn': role}
         conditions = {'GateHasRegionImages': bool(refs['GateRegionImages'])}
         documents: list[str] = []

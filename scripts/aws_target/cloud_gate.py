@@ -1488,12 +1488,14 @@ class GateWorker:
             if variant.instance_type in unauthorized or variant.region in unreachable or pool in refused_pools:
                 continue
             regional = regional_rows[variant.region]
+            cpu_image = (regional.get('cpu_image') if not paired
+                         and deployment.get('cpu_gate_packages') == list(values.words('packages')) else None)
             size = variant.instance_type
             subnet = {'id': variant.subnet_id, 'zone': variant.zone}
             self.box_region = ledger.text(regional, 'region')
             zone = variant.zone
             tools: tuple[str, ...] = ()
-            if private_source:
+            if private_source and not cpu_image:
                 source = gate_source.deployment_source(deployment)
                 if not isinstance(source, gate_source.CurrentFilesSource):
                     raise gate_source.GateToolsUnavailable('GateToolsUnavailable: the saved deployment has no gate tool paths')
@@ -1542,6 +1544,8 @@ class GateWorker:
                 links['source'] = url('GET', ledger.text(request, 'source_key'))
             if request.get('task') == 'paired':
                 links['paired'] = 'true'
+            if cpu_image:
+                links['image_tools'] = 'true'
             if (folder / 'module_seconds.json').is_file():
                 links['module_seconds'] = url('GET', 'requests/' + ledger.text(request, 'attempt') + '.module_seconds.json')
             policy = read_settings(self.settings_path)
@@ -1561,7 +1565,9 @@ class GateWorker:
                 'TagSpecifications': [{'ResourceType': kind, 'Tags': tags} for kind in ('instance', 'volume')],
                 'UserData': gate_box.user_data({**links, 'instance_type': size}, ledger.text(deployment, 'revision'), lifetime,
                           settings().number('log_push_s'), float(str(request['module_time_limit_s'])), tool_paths=tools)}
-            if regional.get('image'):
+            if cpu_image:
+                arguments['ImageId'] = ledger.text(regional, 'cpu_image')
+            elif regional.get('image'):
                 arguments['ImageId'] = ledger.text(regional, 'image')
             launch = {**saved_order, 'variant': offset, 'region': self.box_region, 'zone': zone, 'gate_time_limit_s': seconds,
                       'gate_time_limit_factor': factor, 'source_commit': links['commit'], 'source_tree': links['tree'],
@@ -1581,7 +1587,16 @@ class GateWorker:
                             cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress(
                                 'requesting', self.size_vcpus, 0, self.clock(), stage='launch'))
                             self.publish_use()
-                        with self._launch_access(request, deployment):
+                        access = (gate_source.source_write_access(self.book.directory, ledger.text(deployment, 'deployment_id'))
+                                  if cpu_image else self._launch_access(request, deployment))
+                        with access:
+                            if cpu_image:
+                                live = read(self.book.directory / 'gate-deployment.json')
+                                if not any(row.get('region') == self.box_region and row.get('cpu_image') == cpu_image
+                                           for row in ledger.rows(live, 'regions')):
+                                    if not earlier_call_may_have_launched:
+                                        self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                                    return CloudDeclined('The CPU gate image changed. Submit the gate again.', 'aws_closed')
                             permission = self.launch_switch(request)
                             if isinstance(permission, CloudDeclined):
                                 if not earlier_call_may_have_launched:
