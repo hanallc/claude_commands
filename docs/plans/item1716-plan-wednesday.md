@@ -115,39 +115,22 @@ The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, 
 
 ### Phase 2 — Repair the Phase 1 checkpoint gate failures  · status: done
 
-**Depends on:** Phase 1
+#### As-built
 
-The affected gate on the Phase 1 join commit `d183e2ebd3` failed in four modules. Each failure comes from a Phase 1 change.
-
-#### Work Order
-
-**Goal:** Make the affected gate pass on the Phase 1 work without a change to Phase 1 behavior.
-
-**Spec:**
-
-1. Phase 1 changed the `MODELS_LAUNCH_CONFIGURATION` encoding to carry `cli.conf` and the frozen-catalog flag (`_encoded` and `_decoded` in `scripts/lib/models_registry.py`). `inherited_registry_text` at `scripts/direct/pass_record.py:268` still accepts only `[path, text]`. So `config_digest` returns empty text for every worker launch. Decode the current encoding with one decoder shared with `models_registry`. Keep `pass_record` free of a `models_registry` import on the inherited path; put the shared decoder in `scripts/lib/operation_environment.py` if needed. Refuse an unknown shape as today.
-2. `scripts/agents/test_restart.py:613` expects the old `[path, text]` snapshot value. Build the expected value with the public snapshot API, for example `models_registry.launch_configuration(...).environment({})`. Keep the `CLAUDE_CONFIG_DIR` and plugin-directory checks.
-3. `scripts/direct/test_progress_history.py:217` builds `LaunchModelConfiguration(registry, original, ())` positionally. Build it with the current fields so the inherited case encodes a real snapshot. Require the digest of the inherited text in both subtests.
-4. `test_stopped_claude_switch_recovers_fallback_and_journals_once` at `scripts/whoami/test_quota_alert.py:1193` reads live configuration (`scripts/lib/test_live_state_tests.py:820`). Give it a private configuration fixture. Do not add it to `KEPT_PLACES`.
-5. `scripts/lib/models_registry.py:34` imports `scripts.production.staff` under `TYPE_CHECKING` and at the owner resolvers. Add this accessor to `docs/as-built/staff-accessors.md` in the form `scripts/production/test_staff_accessors.py` requires.
+- `decode_model_configuration(encoded)` in `scripts/lib/operation_environment.py` is the one decoder of `MODELS_LAUNCH_CONFIGURATION`. It returns `ModelOperationSnapshot(path, text, cli, frozen_catalog)`. It accepts the current four-part shapes and the legacy `[path, text]` shape, and raises `ValueError("invalid model configuration; start a new operation")` for any other shape.
+- `CliConfiguration` and `UncapturedCliConfiguration` live in `operation_environment`; `models_registry` re-exports them and decodes snapshots only through the shared decoder. The encoding is unchanged.
+- `inherited_registry_text` in `scripts/direct/pass_record.py` returns the decoded text, so `config_digest` records the inherited snapshot for each worker launch. `pass_record` does not import `models_registry`.
+- The restart, progress-history and quota-alert tests build expected snapshots through `models_registry.launch_configuration(...).environment({})` and use private registry fixtures, not live configuration.
 
 **Files:**
+- `scripts/lib/operation_environment.py` — the shared snapshot decoder and its tuple types.
+- `scripts/lib/models_registry.py` — encoder side; re-exports the CLI configuration types.
+- `scripts/direct/pass_record.py` — inherited snapshot text for the configuration digest.
+- `docs/as-built/staff-accessors.md` — lists `scripts/lib/models_registry.py` as a staff reader.
 
-- `scripts/direct/pass_record.py` — fix owns the inherited snapshot decoder.
-- `scripts/lib/operation_environment.py` — fix owns the shared snapshot decoder if it moves here.
-- `scripts/lib/models_registry.py` — fix owns the encoder side of the shared decoder only.
-- `scripts/direct/test_progress_history.py` — fix owns the inherited digest case.
-- `scripts/agents/test_restart.py` — fix owns the restart snapshot expectation.
-- `scripts/whoami/test_quota_alert.py` — fix owns the private configuration for the switch recovery test.
-- `docs/as-built/staff-accessors.md` — fix owns the accessor inventory row.
+**Binds later work:** A new snapshot shape needs a branch in `decode_model_configuration`; shell children receive the same variable from `scripts/agents/models_config.sh` and `scripts/direct/assign.py`.
 
-**Workers:** 1 writer
-
-- `fix` — hub: `scripts/direct/pass_record.py`. Own every file above.
-
-**Constraints from prior phases:** Phase 1 snapshot readers call `_decoded` in `scripts/lib/models_registry.py`. Shell children receive the same variable from `scripts/agents/models_config.sh:56` and `scripts/direct/assign.py:537–549`. Do not change the encoding.
-
-**Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.direct.test_progress_history scripts.agents.test_restart scripts.lib.test_live_state_tests scripts.production.test_staff_accessors scripts.whoami.test_quota_alert scripts.lib.test_models_registry`. Then run the affected gate on the joined commit.
+**Gotchas:** A test that builds `LaunchModelConfiguration` positionally or compares a raw `[path, text]` value breaks at each encoding change; build expected values through the public snapshot API.
 
 ### Phase 3 — Resolve native starts, clones and pane publication  · status: todo
 
