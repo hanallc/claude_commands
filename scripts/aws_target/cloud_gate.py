@@ -3377,6 +3377,8 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
             and run.passed and not (run.tests_reused or request.get(LOST_BOXES))
             and all(execution.outcome is ModuleOutcome.PASSED for execution in run.executions)):
         record['reason'] = gate_record.DAILY_AUDIT_REASON
+    elif record.get('reason') == gate_record.DAILY_AUDIT_REASON:
+        _ = record.pop('reason')
     import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})
     log = (folder / 'gate.log').read_text()
     print(log, end='', flush=True)

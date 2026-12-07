@@ -7291,10 +7291,12 @@ print('200', end='')
             self.assertNotIn('record_used_reads', request)
 
     def import_audit_result(self, request: dict[str, object], jobs: tuple[gate.GateJobResult, ...], started: float, *,
-                            executions: tuple[gate.GateJobResult, ...] = ()) -> None:
+                            executions: tuple[gate.GateJobResult, ...] = (), guest_reason: str | None = None) -> None:
         attempt, commit, tree = (ledger.text(request, key) for key in ('attempt', 'commit', 'tree'))
         run = gate.GateRun(jobs, 1, 1, executions=executions or jobs)
         record = gate_box.completion_record(run, attempt, commit, tree, 'fixture-guest', started, started + 1, 'gate')
+        if guest_reason is not None:
+            record['reason'] = guest_reason
         row: dict[str, object] = {'attempt': attempt, 'commit': commit, 'tree': tree, 'host': 'fixture-guest',
                                  'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run), 'record': record}
         folder = self.root / attempt
@@ -7372,7 +7374,8 @@ print('200', end='')
             tests_only = cloud_gate.prepare_request(self.repo, self.root / 'tests-only', gate.SuiteMode.GATE, 1800,
                                                     gate_job=StepJob('test-all'))
             self.assertNotIn('daily_audit', tests_only)
-            self.import_audit_result({**tests_only, 'daily_audit': True}, jobs, started)
+            self.import_audit_result({**tests_only, 'daily_audit': True}, jobs, started,
+                                     guest_reason=gate_record.DAILY_AUDIT_REASON)
             self.assertTrue(gate.used_reads_due(), 'A tests-only run completed the audit.')
 
             original = path.read_bytes()
