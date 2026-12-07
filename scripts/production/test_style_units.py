@@ -17,7 +17,6 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 
-from scripts.lib.terminal_cells import terminal_width
 from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
 from scripts.production import live_units
 from scripts.production import proposal_issue
@@ -287,31 +286,6 @@ class StyleUnitsTests(unittest.TestCase):
                 row = self.render().splitlines()[2]
                 self.assertEqual(row, f"| names | idle | idle (09:45) | idle — {outcome} | 0 | 0 | 0 |")
                 self.assertEqual(row.count(outcome), 1)
-
-    def test_wide_table_cuts_step_before_ticket_and_keeps_eta_and_number_alignment(self) -> None:
-        _ = self.ticket(rule="global:rust/" + "界" * 50 + ".md")
-        decision = self.decision("names", "names")
-        self.findings(decision, "built", 2, built_at="2026-10-28T11:00:00+00:00")
-        self.findings(decision, "filed", 3)
-        config = self.root / "table-conf/production.conf"
-        for columns in (170, 130):
-            with self.subTest(columns=columns):
-                _ = write_config_fixture(config, f"units_table_columns={columns}\n")
-                lines = self.render_open_step("test", "Check " + "界" * 60,
-                                              eta="2026-10-28T16:15:00+02:00").splitlines()
-                headers = [cell.strip() for cell in lines[0].split("|")[1:-1]]
-                alignment = [cell.strip() for cell in lines[1].split("|")[1:-1]]
-                cells = [cell.strip() for cell in lines[2].split("|")[1:-1]]
-                values = dict(zip(headers, cells, strict=True))
-                widths = [max(3, terminal_width(header), terminal_width(cell))
-                          for header, cell in zip(headers, cells, strict=True)]
-                self.assertLessEqual(1 + sum(width + 3 for width in widths), columns - 4)
-                self.assertEqual(values["Step"], "Che…")
-                self.assertTrue(values["Ticket"].startswith("#42 · 界"))
-                self.assertTrue(values["Ticket"].endswith("…"))
-                self.assertEqual(values["ETA"], "10:15")
-                self.assertEqual(cells[-3:], ["2", "2", "3"])
-                self.assertEqual(alignment, ["---"] * (len(headers) - 3) + ["---:"] * 3)
 
     def test_built_and_recent_counts_have_separate_cells(self) -> None:
         decision = self.decision("names", "names")

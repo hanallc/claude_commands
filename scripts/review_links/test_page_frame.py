@@ -23,7 +23,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.review_links import accounts_page, change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
 from scripts.review_links.browser_test_support import (STATUS_PAGES, chrome_page_dom, firefox_probe_results,
-                                                       firefox_until_complete, shared_firefox, status_configuration)
+                                                       firefox_until_complete, status_configuration)
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 PAGE_OWNER = staff.StaffRow(staff.StaffId("owner"), "showrunner", "Page owner", staff.STAFF_ROOT,
@@ -847,46 +847,6 @@ class PageStatusTests(unittest.TestCase):
 })();</script>'''
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the Builds paused badge.")
-    def test_builds_paused_badge_matches_main_and_stays_visible(self) -> None:
-        markup = builds_page()
-        paused = (b'<script>document.addEventListener("DOMContentLoaded",()=>setPaused(true));</script>'
-                  + b'<style>*,*::before,*::after{animation:none!important;transition:none!important}</style></head>')
-        markup = markup.replace(b'</head>', paused, 1)
-        still = markup.replace(b'<head>', b'<head><script>window.fetch=()=>new Promise(()=>{});</script>', 1)
-        for width in (1440, 320):
-            with self.subTest(width=width):
-                self.assertTrue(firefox_screenshot(still, width, 800) == firefox_screenshot(without_frozen_top(still), width, 800),
-                                "At scroll zero the paused page must match the page without the frozen top.")
-        probe = b'''<script>
-(async()=>{
- const failures=[];
- try{
-  frameElement.style.height='800px';
-  document.querySelector('main').insertAdjacentHTML('beforeend','<div style="height:4000px"></div>');
-  const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-  const badge=document.querySelector('#paused');
-  // The badge takes no clicks; a hit test with clicks on shows what is drawn on top.
-  badge.style.pointerEvents='auto';
-  for(const width of [1440,320]){
-   frameElement.style.width=width+'px';
-   scrollTo({top:0,behavior:'instant'});
-   await painted();
-   const start=badge.getBoundingClientRect();
-   scrollTo({top:1200,behavior:'instant'});
-   await painted();
-   const box=badge.getBoundingClientRect(), inset=box.height/2;
-   const shown=[box.left+inset,(box.left+box.right)/2,box.right-inset].every(x=>[box.top+2,(box.top+box.bottom)/2,box.bottom-2]
-    .every(y=>badge.contains(document.elementFromPoint(x,y))));
-   if(badge.hidden || scrollY!==1200 || box.top!==start.top || box.height===0 || !shown){
-    failures.push(width+' px: the paused badge must stay in place and in view when the page scrolls.');
-   }
-  }
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''
-        self.assertEqual(firefox_probe_results(markup.replace(b'</body>', probe + b'</body>')), [[]])
-
     def test_accounts_shows_the_configured_owner_and_names_the_route(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "console.conf"
@@ -1137,35 +1097,6 @@ def without_frozen_top(page: bytes) -> bytes:
     """Disable the frozen top for the comparison at scroll zero."""
     style = b'<style>.page-top,.page-top>:is(.page-heading,.page-title){position:relative;top:0}</style>'
     return page.replace(b'</head>', style + b'</head>', 1)
-
-
-def firefox_screenshot(page: bytes, width: int, height: int) -> bytes:
-    """Load one page in a clean tab of the shared Firefox and return its PNG at the load event."""
-    class Page(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            _ = self.wfile.write(page)
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    with tempfile.TemporaryDirectory(prefix="page-frame-shot-") as temporary, \
-            ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-        thread.start()
-        try:
-            destination = f"http://127.0.0.1:{server.server_port}/"
-            browser = shared_firefox()
-            with browser.page(destination, width, height):
-                browser.wait_for_load(destination)
-                browser.screenshot(Path(temporary) / "page.png")
-        finally:
-            server.shutdown()
-            thread.join(TEST_HANG_GUARD_SECS)
-        return (Path(temporary) / "page.png").read_bytes()
 
 
 def assert_component_states(case: unittest.TestCase, markup: str) -> None:

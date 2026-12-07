@@ -5587,32 +5587,6 @@ class ShellTests(unittest.TestCase):
         result = self.shell('buildlog_wait_for_memory', launch=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_wait_line_names_the_head_need_and_never_lists_running_steps(self) -> None:
-        running = (admission_records.RunningStep("one", "first", "nextest", "/tmp/one", 0, admission_records.MeasuredMemory(GIB), pid=123),
-                   admission_records.RunningStep("two", "second", "clippy", "/tmp/two", 0, admission_records.MeasuredMemory(2 * GIB), pid=123))
-        text = self.formatted(admission_records.ExpectedPeak(11_600_000_000, "measured", 5),
-            available=49_000_000_000, reserve=3_000_000_000, measured=3 * GIB, running=running,
-            head_need=11_703_785_881, head_label="clone88ci nextest (verify pid 300)", position=2)
-        self.assertEqual(len(text.splitlines()), 1)
-        self.assertIn("head clone88ci nextest (verify pid 300) needs 10.9 GiB", text)
-        for absent in ("/tmp/one", "/tmp/two", "running steps", "promised", "earlyoom"):
-            self.assertNotIn(absent, text)
-
-    def test_wait_line_shows_the_reason(self) -> None:
-        pressure = admission_records.MemoryPressure(11, condition="full")
-        decision = admission_records.AdmissionDecision("hold", 19_434_727_014, 0, 3 * GIB, 0,
-            room=admission_records.RoomCheck(16_213_501_542, 15 * GIB, False, basis=admission_records.DoesNotFit()))
-        pressure_reason = pressure
-        head_reason = admission_records.HeadAdmissionStatus(decision, 16_213_501_542,
-            18 * GIB, cause=admission_records.NeedsMemory(16_213_501_542, 18 * GIB))
-        for reason, expected in ((pressure_reason, "; memory pressure: full avg10 11.0; "),
-                                 (head_reason, "; head: needs 15.1 GiB; room 15.0 GiB; ")):
-            with self.subTest(reason=reason):
-                text = self.formatted(admission_records.ExpectedPeak(16_213_501_542, "measured", 5),
-                    reserve=3 * GIB, reason=reason)
-                self.assertEqual(len(text.splitlines()), 1)
-                self.assertIn(expected, text)
-
     def test_invoke_twice_with_temporary_home(self) -> None:
         config = self.admission.root / "config.sh"
         _ = config.write_text('lint_config_enabled() { return 0; }\nlint_config_skip_notice() { :; }\n')

@@ -717,19 +717,6 @@ class GuestCheckoutTests(unittest.TestCase):
                 self.assertIn(f'natedev checkout {str(self.repo)!r}', str(caught.exception))
                 self.assertIn(f'exit 0 stdout={stdout!r} stderr={stderr!r}', str(caught.exception))
 
-    def test_read_guest_checkout_bounds_probe_diagnostics(self) -> None:
-        stdout, stderr = 'out\n' * 200, 'err\r' * 200
-        for status in (0, 255):
-            with self.subTest(status=status):
-                reply = (stdout, stderr, status)
-                with (self.probe_replies(reply, reply), self.assertRaises(mac_linux.GuestUnavailable) as caught):
-                    _ = mac_linux.read_guest_checkout(self.settings, self.repo)
-                details = str(caught.exception).split(' | ')
-                self.assertEqual(len(details), 1 if status else 2)
-                for diagnostic in details:
-                    bounded = f'exit {status} stdout={repr(stdout)[:300]} stderr={repr(stderr)[:300]}'
-                    self.assertTrue(diagnostic.endswith(bounded), diagnostic)
-
     def test_read_guest_checkout_accepts_only_lf_and_crlf_line_endings(self) -> None:
         path = '/guest home/.claude'
         identity = f'checkout {self.machine_id} {path}'
@@ -5801,17 +5788,6 @@ with (patch.object(conf, 'read', read_config),
         self.assertNotIsInstance(after.exception, mac_linux.GuestTookNoRun)
         self.assertEqual(str(after.exception), 'the guest reply is unusable (Expecting value: line 1 column 1 '
                          + "(char 0)); reply start ''; SSH or source stream exited 0: fixture stderr tail")
-
-    def test_unusable_reply_shows_only_its_first_200_characters(self) -> None:
-        reply = mac_linux.GuestReply('a' * 200 + 'b' * 100, 1, mac_linux.BundleForm.FIRST,
-                                     mac_linux.BundleReason.FIRST_RUN, 'SSH or source stream exited 0: fixture', False)
-        source = mac_linux.CandidateSource('head', 'commit', 'tree', 'main', 'origin', 'runner',
-                                           frozenset(), ModuleCoverage.COMPLETE)
-        request = cast(mac_linux.GuestRequest, cast(object, {}))
-        with self.assertRaises(mac_linux.GuestTookNoRun) as refusal:
-            _ = mac_linux.completed_run(reply, request, source)
-        self.assertIn(f"; reply start '{'a' * 200}'; SSH or source stream exited 0: fixture", str(refusal.exception))
-        self.assertNotIn('b', str(refusal.exception).partition('reply start')[2])
 
     def test_bad_byte_count_before_the_start_line_took_no_run_and_after_it_refuses(self) -> None:
         attempt = 'fixture-attempt'

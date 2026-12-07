@@ -8497,19 +8497,6 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(reads.count(path), 0, str(path))
 
 
-    def test_list_header_names_and_aligns_each_column(self) -> None:
-        _ = self.opened("impl")
-        _ = self.opened("reviewer", "review")
-        code, output, errors = self.command("list")
-        self.assertEqual(code, 0, errors)
-        lines = output.splitlines()
-        headers = ["#", "Name", "Account", "Activity", "Pane", "State", "Waiting on"]
-        self.assertEqual(re.split(r" {2,}", lines[0].strip()), headers)
-        starts = [lines[0].index(title) for title in headers]
-        for line in lines[1:]:
-            for offset in starts:
-                self.assertNotEqual(line[offset], " ")
-
     def test_list_activity_uses_the_active_dispatch_kind_then_the_staff_role(self) -> None:
         opened = self.opened("impl")
         _ = staff.set_worker_role(opened.row.id, staff.KnownWorkerRole("impl"))

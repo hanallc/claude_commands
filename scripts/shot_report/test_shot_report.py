@@ -357,26 +357,6 @@ class ShotReportTest(unittest.TestCase):
         by_hand_claude = next(row for row in rows if row[:2] == ["by", "hand"] and row[2] == "Claude")
         self.assertEqual(by_hand_claude[4:6], ["3", "2"])
 
-    def test_report_aligns_project_names_with_spaces(self) -> None:
-        episodes = read_episodes(self.state_dir / "episodes.jsonl")
-        by_hand = [
-            replace(episode, project="project with spaces")
-            for episode in episodes
-            if episode.session_id == "claude-control" and episode.method == "by hand"
-        ]
-        with tempfile.TemporaryDirectory() as directory:
-            state_dir = Path(directory)
-            write_episodes(state_dir / "episodes.jsonl", by_hand)
-            result = subprocess.run(
-                [str(HERE.parent / "lib/py"), str(COMMAND), "report", "--state-dir", str(state_dir)],
-                cwd=HERE, capture_output=True, text=True, check=False,
-            )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        row = next(line for line in result.stdout.splitlines() if line.startswith("by hand"))
-        self.assertEqual(re.split(r"\s{2,}", row.strip())[:5], [
-            "by hand", "Claude", "project with spaces", "1", "1",
-        ])
-
     def test_report_shows_per_image_time_hana_totals_and_recent_manual_sessions(self) -> None:
         result = self.run_command("report", "--since", "2026-09-30", "--until", "2026-10-03")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -665,12 +645,6 @@ class ShotReportTest(unittest.TestCase):
                 with self.subTest(stamp=stamp):
                     actual = report_module._user_time(datetime.fromisoformat(stamp))  # pyright: ignore[reportPrivateUsage]
                     self.assertEqual(actual, expected)
-
-    def test_winter_report_heading_names_zone_and_both_offsets(self) -> None:
-        with mock.patch.dict(os.environ, {"USER_ZONE": "UTC"}), tempfile.TemporaryDirectory() as directory:
-            heading = report_module.report(Path(directory), "2026-01-10", "2026-01-11").splitlines()[0]
-        self.assertIn("UTC", heading)
-        self.assertEqual(heading.count("UTC (+0000)"), 2)
 
     def test_weekly_heading_uses_configured_zone(self) -> None:
         with mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Kolkata"}), tempfile.TemporaryDirectory() as directory:

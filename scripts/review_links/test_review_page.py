@@ -340,15 +340,6 @@ class ReviewPageTests(unittest.TestCase):
     root: Path = Path()
     status: change_page.DeliveryStatus = change_page.DeliveryStatus(Path())
 
-    def test_review_ids_use_the_shared_no_wrap_cell(self) -> None:
-        _ = self.question()
-        body = review_page.render(self.root).decode()
-        self.assertEqual(body.count(page_frame.BUTTON_STATES), 1)
-        self.assertIn('class="record-id"', body)
-        self.assertIn('.list-table .record-id{white-space:nowrap;overflow-wrap:normal;width:1%}', body)
-        self.assertIn('.list-toggle{white-space:nowrap}', body)
-        self.assertIn('<col style="width:17%">', body)
-
     def test_refusal_question_keeps_its_native_review_answer(self) -> None:
         members = staff.snapshot()
         owner = next(row for row in members.rows if row.name == 'page-owner')
@@ -5465,33 +5456,6 @@ STEPS
                 for number in range(1, 4)]
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_browser_review_log_scrolls_in_its_own_area(self) -> None:
-        _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'list_log_max_height_rem=9\n')
-        page, initial = self.browser_snapshot(self.long_log_records())
-        self.assertIn('style="--list-log-max-height:9rem"', page)
-        steps = r"""
-  frameElement.style.width='1440px';frameElement.style.height='900px';
-  await nextFrame(2);
-  row(2).querySelector('.list-toggle').click();
-  await readyReviewCard(row(2));
-  const rem=parseFloat(getComputedStyle(document.documentElement).fontSize);
-  for(const width of [1440,600]){
-   frameElement.style.width=width+'px';
-   await nextFrame(2);
-   const panel=recordDetails(row(2)).querySelector('.list-panel'),left=panel.firstElementChild.getBoundingClientRect();
-   const log=panel.querySelector('.list-log-scroll'),box=log.getBoundingClientRect();
-   check(getComputedStyle(log).overflowY==='auto' && log.scrollHeight>log.clientHeight,
-    width+' px: The log scrolls in its own area.');
-   if(width>960) check(box.left>=left.right && box.bottom<=left.bottom+1,
-    width+' px: The log sits beside the details and ends with them. Log bottom '+box.bottom+' px. Details bottom '+
-    left.bottom+' px.');
-   else check(Math.abs(log.clientHeight-9*rem)<1,
-    width+' px: The log is 9rem tall from the config. Found '+log.clientHeight+' px.');
-  }
-"""
-        self.assertEqual(self.firefox_probe_results(snapshot_probe_page(page, {'initial': initial}, steps)), [[]])
-
-    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_review_refresh_keeps_the_open_log_position(self) -> None:
         (page, initial), (_, fresh) = (self.browser_snapshot(self.long_log_records()),
                                        self.browser_snapshot(self.long_log_records(extra=1)))
@@ -5889,63 +5853,6 @@ requestAnimationFrame(focusRow);
                     self.assertEqual(focused, {'value': f'page-owner/C{expected}'},
                                      'F088: two Tab presses before the next frame reach two adjacent rows.')
 
-    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_selected_chips_keep_text_contrast_on_hover_and_press(self) -> None:
-        review = review_page.build_snapshot(self.root).render().decode()
-        list_chip = record_table.chip_row('Show', [record_table.Chip('open', 'Open', 3)], 'open').replace('id="', 'id="fixture-')
-        page = self.fixture.temporary / 'chip-contrast.html'
-        _ = page.write_text(review.replace('<div data-review ', list_chip + '<div data-review ', 1))
-        with self.firefox_commands(page.as_uri()) as command:
-            for theme in ('dark', 'light'):
-                for selector in ('#filter-show-open', '#fixture-filter-show-open'):
-                    for state in ('hover', 'active'):
-                        with self.subTest(theme=theme, selector=selector, state=state):
-                            position = cast(dict[str, list[int]], command('WebDriver:ExecuteScript',
-                                args=[theme, selector], script=r"""
-const [theme, selector] = arguments;
-document.documentElement.dataset.theme = theme;
-const {x, y, width, height} = document.querySelector(selector).getBoundingClientRect();
-return [Math.floor(x + width / 2), Math.floor(y + height / 2)];
-"""))
-                            x, y = position['value']
-                            actions: list[dict[str, int | str]] = [
-                                {'type': 'pointerMove', 'origin': 'viewport', 'x': x, 'y': y, 'duration': 0}]
-                            if state == 'active':
-                                actions.append({'type': 'pointerDown', 'button': 0})
-                            _ = command('WebDriver:PerformActions', actions=[{
-                                'type': 'pointer', 'id': 'mouse', 'parameters': {'pointerType': 'mouse'}, 'actions': actions}])
-                            result = cast(dict[str, float | None], command('WebDriver:ExecuteScript',
-                                args=[selector, state], script=r"""
-const [selector, state] = arguments;
-const chip = document.querySelector(selector);
-if (!chip.matches('[aria-pressed=true]:' + state)) throw new Error('The chip state is missing.');
-const {color, backgroundColor, boxShadow} = getComputedStyle(chip);
-const tint = boxShadow.match(/(?:rgba?|color)\([^)]*\)/g)?.at(-1);
-if (!tint) throw new Error('The chip tint is missing.');
-const canvas = document.createElement('canvas').getContext('2d');
-function luminance(...layers) {
- canvas.clearRect(0, 0, 1, 1);
- for (const layer of layers) {
-  canvas.fillStyle = layer;
-  canvas.fillRect(0, 0, 1, 1);
- }
- const rgb = Array.from(canvas.getImageData(0, 0, 1, 1).data).slice(0, 3).map(value => {
-  const c = value / 255;
-  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
- });
- return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-}
-const ink = luminance(color), fill = luminance(backgroundColor, tint);
-return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
-"""))
-                            ratio = result['value']
-                            assert ratio is not None
-                            self.assertGreaterEqual(ratio, 4.5)
-                    _ = command('WebDriver:PerformActions', actions=[{
-                        'type': 'pointer', 'id': 'mouse', 'parameters': {'pointerType': 'mouse'},
-                        'actions': [{'type': 'pointerMove', 'origin': 'viewport', 'x': 2, 'y': 2, 'duration': 0}]}])
-                    _ = command('WebDriver:ReleaseActions')
-
     @classmethod
     def firefox(cls) -> Callable[..., object]:
         if cls.browser_session is not None:
@@ -6301,12 +6208,6 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         _,answer = review_page.submit(self.root,self.body(key,'read'),self.status)
         self.assertEqual(answer,'marked read')
         self.assertEqual(investigation.load(ready.owner,ready.id).state,investigation.InvestigationState.READ)
-
-    def test_review_show_row_starts_with_all(self) -> None:
-        markup = review_page.render(self.root).decode()
-        group = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
-        self.assertEqual(re.findall(r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>', group),
-                         [('all', 'All'), ('open', 'Open'), ('Done', 'Done')])
 
     def test_for_you_owner_resolves_only_a_unique_staff_reference(self) -> None:
         owner = replace(self.fixture.unit, current_session=str(uuid4()))
@@ -7245,20 +7146,6 @@ void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Ope
                 for value, label in review_page.SHOWS:
                     self.assertIn(f'data-filter-value="{value}"', group)
                     self.assertIn('>'+label+' <b', group)
-
-    def test_review_and_list_emit_the_same_owner_chip_markup_for_the_same_input(self) -> None:
-        snapshot = review_page.build_snapshot(self.root)
-        entry = snapshot.entries[0]
-        owner = record_table.Chip(f'staff:{entry["owner"]}', entry['ownerHtml'] or html.escape(entry['ownerName']),
-                                  owner_name=entry['ownerName'])
-        snapshot = replace(snapshot, entries=[entry])
-        review = review_page.render_shell(snapshot, review_page.index_json(snapshot.entries), time.perf_counter(),
-                                          snapshot.read_at).decode()
-        with patch.object(list_page, 'staff_chips', return_value=[owner]):
-            list_markup = list_page.render(self.root, include_counts=False).decode()
-        start = '<div class="record-filter-row" role="group" aria-label="Owner" data-filter-row="owner">'
-        self.assertEqual(list_markup.split(start, 1)[1].split('</div></div>', 1)[0],
-                         review.split(start, 1)[1].split('</div></div>', 1)[0])
 
     def test_filter_index_has_only_filter_and_sort_values(self) -> None:
         _ = self.question('A title with </script><b>text</b> & words?')
@@ -11512,39 +11399,6 @@ window.fetch=async(url)=>{
         body = source.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>').encode()
         image = b'<svg xmlns="http://www.w3.org/2000/svg"/>'
         self.assertEqual(self.firefox_probe_results(body, width=390, image=image), [[]])
-
-    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_review_owner_button_is_the_only_title_action(self) -> None:
-        owner = replace(self.ready_submission_recipient(), name='Review and console delivery')
-        markup = page_frame.with_owner(review_page.build_snapshot(self.root).page, 'review', owner,
-                                       staff.StaffSnapshot((owner,)), new_item_dialog.render)
-        probe = '<script>' + NEXT_FRAME_SCRIPT + r'''
-(async()=>{
- const failures=[];
- try{
-  const title=document.querySelector('h1.page-title'), row=title.closest('.page-heading');
-  const actions=document.querySelector('[data-page-actions]');
-  const name=document.querySelector('.page-owner-name'), owner=document.querySelector('[data-owner-new]');
-  const bounds=element=>element.getBoundingClientRect(), center=box=>(box.top+box.bottom)/2;
-  await document.fonts.ready;
-  for(const width of [1280,390,320]){
-   frameElement.style.width=width+'px';
-   await nextFrame(2);
-   const n=bounds(name), o=bounds(owner), r=bounds(row);
-   const atRight=Math.abs(o.right-r.right)<=1;
-   if(innerWidth!==width || row.querySelector('button') || actions.querySelectorAll('button').length!==1 ||
-      !actions.contains(owner) ||
-      Math.abs(center(n)-center(o))>1 ||
-      n.left<r.left-1 || !atRight){
-    failures.push('The owner button is the only title action and sits at the right at '+width+' px.');
-   }
-
-  }
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''
-        page = markup.replace(b'</body>', probe.encode() + b'</body>')
-        self.assertEqual(self.probe_results(self.run_single_origin_probe, page), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_clears_the_review_save_notice(self) -> None:

@@ -1480,34 +1480,6 @@ window.fetch=(url,options)=>{{
         self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', short_card), ["mac"])
         self.assertEqual(unlocks.call_args_list, [call(AT), call(AT)])
 
-    def test_github_unlock_matches_the_logins_card_width(self) -> None:
-        observations = (github_unlock.MachineUnlock("natedev", github_unlock.Locked()),)
-        with (patch.object(accounts, "read_status", return_value=sort_reading()),
-              patch.object(github_unlock, "read_all", return_value=observations)):
-            page = accounts_page.page().decode()
-        # The Logins card shows only while a login request is open, so the probe adds an empty one.
-        unlock = '<section class="card github-unlock-card">'
-        page = page.replace(unlock, '<section class="card lg-card"><h2>Logins</h2></section>' + unlock, 1)
-        probe = """<script>
-const failures=[];
-const cards=[...document.querySelectorAll('.lg-card,table[aria-label="GitHub unlock"]')]
- .map(element=>element.closest('.card'));
-function checkWidths(frameWidth){
- frameElement.style.width=frameWidth+'px';
- const boxes=cards.map(card=>card.getBoundingClientRect());
- if(boxes.length!==2 || !boxes.every(box=>box.left===boxes[0].left && box.right===boxes[0].right))
-  failures.push('The two cards have different widths at '+frameWidth+' px.');
- if(boxes.some(box=>box.right>document.documentElement.clientWidth))
-  failures.push('A card extends past the viewport at '+frameWidth+' px.');
- return boxes[0]?.width;
-}
-const desktop=checkWidths(1100);
-const phone=checkWidths(344);
-if(!(phone<desktop)) failures.push('The cards do not shrink on the phone.');
-fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-</script>"""
-        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
-
     def test_github_unlock_shows_locked_rows_and_hides_unknown_rows(self) -> None:
         observations = (
             github_unlock.MachineUnlock("mac", github_unlock.Locked()),

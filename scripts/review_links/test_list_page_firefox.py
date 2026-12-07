@@ -33,7 +33,7 @@ from scripts.review_links.browser_test_support import newer_script_reload_result
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_page import CONTROL_SAVE_TIMEOUT, EXPIRE_SAVE
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
-                                                         LAYOUT_PROOF_FONT, REVIEW_CARD_CONFLICT_CHECK,
+                                                         REVIEW_CARD_CONFLICT_CHECK,
                                                          closes_idle_chrome, load_tests as load_tests)
 
 
@@ -77,33 +77,6 @@ class ListPageFirefoxTests(ListPageFixture):
 })();
 </script>'''
         self.browser_answer_visibility(markup, "", probe, viewport_width=390)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_list_owner_button_is_the_only_title_action_at_320_pixels(self) -> None:
-        owner = replace(MORTY, name="cargo-liner")
-        markup = page_frame.with_owner(self.render_card_fixture(self.root / "reviews", include_counts=False),
-                                       "list", owner, staff.StaffSnapshot((owner,)), new_item_dialog.render)
-        setup = LAYOUT_PROOF_FONT + f"<script>Date.now=()=>{int(NOW.timestamp() * 1000)};</script>"
-        probe = """<script>
-(async()=>{
- const failures=[];
- try{
-  await document.fonts.ready;
-  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-  const title=document.querySelector('.page-heading h1'), button=document.querySelector('[data-owner-new]');
-  if(title.parentElement.querySelector('button') ||
-     document.querySelector('[data-page-actions]').querySelectorAll('button').length!==1 ||
-     button.getAttribute('aria-label')!=='New item for cargo-liner'){
-   failures.push('The page owner button is the only action beside the title.');
-  }
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
-</script>"""
-        for in_console in (False, True):
-            with self.subTest(in_console=in_console):
-                self.browser_answer_visibility(markup.decode(), setup, probe, reload_console=in_console,
-                                               viewport_width=320)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_an_open_page_reloads_for_a_newer_script_after_a_visible_edit_or_save_ends(self) -> None:

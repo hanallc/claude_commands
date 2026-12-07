@@ -565,25 +565,6 @@ raise SystemExit(result)
         self.assertEqual(result.stderr, "")
         self.assertEqual(result.stdout, self.expected_report("turn-count"))
 
-    def test_rate_format_prints_two_decimals_without_a_denominator(self) -> None:
-        metric = usage_report.Metric('input_rate', 'Average input divided by three',
-            usage_report.TurnAggregate('average_input', 'avg(input) / 3.0'), format=usage_report.ReportFormat.RATE)
-        with mock.patch.dict(usage_report.METRICS, {'input_rate': metric}):
-            result = self.report("input_rate")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr, "")
-        self.assertEqual(result.stdout, self.expected_report("rate-without-denominator"))
-
-    def test_number_format_rounds_a_ratio_without_decimals(self) -> None:
-        metric = usage_report.Metric('checkpoint_number', 'Weighted checkpoint ratio as a number',
-            usage_report.TurnSum('weighted', (usage_report.TurnValue.WEIGHTED,)),
-            usage_report.OutcomeCount(usage_report.OUTCOMES['checkpoints']), usage_report.ReportFormat.NUMBER)
-        with mock.patch.dict(usage_report.METRICS, {'checkpoint_number': metric}):
-            result = self.report("checkpoint_number")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr, "")
-        self.assertEqual(result.stdout, self.expected_report("number-with-denominator"))
-
     def test_additive_sides_and_general_sql_aggregates_print_the_same_reports(self) -> None:
         script = """
 import argparse

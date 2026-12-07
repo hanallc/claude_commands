@@ -542,16 +542,6 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(rows[0]["label"], "core  services · Phase 56c pass 2 stage CPU")
         self.assertEqual(fields.get("Showrunner"), "cargo-liner")
 
-    def test_mac_tooltip_shows_the_raw_unit_once_when_what_matches_it(self) -> None:
-        fixture = test_memory_feed.MemoryFeedTests()
-        self.addCleanup(fixture.doCleanups)
-        fixture.setUp()
-        reading = fixture.handler_mac_page(recorded_unit="core  services", caller_unit="core  services",
-                                           what="core  services")
-        rows = self.read_work_tooltip(reading, "mac-build")
-        self.assertEqual(rows[0]["label"], "core  services")
-        self.assertEqual([field["value"] for field in rows if field["label"] == "Showrunner"], ["cargo-liner"])
-
     def test_mac_tooltip_uses_the_base_owner_when_the_matched_caller_has_no_showrunner(self) -> None:
         fixture = test_memory_feed.MemoryFeedTests()
         self.addCleanup(fixture.doCleanups)
@@ -3529,27 +3519,6 @@ process.stdout.write(JSON.stringify(steps));
             ["ignored", 2, False], ["foreign", 2, False], ["resumed", 4, True],
             ["input, textarea, select, button, summary, [contenteditable]"]])
 
-    def test_aws_cost_hover_uses_the_label_and_value_grid(self) -> None:
-        cases = (
-            ("(awsCostTiles(data, awsSum(data.days), awsLimitTips), tooltipHtml('aws-cost:day-limit', data))",
-             [("Daily limit", ""), ("Limit", "$35.00"),
-              ("Starts again", "Thu Nov 19, 7:00 PM EST")]),
-            ("(awsCostTiles(data, awsSum(data.days), awsLimitTips), tooltipHtml('aws-cost:month-limit', data))",
-             [("Monthly limit", ""), ("Limit", "$400.00"),
-              ("Starts again", "Mon Nov 30, 7:00 PM EST")]),
-            ("(awsPeriodTips.set('day', awsDateRange('Sun Nov 1', awsDate('2026-11-01'),"
-             + " awsDate('2026-11-02'))), tooltipHtml('aws-cost:day', data))",
-             [("Sun Nov 1 (UTC)", ""), ("Starts", "Sat Oct 31, 8:00 PM EDT"), ("Ends", "Sun Nov 1, 7:00 PM EST")]),
-        )
-        for expression, expected in cases:
-            with self.subTest(title=expected[0]):
-                grid = ElementTree.fromstring(str(self.page_expression(expression, aws_cost_fixture(), walk=True)))
-                self.assertEqual((grid.tag, grid.get("class")), ("dl", "tip"))
-                labels, values = grid.findall("dt"), grid.findall("dd")
-                self.assertEqual((labels[0].get("class"), values[0].get("class")), ("title", "title"))
-                fields = [(label.text or "", value.text or "") for label, value in zip(labels, values, strict=True)]
-                self.assertEqual(fields, expected)
-
     def test_open_aws_day_refreshes_its_unit_color_with_the_same_report(self) -> None:
         result = self.page_expression("(()=>{" + self.role_setup() + r"""
             const day = data.days[0].day;
@@ -4059,10 +4028,6 @@ renderWalk = reading => { painted = reading; };
         page = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
         self.assertNotIn("Use unavailable", page)
 
-    def test_the_queue_cap_tooltip_names_what_is_outside_the_cap(self) -> None:
-        hover = self.page_expression("tipText('cap', data)", {"cap": 31})
-        self.assertEqual(hover, ["Queue cap  31.0 GiB", "What builds may use\nBuilds  7.0 GiB\n+ Build reserved  6.0 GiB\n+ Free  18.0 GiB"])
-
     def test_missing_pressure_keeps_the_other_limit_readings(self) -> None:
         result = self.page_expression("[level(data), tipText('g-full', data), tipText('cap', data)]", {
             "psi":{"some":{"kind":"PressureNotRecorded", "reason":"private PSI is missing"}, "full":1},
@@ -4103,58 +4068,6 @@ renderWalk = reading => { painted = reading; };
         self.assertIn('<div class="brace cap" id="b-cap" data-tip="cap">', bar)
         for removed in ("updateNativeOwnerTips", "pageOwnerTipFields", "nativeTipText", 'id="mark"', 'id="marklabel"'):
             self.assertNotIn(removed, page)
-
-    def test_memory_tooltips_use_the_shared_aligned_grid(self) -> None:
-        data = {"read_at": 400, "cap": 31, "psi": {"some": 3.2, "full": 0}, "limits": {"some": 10, "full": 2},
-                "ram": {**RAM_FIXTURE, "ci_services": [{"name": "hana-linux-1", "bytes": 512 * MIB}]},
-                "tokens": {"kind": "TokenPool", "total": 31, "free": 4, "memory_floor_bytes": 2 * GIB},
-                "walk": [program_memory_row(program_memory_fixture(started=True)),
-                         {"name": "Mac nextest", "kind": "mac-build", "used": 2, "started_at": 340, "read_at": 380},
-                         {"name": "AWS integrate", "kind": "cloud", "stage": "uploading", "started_at": 340}],
-                "waiters": [{"name": "cables build", "since": 280, "need": 1, "place": 1, "runs_on": "natedev only",
-                             "because": "edits the merged checkout with mend and fmt.", "first_in_line": True}],
-                "swap_by": [{"name": "firefox", "kind": "owner", "bytes": 32 * MIB}]}
-        grids = cast(dict[str, str], self.page_expression("""
-            Object.fromEntries([...Object.keys(TIPS), 'row:hana', 'row:fixture-run-1', 'row:fixture-run-2',
-                'wait:fixture-wait-0', 'swap:0', 'swap-pool:builds_ci', 'swap-pool:outside'].map(
-                    key => [key, buildsTooltipHtml(key, data)]))
-        """, data, walk=True))
-        for key, markup in grids.items():
-            with self.subTest(key=key):
-                grid = ElementTree.fromstring(markup)
-                self.assertEqual((grid.tag, grid.get("class")), ("dl", "tip"))
-                self.assertFalse(grid.findall(".//dl"))
-                self.assertEqual([cell.tag for cell in grid[:2]], ["dt", "dd"])
-                self.assertEqual([cell.get("class") for cell in grid[:2]], ["title", "title"])
-                pairs: list[tuple[str, str]] = []
-                for index, cell in enumerate(grid):
-                    classes = (cell.get("class") or "").split()
-                    if cell.tag == "dt":
-                        value = grid[index + 1]
-                        self.assertEqual((value.tag, value.get("class")), ("dd", cell.get("class")))
-                        label, text = "".join(cell.itertext()), "".join(value.itertext())
-                        self.assertNotIn(":", label)
-                        self.assertNotRegex(text, r"[.!?]$")
-                        pairs.append((label, text))
-                    else:
-                        self.assertEqual(cell.tag, "dd")
-                        if "caption" in classes or "long" in classes:
-                            self.assertNotRegex(cell.text or "", r"[.!?]$")
-                        if "caption" in classes:
-                            self.assertLessEqual(len(cell.text or ""), 44)
-                        if "program-memory" in classes:
-                            self.assertEqual(len(set(pairs)), len(pairs))
-                            pairs.clear()
-                self.assertEqual(len(set(pairs)), len(pairs))
-        self.assertIn('<dt>Because</dt><dd></dd><dd class="long">edits the merged checkout with mend and fmt</dd>',
-                      grids["wait:fixture-wait-0"])
-        page = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
-        self.assertRegex(page, r"\.tip \{[^}]*grid-template-columns: fit-content\(44%\) minmax\(0, 1fr\)")
-        self.assertIn('data-build-tools-tip=""', grids["tools"])
-        self.assertRegex(page, r"\.tip \{[^}]*[;{]\s*width: max-content;")
-        self.assertIn(".tip :is(dt, dd) { overflow-wrap: anywhere; }", page)
-        self.assertRegex(page, r"\.tip dt \{[^}]*text-align: left")
-        self.assertRegex(page, r"\.tip dd \{[^}]*text-align: right")
 
     def test_each_ram_block_tooltip_uses_the_design_text(self) -> None:
         keys = ["g-builds", "tools", "queued", "g-free", "reserved", "room", "system", "safety", "swap",

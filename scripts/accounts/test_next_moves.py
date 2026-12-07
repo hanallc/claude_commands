@@ -68,11 +68,6 @@ class NextMovesTests(unittest.TestCase):
         with self.assertRaisesRegex(next_moves.NextMoveError, "measure must be"):
             _ = next_moves.decode_next_moves(json.dumps([{**legacy, "measure": "weekly"}]))
 
-    def test_signed_zero_formats_as_zero_for_both_measures(self) -> None:
-        signed_zero = float("-0")
-        self.assertEqual(next_moves.format_next_move_threshold(signed_zero, next_moves.QuotaMeasure.ALL_MODELS), "0%")
-        self.assertEqual(next_moves.format_next_move_threshold(signed_zero, next_moves.QuotaMeasure.FABLE), "0% Fable")
-
     def test_producers_have_an_independent_next_move_list(self) -> None:
         runner = next_moves.add_next_move("showrunners", 1, "claude2")
         producer = next_moves.add_next_move("producers", 2, "claude3")

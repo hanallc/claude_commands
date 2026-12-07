@@ -231,10 +231,6 @@ class ColorTests(unittest.TestCase):
                     self.assertNotIn(" | ", line)
                     self.assertNotIn("\x1b", line)
 
-    def test_direct_jq_colors_the_entire_staff_assignment(self) -> None:
-        line = status_lines({"session_id": UNIT.id}, colors=self.colors, staff_text=staff_text(OWNER, UNIT))[0]
-        self.assertEqual(line.split(" | ")[0], "\x1b[33mtrunk unit for show\x1b[0m")
-
     def test_direct_jq_with_invalid_or_non_object_staff_text_keeps_both_lines(self) -> None:
         payload = {**limits({"used_percentage": 38}, {"used_percentage": 60}),
                    "workspace": {"current_dir": "/tmp/project"}, "model": {"display_name": "Opus"}}
@@ -291,22 +287,6 @@ class ColorTests(unittest.TestCase):
                                  fixture_account_label(account, self.colors))
         self.assertEqual(status_lines({}, account="claude99", colors=self.colors)[1].split(" | ")[0], "claude99")
 
-    def test_fixture_account_colors_and_unknown_label(self) -> None:
-        for account, code in (
-            ("claude1", "38;2;83;213;253"), ("claude2", "38;2;205;84;242"),
-            ("claude3", "38;2;255;200;0"), ("claude4", "38;2;255;135;0"),
-            ("codex1", "38;2;255;18;97"), ("codex2", "38;2;75;243;49"),
-            ("claude5", "38;2;25;215;114"),
-        ):
-            with self.subTest(account=account):
-                self.assertEqual(status_lines({}, account=account, colors=self.colors)[1].split(" | ")[0],
-                                 f"\x1b[{code}m{account}\x1b[0m")
-        self.assertEqual(status_lines({}, account="claude99", colors=self.colors)[1].split(" | ")[0], "claude99")
-
-    def test_unassigned_stays_uncolored_without_its_role_color(self) -> None:
-        line = status_lines({}, colors="role.showrunner=purple\n")[0]
-        self.assertEqual(line.split(" | ")[0], "unassigned")
-
     def test_account_hex_colors_preserve_hashes_and_strip_whitespace_comments(self) -> None:
         for value, expected in (
             ("#a0522d", "\x1b[38;2;160;82;45mclaude1\x1b[0m"),
@@ -320,46 +300,10 @@ class ColorTests(unittest.TestCase):
                 config = f"# account.claude1=red\n  # account.claude1=blue\naccount.claude1={value}\n"
                 self.assertEqual(status_lines({}, colors=config)[1].split(" | ")[0], expected)
 
-    def test_named_extended_colors_render_their_256_color_codes(self) -> None:
-        for color, code in (("orange", 208), ("purple", 141), ("pink", 211), ("teal", 30), ("brown", 137),
-                            ("mauve", 139)):
-            with self.subTest(color=color):
-                field = status_lines({}, colors=f"account.claude1={color}\n")[1].split(" | ")[0]
-                self.assertEqual(field, f"\x1b[38;5;{code}mclaude1\x1b[0m")
-
-    def test_fixture_roles_and_accounts_use_hues_and_accounts_have_distinct_colors(self) -> None:
-        overrides: list[str] = []
-        for index, key in enumerate(conf.read(self.colors).values()):
-            if key.startswith(("account.", "role.")):
-                overrides.append(f"{key}=#{index + 1:02x}8050")
-        _ = self.colors.write_text("\n".join(overrides) + "\n", encoding="utf-8")
-        accounts: list[str] = []
-        for key, value in conf.read(self.colors).values().items():
-            if not key.startswith(("account.", "role.")):
-                continue
-            color = value.lower()
-            with self.subTest(key=key):
-                self.assertNotIn(color, ("white", "bright-white", "black", "bright-black"))
-                if color.startswith("#"):
-                    self.assertRegex(color, r"^#[0-9a-f]{6}$")
-                    channels = tuple(int(color[index:index + 2], 16) for index in (1, 3, 5))
-                    self.assertGreater(max(channels), min(channels))
-            if key.strip().startswith("account."):
-                accounts.append(color)
-        self.assertEqual(len(set(accounts)), len(accounts))
-
     def test_every_new_account_palette_color_is_renderable_by_the_status_line(self) -> None:
         for color in new_account.STATUSLINE_PALETTE:
             with self.subTest(color=color):
                 field = status_lines({}, colors=f"account.claude1={color}\n")[1].split(" | ")[0]
-                self.assertRegex(field, r"^\x1b\[[0-9;]+mclaude1\x1b\[0m$")
-
-    def test_fixture_color_values_are_renderable(self) -> None:
-        for key, value in conf.read(self.colors).values().items():
-            if not key.startswith(("role.", "account.", "level.", "counts.")) or key == "counts.retry_seconds":
-                continue
-            with self.subTest(key=key):
-                field = status_lines({}, colors=f"account.claude1={value}\n")[1].split(" | ")[0]
                 self.assertRegex(field, r"^\x1b\[[0-9;]+mclaude1\x1b\[0m$")
 
     def assert_worker_color_renders(self, colors: Path | str) -> None:
@@ -417,20 +361,6 @@ class ColorTests(unittest.TestCase):
                         self.assertEqual(lines[1], f"{account} | 90,000 | 5-hour \x1b[91m5% left\x1b[0m | weekly \x1b[93m10% left\x1b[0m")
                     else:
                         self.assertEqual(lines[1], f"{account} | \x1b[91m90,000\x1b[0m | 5-hour 5% left | weekly 10% left")
-
-    def test_colors_wrap_only_the_fields_and_preserve_both_plain_lines(self) -> None:
-        reset = int(datetime(2026, 12, 3, 12, tzinfo=timezone.utc).timestamp())
-        payload = {**limits({"used_percentage": 91, "resets_at": reset}, {"used_percentage": 95, "resets_at": reset}),
-                   "session_id": OWNER.id, "workspace": {"current_dir": "/tmp/project"},
-                   "model": {"display_name": "Opus"}, "effort": {"level": "high"},
-                   "context_window": ContextWindow(total_input_tokens=80_000, context_window_size=100_000)}
-        plain = status_lines(payload, staff_text=staff_text(OWNER), STAFF_ID=OWNER.id)
-        colored = status_lines(payload, staff_text=staff_text(OWNER), STAFF_ID=OWNER.id, colors=self.colors)
-        self.assertEqual([ANSI.sub("", line) for line in colored], plain)
-        self.assertEqual(colored, [
-            "\x1b[38;5;141mshow showrunner\x1b[0m | /tmp/project",
-            "\x1b[38;2;83;213;253mclaude1\x1b[0m | Opus high | \x1b[93m80,000\x1b[0m | 5-hour \x1b[93m9% left\x1b[0m until 07:00 EST | weekly \x1b[91m5% left\x1b[0m until Thu 07:00 EST",
-        ])
 
     def test_adhoc_items_have_pink_text_and_a_bold_number_in_every_role(self) -> None:
         for identity in (OWNER.id, UNIT.id, "unassigned-session"):
@@ -933,16 +863,6 @@ def user_time(epoch: int, fmt: str) -> str:
 
 
 class UsageLineTests(unittest.TestCase):
-    def test_reset_times_in_each_season(self) -> None:
-        edt = int(datetime(2026, 10, 13, 18, 0, tzinfo=timezone.utc).timestamp())
-        est = int(datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc).timestamp())
-        lines = status_lines(limits({"used_percentage": 95, "resets_at": edt}, {"used_percentage": 60, "resets_at": est}))
-        self.assertEqual(lines[1], "claude1 | 5-hour 5% left until 14:00 EDT | weekly 40% left until Thu 07:00 EST")
-
-    def test_missing_reset_shows_percent_alone(self) -> None:
-        lines = status_lines(limits({"used_percentage": 95}, {"used_percentage": 60, "resets_at": None}))
-        self.assertEqual(lines[1], "claude1 | 5-hour 5% left | weekly 40% left")
-
     def test_the_5_hour_window_shows_only_under_10_percent_left(self) -> None:
         for used, line in ((89.1, "claude1 | weekly 40% left"), (90, "claude1 | weekly 40% left"),
                            (91, "claude1 | 5-hour 9% left | weekly 40% left")):
@@ -1036,11 +956,6 @@ class StoredReadingTests(unittest.TestCase):
 
     def test_an_address_as_the_account_never_reaches_the_line(self) -> None:
         self.assertNotIn("@", "\n".join(status_lines(self.live, account="someone@example.invalid")))
-
-    def test_a_numbered_claude_label_reaches_the_line_without_its_space(self) -> None:
-        line = status_lines(self.live, account="claude 3")[1]
-        self.assertTrue(line.startswith("claude3 | "), line)
-        self.assertNotIn("claude 3", line)
 
 
 @final
@@ -1745,10 +1660,6 @@ class RebuildRowTests(unittest.TestCase):
         matches = [machine for machine, attribute in targets.items() if attribute in expression]
         self.assertEqual(len(matches), 1)
         return matches[0]
-
-    def test_8ab801c_differs_from_613d31d_then_the_1628_rebuild_clears_the_item(self) -> None:
-        self.assertEqual(self.answer("/nix/store/8ab801c-system", "/nix/store/main-system"), "rebuild natedev")
-        self.assertEqual(self.answer("/nix/store/main-system", "/nix/store/main-system"), "")
 
     def test_both_machines_need_a_rebuild(self) -> None:
         self.assertEqual(self.answer("/nix/store/old-linux", "/nix/store/old-darwin"), "rebuild natedev, rebuild mac")

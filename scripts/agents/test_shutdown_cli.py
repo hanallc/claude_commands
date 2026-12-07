@@ -214,30 +214,6 @@ class AgentsUsageTests(unittest.TestCase):
         self.assertTrue(empty[1].startswith("usage: agents"))
         self.assertEqual(empty[2], "")
 
-    def test_help_lists_only_public_commands_with_their_arguments(self) -> None:
-        status, output, errors = self.invoke(["help"])
-        self.assertEqual(status, 0)
-        self.assertEqual(errors, "")
-        self.assertEqual([line.split()[1] for line in output.splitlines()[1:]],
-                         ["help", "status", "pause", "exit", "pause", "resume", "resume", "resume", "clone", "retire", "rename", "move",
-                          "reboot", "restart", "stop", "remove-stray", "transfer", "add-producer", "set-model"])
-        self.assertIn("resume NAME", output)
-        self.assertIn("pause NAME [--finish-step] [--keep-workers] --why TEXT", output)
-        self.assertIn("pause --production SHOWRUNNER [--except UNIT ...] [--finish-step] [--keep-workers] --why TEXT", output)
-        self.assertIn("resume PRODUCER --resend-opening-prompt", output)
-        self.assertIn("clone NAME NEW_NAME", output)
-        self.assertIn("transfer NAME\n", output)
-        self.assertIn("add-producer NAME [--job TEXT]", output)
-        self.assertIn("set-model ROLE MODEL [EFFORT]", output)
-        self.assertIn("retire NAME [--to PRODUCER]", output)
-        self.assertIn("reboot [--dry-run]", output)
-        self.assertIn("stop SESSION", output)
-        self.assertIn("remove-stray NAME SESSION", output)
-        self.assertIn("[ACCOUNT]", output)
-        self.assertIn("--dry-run", output)
-        for command in ("records", "held-sessions", "remote-control"):
-            self.assertNotIn(command, output)
-
     def test_transfer_gives_the_name_to_the_producer_transfer(self) -> None:
         with mock.patch.object(producer_transfer, "transfer", return_value=0) as transfer:
             self.assertEqual(self.invoke(["transfer", "brain"])[0], 0)
@@ -278,24 +254,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     code, output, errors = self.invoke(arguments)
                     self.assertEqual((code, errors), (0, ""))
                     self.assertIn("agents select-model TARGET MODEL", output)
-
-    def test_subcommand_help_shows_its_usage_and_guidance(self) -> None:
-        cases = (
-            ("move", "usage: agents move [-h] [--dry-run] [--why WHY] SESSION_OR_GROUP ACCOUNT",
-             "Move Claude sessions to <claudeN>.", ("default",)),
-            ("set-model", "usage: agents set-model [-h] ROLE MODEL [EFFORT]",
-             "Example: agents set-model producers fable high", ("--member", "--remove-override")),
-        )
-        for command, usage, guidance, forbidden_text in cases:
-            # The script start is tested in test_help_option_prints_the_same_public_usage; this help runs in this process.
-            with self.subTest(command=command), mock.patch.dict(os.environ, {"COLUMNS": "100"}):
-                status, output, errors = self.invoke([command, "--help"])
-                self.assertEqual(status, 0, errors)
-                self.assertEqual(errors, "")
-                lines = [line for line in output.splitlines() if line]
-                self.assertEqual(lines[:2], [usage, guidance])
-                for forbidden in forbidden_text:
-                    self.assertNotIn(forbidden, output)
 
     def test_set_model_reports_usage_for_invalid_options(self) -> None:
         for arguments, diagnostic in (

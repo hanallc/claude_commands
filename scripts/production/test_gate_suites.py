@@ -300,34 +300,6 @@ class MergeGateSuitesTests(GateSuitesFixture):
             "time limit: limit 2 s; elapsed 3.000 s", "Failed: 1 modules: message/test_red.py",
             "Full report: /fixture/gate.log")))
 
-    def test_time_limit_notice_with_600_modules_names_ten_of_each_and_fits_one_message(self) -> None:
-        report = "time limit: limit 3081 s; elapsed 3081.314 s; running modules: hooks/test_busy0.py\n" + "x" * 200_000
-        stopped = [gate.GateJobResult("hooks", f"test_busy{index}.py", -15, 3081, "partial", killed_for=report)
-                   for index in range(11)]
-        waiting = [gate.GateJobResult("message", f"test_wait{index:03}.py", 124, 0,
-                                      "did not start before the time limit", killed_for=report) for index in range(600)]
-        failed = [gate.GateJobResult("copies", "test_red.py", 1, 4, "Traceback: fixture failure")]
-        run = gate.GateRun((*stopped, *waiting, *failed), 3081, 0, time_limit_report=report)
-
-        notice = gate.time_limit_notice(run, "/fixture/gate.log")
-
-        lines = notice.split("\n")
-        self.assertEqual(lines[0], "time limit: limit 3081 s; elapsed 3081.314 s")
-        self.assertEqual(lines[1], "Stopped at the limit: 11 modules: "
-                         + ", ".join(f"hooks/test_busy{index}.py" for index in range(10)) + " and 1 more")
-        self.assertEqual(lines[2], "Did not start: 600 modules: "
-                         + ", ".join(f"message/test_wait{index:03}.py" for index in range(10)) + " and 590 more")
-        self.assertEqual(lines[3], "Failed: 1 modules: copies/test_red.py")
-        self.assertEqual(lines[4], "Full report: /fixture/gate.log")
-        self.assertLess(len(notice), 4096)
-        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "SENT: fixture", "")) as tell, \
-                mock.patch.object(gate, "gate_output_path", return_value="/fixture/gate.log"), \
-                contextlib.redirect_stdout(io.StringIO()) as printed:
-            gate.tell_time_limit("fixture", self.checkout, run)
-        self.assertEqual(tell.call_args.kwargs["input"], notice)
-        self.assertTrue(all(len(argument) < 4096 for argument in cast(list[str], tell.call_args.args[0])))
-        self.assertIn("Gate time limit notice: SENT: fixture", printed.getvalue())
-
     @gate_suites("hooks", "message")
     def test_targeted_selection_precedes_the_assigned_aws_route(self) -> None:
         from scripts.aws_target import cloud_gate

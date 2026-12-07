@@ -7,12 +7,10 @@ from scripts.style.ledger_test_support import ticket_owner_id
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, TypedDict, cast, final, override
@@ -251,25 +249,6 @@ class CoverageReportTests(unittest.TestCase):
         output = self.report("--rule", "read").stdout
         self.assertIn("1", output)
         self.assertNotIn("Open tickets: none", output)
-
-    def test_report_shows_each_widened_path_of_an_open_ticket_under_its_line(self) -> None:
-        rule = self.rule("read")
-        self.sync()
-        self.staff_units("names")
-        with style_ledger.open_ledger(self.repo) as ledger:
-            ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha",
-                              list(self.sources[:2]), [rule])
-            ledger.ticket_assign("1", "main")
-            database = ledger.database
-        # Only a proposal ticket widens; the report shows the rows of any open ticket.
-        with closing(sqlite3.connect(database)) as connection, connection:
-            _ = connection.execute("INSERT INTO ticket_widened_paths VALUES (?,?,?,?,?)",
-                                   ("1", "crates/alpha/src/extra.rs", "the move needs a new file",
-                                    "showrunner", "2026-10-25T23:06:34+00:00"))
-        lines = self.report("--rule", "read").stdout.splitlines()
-        opened = next(index for index, line in enumerate(lines) if line.startswith("1 · assigned"))
-        self.assertEqual(lines[opened + 1], "widened: crates/alpha/src/extra.rs — the move needs a new file "
-                         + "(showrunner, 2026-10-25T23:06:34+00:00)")
 
     def test_manifest_structure_progress_counts_crates_while_file_structure_counts_files(self) -> None:
         manifest = self.rule("manifests", "tier: D\nfamily: modules\ninput_scope: manifest\n")

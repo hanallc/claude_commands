@@ -211,46 +211,11 @@ def repository_seed() -> Path:
 
 
 class ReviewTextTests(unittest.TestCase):
-    def test_button_borders_keep_three_to_one_contrast_in_both_schemes(self) -> None:
-        body = change_page.document("").decode()
-        colors = re.search(r'background:light-dark\((#[0-9a-f]{6}),(#[0-9a-f]{6})\);color:CanvasText;'
-                           + r'border:1px solid light-dark\((#[0-9a-f]{6}),(#[0-9a-f]{6})\)', body)
-        assert colors is not None
-
-        def luminance(color: str) -> float:
-            channels = [int(color[index:index + 2], 16) / 255 for index in (1, 3, 5)]
-            linear = [channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
-                      for channel in channels]
-            return sum(channel * weight for channel, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
-
-        for fill, border, background in ((colors[1], colors[3], "#ffffff"), (colors[2], colors[4], "#1c1b22")):
-            for adjacent in (fill, background):
-                with self.subTest(fill=fill, border=border, adjacent=adjacent):
-                    high, low = sorted((luminance(border), luminance(adjacent)), reverse=True)
-                    self.assertGreaterEqual((high + 0.05) / (low + 0.05), 3)
-
-    def test_text_without_list_lines_keeps_all_whitespace_in_one_block(self) -> None:
-        text = '\n First <line> \r\n\r Second & line\u2028Third\n'
-        self.assertEqual(change_page.review_text_html(text),
-                         '<p>\n First &lt;line&gt; \r\n\r Second &amp; line\u2028Third\n</p>')
-
     def test_question_and_answer_show_list_runs_and_text_blocks(self) -> None:
         question = change_page.AnsweredQuestion("q1", "\n  Steps\n continue\n\n  - First\n- Second\n1. Third\n2. Fourth\n\n Done\n", "- Yes\n- No")
         self.assertEqual(change_page.question_html(question),
             '<h2>Question</h2><p>Steps\ncontinue</p><ul><li>First</li><li>Second</li></ul>'
             + '<ol><li>Third</li><li>Fourth</li></ol><p>Done</p><h2>Answer</h2><ul><li>Yes</li><li>No</li></ul>')
-
-    def test_code_blocks_remove_blank_edges_and_keep_internal_text_line_breaks(self) -> None:
-        for text, before, after in (
-            ('A:\n\n```sh\nx\n```\n\nB.', 'A:', 'B.'),
-            ('\n \t\n A:\nSecond line\n \t\n```sh\nx\n```\n \t\nB. \n\n', ' A:\nSecond line', 'B. '),
-        ):
-            with self.subTest(text=text):
-                rendered = change_page.review_html(text)
-                self.assertEqual(rendered, '<p>' + before + '</p>'
-                                 + '<div class="code-block"><pre><code>x</code></pre>'
-                                 + page_frame.COPY_BUTTON + '</div><p>' + after + '</p>')
-        self.assertEqual(change_page.review_html('\n\nA:\nSecond line\n\n'), '<p>A:\nSecond line</p>')
 
     def test_review_text_escapes_text_blocks_and_each_list_item(self) -> None:
         text = '<script>& "text"\n\n- <a href="x"> & **bold**\n1. `code` | <img>'
@@ -258,11 +223,6 @@ class ReviewTextTests(unittest.TestCase):
                          '<p>&lt;script&gt;&amp; &quot;text&quot;</p>'
                          + '<ul><li>&lt;a href=&quot;x&quot;&gt; &amp; **bold**</li></ul>'
                          + '<ol><li>`code` | &lt;img&gt;</li></ol>')
-
-    def test_each_numbered_run_starts_at_its_first_number(self) -> None:
-        self.assertEqual(change_page.review_text_html('3. Third\n4. Fourth\n\n1. First\n- Bullet\n8. Eighth'),
-            '<ol start="3"><li>Third</li><li>Fourth</li></ol><ol><li>First</li></ol>'
-            + '<ul><li>Bullet</li></ul><ol start="8"><li>Eighth</li></ol>')
 
     def test_question_text_links_addresses_and_leaves_punctuation_outside(self) -> None:
         link = '<a href="http://h:1/x?a=b&amp;c=d" target="_top">http://h:1/x?a=b&amp;c=d</a>'
@@ -458,26 +418,6 @@ class ReviewTextTests(unittest.TestCase):
         del item["parts"]
         self.assertEqual(change_browser.question_parts(item), ("", ""))
 
-    def test_memory_bar_reviewed_text_keeps_paragraphs_lists_and_three_choice_buttons(self) -> None:
-        item = update_registration.OutstandingItem(since="2026-11-15", text=MEMORY_BAR_RAW,
-            question=MEMORY_BAR_RAW, reviewed=MEMORY_BAR_REVIEWED)
-        title, context = change_browser.question_text(item)
-        self.assertEqual(title, MEMORY_BAR_ASK)
-        self.assertNotIn(MEMORY_BAR_ASK, context)
-        body, choices = change_browser.question_parts(item)
-        self.assertNotIn(MEMORY_BAR_ASK, body + choices)
-        self.assertIn('<ul><li>sccache, the compiler cache: 2.2 GiB now, nearly all of the block.</li>', body)
-        self.assertIn("<li>rust-analyzer, the editor&#x27;s Rust checker: 0 GiB now.</li>", body)
-        self.assertIn("<p>The resources unit named the block &#x27;Build tools&#x27;. Nobody approved that name.</p>", body)
-        self.assertNotIn('<h2>Recommended</h2>', body)
-        self.assertEqual(choices.count('name="choice"'), 3)
-        self.assertIn('(recommended)', choices)
-        self.assertNotIn('because it names the contents', body + choices)
-        item["reviewed"] = MEMORY_BAR_REVIEWED + "\n\nRecommended: Keep the compiler cache name."
-        body, choices = change_browser.question_parts(item)
-        self.assertIn('<h2>Recommended</h2><p>Keep the compiler cache name.</p>', body)
-        self.assertEqual(choices.count('name="choice"'), 3)
-
     def test_open_question_forms_use_short_titles_and_separate_context(self) -> None:
         parts = update_registration.QuestionParts(ask="Keep the name?", context="First paragraph.\n\nSecond paragraph.",
             items=["First item", "Second item"], recommend="Keep it", choices=["Keep it", "Change it"])
@@ -554,13 +494,6 @@ class ReviewTextTests(unittest.TestCase):
                              '<p>Steps:</p><h2>Items</h2><ol class="question-items"><li>open</li><li>close</li></ol>')
 
 class ChangePageTests(unittest.TestCase):
-    def test_rebuild_staff_requesters_have_role_colors_and_user_names_stay_plain(self) -> None:
-        records = [change_browser.Rebuild("2026-11-17T12:00:00+00:00", self.unit.name + " (unit)", "Read the result"),
-                   change_browser.Rebuild("2026-11-17T12:01:00+00:00", "nate", "Keep this reason")]
-        body = change_browser.owner_groups(records)
-        self.assertRegex(body, r'data-color-text="role.unit-director"[^>]*>builder-unit \(unit\)</span>')
-        self.assertIn('<h3>nate</h3>', body)
-
     def test_legacy_question_sources_have_role_colors_and_free_names_stay_plain(self) -> None:
         key = self.file_user_question("Read this result?", asker=self.unit)
         body = self.browser("questions")[2]

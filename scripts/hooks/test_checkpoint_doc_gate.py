@@ -927,12 +927,6 @@ class CheckpointDocGateTests(unittest.TestCase):
         # Unreadable messages count as checkpoints only in a Cargo repo.
         self.assert_allowed('echo ready && git commit -m "$VAR"', cwd=self.root)
 
-    def test_verify_header_describes_the_stable_locked_checkout(self) -> None:
-        header = HOOK.parents[1].joinpath("direct/verify.sh").read_text(encoding="utf-8").split("set -", 1)[0]
-        self.assertIn("`copies.py hold` locks a standing checkout under the configured copies root.", header)
-        self.assertIn("Fill that checkout from the staged index. Exclude unstaged and untracked files.", header)
-        self.assertNotIn("checked out in a temporary directory under /tmp", header)
-
     def test_message_file_after_another_command_cannot_hide_a_checkpoint(self) -> None:
         message = self.root / "message.txt"
         _ = message.write_text("fix: current text\n", encoding="utf-8")

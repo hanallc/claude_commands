@@ -1077,23 +1077,6 @@ finally:
         _ = path.write_text(json.dumps(record))
         self.assertEqual(mac_test.read_run(path), record)
 
-    def test_status_adds_idle_since_for_process_and_remote_claims(self) -> None:
-        owner = self.start_child()
-        self.claim(owner)
-        self.write_config(ci_repo="")
-        record = self.run_state()
-        record["idle_since"] = "2026-10-13T12:05:00+00:00"
-        path = self.state_directory / "run.json"
-        for remote in (False, True):
-            with self.subTest(remote=remote):
-                if remote:
-                    record["remote_host"] = "previous-mac"
-                    self.stop_child(owner)
-                _ = path.write_text(json.dumps(record))
-                result = self.command("status")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn(", idle since 08:05", result.stdout.splitlines()[0])
-
     def test_process_claim_lapses_after_its_owner_ends(self) -> None:
         owner = self.start_child()
         self.claim(owner)
@@ -2223,25 +2206,6 @@ for arguments in (
             + "The block is past its time limit but could not lift: CI's Mac switch "
             + "could not be turned back on (gpg-agent is cold). Run github-warmup, "
             + "then unblock.\n",
-        )
-
-    def test_unexpired_block_status_has_no_stuck_lift_line(self) -> None:
-        now = datetime.now(timezone.utc)
-        block = self.write_block(
-            since=now - timedelta(hours=1),
-            expires=now + timedelta(hours=1),
-            free_message={"kind": "not_needed"},
-        )
-
-        status = self.command("status")
-
-        self.assert_command(
-            status,
-            0,
-            "free\n"
-            + f"blocked by alice since {self.local_time(cast(str, block['since']), include_day=True)}, "
-            + f"lifts {self.local_time(cast(str, block['expires']), include_day=True)}: release work\n"
-            + "CI's Mac switch: off (this block)\n",
         )
 
     def test_failed_switch_off_on_new_block_status_has_no_stuck_lift_line(

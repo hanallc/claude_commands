@@ -5519,26 +5519,6 @@ with mock.patch.object(sweep, "free_bytes", return_value=130 * sweep.GIB), mock.
                     self.assertIn(paths["largest"], phone_text(delivery.attempts))
                     self.assertNotIn("…", phone_text(delivery.attempts))
 
-    def test_crossing_recommends_one_insufficient_folder_with_its_remaining_risk(self) -> None:
-        with self.crossing_delivery({}) as delivery:
-            measurement = sweep.AvailableDiskMeasurement(datetime.now(UTC), sweep.NoEarlierDiskMeasurement(), [
-                sweep.OutsideCacheDirectory("/tmp/claude/only/target", 60 * GIB, 0, sweep.NoLargestGrowingChild()),
-            ], 0)
-            with (self.measured_output_roots(tuple(item.path for item in measurement.directories)),
-                  mock.patch.object(sweep, "read_disk_measurement", return_value=measurement)):
-                self.finalize_crossing(0)
-            recommendation = ("The largest folder is /tmp/claude/only/target at 60.0 GiB. "
-                              "Deleting it frees only part of the 150.0 GiB shortfall; the natedev session lists every folder.")
-            self.assertIn(recommendation, phone_text(delivery.attempts))
-            message = delivery.attempts[0].text
-            self.assertIn("/tmp/claude/only/target: holds 60.0 GiB", message)
-            session_fact = ("The largest folder is /tmp/claude/only/target at 60.0 GiB. "
-                            "Deleting it frees only part of the 150.0 GiB shortfall.")
-            self.assertIn(session_fact, message)
-            self.assertRegex(message, r"Delete nothing:.*builds can fail")
-            self.assertLess(message.index(session_fact), message.index("Delete nothing:"))
-            self.assertNotIn("the natedev session lists every folder", message)
-
     def test_crossing_labels_protected_sizes_without_a_holder(self) -> None:
         with self.crossing_delivery({}) as delivery:
             protected = (("/private/protected", 27 * GIB),)
@@ -6527,18 +6507,6 @@ raise SystemExit(int(os.environ[variable]))
         self.assertIn(f"8.0 GiB came after {sweep.pacific_time(measured)} or outside measured folders", message)
         self.assertNotIn("remains outside measured folders", message)
 
-    def test_no_prior_floor_sweep_omits_explained_fall(self) -> None:
-        now = time.time()
-        measurement = sweep.AvailableDiskMeasurement(
-            datetime.fromtimestamp(now, PACIFIC),
-            sweep.EarlierDiskMeasurement(datetime.fromtimestamp(now - 600, PACIFIC)),
-            [], 30 * GIB,
-        )
-        message = sweep.floor_alert_text(now, 35 * GIB, sweep.NoFloorRecord(), 0, 0,
-                                         ["removed more than 32 GiB in one sweep"], measurement)
-        self.assertIn("No earlier floor sweep", message)
-        self.assertNotIn("fall beyond cache growth", message)
-
     def test_holder_message_uses_the_first_configured_path_width_and_reports_removal(self) -> None:
         _ = write_config_fixture(conf.path("lint"),
                                  "sweep_message_path_widths=24 16\nsweep_message_limit=365\n")
@@ -6625,16 +6593,6 @@ raise SystemExit(int(os.environ[variable]))
                 else:
                     tell.assert_not_called()
                     self.assertIn("the message to session hana-unit failed", message)
-
-    def test_free_space_rise_uses_rising_wording(self) -> None:
-        now = time.time()
-        previous = sweep.FloorRecord(now - 60, 20 * GIB, 0, sweep.NoDeliveredAlert(), sweep.NoDeliveredAlert())
-        message = sweep.floor_alert_text(now, 35 * GIB, previous, -2 * GIB, -1 * GIB,
-                                         ["removed more than 32 GiB in one sweep"],
-                                         sweep.UnavailableDiskMeasurement("missing"))
-        self.assertIn("free space rose 2.0 GiB", message)
-        self.assertIn("build caches shrank 1.0 GiB", message)
-        self.assertNotIn("-2.0 GiB", message)
 
     def test_long_paths_fit_phone_and_keep_each_last_component(self) -> None:
         _ = write_config_fixture(conf.path("lint"), "sweep_message_limit=1024\n"

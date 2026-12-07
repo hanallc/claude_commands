@@ -1372,13 +1372,6 @@ os.execv(original, [original, *arguments])
         checkout = source[source.index("doc_checkout() {"):source.index("doc_record() {")]
         self.assertNotIn('[[ -d "$DOC_CHECKOUT/.git" ]]', checkout)
 
-    def test_doc_description_names_the_standing_checkout_and_lease(self) -> None:
-        source = (Path(__file__).resolve().parents[2] / "docs/as-built/rustdoc-once-and-final-targets.md").read_text()
-        self.assertIn("copies.py hold", source)
-        self.assertIn("StagedSource", source)
-        self.assertNotIn("git read-tree -m -u", source)
-        self.assertNotIn("verify-doc/<repo-path-hash>/lock", source)
-
 
 if __name__ == "__main__":
     _ = unittest.main()

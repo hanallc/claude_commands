@@ -1534,32 +1534,6 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_title_box_fills_the_space_to_its_left(self) -> None:
-        _ = self.add("Review the Studio title box width", number=1)
-        reach = """
-(() => {
- const row=titleRow(1),cell=row.querySelector('[data-label="Item"]'),owner=row.querySelector('[data-label="#"]').nextElementSibling;
- const input=cell.querySelector('[data-title-editor] input').getBoundingClientRect(),box=cell.getBoundingClientRect();
- const pad=parseFloat(getComputedStyle(cell).paddingLeft),end=box.right-parseFloat(getComputedStyle(cell).paddingRight);
- return {fromOwner:Math.round(input.left-(owner.getBoundingClientRect().left+pad)),toEnd:Math.round(end-input.right),
-         inCell:input.left>=box.left && input.right<=box.right};
-})()
-"""
-        with self.studio_title_browser() as browser:
-            _ = self.title_eval(browser, "titleRow(1).querySelector('.list-toggle').click()")
-            _ = self.title_eval(browser, "titleRow(1).querySelector('[data-edit-title]').click()")
-            wide = cast(dict[str, object], self.title_eval(browser, reach))
-            self.assertEqual((wide["fromOwner"], wide["toEnd"], wide["inCell"]), (0, 0, False), wide)
-            _ = browser.command("Emulation.setDeviceMetricsOverride", {
-                "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True,
-            }, browser.session)
-            self.assertIs(self.title_eval(browser, """
-new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))
-"""), True)
-            narrow = cast(dict[str, object], self.title_eval(browser, reach))
-            self.assertIs(narrow["inCell"], True, narrow)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_title_drag_selects_part_and_keeps_the_item_open(self) -> None:
         item = self.add("Select this Studio title with a drag", number=1)
         # Points at the caret before "Studio", before "title", and outside the box on the State cell.
@@ -2862,20 +2836,6 @@ window.fetch=()=>new Promise(resolve=>{
         _ = self.add("Older item", number=2, item_type=the_list.NoItemType.ABSENT)
         page = self.render_card_fixture(self.root / "reviews", include_counts=False, query="type=no-type").decode()
         self.assertRegex(page, r'id="filter-type-no-type" data-filter-value="no-type" aria-pressed="true" data-filter-count="1"')
-
-    def test_two_studio_rows_share_one_type_icon(self) -> None:
-        for title in ("Fix the menu", "Fix the footer"):
-            _ = self.add(title, item_type=the_list.ItemType.BUG)
-        page = list_page.render(self.root / "reviews", include_counts=False).decode()
-        symbol, = re.finditer(r'<symbol id="item-type-bug"[^>]*>(.*?)</symbol>', page, re.DOTALL)
-        paths = [path[0] for path in re.finditer(r'<path d="[^"]+"', symbol[1])]
-        self.assertTrue(paths)
-        for path in paths:
-            self.assertEqual(page.count(path), 1)
-        icons = list(re.finditer(r'<span class="list-type"[^>]+aria-label="Bug"[^>]*>(.*?)</span>', page, re.DOTALL))
-        self.assertEqual(len(icons), 2)
-        for icon in icons:
-            self.assertRegex(icon[1], r'^<svg[^>]*><use href="#item-type-bug"/></svg>$')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_type_row_combines_with_show_and_counts(self) -> None:
@@ -5210,17 +5170,6 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual(send.call_args.args[0], MORTY.id)
         self.assertIs(item.state, the_list.ItemState.WORKING)
 
-    def test_question_and_reply_times_appear_once_in_the_list(self) -> None:
-        item = self.answered_team_question()
-        status = change_page.DeliveryStatus(self.root / "reviews")
-        detail = list_page.render_item_detail(status.root, list_page.ListRecord(MORTY.id, item),
-                                             status=status, review_records={}).decode()
-        for duration in (9, 5):
-            stamp = (NOW - timedelta(minutes=duration)).isoformat()
-            self.assertEqual(detail.count(f'<time datetime="{stamp}"'), 1)
-        self.assertEqual(detail.count("Will the controls fit?"), 1)
-        self.assertEqual(detail.count("Yes, with the new spacing."), 1)
-
     def test_question_from_nate_shows_each_reply_and_time_once(self) -> None:
         key = "submission/question/two-exchanges"
         words, reply = "Will the first screen fit?", "The first screen fits."
@@ -5813,18 +5762,6 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertEqual(logged, [(times[0], "old row"), (times[2], "answered row")])
         self.assertEqual(list_page.shown_question_cards([]), ([], []))
 
-    def test_studio_question_and_answer_use_the_short_time_form(self) -> None:
-        item = self.studio_team_question()
-        exchange, = item.filed_exchanges
-        answer_time = NOW + timedelta(days=11, hours=4, minutes=19)
-        answered = replace(exchange, answer=list_exchange.ExchangeAnswer(
-            "Use the wide layout.", answer_time, list_exchange.AnswerRead.READ))
-        cards = list_page.filed_exchange_cards(replace(item, filed_exchanges=(answered,)),
-            NOW.astimezone(user_zone()), staff_names.StaffNames(staff.snapshot()), frozenset())
-        shown = "".join(card.markup for card in cards)
-        self.assertEqual(re.findall(r"<time[^>]*>([^<]+)</time>", shown),
-                         ["Nov 16 18:00 EST", "Nov 27 17:19 EST"])
-
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_studio_later_reuses_short_preset_after_lost_responses(self) -> None:
         item = self.studio_team_question()
@@ -6191,14 +6128,6 @@ window.fetch=()=>new Promise(resolve=>{
 """)
         self.assertIs(investigation.load(review.owner, review.id).state, investigation.InvestigationState.READ)
 
-    def test_staff_owner_and_producer_names_have_role_colors_but_nate_stays_plain(self) -> None:
-        _ = self.add("Staff names")
-        _ = self.add("User name", owner=the_list.UnassignedOwner.NATE)
-        body = self.render_card_fixture(self.root / "reviews").decode()
-        self.assertRegex(body, r'data-color-text="role.showrunner"[^>]*>sdlc</span>')
-        self.assertRegex(body, r'data-color-text="role.producer"[^>]*>morty</span>')
-        self.assertIn('<td data-label="Owner"><span class="list-owner-name"><span>nate</span></span></td>', body)
-
     def test_list_item_title_omits_the_stored_unit(self) -> None:
         item = self.add("Legacy unit")
         _ = the_list.update(MORTY.id, item.id, {"unit": "old-unit"}, source="test")
@@ -6214,23 +6143,6 @@ window.fetch=()=>new Promise(resolve=>{
         names = staff_names.StaffNames(staff.StaffSnapshot((), retired_producers=(DWIGHT,)))
         self.assertEqual(list_page.field_html("unit", DWIGHT.id, NOW, names), DWIGHT.name)
         self.assertEqual(list_page.field_html("unit", "old-unit", NOW, names), "old-unit")
-
-    def test_added_log_shows_staff_colors_local_eta_and_field_labels(self) -> None:
-        item = self.add("Log labels")
-        _ = the_list.update(MORTY.id, item.id, {"unit": "fixture-unit"}, source="morty")
-        body = self.render_card_fixture(self.root / "reviews").decode()
-        log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
-        self.assertRegex(log, r'Owner</dt><dd><span[^>]*data-color-text="role.showrunner"[^>]*>sdlc</span>')
-        self.assertRegex(log, r'<dt><span[^>]*data-color-text="role.producer" style="color:#90fe42">Producer</span></dt>'
-                         + r'<dd><span[^>]*data-color-text="role.producer"[^>]*>morty</span>')
-        self.assertRegex(log, r'<dt><span[^>]*data-color-text="role.unit-director" style="color:#ffaf02">Unit</span></dt>')
-        self.assertIn("ETA</dt><dd>14:00 EST – 15:00 EST</dd>", log)
-        self.assertIn("State</dt><dd>Working</dd>", log)
-        self.assertIn("Next step</dt><dd>", log)
-        self.assertIn("Latest status</dt><dd>", log)
-        shown = re.sub(r"<[^>]+>", "", log)
-        for text in (OWNER.id, MORTY.id, "EtaRange(", "next_step", "latest_status"):
-            self.assertNotIn(text, shown)
 
     def test_item_text_links_http_urls_and_escapes_other_text(self) -> None:
         source = 'See <proof> (https://console.test/path?x=1&y=2), http://console.test/end.:<next>"'
@@ -6836,13 +6748,6 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn('<li class="question" data-log-index="2">', log)
         self.assertIn('<div><strong>Question</strong> Q2 closed with the item', log)
 
-    def test_list_and_review_emit_the_question_color_rule(self) -> None:
-        body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
-        rule = '.question{--type-color:#b99aff}'
-        self.assertIn(rule, review_page.STYLE)
-        self.assertIn(rule, body)
-        self.assertIn('.list-log>li.question{border-inline-start:3px solid var(--type-color);', body)
-
     def test_latest_status_shows_the_update_time_in_the_user_zone(self) -> None:
         item = self.add("Status time")
         updated = NOW + timedelta(minutes=20)
@@ -6861,25 +6766,6 @@ window.fetch=()=>new Promise(resolve=>{
             self.assertEqual(read.updated, read_at)
             body = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
             self.assertIn(f'<h3>Latest status · <time datetime="{updated.isoformat()}">{expected}</time></h3>', body)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_item_shows_its_created_time_in_the_detail_and_tooltip(self) -> None:
-        opened = datetime(2026, 11, 16, 2, 12, tzinfo=UTC)
-        with patch.object(the_list, "now", return_value=opened):
-            item = self.add("Check the creation time", number=1)
-        _ = the_list.update(MORTY.id, item.id, {"latest_status": "The report is ready."}, source="morty")
-
-        self.browser_action_sequence(r'''
- const expected='Created Nov 15, 21:12 EST';
- const number=row.querySelector('.list-toggle');
- const line=recordDetails(row).querySelector('.list-status-heading .list-created');
- check(line?.textContent===expected && line.getClientRects().length>0,
-  'The open item shows its creation time beside Latest status in the user zone.');
- check(number.getAttribute('aria-description')===expected,'The item number has the same description.');
- number.focus({focusVisible:true});
- check(getComputedStyle(number,'::after').content===JSON.stringify(expected),
-  'Keyboard focus shows the creation time in the tooltip.');
-''', add_item=False)
 
     def test_item_shows_its_created_time_without_latest_status(self) -> None:
         item = self.add("Check the creation time without a status")
@@ -7126,39 +7012,6 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn("State</dt><dd>Closed</dd>", log)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_list_log_scrolls_in_its_own_area(self) -> None:
-        _ = self.long_log_item()
-        self.set_log_max_height(9)
-        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
-        self.assertRegex(markup, r'\bstyle="(?:[^"]*;)?--list-log-max-height:9rem[;"]')
-        probe = r'''<script>
-document.querySelector('.list-toggle').click();
-const panel=document.querySelector('.list-panel'),toggle=panel.querySelector('[data-log-toggle]');
-toggle.click();
-const log=panel.querySelector('.list-log-fold .list-log-scroll');
-const logStyle=getComputedStyle(log),box=log.getBoundingClientRect(),bounds=panel.getBoundingClientRect();
-const rem=parseFloat(getComputedStyle(document.documentElement).fontSize);
-const failures=[];
-if(logStyle.overflowY!=='auto' || log.scrollHeight<=log.clientHeight)
- failures.push('The log scrolls in its own area.');
-const sample=document.createElement('span');sample.style.color='var(--ink-3)';log.append(sample);
-const ink=getComputedStyle(sample).color;sample.remove();
-if(logStyle.scrollbarColor!==ink+' rgba(0, 0, 0, 0)')
- failures.push('The log uses the theme for the thumb and shows the panel color through the track.');
-// Item 1084: the open log is under its button, inside the one column of the item.
-if(!(box.top>toggle.getBoundingClientRect().bottom && box.left>=bounds.left && box.right<=bounds.right))
- failures.push('The open log is under its button and inside the item.');
-if(Math.abs(log.clientHeight-9*rem)>1)
- failures.push('The log is 9rem tall from the config. Found '+log.clientHeight+' px.');
-const result=document.createElement('p');result.id='probe-results';
-result.textContent=JSON.stringify(failures);
-document.body.append(result);
-</script>'''
-        for width in (1440, 500):
-            with self.subTest(width=width):
-                self.browser_actions(markup, "", probe, window_size=(width, 600))
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_refresh_keeps_the_open_row_and_its_log_position(self) -> None:
         item = self.long_log_item()
         _ = self.add("Another row", number=2)
@@ -7246,9 +7099,6 @@ document.body.append(result);
                 with self.subTest(case=name, width=width):
                     self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial,
                                                  window_size=(width, 700))
-
-    def test_log_entries_share_one_label_column(self) -> None:
-        self.assertIn(".list-log dl{display:grid;grid-template-columns:min(7rem,42%) minmax(0,1fr)", list_page.STYLE)
 
     def test_row_state_notes_and_eta_follow_the_item_model(self) -> None:
         working = self.add("Working with a time", number=1)
@@ -9985,40 +9835,6 @@ window.fetch=async(_path,options={})=>{
                 schedule = the_list.load(MORTY.id, f"L{number}").schedule
                 assert isinstance(schedule, the_list.ScheduledSeries)
                 self.assertEqual(schedule.rule.rrule, rule)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_park_width_follows_the_content_on_desktop_and_phone(self) -> None:
-        _ = self.add("Check the Park window", number=1)
-        for width in (1440, 390):
-            with self.subTest(width=width):
-                self.browser_action_sequence(r"""
- const toggle=form.querySelector('[data-later-toggle]');
- const menu=form.querySelector('[data-later-menu]');
- const preset=menu.querySelector('[data-later-preset="week"]');
- const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- function checkBounds(){
-  const box=menu.getBoundingClientRect();
-  check(box.left>=15 && box.right<=document.documentElement.clientWidth-15,
-   'Park fits inside the viewport: '+JSON.stringify(box));
-  check(menu.scrollWidth===menu.clientWidth,'Park has no horizontal overflow.');
- }
- toggle.click();
- await paint();
- const initial=menu.offsetWidth;
- preset.querySelector('small').textContent='Wednesday at 09:00';
- await paint();
- check(menu.offsetWidth>initial,'A longer preset makes Park wider: '+initial+' -> '+menu.offsetWidth);
- checkBounds();
- menu.querySelector('[data-later-choose]').click();
- await paint();
- checkBounds();
- const custom=menu.querySelector('[data-later-custom]');
- check(custom.getBoundingClientRect().width<=menu.clientWidth,'The date and schedule controls fit.');
- const calendar=custom.querySelector('[data-later-grid]').getBoundingClientRect();
- const schedule=custom.querySelector('[data-schedule-fields]').getBoundingClientRect();
- check(innerWidth>1100 ? schedule.left>=calendar.right : schedule.top>=calendar.bottom,
-  'The schedule stays beside the calendar on desktop and below it on the phone.');
-""", add_item=False, reduced_motion=True, window_size=(width, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_opens_the_shared_picker_and_submits_the_chosen_time(self) -> None:

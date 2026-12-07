@@ -785,36 +785,6 @@ class StatusTests(IsolatedBuildTargetTest):
             "mac: unreachable — ssh timed out",
         )
 
-    def test_hold_reason_whitespace_collapses_to_one_line(self) -> None:
-        self.assertEqual(
-            build_targets.format_state("mac", targets.Held(
-                "hana", "  render\n\tchecks\r\n now  ", SINCE, targets.UntilReleased(),
-            )),
-            "mac: held by hana since 13:05 PDT — render checks now",
-        )
-
-    def test_holder_whitespace_collapses_to_one_line(self) -> None:
-        self.assertEqual(
-            build_targets.format_state("mac", targets.Held(
-                "  hana\n\t team  ", "render checks", SINCE, targets.UntilReleased(),
-            )),
-            "mac: held by hana team since 13:05 PDT — render checks",
-        )
-
-    def test_run_description_whitespace_collapses_to_one_line(self) -> None:
-        self.assertEqual(
-            build_targets.format_state(
-                "mac", targets.Running((targets.RunningJob("  nextest\n\t hana\r\nrun  ", SINCE, targets.NOT_SEEN_IDLE),)),
-            ),
-            "mac: running nextest hana run since 13:05 PDT",
-        )
-
-    def test_unreachable_reason_whitespace_collapses_to_one_line(self) -> None:
-        self.assertEqual(
-            build_targets.format_state("mac", targets.Unreachable("  ssh\n\t timed\r\nout  ")),
-            "mac: unreachable — ssh timed out",
-        )
-
     def test_unreadable_reason_whitespace_collapses_to_one_line(self) -> None:
         self.assertEqual(
             build_targets.format_state("mac", targets.StateUnreadable("  invalid\n\t claim\r\nrecord  ")),

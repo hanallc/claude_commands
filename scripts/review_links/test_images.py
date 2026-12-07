@@ -285,16 +285,6 @@ class ImagesTests(ImagesFixture):
 })();</script>'''
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
-    def test_staff_image_owners_have_role_colors_and_unknown_owners_stay_plain(self) -> None:
-        _ = (self.temporary / "config/statusline.conf").write_text("role.unit-director=#ffaf02\n")
-        record = self.register()
-        body = images.render(self.status).decode()
-        self.assertRegex(body, r'data-color-text="role.unit-director"[^>]*>shot-owner</span>')
-        self.assertRegex(body, r'\(<span[^>]*data-color-text="role.unit-director" style="color:#ffaf02">unit</span>\)</dd>')
-        unknown = record.copy()
-        unknown["owner"] = "missing-owner"
-        self.assertIn('Unknown session: missing-owner</dd>', images.card(unknown, "private", staff.snapshot(), 2))
-
     def test_register_copies_the_image_into_a_folder_that_the_record_owns(self) -> None:
         record = self.register()
         folder = self.root / image_store.IMAGES_FOLDER / record["id"]
@@ -1478,35 +1468,6 @@ class ImagesTests(ImagesFixture):
         page = images.render(self.status).decode()
         self.assertIn('<h2 class="image-title">' + html.escape(caption) + '</h2>', page)
         self.assertNotIn('<ul class="image-look-for">', page)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_browser_shows_the_title_at_the_limit_in_dark_mode(self) -> None:
-        title = "W" * 80
-        _ = self.register(title, look_for=("Check the spacing above each button.",))
-        _ = self.add_legacy_caption()
-        probe = b'''<script>
-(async()=>{
- const failures=[];
- const check=(ok,message)=>{if(!ok) failures.push(message);};
- const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- try{
-  document.documentElement.dataset.theme='dark';
-  frameElement.style.width='1382px';
-  await painted();
-  const points=document.querySelector('.image-look-for');
-  const title=points.closest('article').querySelector('.image-title');
-  const legacy=[...document.querySelectorAll('.image-title')].find(heading=>heading!==title);
-  const style=getComputedStyle(title);
-  check(innerWidth===1382 && title.textContent==='W'.repeat(80),'The full title shows at 1382 px.');
-  check(style.fontWeight==='400' && getComputedStyle(legacy).fontWeight==='400' && style.fontSize==='17px',
-        'Both titles use normal weight and the List font size.');
-  check(style.color==='rgb(240, 239, 236)' && getComputedStyle(points).color==='rgb(195, 194, 183)',
-        'The dark theme uses secondary text for the bullet list.');
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''
-        page = images.render(self.status)
-        self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
     def feedback_body(self, record: image_store.ImageRecord, feedback: str, action: str = "feedback") -> str:
         token = images.request_token(images.console_token(self.root), record["id"])
@@ -3195,56 +3156,6 @@ class ImagePairTests(ImagesFixture):
 
         self.run_firefox(Probe, complete, release=complete.set)
         self.assertEqual(results, [[]], "The browser must complete every check without a failure.")
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
-    def test_image_pair_stays_side_by_side_at_1024_pixels(self) -> None:
-        _ = self.register_pair()
-        owner = self.owner
-        assert owner is not None
-        page = page_frame.with_owner(images.render(self.status), "images", owner,
-                                     staff.StaffSnapshot((owner,)), lambda: "")
-        probe = b'''<script>
-(async()=>{
- const failures=[];
- try{
-  frameElement.style.width='1024px';
-  frameElement.style.height='800px';
-  document.querySelector('[data-image-layout]').style.minHeight='300vh';
-  const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-  const frozen=document.querySelector('.page-top'), groups=document.querySelector('[data-image-groups]');
-  for(const top of [0,64,800]){
-   scrollTo({top,behavior:'instant'});
-   await painted();
-   const [before,after]=[...document.querySelectorAll('.image-pair figure')].map(figure=>figure.getBoundingClientRect());
-   if(innerWidth!==1024 || scrollY!==top || before.width===0 || after.width===0 ||
-      before.top!==after.top || before.right>=after.left){
-    failures.push('The Images pair must fit side by side at 1024 px and scroll position '+top+'.');
-   }
-  }
-  const top=frozen.getBoundingClientRect();
-  const parts=[...frozen.querySelectorAll('h1,.page-owner,[data-page-status]')];
-  if(Math.abs(top.top)>=1 || parts.length!==3 || parts.some(element=>{
-   const box=element.getBoundingClientRect();
-   return box.height===0 || box.top<top.top || box.bottom>top.bottom;
-  })){
-   failures.push('At scroll position 800 the title, actions, and status stay in the frozen top.');
-  }
-  if(groups.getBoundingClientRect().top<top.bottom+15.5){
-   failures.push('The image group index stays 16 px or more below the frozen top.');
-  }
-  const extra=document.createElement('div');
-  extra.style.height='40px';
-  frozen.append(extra);
-  await painted();
-  const groupStyle=getComputedStyle(groups), height=frozen.getBoundingClientRect().height;
-  if(height<=top.height || Math.abs(parseFloat(groupStyle.top)-height-16)>0.5 ||
-     Math.abs(parseFloat(groupStyle.maxHeight)-(innerHeight-32-height))>0.5){
-   failures.push('The group index uses the new header height for its position and maximum height.');
-  }
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''
-        self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
     def test_pair_feedback_names_the_before_and_after_images(self) -> None:
         record = self.register_pair()

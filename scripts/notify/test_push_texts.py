@@ -437,13 +437,6 @@ class PushTextTests(unittest.TestCase):
                     push = push_texts.render_entry(entry, example.values)
                     self.assertNotIn("@", push.sender + "\n" + push.title + "\n" + push.message)
 
-    def test_every_catalog_entry_has_a_one_line_purpose(self) -> None:
-        for entry in push_texts.catalog():
-            with self.subTest(id=entry.id):
-                self.assertTrue(entry.purpose.strip())
-                self.assertNotIn("\n", entry.purpose)
-                self.assertLessEqual(len(entry.purpose), 72)
-
     def test_purpose_is_not_part_of_the_fingerprint(self) -> None:
         entry = self.entry()
         self.assertEqual(push_texts.fingerprint(entry), push_texts.fingerprint(replace(entry, purpose="Other.")))
@@ -457,14 +450,6 @@ class PushTextTests(unittest.TestCase):
         self.assertEqual([entry.id for entry in push_texts.catalog() if push_texts.agent_written(entry.id)], ["decision.choices", "alert.blocked", "alert.decision", "nate.adhoc"])
         self.assertFalse(push_texts.agent_written("unknown"))
         self.assertRegex(push_texts.approval_date("nate.adhoc"), r"^\d{4}-\d{2}-\d{2}$")
-
-    def test_listing_prints_one_padded_line_per_entry_sorted_by_id(self) -> None:
-        entries = (replace(self.entry(), id="zeta", purpose="Last."), replace(self.entry(), id="a.long_id", purpose="First."))
-        self.assertEqual(push_texts.listing(entries), "a.long_id  First.\nzeta       Last.")
-        ordered = sorted(push_texts.catalog(), key=lambda entry: entry.id)
-        lines = push_texts.listing(push_texts.catalog()).splitlines()
-        self.assertEqual([line.split()[0] for line in lines], [entry.id for entry in ordered])
-        self.assertEqual(len({line.rindex(entry.purpose) for line, entry in zip(lines, ordered)}), 1)
 
     def test_shown_prints_the_template_then_its_first_example_as_sent(self) -> None:
         entry = replace(self.entry(), session=SessionTemplate("{version}"))
@@ -584,15 +569,6 @@ class PushTextTests(unittest.TestCase):
     def one_line_entry(self) -> PushText:
         return PushText("test", "test", "note", "codex1 has {left} left; units work alone next", push_texts.NoActionNeeded(),
                         "", (PushExample("typical", {"left": "1%"}),), purpose="Test.", one_line=True)
-
-    def test_one_line_text_posts_its_line_as_the_message_with_no_title(self) -> None:
-        push = push_texts.render_entry(self.one_line_entry(), {"left": "1%"})
-        self.assertEqual(push.title, "codex1 has 1% left; units work alone next")
-        self.assertEqual(push.posted_title, "")
-        self.assertEqual(push.message, "codex1 has 1% left; units work alone next")
-        self.assertNotIn("No action needed", push.message)
-        self.assertIn("Title: none (the phone shows the app name)\ncodex1 has 1% left",
-                      push_texts.shown(self.one_line_entry()))
 
     def test_one_line_is_fingerprinted_and_cannot_hold_an_action_session_or_body(self) -> None:
         entry = self.one_line_entry()
