@@ -6,6 +6,7 @@ from base64 import b64decode
 from http.client import HTTPConnection
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -24,9 +25,13 @@ from zoneinfo import ZoneInfo
 from uuid import uuid4
 
 from scripts.agents.remote import local_machine
+from scripts.console_text.test_support import accepting_console_text, real_review_question
 from scripts.lib import conf, file_lock, main_publish
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.notify import review
+from scripts.notify.test_review import FakeReviewer, question_batch, question_request, verdict
+from scripts.notify.user_action import NoActionRequired
 from scripts.production import investigation, record_store, staff, the_list
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
@@ -125,7 +130,9 @@ class ServerFixture(unittest.TestCase):
         _ = write_config_fixture(self.folder / "user_zone.conf")
         _ = write_config_fixture(self.folder / "the_list.conf", "max_chars.title=200\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.folder),
+                                                                        "NOTIFY_STATE_DIR": str(self.folder / "notify"),
                                                                         "XDG_STATE_HOME": str(self.folder / "state")})))
+        self.enterContext(accepting_console_text())
         self.server = FakeServer()
         _ = self.enterContext(mock.patch.object(new_item, "exchange", side_effect=self.server.exchange))
         _ = self.enterContext(mock.patch.object(for_you, "console_address", return_value=ADDRESS))
@@ -200,7 +207,8 @@ class NewItemTests(ServerFixture):
         self.assertIn("An Enhancement title states the new ability.", error)
         self.assertEqual(self.server.posts, [])
         self.assertFalse((self.folder / "state").exists())
-        code, _, error = self.run_main("enhancement", "bob", title + "\n" + "Status. " * 40)
+        status = "Check " + "the display and " * 40 + "the settings."
+        code, _, error = self.run_main("enhancement", "bob", title + "\n" + status)
         self.assertEqual((code, error), (new_item.Outcome.FILED, ""))
         self.assertEqual(len(self.server.posts), 1)
 
@@ -391,6 +399,66 @@ class NewItemTests(ServerFixture):
         self.assertEqual((code, output), (0, "Bug \u2192 bob. List item 3.\n"))
         self.assertEqual(self.server.posts[0]["recipient_id"], BOB.id)
         self.assertEqual(self.server.posts[0]["assignee_id"], BOB.id)
+
+    def test_new_item_presents_the_first_line_to_the_model_once(self) -> None:
+        title = "the new item tool must not refuse you"
+        facts = "1. The preview stays open.\n2. The List keeps your words."
+        words = f"{title}\n\n{facts}"
+        guide = FakeReviewer(verdict(review.Draft("example", "0", "", NoActionRequired(), words, False)))
+
+        def read(key: review.QuestionKey, draft: str, *, console_kind: str) -> review.QuestionOutcome:
+            return real_review_question(key, draft, runner=guide, console_kind=console_kind)
+
+        def judge(*_args: object, system_prompt: str, prompt: str, **_options: object) -> review.StructuredCall:
+            self.assertEqual(prompt.count(title), 1)
+            self.assertIn("use the first line of draft", system_prompt)
+            request = question_request(prompt)
+            self.assertEqual(request["draft"], f"## {title}\n\n{facts}")
+            self.assertEqual(request["parts"]["1"], {"role": "title", "text": ""})
+            return question_batch(request)
+
+        with (mock.patch.object(review, "review_question", side_effect=read),
+              mock.patch.object(review, "GUIDE", self.folder),
+              mock.patch.object(review, "review_timeout_seconds", return_value=10.0),
+              mock.patch.object(review, "reviewer_environment", return_value=({}, "fixture")),
+              mock.patch.object(review, "reviewer_binary", return_value=review.ResolvedReviewerBinary(self.folder / "claude")),
+              mock.patch.object(review, "structured_call", side_effect=judge) as reader):
+            outcome, _, errors = self.run_main("question", "bob", words)
+        self.assertEqual((outcome, errors), (0, ""))
+        reader.assert_called_once()
+        posted, = self.server.posts
+        self.assertEqual(posted["words"], words)
+
+    def test_new_item_reviews_a_command_title_before_adding_its_heading(self) -> None:
+        with mock.patch.object(review, "review_question") as reader:
+            for kind in ("proposal", "efficiency"):
+                with self.subTest(kind=kind):
+                    outcome, _, errors = self.run_main(kind, "bob", "`cargo check`", "The preview stays open.")
+                    self.assertEqual(outcome, new_item.Outcome.FAILED)
+                    self.assertIn("command-for-user-only: `cargo check`", errors)
+        reader.assert_not_called()
+        self.assertEqual(self.server.posts, [])
+
+    def test_new_item_keeps_refusals_with_their_drafts(self) -> None:
+        commands = (("proposal", "bob", "Keep the preview open."), ("proposal", "bob", "Show the current image."))
+        ids: list[str] = []
+        refused = review.QuestionReviewFailed("", ("Name the page.",))
+        with mock.patch.object(review, "review_question", return_value=refused) as reader:
+            for command in commands:
+                outcome, _, errors = self.run_main(*command)
+                self.assertEqual(outcome, new_item.Outcome.FAILED)
+                match = re.search(r"--draft-id (r6-[0-9a-f]{32})", errors)
+                assert match is not None, errors
+                ids.append(match[1])
+            self.assertNotEqual(ids[0], ids[1])
+            self.assertEqual(self.server.posts, [])
+            edited = "Keep the image preview open."
+            outcome, _, errors = self.run_main("proposal", "bob", edited, "--draft-id", ids[0])
+            self.assertEqual((outcome, errors), (0, ""))
+            self.assertEqual(reader.call_count, 2)
+        posted, = self.server.posts
+        self.assertEqual(posted["words"], edited)
+        self.assertEqual(posted["request_id"], ids[0])
 
     def test_a_showrunner_with_a_row_files_nate_extra_words_as_written(self) -> None:
         self.map_row(SPACETIME, DWIGHT)
@@ -793,6 +861,67 @@ class ScheduledNoticeTests(unittest.TestCase):
 
 
 class NewItemServerTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": folder}))
+        self.enterContext(accepting_console_text())
+
+    def test_each_type_accepts_an_edited_draft_after_one_model_refusal(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        document = server.root.parent / "bob"
+        document.mkdir()
+        bob = fixture_member("producer", name="bob", doc=staff.LiveDoc(local_machine(), document))
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        address = for_you.ConsoleAddress("127.0.0.1", server.port)
+        draft = "Check the layout.\n\nKeep the details as written."
+        words = draft + "\nUse the current screenshot."
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(for_you, "console_address", return_value=address),
+              mock.patch.object(change_page, "send_message"),
+              mock.patch.object(new_item, "_deliver_scheduled_notice", return_value=True),
+              mock.patch.object(review, "review_question",
+                                return_value=review.QuestionReviewFailed(draft, ("Name the screenshot.",))) as reader,
+              mock.patch("platform.system", return_value="Linux")):
+            for item_type in (*new_item.ItemType, new_item_dialog.SCHEDULED_KIND):
+                with self.subTest(item_type=item_type):
+                    description = words + " Start 2099-11-30T09:00Z." if item_type == "scheduled" else words
+                    before = {item.id for item in the_list.records(keeper.id)}
+                    output, errors = io.StringIO(), io.StringIO()
+                    start = " Start 2099-11-30T09:00Z." if item_type == "scheduled" else ""
+                    reader.reset_mock()
+                    with redirect_stdout(output), redirect_stderr(errors):
+                        refused = new_item.main([item_type, bob.name, draft + start])
+                    self.assertEqual(refused, new_item.Outcome.FAILED)
+                    self.assertIn("Name the screenshot.", errors.getvalue())
+                    self.assertEqual({item.id for item in the_list.records(keeper.id)}, before)
+                    match = re.search(r"--draft-id (r6-[0-9a-f]{32})", errors.getvalue())
+                    assert match is not None, errors.getvalue()
+                    errors = io.StringIO()
+                    with redirect_stdout(output), redirect_stderr(errors):
+                        outcome = new_item.main([item_type, bob.name, description, "--draft-id", match[1]])
+                    server.finish_new_item_posts()
+                    self.assertEqual(outcome, new_item.Outcome.FILED, errors.getvalue())
+                    reader.assert_called_once()
+                    added, = (item for item in the_list.records(keeper.id) if item.id not in before)
+                    self.assertIn(f"List item {added.number}.", output.getvalue())
+                    if item_type == "scheduled":
+                        self.assertIsInstance(added.schedule, the_list.ScheduledRun)
+                        assert isinstance(added.schedule, the_list.ScheduledRun)
+                        self.assertEqual(added.schedule.words, words)
+                    else:
+                        expected = f"Efficiency: {words}" if item_type == new_item.ItemType.EFFICIENCY else words
+                        if item_type in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT):
+                            expected += "\n\n" + new_item_dialog.MOCKUP_FIRST
+                        self.assertEqual(the_list.item_description(added), expected)
+
     def test_new_item_send_checks_the_title_before_filing(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)

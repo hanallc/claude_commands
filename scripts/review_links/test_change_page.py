@@ -719,6 +719,25 @@ class ChangePageTests(unittest.TestCase):
             ]), 0)
         self.assertEqual(ssh.call_args.kwargs["timeout"], 143)
 
+    def test_answer_question_accepts_an_edit_after_one_model_refusal(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        question = status.ask(self.page, "C1", "What happens next?")
+        assert isinstance(question, change_page.QuestionDelivery)
+        arguments = ["answer-question", "--production", "page-owner", "--list", str(self.review_list),
+                     "--row", "C1", "--question", question.question_id, "--text"]
+        first, revised = "The page changes.", "The preview stays open."
+        errors = StringIO()
+        with (patch.object(review, "review_question",
+                           return_value=review.QuestionReviewFailed(first, ("Name the change.",))) as reader,
+              redirect_stderr(errors)):
+            self.assertEqual(change_page.main([*arguments, first]), 1)
+            self.assertIn("Name the change.", errors.getvalue())
+            self.assertIsInstance(status.slots(self.page, "C1").question, change_page.OpenQuestion)
+            self.assertEqual(change_page.main([*arguments, revised]), 0)
+            reader.assert_called_once()
+        self.assertEqual(status.slots(self.page, "C1").question,
+                         change_page.AnsweredQuestion(question.question_id, question.text, revised))
+
     def test_native_review_replies_release_the_delivery_lock_and_recheck_the_question(self) -> None:
         from scripts.production import investigation
 
@@ -1454,11 +1473,12 @@ class ChangePageTests(unittest.TestCase):
         first, latest = ask("Which layout fits?"), ask("Who reviewed it?")
         earlier_reply, latest_reply = "The wide layout fits.", "Bob reviewed it."
 
-        def review_reply(_record: update_registration.QuestionRecord, _words: str, question_id: str) -> None:
-            if question_id == latest:
+        def review_reply(_key: review.QuestionKey, words: str, **_options: object) -> review.QuestionAccepted:
+            if words == latest_reply:
                 self.assertTrue(change_page.answer_item(key, earlier_reply, first, status))
+            return review.QuestionAccepted(words)
 
-        with patch.object(update_registration, "review_console_reply", side_effect=review_reply):
+        with patch.object(review, "review_question", side_effect=review_reply):
             self.assertTrue(change_page.answer_item(key, latest_reply, latest, status))
         item, = review_items.read(self.root, reply_target=key)
         assert isinstance(item.source, review_items.QuestionSource)

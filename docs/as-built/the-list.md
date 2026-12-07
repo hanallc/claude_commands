@@ -25,6 +25,15 @@ The CLI checks that the encoded Studio form can hold the saved Description and a
 The update logs the producer's name or Morty's `--source`.
 Only nate can change a Description that he saved in Studio.
 Before the first save, Description shows the report words or the words that filed the item.
+The model can refuse each CLI List field once. The next save of that field can use revised text.
+The List keeps its character limits and fixed text checks.
+The `/new_item` and automatic List `add` commands return a draft ID with model feedback. Pass it with `--draft-id` to file an edit.
+Change `add` uses `--request-id` to identify the draft across edits.
+The model sees the first line as a title once. The saved item keeps nate's words.
+The shared Console text check allows one model refusal per draft. Use the feedback to edit the draft.
+The fixed text rules and length limits apply on each call. A successful save clears the refusal.
+Review answers use the saved item and exchange as the draft identity.
+Image captions, change text, nightly candidates, and For You decision text also use the shared check.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.

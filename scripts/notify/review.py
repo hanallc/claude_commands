@@ -245,6 +245,7 @@ class QuestionKey:
     console_draft_digest: str = field(default="", compare=False, repr=False)
     console_title: str = field(default="", compare=False, repr=False)
     title_change: QuestionTitleChange | Literal["keep title"] = field(default="keep title", compare=False, repr=False)
+    refusal_scope: str = field(default="", compare=False, repr=False)
 
     @property
     def digest(self) -> str:
@@ -279,6 +280,7 @@ class QuestionReviewFailed:
     question: str
     details: tuple[str, ...]
     failures: tuple[RuleFailure, ...] = ()
+    model_refusal: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1307,11 +1309,18 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             open_questions = set(_strings(saved.get("draft_question_parts", []), "draft_question_parts"))
             pending = {number: part for number, part in enumerate(parts, 1)
                        if number not in reused or fingerprints[number] in open_questions}
+            quote_instructions = QUESTION_QUOTE_INSTRUCTIONS
             if not whole:
-                fields = json.dumps({"draft": draft.body, "parts": pending}, ensure_ascii=False)
+                request_parts: dict[int, Mapping[str, object]] = dict(pending)
+                title_part = pending.get(1)
+                if (title_part and title_part["role"] == "title"
+                        and title_part["text"] == draft.body.partition("\n")[0]):
+                    request_parts[1] = {"role": "title", "text": ""}
+                    quote_instructions += " For a title part with empty text, use the first line of draft."
+                fields = json.dumps({"draft": draft.body, "parts": request_parts}, ensure_ascii=False)
                 draft_prompt = f"{review_date_and_zone}\nConsole text kind: question\n{fields}"
             answer = ask(CONSOLE_VERDICT_SCHEMA if whole else CONSOLE_PART_REVIEW_SCHEMA,
-                         f"{prompt}\n{QUESTION_QUOTE_INSTRUCTIONS}", draft_prompt)
+                         f"{prompt}\n{quote_instructions}", draft_prompt)
             if not isinstance(answer, StructuredAnswer):
                 result = model_failure(answer, draft, metadata(), console=True)
                 if isinstance(result, Unreviewed) and reused:
@@ -1633,13 +1642,15 @@ def review_question(key: QuestionKey, question: str, revision: bool = False, *,
         result = QuestionAwaitingFacts(question, tuple(outcome.questions), outcome.failures)
     elif isinstance(outcome, Unreviewed):
         if console_kind and outcome.failures:
-            result = QuestionReviewFailed(question, (outcome.why,), outcome.failures)
+            result = QuestionReviewFailed(question, (outcome.why,), outcome.failures, model_refusal=False)
         else:
             result = QuestionReviewUnavailable(question, outcome.why)
     else:
         quoted_rules: set[str] = {failure.rule for failure in outcome.failures} if console_kind else set()
         details = tuple(rule for rule in outcome.failed_rules if rule not in quoted_rules)
-        result = QuestionReviewFailed(question, details, outcome.failures)
+        # A Console rewrite contains validated feedback on the draft.
+        result = QuestionReviewFailed(question, details, outcome.failures,
+                                      model_refusal=isinstance(outcome, Rewritten))
     save_question_review(key, result)
     return result
 
