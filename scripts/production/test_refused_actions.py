@@ -59,8 +59,7 @@ class RefusedActionFixture(unittest.TestCase):
         self.path.parent.mkdir(parents=True)
         config = self.root / "config"
         config.mkdir()
-        _ = (config / "stall_watch.conf").write_text(
-            "# range: 0.001..\nrefusal_scan_seconds=10\n")
+        self.write_scan_config()
         _ = (config / "rca.conf").write_text("# range: 0.001..\nsend_seconds=10\n")
         _ = (config / "console.conf").write_text(f"owner.default={OWNER.id}\npage.list.owner={PRODUCER.id}\n")
         self.enterContext(patch.dict(os.environ, {"USER_ZONE": "UTC", "CONF_DIR": str(config),
@@ -79,6 +78,14 @@ class RefusedActionFixture(unittest.TestCase):
         _ = self.enterContext(patch.object(refused_actions, "subprocess", SimpleNamespace(
             run=self.send, SubprocessError=subprocess.SubprocessError, CalledProcessError=subprocess.CalledProcessError)))
         _ = self.enterContext(patch.object(refused_actions, "_queue_decode", side_effect=self.decode_inline))
+
+    def write_scan_config(self, *, command_chars: int = 2000, command_lines: int = 40) -> None:
+        _ = (self.root / "config" / "stall_watch.conf").write_text(
+            "# range: 0.001..\nrefusal_scan_seconds=10\n\n"
+            + f"# whole: 1..\nrefusal_command_chars={command_chars}\n\n"
+            + f"# whole: 1..\nrefusal_command_lines={command_lines}\n",
+            encoding="utf-8",
+        )
 
     def decode_inline(self, path: Path, source: str, folder: Path, deadline: float) -> None:
         target = folder / hashlib.sha256(source.encode()).hexdigest()
@@ -383,9 +390,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertIn(f"```\n{kept}\n```\n\nThe command is cut. {len(text) - len(kept)} more characters are not shown.", body)
 
     def test_scan_and_file_use_the_configured_command_limits(self) -> None:
-        config = self.root / "config" / "stall_watch.conf"
-        with config.open("a", encoding="utf-8") as stream:
-            _ = stream.write("\n# whole: 1..\nrefusal_command_chars=8\n\n# whole: 1..\nrefusal_command_lines=2\n")
+        self.write_scan_config(command_chars=8, command_lines=2)
         self.call("chars", "move the file", NOW - MINUTE)
         self.call("lines", "a\nb\nc\nd", NOW - MINUTE)
 
@@ -397,8 +402,7 @@ class RefusedActionTests(RefusedActionFixture):
         lines = pending[self.identity("lines")]
         self.assertEqual((chars["text"], chars["omitted"]), ("move the", 5))
         self.assertEqual((lines["text"], lines["omitted"]), ("a\nb", 4))
-        settings = config.read_text(encoding="utf-8").replace("refusal_command_lines=2", "refusal_command_lines=1")
-        _ = config.write_text(settings, encoding="utf-8")
+        self.write_scan_config(command_chars=8, command_lines=1)
         self.file("lines")
         question, = self.questions()
         body = question.item.get("question", "")
