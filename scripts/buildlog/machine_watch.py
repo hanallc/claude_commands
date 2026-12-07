@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
 from scripts.alerts import switch
 from scripts.buildlog import mac_idle, mac_idle_alert, store
@@ -31,7 +31,6 @@ from scripts.lib.display_text import display_field
 
 if TYPE_CHECKING:
     from scripts.aws_target.aws_page import LaunchesRefused, LaunchesWorking, NoLaunchEvidence
-    from scripts.build_queue.placement import CandidateEligibility
     from scripts.build_targets.execution_transport import ExecutionTransport
     from scripts.build_targets.target_config import RegisteredTarget, ScalerTarget, Target
     from scripts.direct.step_record import StepRecord
@@ -73,6 +72,16 @@ class StepsWait:
 
 
 @dataclass(frozen=True)
+class AwsStepsWait:
+    """These AWS reasons keep steps in the queue."""
+
+    count: int
+    reasons: tuple[str, ...]
+    needs_person: bool
+    waiting_since: float
+
+
+@dataclass(frozen=True)
 class UnreachableMacAlert:
     """The Mac idle watch saved an unreachable reading while steps wait. Its push keeps its own text and key."""
 
@@ -89,7 +98,7 @@ FIRST_SEEN = FirstSeen()
 
 @dataclass(frozen=True)
 class Outage:
-    cause: Unusable | StepsWait | UnreachableMacAlert
+    cause: Unusable | StepsWait | AwsStepsWait | UnreachableMacAlert
     since: float | FirstSeen
 
 
@@ -156,6 +165,7 @@ class SavedNotice(TypedDict):
     since: float
     sent: bool
     kind: NoticeKind
+    waiting_since: NotRequired[float]
 
 
 class SavedBlockNotice(TypedDict):
@@ -176,7 +186,11 @@ def read_notice(path: Path) -> SavedNotice | NoSavedNotice:
     since, sent, kind = row.get("since"), row.get("sent"), row.get("kind")
     if not mac_idle_alert.nonnegative_time(since) or type(sent) is not bool or kind not in list(NoticeKind):
         return NO_SAVED_NOTICE
-    return {"since": float(cast(float, since)), "sent": sent, "kind": NoticeKind(cast(str, kind))}
+    notice = SavedNotice(since=float(cast(float, since)), sent=sent, kind=NoticeKind(cast(str, kind)))
+    waiting_since = row.get("waiting_since")
+    if mac_idle_alert.nonnegative_time(waiting_since):
+        notice["waiting_since"] = float(cast(float, waiting_since))
+    return notice
 
 
 def read_block_notice(path: Path) -> SavedBlockNotice | NoSavedNotice:
@@ -409,21 +423,13 @@ def newest_good_start() -> float:
     return evidence.get("last_good_at", 0.0) if evidence["kind"] == "refused" else 0.0
 
 
-def waits_for_scaler(candidates: tuple[CandidateEligibility, ...], name: str) -> bool:
-    """A step waits for the scaler when the scaler is a candidate and no fixed cause excludes it."""
-    from scripts.build_queue.placement import FixedExclusion
-
-    return any(candidate.destination.target == name and not isinstance(candidate.eligibility, FixedExclusion)
-               for candidate in candidates)
-
-
-def scaler_reading(target: ScalerTarget, now: float) -> Reading:
+def scaler_reading(target: ScalerTarget, now: float, *, switched_off: bool = False) -> Reading:
     """Read the published queue view, the same read as the Builds page (List 948).
 
-    A step that runs on the scaler ends the outage. The outage starts at the later of the oldest wait and the newest
-    good launch, so a launch refusal does not move it. A stale view proves nothing, so the saved state stays.
+    A running step clears waits that can recover without a person. A stale view keeps the saved state.
     """
-    from scripts.build_queue import admission_protocol, queue_snapshot
+    from scripts.build_queue import admission_protocol, placement, queue_snapshot
+    from scripts.build_queue.memory_feed import candidate_reason_words
 
     try:
         published = queue_snapshot.read_view_snapshot(store.root() / "admission")
@@ -432,12 +438,43 @@ def scaler_reading(target: ScalerTarget, now: float) -> Reading:
     if published.fresh_until < now:
         return NO_CHANGE
     view = published.reading.view
-    if any(step.assignment_target == target.name for step in view.running):
-        return NO_OUTAGE
-    starts = [step.since for step in view.waiting if waits_for_scaler(step.placement_candidates, target.name)]
+    running = any(step.assignment_target == target.name for step in view.running)
+    starts: list[float] = []
+    immediate_starts: list[float] = []
+    reasons: dict[str, None] = {}
+    for step in view.waiting:
+        candidates = step.placement_candidates
+        backup_ready = any(candidate.destination.target != target.name
+                           and isinstance(candidate.eligibility, placement.AllowedHost) for candidate in candidates)
+        for candidate in candidates:
+            if candidate.destination.target != target.name:
+                continue
+            state = candidate.eligibility
+            if isinstance(state, placement.FixedExclusion):
+                continue
+            reason = state.reason if not isinstance(state, placement.AllowedHost) else ""
+            off = reason in ("off", placement.PLACEMENT_REASON_TEXT["off"],
+                             placement.LANE_CLOSED) or placement.CLOUD_GATE_OFF_REASON in reason
+            words = candidate_reason_words(reason)
+            limit = any(value in words.casefold() for value in ("daily limit", "daily spending limit", "retry limit"))
+            if switched_off and isinstance(state, placement.TemporaryExclusion):
+                # The queue view can still show a decline from before the switch changed.
+                words = candidate_reason_words("off")
+                off = True
+            immediate = not backup_ready and (off or limit)
+            if switched_off and not off or off and backup_ready or running and not immediate:
+                continue
+            starts.append(step.since)
+            if words:
+                reasons[words] = None
+            if immediate:
+                immediate_starts.append(step.since)
+            break
     if not starts:
         return NO_OUTAGE
-    return Outage(StepsWait(len(starts)), max(min(starts), newest_good_start()))
+    waiting_since = min(immediate_starts or starts)
+    since = waiting_since if immediate_starts else max(waiting_since, newest_good_start())
+    return Outage(AwsStepsWait(len(starts), tuple(reasons), bool(immediate_starts), waiting_since), since)
 
 
 def read_machine(target: RegisteredTarget, transport: Transport, paths: WatchPaths, now: float) -> Reading:
@@ -454,11 +491,15 @@ def read_machine(target: RegisteredTarget, transport: Transport, paths: WatchPat
     return Outage(StepsWait(count), FIRST_SEEN) if count else NO_OUTAGE
 
 
-def cause_text(cause: Unusable | StepsWait) -> str:
+def cause_text(cause: Unusable | StepsWait | AwsStepsWait) -> str:
     if isinstance(cause, Unusable):
         text = display_field(cause.reason)
         return text if text.endswith(".") else text + "."
-    return f"{mac_idle_alert.waiting_steps_text(cause.count)} for it, and nobody turned it off."
+    waiting = mac_idle_alert.waiting_steps_text(cause.count)
+    if isinstance(cause, AwsStepsWait):
+        reasons = " / ".join(display_field(reason).rstrip(".") for reason in cause.reasons)
+        return f"{waiting} for it. AWS reports {reasons}." if reasons else f"{waiting} for it."
+    return f"{waiting} for it, and nobody turned it off."
 
 
 def send_session(to: str, text: str, key: str) -> bool:
@@ -496,7 +537,7 @@ def push_to_nate(machine: str, since: float, now: float) -> bool:
 
 
 def notice_kind(transport: Transport,
-                cause: Unusable | StepsWait | UnreachableMacAlert) -> NoticeKind:
+                cause: Unusable | StepsWait | AwsStepsWait | UnreachableMacAlert) -> NoticeKind:
     """A push goes only for an action that only nate can take. A machine that takes no work is ours to repair."""
     if isinstance(cause, UnreachableMacAlert) or isinstance(cause, Unusable) and nate_repairs(transport):
         return NoticeKind.PUSH
@@ -509,10 +550,13 @@ HELD_IDLE_ALERT = 2
 AWS_ALERT = 66
 
 
-def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | UnreachableMacAlert,
+def send_notice(target: RegisteredTarget, kind: NoticeKind, cause: Unusable | StepsWait | AwsStepsWait | UnreachableMacAlert,
                 since: float, now: float, settings: conf.ConfigRead) -> bool:
-    if machine == "aws" and not switch.allowed(AWS_ALERT):
+    from scripts.build_targets.target_config import ScalerTarget
+
+    if isinstance(target, ScalerTarget) and not switch.allowed(AWS_ALERT):
         return True
+    machine = target.name
     if kind is NoticeKind.PUSH and not settings.value(
             f"notices.{machine}", conf.on_off, default=True, recover_invalid=False,
             host_override=conf.HostOverride.IGNORED):
@@ -521,7 +565,8 @@ def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | Un
         return mac_idle.push_outage(cause.alert, now)
     if kind is NoticeKind.PUSH:
         return push_to_nate(machine, since, now)
-    text = (f"Machine watch: {machine} has run no work for {int((now - since) // 60)} min. {cause_text(cause)}\n"
+    status = "has blocked steps" if isinstance(cause, AwsStepsWait) and cause.needs_person else "has run no work"
+    text = (f"Machine watch: {machine} {status} for {int((now - since) // 60)} min. {cause_text(cause)}\n"
             + f"Check {machine}. This message goes once for this outage.")
     # Send to each receiver, then confirm all. A retry sends again, and the key stops a second delivery.
     sent = [send_session(to, text, f"machine-watch-{machine}-{int(since)}") for to in SESSION_RECEIVERS]
@@ -594,7 +639,7 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
 
 def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, settings: conf.ConfigRead) -> None:
     """Apply the one rule to one machine."""
-    from scripts.build_targets.target_config import SshTarget, uses_legacy_mac_layout
+    from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
     from scripts.mac_test import mac_test
     from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 
@@ -606,7 +651,8 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
             # A failed block check must not stop the outage notice below.
             print(f"Machine watch: {target.name} block check failed: {error}", file=sys.stderr)
     path = paths.state / f"{target.name}.json"
-    if isinstance(mac_test.machine_off_on_purpose(target.name), mac_test.OffOnPurpose):
+    switched_off = isinstance(mac_test.machine_off_on_purpose(target.name), mac_test.OffOnPurpose)
+    if switched_off and not isinstance(target, ScalerTarget):
         # A machine that the user turned off ends a sent notice, so a new outage sends again when it is in use.
         path.unlink(missing_ok=True)
         return
@@ -623,7 +669,8 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
         else:
             awaiting_guest_answer = True
     transport = transport_for(target)
-    reading = read_machine(target, transport, paths, now)
+    reading = (scaler_reading(target, now, switched_off=True) if switched_off and isinstance(target, ScalerTarget)
+               else read_machine(target, transport, paths, now))
     if awaiting_guest_answer and (not isinstance(reading, Outage) or not isinstance(reading.cause, Unusable)):
         reading = Outage(Unusable("Builds could not connect to it (no fresh answer)"), FIRST_SEEN)
     if isinstance(reading, NoChange):
@@ -639,10 +686,20 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
         since = now if isinstance(kept, NoSavedNotice) else kept["since"]
     else:
         since = reading.since
+    send_now = isinstance(reading.cause, AwsStepsWait) and reading.cause.needs_person
+    if isinstance(reading.cause, AwsStepsWait) and send_now and not isinstance(kept, NoSavedNotice):
+        waiting_since = kept.get("waiting_since")
+        same_wait = (reading.cause.waiting_since == waiting_since if waiting_since is not None
+                     else kept["since"] in (since, max(since, newest_good_start())))
+        if same_wait:
+            since = kept["since"]
     sent = not isinstance(kept, NoSavedNotice) and int(kept["since"]) == int(since) and kept["sent"]
-    if not sent and now - since >= notice:
-        sent = send_notice(target.name, kind, reading.cause, since, now, settings)
-    mac_idle.write_record(path, SavedNotice(since=since, sent=sent, kind=kind))
+    if not sent and (send_now or now - since >= notice):
+        sent = send_notice(target, kind, reading.cause, since, now, settings)
+    saved_notice = SavedNotice(since=since, sent=sent, kind=kind)
+    if isinstance(reading.cause, AwsStepsWait):
+        saved_notice["waiting_since"] = reading.cause.waiting_since
+    mac_idle.write_record(path, saved_notice)
 
 
 def watch_once(paths: WatchPaths, now: float) -> None:

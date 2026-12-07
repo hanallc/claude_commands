@@ -348,7 +348,7 @@ SECTIONS: tuple[Section, ...] = (
               "Next snapshot", "scripts/aws_target/aws_target.py"),
         Alert(28, "State backup failed", "The AWS history copy to the Mac fails", NONE, "Phone", _fixed("Once"),
               "Next backup", "scripts/backup/state_backup.py"),
-        Alert(66, "AWS machine watch", "AWS starts no run while a run waits",
+        Alert(66, "AWS machine watch", "AWS starts no run while steps wait. Send at once for a switch, daily limit, or retry limit when no backup can take the run.",
               (_seconds("build_targets", "excluded_notice_seconds"),), "bob, builds", _fixed("Once per outage"),
               "AWS starts a run", MACHINE_WATCH),
     )),

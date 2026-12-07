@@ -288,14 +288,19 @@ def run_gate_with_placement(
                 waiting_for_settlement = isinstance(settled.state, placement.CurrentAssignment) and (
                     destination.provider == 'scaler' or
                     (mac_linux and isinstance(settled.permission, placement.PermissionConsumed)))
-                # A final AWS decline closes only the AWS target; the next placement takes another machine or ends the run.
-                aws_closed = destination.provider == 'scaler' and isinstance(settled.retry, placement.DoNotRetry)
+                closed_as_reported = settled.state == placement.ClosedAssignment(refusal.reason)
+                if destination.provider == 'scaler' and isinstance(settled.state, placement.ClosedAssignment):
+                    # The worker can save the reason without the prefix that the caller adds.
+                    prefix = 'AWS gate took no run. '
+                    closed_as_reported = settled.state.reason.removeprefix(prefix) == refusal.reason.removeprefix(prefix)
+                # Ask the queue again after a fixed AWS refusal. The queue can grant another target or end the run.
+                check_other_targets = destination.provider == 'scaler' and isinstance(settled.retry, placement.DoNotRetry)
                 if (settled.assignment != refusal.assignment
                         or not isinstance(settled.permission, (placement.PermissionAvailable, placement.PermissionConsumed))
-                        or not isinstance(settled.retry, placement.RetryAt) and not aws_closed
+                        or not isinstance(settled.retry, placement.RetryAt) and not check_other_targets
                         or unconfirmed_start and (not mac_linux or settled.reason
                             or not isinstance(settled.permission, placement.PermissionConsumed))
-                        or (settled.state != placement.ClosedAssignment(refusal.reason) and not waiting_for_settlement)):
+                        or (not closed_as_reported and not waiting_for_settlement)):
                     raise wire.AdmissionUnavailable('the queue did not permit a retry for the gate attempt')
                 if unconfirmed_start:
                     waiting_for_settlement = False
@@ -384,15 +389,18 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> p
     arguments = tuple(command)
     if uses_parent_reservation(arguments):
         return placement.GateTargets((), ())
+    pin = _gate_pin_module().command_pin(arguments)
     names = requested or os.environ.get('BUILDLOG_GATE_TARGETS', '')
     if names:
         selected = caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
     else:
-        eligible = eligible_gate_targets(source, arguments)
+        try:
+            eligible = eligible_gate_targets(source, arguments, keep_closed=not pin.pinned)
+        except conf.Unusable as error:
+            raise FirstStepRefused(str(error)) from error
         if isinstance(eligible, NoEnabledTarget):
             raise FirstStepRefused(eligible.reason)
         selected = eligible
-    pin = _gate_pin_module().command_pin(arguments)
     return selected if not pin.pinned else pinned_gate_targets(selected, pin)
 
 

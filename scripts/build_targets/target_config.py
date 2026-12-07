@@ -366,6 +366,7 @@ def uses_legacy_mac_layout(platform: Platform) -> bool:
 class RegistryRead(Enum):
     REQUIRE_SETTINGS_FILES = auto()
     PLACEMENT = auto()
+    STRICT_PLACEMENT = auto()
 
 
 def _target_names(value: str) -> tuple[str, ...]:
@@ -400,6 +401,11 @@ def _registry_value[Value](config: conf.ConfigRead, key: str, convert: Callable[
                            purpose: RegistryRead) -> Value:
     if purpose is RegistryRead.PLACEMENT:
         return config.value(key, convert)
+    if purpose is RegistryRead.STRICT_PLACEMENT:
+        try:
+            return live_target_value(config, key, convert)
+        except conf.InvalidKey as error:
+            raise ConfigError(f"{config.source}: {key}: {error}") from error
     value = config.value(key, str, default="", allow_blank=True)
     try:
         return convert(value)
@@ -408,7 +414,7 @@ def _registry_value[Value](config: conf.ConfigRead, key: str, convert: Callable[
 
 
 def _read_target(config: conf.ConfigRead, name: str, purpose: RegistryRead) -> RegisteredTarget:
-    if purpose is RegistryRead.PLACEMENT:
+    if purpose is not RegistryRead.REQUIRE_SETTINGS_FILES:
         require_target_name(name)
     kind = _registry_value(config, f"kind.{name}", _target_kind, purpose)
     if kind == "local":
@@ -460,7 +466,7 @@ def read_registered_targets(path: Path | None = None, *, selected: str = "", tar
             if not (pinned and isinstance(target, ScalerTarget)):
                 targets.append(target)
         except ConfigError:
-            if selected or purpose is RegistryRead.REQUIRE_SETTINGS_FILES:
+            if selected or purpose is not RegistryRead.PLACEMENT:
                 raise
     return tuple(targets)
 

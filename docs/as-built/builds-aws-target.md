@@ -938,10 +938,20 @@ The list can include other regions that the account policy permits.
 The gate ranks deployed types and public zones by the Spot USD per hour before launch.
 Equal prices retain the configured region, type, and zone order.
 Capacity refusals and unsupported types select the next variant.
-A direct gate uses natedev or `mac-linux`.
-The prepared copy wrapper can pass an AWS assignment to the gate.
-The queue offers AWS only when both the registry and the scaler settings enable it.
-The live registry has no AWS scaler entry.
+The queue sends a `claude_commands` gate or the nightly job to a configured target that is on and can take it.
+The registry order decides between targets that can start in the same pass.
+An unanswered AWS reading does not hold a free target.
+If no target can start, the run keeps its place while the queue checks the switches and lanes again.
+The Builds page names the targets and their wait reasons.
+An AWS capacity or launch refusal can set a retry time. The queue can still give the run to a free backup.
+The assignment record keeps the other candidates and their exclusion reasons.
+
+Caller target lists (`copies.py run --targets` and `BUILDLOG_GATE_TARGETS`) and the AWS box pin serve only explicit hand measurement runs.
+Normal runs and the nightly job use the queue's target choice.
+
+Alert 66 includes the AWS wait reason.
+It sends at once for the daily limit, a closed AWS switch, or a retry limit when no backup can take the run.
+A capacity refusal uses `excluded_notice_seconds`.
 
 The queue checks slot availability and daily spending room before it grants AWS.
 The availability and spending checks use `GateSpendingReader`.

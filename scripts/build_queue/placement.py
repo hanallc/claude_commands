@@ -6,7 +6,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Literal
 
-from scripts.aws_target.gate_pin import UNPINNED, Pinned, Unpinned
+from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, Pinned, Unpinned
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_targets.target_config import CLOUD_GATE_OFF_REASON as CLOUD_GATE_OFF_REASON, MacSwitchCheck
@@ -636,19 +636,32 @@ PLACEMENT_REASON_TEXT = {
 }
 
 
+def _retry_closed_scaler(reason: str) -> bool:
+    # The worker uses aws_closed for both a temporary closure and a settings refusal.
+    words = reason.removeprefix("AWS gate took no run. ").removeprefix("The AWS scaler is ")
+    return words in ("off", CLOUD_GATE_OFF_REASON, "daily_limit", "monthly_limit", "AWS daily limit reached",
+                     "Spot capacity is unavailable in every configured region") or words.startswith((
+                         "The Spot interruption retry limit is reached", "The box failure retry limit is reached"))
+
+
 def retry_decision(destination: PlacementDestination, reason: str | execution_identity.HanaCommandAdmissionRefused,
-                   now: float, wait_seconds: float, kind: DeclineKind = "temporary") -> RetryDecision:
+                   now: float, wait_seconds: float, kind: DeclineKind = "temporary", *,
+                   gate_pin: GatePin = NO_PIN) -> RetryDecision:
     """Keep the remote decline wait separate from evidence age.
 
-    A temporary AWS or Mac decline closes that target for wait_seconds, so the run takes the next target or waits.
+    An AWS decline can close the target for wait_seconds. The run uses another target or waits.
     """
     if isinstance(reason, execution_identity.HanaCommandAdmissionRefused):
         return DoNotRetry(reason.reason)
     if destination.target == "hana-gpu" and reason not in ("busy", "blocked", HANA_GPU_RUN_LIMIT_WAIT):
         return DoNotRetry(reason)
-    if reason in SETTINGS_REFUSAL_REASONS or reason in ("no_tests", "linux_only", "local_flag", "command"):
+    if kind == "run_ends":
         return DoNotRetry(reason)
-    if kind != "temporary":
+    if kind == "aws_closed":
+        if destination.provider == "scaler" and not gate_pin.pinned and _retry_closed_scaler(reason):
+            return RetryAt(now + wait_seconds)
+        return DoNotRetry(reason)
+    if reason in SETTINGS_REFUSAL_REASONS or reason in ("no_tests", "linux_only", "local_flag", "command"):
         return DoNotRetry(reason)
     if destination.provider == "scaler":
         return RetryAt(now + wait_seconds)

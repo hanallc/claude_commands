@@ -94,8 +94,9 @@ def is_claude_gate_source(repo_root: Path) -> bool:
         return False
 
 
-def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placement.GateTargets | NoEnabledTarget:
-    """Select the enabled targets that can run a Claude gate."""
+def eligible_gate_targets(repo_root: Path, command: tuple[str, ...], *,
+                          keep_closed: bool = True) -> placement.GateTargets | NoEnabledTarget:
+    """Keep every configured target that can run this gate when its switch and lane open."""
     if (flag := natedev_only_flag(command)) is not None:
         return placement.GateTargets((), tuple((machine, home_only_reason(flag))
             for machine in placement.GATE_MACHINES if machine != "natedev"))
@@ -106,9 +107,9 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
     names: list[str] = []
     configuration_errors: list[str] = []
     eligible: set[str] = set()
-    configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.PLACEMENT,
+    configured = target_config.read_registered_targets(purpose=target_config.RegistryRead.STRICT_PLACEMENT,
                                                        configuration=registry)
-    entries = {name.strip() for name in registry.text("targets").split(",")}
+    entries = {target.name for target in configured}
     reasons = {machine: placement.TARGET_READING_UNAVAILABLE if machine in entries else TARGET_NOT_CONFIGURED
                for machine in placement.GATE_MACHINES}
     for target in configured:
@@ -117,9 +118,11 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
                 reasons["aws"] = reason
                 if reason not in ("off", placement.CLOUD_GATE_OFF_REASON):
                     configuration_errors.append(reason)
+                    continue
             else:
-                names.append(target.name)
                 eligible.add("aws")
+            if not reason or keep_closed:
+                names.append(target.name)
             continue
         kind = gate_target_kind(target.name)
         if kind is None:
@@ -132,7 +135,8 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
             continue
         if isinstance(limit, target_config.ClosedLane):
             reasons[kind] = "off"
-            continue
+            if not keep_closed:
+                continue
         fixed = builder(repo_root, "", "final", command, NoOwningSession(),
             execution_identity.SourceKeyUnavailable("candidate check"), target_config.ANY_ELIGIBLE_TARGET,
             Pinned(target.name), writes_tree=False)
@@ -141,11 +145,14 @@ def eligible_gate_targets(repo_root: Path, command: tuple[str, ...]) -> placemen
                 continue
             if isinstance(candidate.eligibility, placement.AllowedHost):
                 names.append(target.name)
-                if kind != "aws":
+                if kind != "aws" and not isinstance(limit, target_config.ClosedLane):
                     eligible.add(kind)
                 break
             reasons[kind] = candidate.eligibility.reason
-    if not names:
+            if candidate.eligibility.reason in ("mac_linux_settings_unreadable", "state unreadable"):
+                configuration_errors.append(placement.PLACEMENT_REASON_TEXT.get(candidate.eligibility.reason,
+                                                                                 candidate.eligibility.reason))
+    if not names or (not eligible and configuration_errors):
         return NoEnabledTarget(". ".join(configuration_errors)) if configuration_errors else NoEnabledTarget()
     return placement.GateTargets(tuple(names), tuple((machine, reason)
         for machine, reason in reasons.items() if machine not in eligible))
