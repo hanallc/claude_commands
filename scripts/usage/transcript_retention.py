@@ -12,7 +12,6 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from functools import partial
 import os
 from pathlib import Path
 import stat
@@ -168,7 +167,7 @@ def retain_root(root: Path, policy: RetentionPolicy, retained: Mapping[str, Staf
         if not dry_run:
             print(f"{root}: compressing 0 files, deleting 0 files", flush=True)
         return totals
-    history = HistoryStore(HistoryStore.configured_root())
+    history = HistoryStore(HistoryStore.account_root())
     with nullcontext() if dry_run else history.cleanup_lock():
         return _apply_candidates(candidates, history.retained_sources(), policy, totals,
                                  dry_run=dry_run, finalize=finalize, files=files)
@@ -255,8 +254,8 @@ def run(*, dry_run: bool, files: bool = False) -> list[RetentionTotals]:
     retained = retained_sessions()
     now = datetime.now(timezone.utc)
     if not dry_run:
-        history = HistoryStore(HistoryStore.configured_root())
-        history.reconcile_deleted_views(partial(check_remote_history_source, history))
+        history = HistoryStore(HistoryStore.account_root())
+        history.reconcile_deleted_views(check_remote_history_source)
 
     def process(finalize: Callable[[Path], None]) -> list[RetentionTotals]:
         totals: list[RetentionTotals] = []
@@ -294,7 +293,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     options = parser.parse_args(arguments, namespace=RetentionArguments())
     try:
         _ = run(dry_run=options.dry_run, files=options.files)
-    except (OSError, ValueError, subprocess.SubprocessError, staff.StaffUnreadable) as error:
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError, staff.StaffUnreadable) as error:
         print(f"transcript retention: {error}", file=sys.stderr)
         return 1
     return 0

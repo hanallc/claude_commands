@@ -25,7 +25,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
 from enum import Enum
-from functools import partial
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -34,11 +33,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from typing import BinaryIO, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, TypedDict, cast
 
-from scripts.lib import conf, machines, transcripts
-from scripts.lib.atomic_file import write_bytes_atomic
-from scripts.production import staff
+from scripts.lib import conf, transcripts
+
+if TYPE_CHECKING:
+    from scripts.production import staff
 
 CODEX_FOLDERS = ("sessions", "archived_sessions")
 TIME_FORMAT = "%m-%d %H:%M:%S"
@@ -307,25 +307,25 @@ def _id_text(identity: transcripts.ManifestId) -> str:
     return f"{identity.host}:{identity.digest}"
 
 
-def _history_ssh(store: transcripts.HistoryStore, host: str, arguments: list[str]) -> list[str]:
+def _history_ssh(host: str, arguments: list[str]) -> list[str]:
+    from scripts.lib import machines
+
     alias = machines.machine_alias(host)
     if isinstance(alias, machines.MachineNameRefused):
         raise ValueError(alias.reason)
     script = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/agents/catch_up.py" --history'
-    if not store.uses_account_root:
-        script += " --require-private-store"
     return ["ssh", "-o", "BatchMode=yes", alias.alias, f"{script} {shlex.join(arguments)}"]
 
 
-def _history_call(store: transcripts.HistoryStore, host: str, arguments: list[str], data: bytes = b"") -> bytes:
-    return subprocess.run(_history_ssh(store, host, arguments), input=data, stdout=subprocess.PIPE,
+def _history_call(host: str, arguments: list[str], data: bytes = b"") -> bytes:
+    return subprocess.run(_history_ssh(host, arguments), input=data, stdout=subprocess.PIPE,
                           check=True).stdout
 
 
-def check_remote_history_source(store: transcripts.HistoryStore, identity: transcripts.ManifestId) -> None:
+def check_remote_history_source(identity: transcripts.ManifestId) -> None:
     """Ask the source host whether it still has the required files."""
     try:
-        _ = _history_call(store, identity.host, ["check-source", _id_text(identity)])
+        _ = _history_call(identity.host, ["check-source", _id_text(identity)])
     except subprocess.CalledProcessError as error:
         if error.returncode == 4:
             raise transcripts.HistorySourceDeleted(f"required history file is missing on {identity.host}") from error
@@ -344,21 +344,20 @@ def _load_history_lineage(store: transcripts.HistoryStore, head: transcripts.Man
         except transcripts.HistoryGap as error:
             if current.host == store.host or not isinstance(error.__cause__, FileNotFoundError):
                 raise
-            data = _history_call(store, current.host, ["manifest", _id_text(current)])
+            data = _history_call(current.host, ["manifest", _id_text(current)])
             store.import_manifest(current, data)
             manifest = store.load_manifest(current)
         current = manifest.predecessor
 
 
 @contextmanager
-def _read_remote_pages(store: transcripts.HistoryStore, identity: transcripts.ManifestId,
-                       extents: tuple[transcripts.TranscriptExtent, ...]
+def _read_remote_pages(identity: transcripts.ManifestId, extents: tuple[transcripts.TranscriptExtent, ...]
                        ) -> Generator[BinaryIO]:
     data = json.dumps([extent.offset for extent in extents]).encode("utf-8")
     with tempfile.TemporaryFile() as request:
         _ = request.write(data)
         _ = request.seek(0)
-        with subprocess.Popen(_history_ssh(store, identity.host, ["export", _id_text(identity)]),
+        with subprocess.Popen(_history_ssh(identity.host, ["export", _id_text(identity)]),
                               stdin=request, stdout=subprocess.PIPE) as process:
             assert process.stdout is not None
             try:
@@ -381,7 +380,7 @@ def retain_history(store: transcripts.HistoryStore, member: str, head: transcrip
     if hosts - {store.host}:
         data = b"\n".join(manifest.to_bytes() for _, manifest in lineage)
         for host in sorted(hosts - {store.host}):
-            _ = _history_call(store, host, ["pin-local", _id_text(head), member], data)
+            _ = _history_call(host, ["pin-local", _id_text(head), member], data)
     store.publish_reference(member, head)
 
 
@@ -390,7 +389,7 @@ def release_history(store: transcripts.HistoryStore, member: str, head: transcri
     _load_history_lineage(store, head)
     hosts = {identity.host for identity, _ in store.lineage(head)}
     for host in sorted(hosts - {store.host}):
-        _ = _history_call(store, host, ["release-local", _id_text(head), member])
+        _ = _history_call(host, ["release-local", _id_text(head), member])
     store.remove_reference(member, head)
 
 
@@ -398,7 +397,7 @@ def prepare_takeover(store: transcripts.HistoryStore, head: transcripts.Manifest
                      access: str) -> transcripts.StagedHistory:
     """Protect the sources and stage the history before starting a proof-only session."""
     retain_history(store, member, head)
-    return store.stage(head, access, transfer=partial(_read_remote_pages, store))
+    return store.stage(head, access, transfer=_read_remote_pages)
 
 
 @dataclass(frozen=True)
@@ -531,6 +530,9 @@ def _returned_page_line(request: ReadRequest, response: ReadResponse, page: tran
 
 
 def _check_reader_owner(store: transcripts.HistoryStore, reader: TakeoverReader) -> None:
+    from scripts.lib import machines
+    from scripts.production import staff
+
     snapshot = staff.snapshot()
     owner = snapshot.by_id(reader.member)
     if owner is None or owner.current_session != reader.native_id:
@@ -545,8 +547,8 @@ def _check_reader_owner(store: transcripts.HistoryStore, reader: TakeoverReader)
             raise transcripts.HistoryGap(f"staff row {reader.member} does not own a session on {store.host}")
 
 
-def _passage_text(history: transcripts.StagedHistory, passage: TakeoverPassage, page_bytes: int) -> str:
-    if passage.offset < 0 or not 0 < passage.size <= page_bytes:
+def _passage_text(history: transcripts.StagedHistory, passage: TakeoverPassage) -> str:
+    if passage.offset < 0 or passage.size <= 0:
         raise ValueError("invalid takeover passage range")
     data = bytearray()
     end = passage.offset + passage.size
@@ -571,6 +573,8 @@ def verify_takeover(store: transcripts.HistoryStore, history: transcripts.Staged
                     *, transfer: transcripts.ReadHistoryExtents | HistoryTransport = HistoryTransport.CONFIGURED_HOSTS,
                     ) -> dict[str, object]:
     """Verify the supplied evidence and save the requested page offsets."""
+    from scripts.lib.atomic_file import write_bytes_atomic
+
     if history.mode is not transcripts.HistoryViewMode.TAKEOVER:
         raise transcripts.HistoryGap("takeover proof requires sealed history")
     _check_reader_owner(store, proof.reader)
@@ -611,14 +615,14 @@ def verify_takeover(store: transcripts.HistoryStore, history: transcripts.Staged
         "receipts": [str(item.path) for item in proof.receipts],
         "passages": [
             {"manifest": _id_text(passage.manifest), "offset": passage.offset,
-             "size": passage.size, "text": _passage_text(history, passage, page_bytes)}
+             "size": passage.size, "text": _passage_text(history, passage)}
             for passage in proof.passages
         ],
     }
     with store.cleanup_lock():
         store.require_reference(proof.reader.member, history.head)
         _check_reader_owner(store, proof.reader)
-        read = partial(_read_remote_pages, store) if transfer is HistoryTransport.CONFIGURED_HOSTS else transfer
+        read = _read_remote_pages if transfer is HistoryTransport.CONFIGURED_HOSTS else transfer
         store.verify_sources(history.head, read)
         write_bytes_atomic(record, json.dumps(packet).encode("utf-8"), mode=0o600)
     return packet
@@ -649,6 +653,8 @@ class _ProofFields(TypedDict):
 
 
 def _takeover_proof(path: Path) -> TakeoverProof:
+    from scripts.production import staff
+
     fields = cast(_ProofFields, json.loads(path.read_bytes()))
     reader = fields["reader"]
     return TakeoverProof(
@@ -661,7 +667,6 @@ def _takeover_proof(path: Path) -> TakeoverProof:
 
 
 class HistoryArguments(TypedDict):
-    require_private_store: bool
     action: str
     manifest: transcripts.ManifestId
     family: Literal["claude", "codex"]
@@ -677,7 +682,6 @@ class HistoryArguments(TypedDict):
 
 def history_main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="catch_up.py --history")
-    _ = parser.add_argument("--require-private-store", action="store_true", help=argparse.SUPPRESS)
     actions = parser.add_subparsers(dest="action", required=True)
     index = actions.add_parser("index", help="index a local native transcript")
     _ = index.add_argument("family", choices=("claude", "codex"))
@@ -698,9 +702,7 @@ def history_main(arguments: list[str]) -> int:
             _ = command.add_argument("record", type=Path)
     options = cast(HistoryArguments, cast(object, vars(parser.parse_args(arguments))))
     try:
-        store = transcripts.HistoryStore(transcripts.HistoryStore.configured_root())
-        if options["require_private_store"] and store.uses_account_root:
-            raise ValueError("set test_history_root in the private transcript_retention.conf on this host")
+        store = transcripts.HistoryStore(transcripts.HistoryStore.account_root())
         _run_history(store, options)
     except transcripts.HistorySourceDeleted as error:
         print(f"catch_up.py --history: {error}", file=sys.stderr)
@@ -758,7 +760,7 @@ def _run_history(store: transcripts.HistoryStore, options: HistoryArguments) -> 
             _load_history_lineage(store, head)
             mode = (transcripts.HistoryViewMode.PRESTAGE if action == "stage-prefix"
                     else transcripts.HistoryViewMode.TAKEOVER)
-            history = store.stage(head, options["access"], transfer=partial(_read_remote_pages, store), mode=mode)
+            history = store.stage(head, options["access"], transfer=_read_remote_pages, mode=mode)
         if action == "verify":
             print(json.dumps(verify_takeover(store, history, _takeover_proof(options["proof"]), options["record"])))
         else:
