@@ -166,6 +166,7 @@ class ReviewLinkTests(unittest.TestCase):
             )
         return call_main(lambda: review_link.main(list(arguments)), [SCRIPT, *arguments], env=self.env)
 
+    @process_boundary
     def test_standalone_help_runs_without_pythonpath_from_another_directory(self) -> None:
         environment = dict(self.env)
         _ = environment.pop("PYTHONPATH", None)
@@ -322,6 +323,7 @@ class ReviewLinkTests(unittest.TestCase):
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
 
+    @process_boundary
     def test_a_different_file_set_gets_a_new_id(self) -> None:
         first = self.source("first.txt", "first")
         second = self.source("second.txt", "second")
@@ -332,6 +334,7 @@ class ReviewLinkTests(unittest.TestCase):
         self.assertNotEqual(self.linked_snapshot(single.stdout.strip()).parent,
                             self.linked_snapshot(bundle.stdout.splitlines()[0]).parent)
 
+    @process_boundary
     def test_sorted_resolved_file_paths_reuse_the_id_and_remove_obsolete_outputs(self) -> None:
         first = self.source("first.txt", "first")
         second = self.source("second.md", "# second")
@@ -352,6 +355,7 @@ class ReviewLinkTests(unittest.TestCase):
         self.assertEqual((folder / second.name).read_bytes(), second.read_bytes())
         self.assertEqual({item.name for item in folder.iterdir()}, {first.name, second.name, "second.html"})
 
+    @process_boundary
     def test_an_expired_id_gets_a_new_id_and_stale_index_entries_are_dropped(self) -> None:
         expired_source = self.source("expired.txt", "expired")
         other_source = self.source("other.txt", "other")
@@ -426,6 +430,7 @@ class ReviewLinkTests(unittest.TestCase):
                 self.assertFalse(self.snapshots.exists())
                 self.assertEqual(reserved.read_text(encoding="utf-8"), "reserved input")
 
+    @process_boundary
     def test_new_forces_a_separate_id_and_leaves_the_old_content(self) -> None:
         source = self.source("draft.txt", "first version")
         initial = self.run_link(str(source))

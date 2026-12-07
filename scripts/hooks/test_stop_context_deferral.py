@@ -150,6 +150,7 @@ class ContextDeferralTests(unittest.TestCase):
                 result = self.call(last_assistant_message=text)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", REASON + "\n"))
 
+    @process_boundary
     def test_long_text_without_sentence_ends_finishes_within_two_seconds(self) -> None:
         cases = {
             "8000_newlines": "\n" * 8000,
@@ -195,6 +196,7 @@ class ContextDeferralTests(unittest.TestCase):
                 _ = self.patterns.write_text(content, encoding="utf-8")
                 self.assert_allowed(self.call(last_assistant_message=TRUE_HITS[0]))
 
+    @process_boundary
     def test_config_changes_take_effect_on_the_next_call(self) -> None:
         _ = self.patterns.write_text(
             "action: I will defer\nmarker: until tomorrow\nexclude: hook\n", encoding="utf-8")
@@ -202,6 +204,7 @@ class ContextDeferralTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (2, REASON + "\n"))
         self.assert_allowed(self.call(last_assistant_message=TRUE_HITS[0]))
 
+    @process_boundary
     def test_a_smaller_window_allows_a_plan_outside_its_region(self) -> None:
         text = "I will finish the work after compaction."
         result = self.call(last_assistant_message=text)
@@ -231,6 +234,7 @@ class ContextDeferralTests(unittest.TestCase):
         result = self.call(last_assistant_message=TRUE_HITS[0])
         self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", REASON + "\n"))
 
+    @process_boundary
     def test_a_committed_window_recovers_a_missing_or_invalid_live_window(self) -> None:
         valid = self.window_config.read_text(encoding="utf-8")
         commit_config_fixture(self.window_config)
@@ -252,6 +256,7 @@ class ContextDeferralTests(unittest.TestCase):
                     "\n".join(line for line in lines if not line.startswith(kind + ":")), encoding="utf-8")
                 self.assert_allowed(self.call(last_assistant_message=TRUE_HITS[0]))
 
+    @process_boundary
     def test_absent_phrase_kinds_disable_only_their_rule(self) -> None:
         lines = self.patterns.read_text(encoding="utf-8").splitlines()
         for kind in ("marker", "state", "later"):
