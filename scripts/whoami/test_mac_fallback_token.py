@@ -17,7 +17,7 @@ from typing import cast, final, override
 from unittest.mock import patch
 
 from scripts.accounts import accounts
-from scripts.lib import conf, file_lock, models_registry
+from scripts.lib import conf, file_lock, models_registry, session_folder
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send
 from scripts.notify import push_texts
@@ -160,6 +160,7 @@ class MacFallbackTokenTests(unittest.TestCase):
         made = datetime(2026, 10, 1, 19, 23, tzinfo=timezone.utc)
         os.utime(token_file, (made.timestamp(), made.timestamp()))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(home), "AGENT_NOTES_DIR": str(notes),
+            session_folder.ROOT_ENV: str(home / "session"),
             "CLAUDE_PYTHON": sys.executable, "PYTHONDONTWRITEBYTECODE": "1",
             "PATH": str(binaries) + os.pathsep + os.environ["PATH"], **(env or {})}, clear=True)))
         _ = self.enterContext(patch.object(mac_fallback_token, "on_mac", return_value=True))

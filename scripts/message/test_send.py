@@ -46,7 +46,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.herdr import herdr_types
 from scripts.herdr.place import HerdrPlace
 from scripts.lib.signal_test_support import install_signal_pid_guard
-from scripts.lib import atomic_file, file_lock
+from scripts.lib import atomic_file, file_lock, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.hooks import conversation_pause
@@ -220,6 +220,13 @@ def relay_mismatches(state: Path) -> list[dict[str, object]]:
 
 
 class RelayAccountTests(unittest.TestCase):
+    session_environment: dict[str, str] = {}
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.session_environment = {session_folder.ROOT_ENV: str(root / "session")}
+
     def test_guard_sets_the_approved_input_on_the_first_send_message_call(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             expected = Path(directory) / "expected.json"
@@ -903,7 +910,8 @@ send._bound_relay(message, 2, [], {}, attempt)
                     _ = token_file.write_text("fixture ciphertext")
                 with (
                     self.subTest(label=label),
-                    mock.patch.dict(os.environ, {"HOME": str(home), "PATH": f"{gpg.parent}{os.pathsep}{os.environ['PATH']}",
+                    mock.patch.dict(os.environ, {**self.session_environment,
+                                                 "HOME": str(home), "PATH": f"{gpg.parent}{os.pathsep}{os.environ['PATH']}",
                                                  "USER_ZONE": "America/New_York"}, clear=True),
                     mock.patch.object(send, "now", return_value=at),
                     scratch_accounts_config() as config,
@@ -960,7 +968,8 @@ send._bound_relay(message, 2, [], {}, attempt)
             _ = write_registry(home / ".claude/config/models.conf")
             _ = (home / ".claude.json").write_text(json.dumps({
                 "oauthAccount": {"emailAddress": "legacy@example.invalid"}}))
-            with (mock.patch.dict(os.environ, {"HOME": str(home), "CLAUDE_CODE_SESSION_ID": "caller",
+            with (mock.patch.dict(os.environ, {**self.session_environment,
+                                              "HOME": str(home), "CLAUDE_CODE_SESSION_ID": "caller",
                                               "PATH": os.environ["PATH"],
                                               "CLAUDE_CODE_REMOTE_MEMORY_DIR": "inherited-memory"}, clear=True),
                   scratch_accounts_config() as config,
@@ -13782,6 +13791,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **interpreter_cache_environment(self.root / "cache"),
             "HOME": str(self.root), "PATH": str(binaries), "AGENT_NOTES_DIR": str(notes),
+            session_folder.ROOT_ENV: str(self.root / "session"),
             "CONF_DIR": str(self.root / "config"),
             "PROCESS_TABLE_PS": shlex.quote(str(ps)), "XDG_STATE_HOME": str(self.root / "state"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "claude-sessions"),
