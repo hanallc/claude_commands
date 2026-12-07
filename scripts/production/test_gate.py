@@ -338,8 +338,6 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lint/memory_test_support.py",
              'temporary_roots = {Path(path).resolve() for path in (tempfile.gettempdir(), "/tmp", "/var/tmp", "'
              + memory + '")}'),
-            ("scripts/lib/build_folders.py",
-             'temporary = {Path(path).resolve() for path in ("/tmp", "/var/tmp", "' + memory + '")}'),
             ("scripts/lint/test_sweep.py",
              "# Each subtest removes its folder at its end. Kept, the fallocate files of all subtests fill "
              + memory + "."),

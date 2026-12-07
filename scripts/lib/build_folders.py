@@ -858,11 +858,15 @@ def publication_names(paths: Iterable[Path], *, build: Path | UseConfiguredValue
     output_root = (build_root() if isinstance(build, UseConfiguredValue) else build).resolve()
     source_root = _publication_workspace() if isinstance(workspace, UseConfiguredValue) else workspace
     roots = (output_root,) if source_root is None else (output_root, source_root.resolve())
+    run = _publication_test_run()
     names: dict[PublicationName, None] = {}
     for path in paths:
         absolute = path.absolute()
         resolved = absolute.resolve()
         for root in roots:
+            if run is not None and absolute.is_relative_to(run) and run.is_relative_to(root):
+                # A live root above the test run is not a root of the test.
+                continue
             if absolute.is_relative_to(root) and absolute != root:
                 names[PublicationName(root, absolute)] = None
             if resolved.is_relative_to(root) and resolved != root:
@@ -1079,7 +1083,10 @@ def host_publications() -> Generator[None]:
 
 def test_run_publications(parent: Path, active: Path | None) -> AbstractContextManager[None]:
     """Use the host namespace for a first test run folder on a live root, so host movers see its holds."""
-    if active is not None or _private_publication_tree(parent) is not None:
+    run = _publication_test_run()
+    # A folder inside the test run belongs to the test, not to the host.
+    inside_run = run is not None and parent.resolve().is_relative_to(run)
+    if active is not None or inside_run or _private_publication_tree(parent) is not None:
         return nullcontext()
     return host_publications()
 
@@ -1100,6 +1107,10 @@ def _private_publication_tree(fixture: Path) -> Path | None:
     temporary.update(parent for parent in fixture.parents if parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME))
     # Read the host kernel: a test that mocks sys.platform still runs on this host.
     kernel = os.uname().sysname
+    points: tuple[Path, ...] = ()
+    if kernel == "Linux":
+        with suppress(OSError, ValueError):
+            points = _linux_mount_points()
     if kernel == "Linux" and temporary.isdisjoint(fixture.parents):
         with suppress(OSError, ValueError):
             temporary.update(mount.point for mount in linux_mounts() if mount.filesystem == b"tmpfs")
@@ -1111,13 +1122,26 @@ def _private_publication_tree(fixture: Path) -> Path | None:
             info = parent.stat()
             if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077:
                 tree = parent
+        if parent in points:
+            # A private tree ends at its mount, so its names never cross one.
+            break
     return tree
+
+
+def _tree_anchor(tree: Path) -> Path:
+    """Check a private tree from its parent, or from the tree when a sandbox mounts it."""
+    if os.uname().sysname == "Linux":
+        with suppress(OSError, ValueError):
+            if tree in _linux_mount_points():
+                return tree
+    return tree.parent
 
 
 def _publication_root_in_fixture(root: Path, tree: Path, run: Path | None) -> bool:
     if root.is_relative_to(tree):
         if root != tree:
-            _ = _publication_name(PublicationName(tree, root))
+            # A root can be a mount point, as the live build root is.
+            _ = _publication_name(PublicationName(tree, root), allow_leaf_mount=True)
             if os.uname().sysname == "Darwin" and any(point != tree and _fixed_path_is_within(point, tree)
                                                and _fixed_path_is_within(root, point) for point in _mac_mount_points()):
                 raise ValueError(f"{root}: the publication root crosses a fixture mount")
@@ -1164,7 +1188,7 @@ def _publication_state(roots: Collection[Path]) -> Path:
     distinct_roots = set(roots)
     if config_tree is not None and fixture is not None and all(
             _publication_root_in_fixture(root, config_tree, run) for root in distinct_roots):
-        _ = _publication_root_in_fixture(fixture, config_tree.parent, None)
+        _ = _publication_root_in_fixture(fixture, _tree_anchor(config_tree), None)
         # Use the same case state when a child loses its run marker.
         identity = fixture.stat()
         scope = _publication_digest((str(fixture), str(identity.st_dev), str(identity.st_ino)))
@@ -1173,7 +1197,7 @@ def _publication_state(roots: Collection[Path]) -> Path:
     if run is not None and run_tree is not None and all(
             _publication_root_in_fixture(root, run_tree, run) for root in distinct_roots):
         if any(root.is_relative_to(run_tree) for root in distinct_roots):
-            _ = _publication_root_in_fixture(run, run_tree.parent, None)
+            _ = _publication_root_in_fixture(run, _tree_anchor(run_tree), None)
         scope = fixture if fixture is not None else Path.home().resolve()
         return run / FIXTURE_PUBLICATION_DIR / host / _publication_digest((str(scope),))
     trees = [tree for tree in (config_tree, run_tree) if tree is not None]

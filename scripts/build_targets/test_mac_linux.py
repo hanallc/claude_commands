@@ -128,6 +128,9 @@ if scenario == 'offline' or scenario == 'main-probe-failure' and probe and not i
     print('fixture SSH refused the connection', file=sys.stderr)
     sys.exit(255)
 environment = dict(os.environ, HOME=str(home))
+# The guest keeps its publication locks in the private route folder, as a test run.
+if route_root := os.environ.get('FIXTURE_ROUTE_ROOT'):
+    environment['GATE_MODULE_TEMP_DIR'] = route_root
 for name in ('GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_TEMPLATE_DIR', 'GIT_WORK_TREE'):
     if value := os.environ.get('FIXTURE_GUEST_' + name):
         environment[name] = value
@@ -329,6 +332,10 @@ if [[ $host != fixture-mac ]]; then
         echo "$stage" >> "$FIXTURE_SSH_TRACE" || exit 1
     fi
     export HOME=$FIXTURE_GUEST_HOME
+    # The guest keeps its publication locks in the private route folder, as a test run.
+    if [[ -n ${FIXTURE_ROUTE_ROOT:-} ]]; then
+        export GATE_MODULE_TEMP_DIR=$FIXTURE_ROUTE_ROOT
+    fi
     if [[ -n ${FIXTURE_GUEST_PATH+set} ]]; then
         export PATH=$FIXTURE_GUEST_PATH
     fi
@@ -1494,7 +1501,7 @@ fi
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp')))
         self.guest_home = self.root / 'guest'
         self.guest_home.mkdir()
         (self.root / 'target-state').mkdir()
