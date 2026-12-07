@@ -390,11 +390,19 @@ class AwsPageLaunchStateTests(PageCostFixture):
         snapshot = self.state / 'spot-prices.json'
         _ = snapshot.write_text(json.dumps({'regions': [reading], 'prices': [price]}))
         output = StringIO()
+
+        def read_images(operation: str, *args: str, service: str = 'ec2') -> dict[str, object]:
+            self.assertEqual((service, operation), ('ec2', 'describe-images'))
+            self.assertEqual(args, ('--owners', 'self', '--filters', 'Name=tag:Project,Values=fixture-build'))
+            return {'Images': []}
+
         with (redirect_stdout(output),
               mock.patch.object(time, 'time', return_value=stamp),
               mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state),
               mock.patch.object(AwsCli, 'call', side_effect=AssertionError('The page must use saved readings'))):
-            self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
+            with mock.patch.object(AwsCli, 'call', side_effect=read_images) as image_read:
+                self.assertEqual(aws_page.main(['publish', '--quiet']), 0)
+            image_read.assert_called_once()
             self.assertNotIn(size, leaf.read_text())
             self.configure_gate(f'test_machines=g6.2xlarge gpu 8, {size} gpu 16')
             with conf_reads.record_reads(read_log):
