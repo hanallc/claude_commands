@@ -63,6 +63,14 @@ def host_nixpkgs_revision() -> str:
 TRIAL_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 PAIRED_TRIAL_JOB = StepJob('test-modules', modules=1)
 CPU_TRIAL_TYPE = 'cpu_trial_type'
+CPU_TRIAL_ID = 'cpu_trial_id'
+CPU_TRIAL_LIMIT = Decimal('2')
+
+
+def cpu_trial_scope(trial_id: str) -> str:
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', trial_id):
+        raise GateRefused('Use 1 to 64 letters, digits, underscores or hyphens for the CPU trial ID. Start with a letter or digit.')
+    return cloud_gate.CPU_TRIAL_MODE + '-' + trial_id
 
 
 def main(argv: Sequence[str], settings_path: Path, directory: Path) -> int:
@@ -189,13 +197,13 @@ def module_request(trial: PairedTrialRequest, module: str, attempt: str, expires
             'delivery_s': cloud_gate.settings().number('termination_timeout_s') + 2 * cloud_gate.settings().number('api_timeout_s')}
 
 
-def cpu_gate_request(repo: Path, folder: Path, trial: PairedTrialRequest, size: str, expires: int,
+def cpu_gate_request(repo: Path, folder: Path, trial: PairedTrialRequest, size: str, trial_id: str, expires: int,
                      source: gate_source.CurrentFilesSource | gate_source.PublicCloneSource) -> dict[str, object]:
     commit = trial.changed.commit
     origin_main = checked_git(repo, 'rev-parse', '--verify', 'refs/remotes/origin/main^{commit}')
     values = cloud_gate.settings()
     request: dict[str, object] = {
-        CPU_TRIAL_TYPE: size, BOX_TYPE_PIN: size,
+        CPU_TRIAL_TYPE: size, CPU_TRIAL_ID: trial_id, BOX_TYPE_PIN: size,
         'attempt': folder.name, 'commit': commit, 'head': commit, 'tree': trial.changed.tree, 'dirty_paths': [],
         'origin': trial.clone_url, 'clone_url': trial.clone_url, 'origin_main': origin_main,
         'mode': 'test-affected', 'modules': ['scripts/' + module for module in trial.modules],
@@ -245,28 +253,44 @@ def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, ob
     worker.charges()
     check_workers()
     values = cloud_gate.settings()
+    cpu_scope = ''
     if len(requests) == 1 and CPU_TRIAL_TYPE in requests[0]:
+        cpu_scope = cpu_trial_scope(ledger.text(requests[0], CPU_TRIAL_ID))
         trial_policy = cloud_gate.cpu_trial_policy(values, ledger.text(requests[0], CPU_TRIAL_TYPE))
     else:
         trial_policy = trial_spot_policy(values)
     if not trial_policy.types:
         raise GateRefused('No GPU type is available in test_machines for the trial')
     fallback = trial_policy.cap
-    readings = worker.book.read_bills()
-    day = datetime.fromtimestamp(worker.clock(), UTC).date().isoformat()
-    rate, reserved_type = max((ledger.gate_rate(readings, size, fallback, int(worker.clock()), day).usd_per_hour, size)
-                              for size in trial_policy.types)
-    policy = read_settings(worker.settings_path)
-    state = worker.book.read_snapshot()
     now = int(worker.clock())
-    costs = ledger.costs_from_evidence(state, policy, now)
-    daily_future, monthly_future = ledger.gate_future_costs(state, policy, now)
-    daily_room = policy.daily_limit_usd - costs.daily.usd - daily_future
-    monthly_room = policy.monthly_limit_usd - costs.monthly.usd - monthly_future
+    if cpu_scope:
+        rate, reserved_type = fallback, trial_policy.types[0]
+    else:
+        readings = worker.book.read_bills()
+        day = datetime.fromtimestamp(now, UTC).date().isoformat()
+        rate, reserved_type = max((ledger.gate_rate(readings, size, fallback, now, day).usd_per_hour, size)
+                                  for size in trial_policy.types)
+    policy = read_settings(worker.settings_path)
+    allowance = Decimal(str(values.number('attempt_allowance_usd')))
     estimate = sum((ledger.box_cost(ledger.BoxRate(rate, 'trial reserve'), ledger.instant(row, 'expires') - now,
-                   policy.box_minimum_seconds) + Decimal(str(cloud_gate.settings().number('attempt_allowance_usd')))
+                   policy.box_minimum_seconds) + allowance
                     for row in requests), Decimal(0))
-    print(f'Paired trial estimate: ${estimate}; daily room: ${daily_room}; monthly room: ${monthly_room}', file=sys.stderr)
+    if cpu_scope:
+        stop = worker.book.directory / 'paired-trials' / ('.' + cpu_scope + '.limit')
+        if stop.exists():
+            raise GateRefused('This CPU trial stopped at the $2 spend limit')
+        booked = cpu_trial_total(worker.book, cpu_scope, policy.box_minimum_seconds, now)
+        print(f'CPU trial booked ${booked}. New reservation ${estimate}. Limit ${CPU_TRIAL_LIMIT}.', file=sys.stderr)
+        if booked + estimate > CPU_TRIAL_LIMIT:
+            cloud_gate.save(stop, {'booked_usd': str(booked), 'new_reservation_usd': str(estimate)})
+            raise GateRefused('The new reservation would exceed the $2 CPU trial spend limit')
+    else:
+        state = worker.book.read_snapshot()
+        costs = ledger.costs_from_evidence(state, policy, now)
+        daily_future, monthly_future = ledger.gate_future_costs(state, policy, now)
+        daily_room = policy.daily_limit_usd - costs.daily.usd - daily_future
+        monthly_room = policy.monthly_limit_usd - costs.monthly.usd - monthly_future
+        print(f'Paired trial estimate: ${estimate}; daily room: ${daily_room}; monthly room: ${monthly_room}', file=sys.stderr)
     reserved: list[str] = []
     try:
         for request in requests:
@@ -274,8 +298,8 @@ def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, ob
             attempt = ledger.text(request, 'attempt')
             # Use the highest rate until AWS confirms the actual type.
             reply = worker.book.reserve_gate(worker.settings_path, ledger.GateReservation(
-                attempt, int(worker.clock()), ledger.instant(request, 'expires'), fallback,
-                Decimal(str(cloud_gate.settings().number('attempt_allowance_usd'))), instance_type=reserved_type))
+                attempt, now if cpu_scope else int(worker.clock()), ledger.instant(request, 'expires'), fallback, allowance,
+                instance_type=reserved_type, mode=cpu_scope))
             if isinstance(reply, (ledger.GateCapReached, ledger.GateAttemptEnded)):
                 raise GateRefused(reply.reason)
             reserved.append(attempt)
@@ -284,6 +308,34 @@ def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, ob
         for attempt in reserved:
             worker.book.resolve_gate(attempt, ledger.GateAbsent(int(worker.clock())))
         raise
+
+
+def cpu_trial_charge(reservation: ledger.GateReservation, minimum_seconds: int, now: int) -> Decimal:
+    if isinstance(reservation.state, ledger.GateAbsent):
+        return Decimal(0)
+    rate = ledger.cap_rate(reservation.usd_per_hour)
+    started = reservation.at
+    ended = max(reservation.expires, now)
+    if isinstance(reservation.state, ledger.GateTerminated):
+        ended = reservation.state.at
+        if isinstance(reservation.owner, ledger.GateWorkerOwner):
+            path = Path(reservation.owner.folder) / 'launch.json'
+            launch = cloud_gate.read(path) if path.is_file() else {}
+            if cloud_gate.CPU_TRIAL_OFFER_RATE in launch:
+                price = conf.decimal(ledger.text(launch, cloud_gate.CPU_TRIAL_OFFER_RATE))
+                if not 0 <= price <= rate.usd_per_hour:
+                    raise ValueError('The saved CPU trial offer price is invalid')
+                rate = ledger.BoxRate(price, 'live Spot offer')
+            launched_at = launch.get('launched_at')
+            if isinstance(launched_at, (int, float)):
+                started = min(int(launched_at), ended)
+    return ledger.box_cost(rate, ended - started, minimum_seconds) + ledger.gate_allowance(reservation).usd
+
+
+def cpu_trial_total(book: ledger.CostLedger, scope: str, minimum_seconds: int, now: int) -> Decimal:
+    state = book.priced_snapshot(now)
+    return sum((cpu_trial_charge(row, minimum_seconds, now) for row in state.gate_reservations if row.mode == scope),
+               Decimal(0))
 
 
 def trial_cost(book: ledger.CostLedger, attempts: set[str], settings_path: Path, now: int) -> tuple[Decimal, bool]:
@@ -298,6 +350,9 @@ def trial_cost(book: ledger.CostLedger, attempts: set[str], settings_path: Path,
             continue
         confirmed = isinstance(reservation.state, ledger.GateTerminated)
         complete = complete and confirmed
+        if reservation.mode.startswith(cloud_gate.CPU_TRIAL_MODE + '-'):
+            total += cpu_trial_charge(reservation, policy.box_minimum_seconds, now)
+            continue
         total += sum((row.usd for row in intervals if row.source == ledger.gate_charge_source(reservation.attempt)), Decimal(0))
         total += ledger.gate_allowance(reservation).usd
     return total, complete
@@ -323,7 +378,9 @@ def cpu_trial_result(folder: Path, request: dict[str, object], book: ledger.Cost
     reservation = next((item for item in book.read_snapshot().gate_reservations if item.attempt == folder.name), None)
     if reservation is not None and isinstance(reservation.state, ledger.GateTerminated):
         minimum = read_settings(settings_path).box_minimum_seconds
-        row['estimated_billed_seconds'] = max(minimum, reservation.state.at - reservation.at)
+        started = int(launched) if isinstance(launched, (int, float)) else reservation.at
+        row['estimated_billed_seconds'] = max(minimum, reservation.state.at - started)
+    row[cloud_gate.CPU_TRIAL_OFFER_RATE] = launch.get(cloud_gate.CPU_TRIAL_OFFER_RATE)
     return row
 
 
@@ -606,9 +663,15 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
         summaries.append(summary)
     for summary in summaries:
         print(json.dumps(summary), flush=True)
-    cost, cleanup = trial_cost(book, {ledger.text(row, 'attempt') for row in requests}, settings_path, int(time.time()))
+    now = int(time.time())
+    cost, cleanup = trial_cost(book, {ledger.text(row, 'attempt') for row in requests}, settings_path, now)
     cost += query_fee
-    print(json.dumps({'total_cost_usd': float(cost), 'cost_basis': 'estimate', 'cleanup_complete': cleanup}), flush=True)
+    summary = {'total_cost_usd': float(cost), 'cost_basis': 'estimate', 'cleanup_complete': cleanup}
+    if len(requests) == 1 and CPU_TRIAL_TYPE in requests[0]:
+        scope = cpu_trial_scope(ledger.text(requests[0], CPU_TRIAL_ID))
+        minimum = read_settings(settings_path).box_minimum_seconds
+        summary['cpu_trial_total_usd'] = float(cpu_trial_total(book, scope, minimum, now))
+    print(json.dumps(summary), flush=True)
     return int(failed or not cleanup)
 
 
@@ -667,6 +730,7 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
     _ = parser.add_argument('--changed')
     _ = parser.add_argument('--commit', help='Run one CPU gate on this commit.')
     _ = parser.add_argument('--cpu-box-type', help='Select the CPU instance type for --commit.')
+    _ = parser.add_argument('--cpu-trial-id', help='Use the same ID for all runs in the $2 CPU trial.')
     _ = parser.add_argument('--modules', nargs='+', required=True)
     _ = parser.add_argument('--rounds', type=int, help='Set the repeat count for a paired trial.')
     _ = parser.add_argument('--repo', type=Path, default=Path.home() / '.claude')
@@ -675,14 +739,16 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
         changed: str | None = None
         commit: str | None = None
         cpu_box_type: str | None = None
+        cpu_trial_id: str | None = None
         modules: list[str] = []
         rounds: int | None = None
         repo: Path = Path()
     args = parser.parse_args(list(argv), namespace=PairedArguments())
-    if args.cpu_box_type or args.commit:
-        if (not args.commit or not args.cpu_box_type or args.base is not None or args.changed is not None
+    if args.cpu_box_type or args.commit or args.cpu_trial_id:
+        if (not args.commit or not args.cpu_box_type or not args.cpu_trial_id
+                or args.base is not None or args.changed is not None
                 or args.rounds is not None):
-            parser.error('Use --commit and --cpu-box-type without --base, --changed or --rounds.')
+            parser.error('Use --commit, --cpu-box-type and --cpu-trial-id without --base, --changed or --rounds.')
         base = changed = args.commit
     else:
         if args.base is None or args.changed is None:
@@ -711,6 +777,8 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
         _ = gate_regions(home)
         deployment = gate_deployment(directory / 'gate-deployment.json', home)
         if args.cpu_box_type:
+            assert args.cpu_trial_id
+            _ = cpu_trial_scope(args.cpu_trial_id)
             _ = cloud_gate.cpu_trial_policy(cloud_gate.settings(), args.cpu_box_type)
             if not cloud_gate.cpu_trial_variants(deployment, args.cpu_box_type):
                 raise GateRefused(f'The gate stack allows no US or EU subnet for {args.cpu_box_type}')
@@ -720,9 +788,10 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
         folder_created = True
         source_fields: dict[str, object] = {}
         if args.cpu_box_type:
+            assert args.cpu_trial_id
             path = folder / uuid4().hex
             path.mkdir()
-            request = cpu_gate_request(args.repo, path, trial, args.cpu_box_type, expires, source)
+            request = cpu_gate_request(args.repo, path, trial, args.cpu_box_type, args.cpu_trial_id, expires, source)
             cloud_gate.save(path / 'request.json', request)
             cloud_gate.save(path / 'deployment.json', deployment)
             attempts.add(path.name)

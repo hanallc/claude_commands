@@ -2773,13 +2773,15 @@ class Deployment:
               if removed else 'remove-images: nothing to remove; gates boot from the official image in the home region')
         return True
 
-    def _gate_change(self, api: AwsCli, stack_id: str, template: Path, changes: list[dict[str, object]]) -> None:
+    def _gate_change(self, api: AwsCli, stack_id: str, template: Path | None,
+                     changes: list[dict[str, object]]) -> None:
         name = 'gate-' + uuid4().hex
         executed = False
+        template_option = ('--use-previous-template',) if template is None else ('--template-body', 'file://' + str(template))
         try:
             print('cloud-gate: preparing the stack change (about 1 minute)', flush=True)
             _ = api.call('create-change-set', '--stack-name', stack_id, '--change-set-name', name,
-                         '--change-set-type', 'UPDATE', '--template-body', 'file://' + str(template),
+                         '--change-set-type', 'UPDATE', *template_option,
                          '--capabilities', 'CAPABILITY_NAMED_IAM', '--parameters', json.dumps(changes),
                          service='cloudformation')
             try:
@@ -2798,9 +2800,13 @@ class Deployment:
                     raise DeploymentRefused(f"The gate change set is {change.get('Status')}: {change.get('StatusReason', 'no reason given')}")
                 for item in ledger.rows(change, 'Changes'):
                     resource = ledger.mapping(item['ResourceChange'])
-                    if not ledger.text(resource, 'LogicalResourceId').startswith('Gate'):
+                    name_in_stack = ledger.text(resource, 'LogicalResourceId')
+                    if template is None and (name_in_stack != 'GateScalerPolicy' or resource.get('Action') != 'Modify'
+                                             or resource.get('Replacement', 'False') != 'False'):
+                        raise DeploymentRefused('The CPU trial change must only modify GateScalerPolicy')
+                    if not name_in_stack.startswith('Gate'):
                         raise DeploymentRefused('The gate change set changes a Rust resource')
-                    print(f"cloud-gate: {resource.get('Action', 'Change')} {ledger.text(resource, 'LogicalResourceId')}", flush=True)
+                    print(f"cloud-gate: {resource.get('Action', 'Change')} {name_in_stack}", flush=True)
                 _ = api.call('execute-change-set', '--stack-name', stack_id, '--change-set-name', name,
                              service='cloudformation')
                 executed = True
@@ -3386,17 +3392,51 @@ class Deployment:
         if failures:
             raise DeploymentRefused('one or more gate regions failed')
 
-    def gate_up(self, *, approve_resources: bool = False, trial_instance_types: Sequence[str] = ()) -> bool:
-        """Add the gate resources and preserve every Rust parameter."""
-        from scripts.aws_target import aws_trial, cloud_gate, hana_placement_adapter
-        for size in trial_instance_types:
+    def gate_trial_types(self, types: Sequence[str], *, approve_resources: bool = False) -> None:
+        """Change the home stack permission for the two extra CPU trial types."""
+        from scripts.aws_target import cloud_gate
+
+        values = cloud_gate.settings()
+        for size in types:
             if size not in cloud_gate.CPU_TRIAL_VCPUS:
                 raise DeploymentRefused(f'{size} is not an extra CPU gate trial type')
+            _ = cloud_gate.cpu_trial_policy(values, size)
+        configured = machines.listed('cpu', values)
+        self._authorize(approve_resources)
+        with self._require_account_stack('up --trial-instance-types-only'):
+            settings = read_deployment_settings(self.settings_path)
+            stack_id = ledger.text(deployment_record(self.directory), 'stack_id')
+            manifest_path = self.directory / 'gate-deployment.json'
+            manifest = remote.read_record(manifest_path)
+            api = self._api(settings)
+            stacks = ledger.rows(api.call('describe-stacks', '--stack-name', stack_id, service='cloudformation'), 'Stacks')
+            if len(stacks) != 1 or stacks[0].get('StackId') != stack_id:
+                raise DeploymentRefused('The live StackId differs from the deployment record')
+            stack = stacks[0]
+            _ = self._stack_outputs(stack, require_outputs=False)
+            parameters = {ledger.text(row, 'ParameterKey'): row for row in ledger.rows(stack, 'Parameters')}
+            if 'GateInstanceTypes' not in parameters:
+                raise DeploymentRefused('The existing gate stack has no GateInstanceTypes parameter')
+            current = ledger.text(parameters['GateInstanceTypes'], 'ParameterValue')
+            allowed = tuple(size for size in current.split(',')
+                            if size not in cloud_gate.CPU_TRIAL_VCPUS or size in configured)
+            desired = ','.join(dict.fromkeys((*allowed, *types)))
+            if not desired:
+                raise DeploymentRefused('The update must keep at least one gate instance type')
+            if desired != current:
+                changes = gate_update_values(stack, {'GateInstanceTypes': desired}, parameters)
+                with step('up', 'updating the CPU trial types', self.settings_path, hint='can take several minutes'):
+                    self._gate_change(api, stack_id, None, changes)
+            if manifest.get('instance_types') != desired.split(','):
+                cloud_gate.save(manifest_path, {**manifest, 'instance_types': desired.split(',')})
+
+    def gate_up(self, *, approve_resources: bool = False) -> bool:
+        """Add the gate resources and preserve every Rust parameter."""
+        from scripts.aws_target import aws_trial, cloud_gate, hana_placement_adapter
+
         self._authorize(approve_resources)
         with self._require_account_stack('up --workload gates'):
             values = cloud_gate.settings()
-            for size in trial_instance_types:
-                _ = cloud_gate.cpu_trial_policy(values, size)
             gate_probe.invalidate_record(self.directory)
             settings = read_deployment_settings(self.settings_path)
             regions = gate_regions(settings.region)
@@ -3429,8 +3469,7 @@ class Deployment:
             gpu_caps = {size: min(trial_policy.cap, hana_caps.get(size, trial_policy.cap)) for size in gpu_types}
             deployment_id = ledger.text(saved, 'deployment_id')
             parameters = gate_parameters(settings, values, partition, account, deployment_id, networks, gpu_types)
-            cpu_types = tuple(dict.fromkeys((*machines.listed('cpu', values), *trial_instance_types)))
-            parameters['GateInstanceTypes'] = ','.join(cpu_types)
+            cpu_types = machines.listed('cpu', values)
             allow_cpu_gate_images(parameters, partition, cpu_images)
             cpu_rollout = bool(cpu_images) or any(row.get('cpu_image') for row in previous_regions)
             transition = parameters.copy()
@@ -3838,7 +3877,7 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
 
 
 def gate_update_values(stack: dict[str, object], parameters: dict[str, str],
-                       definitions: dict[str, object]) -> list[dict[str, object]]:
+                       definitions: Mapping[str, object]) -> list[dict[str, object]]:
     # Preserve the values of parameters that the template still uses.
     changes: list[dict[str, object]] = [
         {'ParameterKey': key, 'UsePreviousValue': True}
@@ -3969,6 +4008,7 @@ class DeploymentArguments(argparse.Namespace):
         self.trial_folder: Path = Path()
         self.image: Path | None = None
         self.trial_instance_type: list[str] = []
+        self.trial_instance_types_only: bool = False
 
 
 def run_setup_plan(args: DeploymentArguments) -> int:
@@ -4008,7 +4048,9 @@ def main() -> int:
     _ = parser.add_argument('trial_action', nargs='?', choices=('run',))
     _ = parser.add_argument('--trial-folder', type=Path)
     _ = parser.add_argument('--trial-instance-type', action='append', default=[],
-                            help='Allow this extra CPU type until the next gate up. Repeat for each type.')
+                            help='Allow this extra CPU type. Repeat to allow both trial types.')
+    _ = parser.add_argument('--trial-instance-types-only', action='store_true',
+                            help='Change only the CPU trial types. Omit the types to remove both temporary permissions.')
     _ = parser.add_argument('--image', type=Path)
     _ = parser.add_argument('--workload', choices=('gates', 'hana', 'plan-identity'), default='gates')
     _ = parser.add_argument('--settings', type=Path)
@@ -4021,8 +4063,10 @@ def main() -> int:
     _ = parser.add_argument('--check', action='store_true', help='Verify the saved plan or test identity without a prompt.')
     _ = parser.add_argument('--dry-run', action='store_true', help='Print the CloudTrail export plan without making AWS calls.')
     args = parser.parse_args(namespace=DeploymentArguments())
-    if args.trial_instance_type and (args.command != 'up' or args.workload != 'gates' or args.plan):
-        parser.error('Use --trial-instance-type with up --workload gates.')
+    if args.trial_instance_type and not args.trial_instance_types_only:
+        parser.error('Use --trial-instance-type with --trial-instance-types-only.')
+    if args.trial_instance_types_only and (args.command != 'up' or args.workload != 'gates' or args.plan):
+        parser.error('Use --trial-instance-types-only with up --workload gates.')
     if args.dry_run and args.command != 'cloudtrail-export':
         parser.error('Use --dry-run with cloudtrail-export.')
     if args.command == 'test-identity':
@@ -4077,8 +4121,10 @@ def main() -> int:
             with step('secrets', 'saving encrypted credentials', args.settings):
                 admin_secrets.configure(args.settings)
         elif args.command == 'up':
-            return 0 if deploy.gate_up(approve_resources=args.approve_resources,
-                                       trial_instance_types=args.trial_instance_type) else 1
+            if args.trial_instance_types_only:
+                deploy.gate_trial_types(args.trial_instance_type, approve_resources=args.approve_resources)
+                return 0
+            return 0 if deploy.gate_up(approve_resources=args.approve_resources) else 1
         elif args.command == 'down':
             if args.workload == 'hana':
                 return 0 if deploy.hana_down(approve_destroy=args.approve_destroy) else 1

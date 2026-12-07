@@ -174,6 +174,8 @@ def retryable_cloud_failure(outcome: dict[str, object]) -> RetryableCloudFailure
 
 
 CPU_TRIAL_VCPUS: Final = {'c7a.large': 2, 'c7a.xlarge': 4}
+CPU_TRIAL_MODE: Final = 'cpu-gate-trial'
+CPU_TRIAL_OFFER_RATE: Final = 'spot_offer_usd_per_hour'
 
 
 def settings() -> conf.ConfigRead:
@@ -401,9 +403,10 @@ def _saved_gate_job(record: dict[str, object]) -> StepJob | GateJobNotRecorded:
 
 def append_launch(directory: Path, row: dict[str, object], *, gate_job: StepJob | GateJobNotRecorded) -> None:
     """Append one launch event with the queue's job record."""
+    journal = 'cpu-gate-trial-launches.jsonl' if row.get('mode') == CPU_TRIAL_MODE else 'cloud-gate-launches.jsonl'
     directory.mkdir(parents=True, exist_ok=True)
     with exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK):
-        with store.locked_append(directory / 'cloud-gate-launches.jsonl') as handle:
+        with store.locked_append(directory / journal) as handle:
             store.append_locked(handle, {**row, 'gate_job': snapshot_codec.snapshot_value(gate_job)})
 
 
@@ -1185,7 +1188,8 @@ class GateWorker:
         error_code = launch_error_code(reason)
         now = self.clock()
         row: dict[str, object] = {'time': now, 'attempt': request['attempt'], 'instance_type': size,
-            'vcpus': self.size_vcpus, 'result': result, 'mode': str(request['mode']), 'region': self.box_region,
+            'vcpus': self.size_vcpus, 'result': result,
+            'mode': CPU_TRIAL_MODE if self.cpu_trial_type else str(request['mode']), 'region': self.box_region,
             **saved_pin(request).fields()}
         if result != 'finished' and self.price_read_evidence:
             row['spot_price_reads'] = self.price_read_evidence
@@ -1198,7 +1202,7 @@ class GateWorker:
         else:
             append_launch(self.book.directory, row, gate_job=_saved_gate_job(request))
         if result == 'refused':
-            if error_code in run_cost.QUOTA_REFUSALS:
+            if error_code in run_cost.QUOTA_REFUSALS and not self.cpu_trial_type:
                 pool = ledger.SpotQuotaPool(self.box_region, ledger.spot_quota_class(size))
                 try:
                     self.book.record_gate_quota_refusal(pool, now)
@@ -1384,6 +1388,8 @@ class GateWorker:
         paired = request.get('task') == 'paired'
         if self.cpu_trial_type:
             offer_policy = cpu_trial_policy(values, self.cpu_trial_type)
+            booking = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt)
+            offer_policy = replace(offer_policy, cap=min(offer_policy.cap, booking.usd_per_hour))
         else:
             offer_policy = trial_spot_policy(values) if paired else gate_spot_policy(values)
         sizes = offer_policy.types
@@ -1413,7 +1419,8 @@ class GateWorker:
         candidates = tuple(variant for variant in variants[next_variant:] if variant in current_variants and pin.admits(variant))
         readings = self.live_spot_prices(candidates)
         live_prices = [price for reading in readings if reading.used for price in reading.prices]
-        eligible = self.rank_variants(candidates, mode, live_prices, request_expiry=expires, live_policy=offer_policy)
+        history_mode = CPU_TRIAL_MODE if self.cpu_trial_type else mode
+        eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires, live_policy=offer_policy)
         if not eligible:
             self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
             if self.clock() >= expires:
@@ -1428,6 +1435,7 @@ class GateWorker:
         unauthorized = list(cast(list[str], launch.get('unauthorized_types', [])))
         self.price_read_evidence = ledger.rows(launch, 'spot_price_reads') if 'spot_price_reads' in launch else ()
         regional_rows = {ledger.text(row, 'region'): row for row in ledger.rows(deployment, 'regions')}
+        offer_prices = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
         index = ledger.instant(launch, 'variant') if launch else 0
         unreachable: set[str] = set()
         refused_pools = {
@@ -1543,6 +1551,8 @@ class GateWorker:
                 arguments['ImageId'] = ledger.text(regional, 'image')
             launch = {**saved_order, 'variant': offset, 'region': self.box_region, 'zone': zone, 'gate_time_limit_s': seconds,
                       'gate_time_limit_factor': factor, 'arguments': {'ClientToken': arguments['ClientToken'], 'InstanceType': size}}
+            if self.cpu_trial_type and (price := offer_prices.get((variant.region, size, zone))) is not None:
+                launch[CPU_TRIAL_OFFER_RATE] = str(price)
             api = self.regional_api(self.box_region)
             self.book.gate_region(attempt, self.box_region)
             self.size_vcpus = vcpus
@@ -1603,7 +1613,8 @@ class GateWorker:
                             save_launched_instance(path, launch, instance, instances[0].get('LaunchTime'))
                             # A retry of an uncertain call can return the earlier launch.
                             self.book.resolve_gate(attempt, ledger.GateRunning(instance), instance_type=size,
-                                launch_sent_at=ledger.NO_GATE_LAUNCH_SEND if earlier_call_may_have_launched else sent_at)
+                                launch_sent_at=ledger.NO_GATE_LAUNCH_SEND
+                                if earlier_call_may_have_launched or self.cpu_trial_type else sent_at)
                             self.box_zone = zone
                             return instance
                     except AwsUnavailable as error:
@@ -1751,15 +1762,14 @@ class GateWorker:
             if claim is not None and previous is not None and previous.placement_claim != claim:
                 return {'status': 'fallback', 'reason': 'The worker has no matching placement booking'}
             new_launch = not (folder / 'launch.json').exists()
+            if self.cpu_trial_type and previous is None:
+                return {'status': 'fallback', 'reason': 'The CPU gate trial has no cost reservation'}
             if new_launch and previous is None:
                 if request.get('task') != 'paired':
                     with step('charges'):
                         self.charges()
                 values = settings()
-                if self.cpu_trial_type:
-                    offer_policy = cpu_trial_policy(values, self.cpu_trial_type)
-                else:
-                    offer_policy = trial_spot_policy(values) if request.get('task') == 'paired' else None
+                offer_policy = trial_spot_policy(values) if request.get('task') == 'paired' else None
                 offered = ledger.gate_booking(values, attempt, int(self.clock()), ledger.instant(request, 'expires'),
                                               policy=offer_policy)
                 with step('reserve_gate'):

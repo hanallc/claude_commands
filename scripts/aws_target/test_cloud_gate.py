@@ -2352,6 +2352,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.request.update({BOX_TYPE_PIN: 'c7a.large', aws_trial.CPU_TRIAL_TYPE: 'c7a.large', 'named_modules': True})
         cloud_gate.save(self.folder / 'request.json', self.request)
 
+        booking = ledger.gate_booking(cloud_gate.settings(), self.folder.name, int(self.now),
+                                      ledger.instant(self.request, 'expires'))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
         api = AwsCli('build-scaler', 'fixture-region', 1, execute=self.fake)
         worker = cloud_gate.GateWorker(api, self.book, self.settings, self.folder / 'reservation.cgroup',
                                       clock=lambda: self.now, pause=self.advance, cpu_trial_type='c7a.large')
@@ -2375,6 +2378,84 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         cloud_gate.save(self.folder / 'request.json', self.request)
         self.assertEqual(self.execute()['status'], gate_dispatch.AWS_CLOSED)
         self.assertEqual(self.fake.launches, [launch])
+
+    def test_cpu_trial_prices_each_type_at_the_offer_for_the_box_it_launched(self) -> None:
+        sizes = ('c7a.large', 'c7a.xlarge', 'c7a.4xlarge')
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'machines=c7a.4xlarge cpu 16')
+        region = {**ledger.rows(self.deployment, 'regions')[0], 'region': 'eu-west-1'}
+        self.deployment.update(regions=[region], instance_types=list(sizes))
+        cloud_gate.save(self.state / 'gate-deployment.json', self.deployment)
+        for size, price in zip(sizes, ('0.03', '0.06', '0.20'), strict=True):
+            with self.subTest(size=size):
+                folder = self.root / size
+                folder.mkdir()
+                request = {**self.request, 'attempt': size, BOX_TYPE_PIN: size, 'source_key': '', 'named_modules': True}
+                cloud_gate.save(folder / 'request.json', request)
+                booking = ledger.GateReservation(size, int(self.now), ledger.instant(request, 'expires'),
+                    Decimal('.80'), Decimal('.02'), instance_type=size, mode=aws_trial.cpu_trial_scope('fixture'))
+                self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+                fake = FakeGateAws()
+                fake.result = self.result()
+                fake.result['attempt'] = size
+                ledger.mapping(fake.result['record'])['id'] = 'gate-' + size
+                launched = datetime.fromtimestamp(self.now, UTC).isoformat()
+                fake.launch_reply = {'Instances': [{'InstanceId': 'i-fixture', 'LaunchTime': launched}]}
+                fake.spot_history['eu-west-1'] = [
+                    {'InstanceType': size, 'AvailabilityZone': 'a', 'SpotPrice': '0.001', 'Timestamp': launched},
+                    {'InstanceType': size, 'AvailabilityZone': 'b', 'SpotPrice': price, 'Timestamp': launched},
+                ]
+                fake.refusals = ['InsufficientInstanceCapacity']
+                worker = cloud_gate.GateWorker(AwsCli('fixture', 'eu-west-1', 1, execute=fake), self.book,
+                    self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance, cpu_trial_type=size)
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(worker.execute(folder, request, self.deployment)['status'], 'complete')
+                launch = cloud_gate.read(folder / 'launch.json')
+                self.assertEqual(launch['zone'], 'b')
+                self.assertEqual(launch[cloud_gate.CPU_TRIAL_OFFER_RATE], price)
+                cost, settled = aws_trial.trial_cost(self.book, {size}, self.settings, int(self.now))
+                self.assertTrue(settled)
+                self.assertEqual(cost, Decimal(price) / 60 + Decimal('.02'))
+                del launch[cloud_gate.CPU_TRIAL_OFFER_RATE]
+                cloud_gate.save(folder / 'launch.json', launch)
+                self.assertEqual(aws_trial.trial_cost(self.book, {size}, self.settings, int(self.now))[0],
+                                 Decimal('.80') / 60 + Decimal('.02'))
+
+    def test_cpu_trial_expiry_and_quota_refusal_leave_normal_placement_unchanged(self) -> None:
+        size = 'm7a.4xlarge'
+        regions = ('us-east-2', 'eu-west-1')
+        regional = ledger.rows(self.deployment, 'regions')[0]
+        self.deployment.update(regions=[{**regional, 'region': region} for region in regions], instance_types=[size])
+        cloud_gate.save(self.state / 'gate-deployment.json', self.deployment)
+        request = {**self.request, 'mode': gate.SuiteMode.TARGETED.value, 'named_modules': True,
+                   BOX_TYPE_PIN: size, 'source_key': '', 'expires': int(self.now) + 60}
+        cloud_gate.save(self.folder / 'request.json', request)
+        booking = ledger.gate_booking(cloud_gate.settings(), self.folder.name, int(self.now),
+                                      ledger.instant(request, 'expires'))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, booking), ledger.GateReserved)
+        self.fake.refusals = ['VcpuLimitExceeded']
+        self.fake.has_result = False
+        self.fake.log = 'Runner: 1 module, whole machine, 16 CPUs\n'
+        api = AwsCli('fixture', regions[0], 1, execute=self.fake)
+        trial_worker = cloud_gate.GateWorker(api, self.book, self.settings, self.folder / 'trial-progress',
+            clock=lambda: self.now, pause=self.advance, cpu_trial_type=size)
+        normal_worker = cloud_gate.GateWorker(api, self.book, self.settings, self.folder / 'normal-progress',
+            clock=lambda: self.now)
+        variants = [cloud_gate.GateLaunchVariant(region, size, 'fixture-a', 'a') for region in regions]
+        prices = [ledger.RegionalSpotPrice(region, 'a', size, Decimal('.20'), int(self.now)) for region in regions]
+        mode = gate.SuiteMode.TARGETED.value
+        policy = cloud_gate.cpu_trial_policy(cloud_gate.settings(), size)
+        before = normal_worker.rank_variants(variants, mode, prices, live_policy=policy)
+        with mock.patch.object(time, 'monotonic', side_effect=lambda: self.now), redirect_stdout(StringIO()):
+            outcome = trial_worker.execute(self.folder, request, self.deployment)
+        self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The instance expired without a final result'})
+        self.assertEqual(normal_worker.rank_variants(variants, mode, prices, live_policy=policy), before)
+        self.assertEqual(len(before), 2)
+        self.assertEqual(self.book.launches(), ())
+        self.assertEqual(self.book.read_snapshot().gate_quota_refusals, [])
+        rows = [ledger.mapping(cast(object, json.loads(line)))
+                for line in (self.state / 'cpu-gate-trial-launches.jsonl').read_text().splitlines()]
+        self.assertEqual([row['result'] for row in rows], ['refused', 'launched', 'expired'])
+        self.assertEqual({row['mode'] for row in rows}, {cloud_gate.CPU_TRIAL_MODE})
 
     def test_a_pinned_run_launches_a_configured_cpu_type(self) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf',
