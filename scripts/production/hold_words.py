@@ -9,9 +9,6 @@ import json
 from pathlib import Path
 from typing import TypedDict, cast
 
-from scripts.lib import conf
-from scripts.lib.user_zone import user_zone
-
 
 @dataclass(frozen=True)
 class HoldWords:
@@ -32,17 +29,19 @@ class HoldWordsRefused(ValueError):
 
 
 def display_time(instant: datetime, now: datetime) -> str:
+    from scripts.lib.user_zone import user_zone
+
     zone = user_zone()
     local = instant.astimezone(zone)
     return local.strftime("%H:%M %Z" if local.date() == now.astimezone(zone).date() else "%Y-%m-%d %H:%M %Z")
 
 
 def typed_hold_words(source: Path, quote: str, now: datetime) -> HoldWords:
-    from scripts.lib import transcripts
+    from scripts.lib import conf, transcripts
     from scripts.production import behavior_request
 
     if transcripts.uncompressed_path(source).suffix != ".jsonl":
-        raise HoldWordsRefused("A hold needs words that Nate typed in a natedev session; give the session record as --source.")
+        raise HoldWordsRefused("A hold needs Nate's typed words. To verify them, give the session record as --source.")
     quotes = {quote}
     verified = behavior_request.verified_times(source, quotes, refresh_queued=False).get(quote)
     if verified is None:

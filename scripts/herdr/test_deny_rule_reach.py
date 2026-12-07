@@ -15,7 +15,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterator
 from fnmatch import fnmatchcase
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from unittest import TestCase
 
@@ -30,15 +30,17 @@ PROMPT_RECORD = "production/prompt_record.py"
 LEDGER_PATH = "~/.local/state/prompt-ledger"
 PYTHON = "~/.claude/scripts/lib/py"
 DENY_RULES = (
-    f"Edit({LEDGER_PATH}/**)",
     f"Write({LEDGER_PATH}/**)",
-    "Bash(herdr pane send-text *)",
-    "Bash(herdr pane send-text:*)",
-    "Bash(herdr pane send-keys *)",
-    "Bash(herdr pane send-keys:*)",
-    "Bash(gh variable set *)",
-    "Bash(gh variable set:*)",
+    f"Edit({LEDGER_PATH}/**)",
+    "Write(~/.claude*/projects/**/*.jsonl)",
+    "Edit(~/.claude*/projects/**/*.jsonl)",
+    "Bash(herdr pane send-text*)",
+    "Bash(herdr pane send-keys*)",
+    "Bash(* herdr pane send-text*)",
+    "Bash(* herdr pane send-keys*)",
+    "Bash(gh api *actions/variables*)",
 )
+EXISTING_GH_RULE = "Bash(gh variable *)"
 
 PANE_COMMAND = re.compile(r"\bsend-(?:text|keys)\b")
 GH_VARIABLE_SET = re.compile(r"""\bgh[ \t]+variable[ \t]+set\b|["']variable["']\s*,\s*["']set["']""")
@@ -50,15 +52,14 @@ LEDGER_LOCATION = re.compile(
 def matching_rules(tool: str, value: str) -> tuple[str, ...]:
     """Match the Bash prefixes and recursive path globs in this rule set."""
     matches: list[str] = []
-    for rule in DENY_RULES:
+    for rule in (*DENY_RULES, EXISTING_GH_RULE):
         rule_tool, _, pattern = rule[:-1].partition("(")
         if tool != rule_tool:
             continue
         if tool == "Bash":
-            prefix = pattern[:-2]
-            if value.startswith(prefix + " ") or (pattern.endswith(":*") and value == prefix):
+            if fnmatchcase(value, pattern):
                 matches.append(rule)
-        elif fnmatchcase(value, pattern):
+        elif PurePosixPath(value).full_match(pattern):
             matches.append(rule)
     return tuple(matches)
 
@@ -173,14 +174,22 @@ class DenyRuleReachTests(TestCase):
             with self.subTest(route=route):
                 self.assertEqual(matching_rules("Bash", command), ())
         for tool, value, expected in (
-            ("Bash", "herdr pane send-text p1 hi", DENY_RULES[2:4]),
-            ("Bash", "herdr pane send-keys p1 Enter", DENY_RULES[4:6]),
-            ("Bash", "herdr pane send-keys", DENY_RULES[5:6]),
-            ("Bash", "gh variable set MACOS_CI --body false --repo hanallc/hana", DENY_RULES[6:8]),
-            ("Bash", "gh variable settings", ()),
-            ("Edit", f"{LEDGER_PATH}/2026-12.jsonl", DENY_RULES[:1]),
-            ("Write", f"{LEDGER_PATH}/old/2026-12.jsonl", DENY_RULES[1:2]),
+            ("Bash", "herdr pane send-text p1 hi", ("Bash(herdr pane send-text*)",)),
+            ("Bash", "herdr pane send-keys p1 Enter", ("Bash(herdr pane send-keys*)",)),
+            ("Bash", "herdr pane send-keys", ("Bash(herdr pane send-keys*)",)),
+            ("Bash", "env herdr pane send-text p1 hi", ("Bash(* herdr pane send-text*)",)),
+            ("Bash", "command herdr pane send-keys p1 Enter", ("Bash(* herdr pane send-keys*)",)),
+            ("Bash", "gh variable set MACOS_CI --body false --repo hanallc/hana", (EXISTING_GH_RULE,)),
+            ("Bash", "gh variable settings", (EXISTING_GH_RULE,)),
+            ("Bash", "gh variables", ()),
+            ("Bash", "gh api repos/hanallc/hana/actions/variables/MACOS_CI -X PATCH",
+             ("Bash(gh api *actions/variables*)",)),
+            ("Edit", f"{LEDGER_PATH}/2026-12.jsonl", (f"Edit({LEDGER_PATH}/**)",)),
+            ("Write", f"{LEDGER_PATH}/old/2026-12.jsonl", (f"Write({LEDGER_PATH}/**)",)),
             ("Edit", f"{LEDGER_PATH}-backup/2026-12.jsonl", ()),
+            ("Edit", "~/.claude1/projects/x/y.jsonl", ("Edit(~/.claude*/projects/**/*.jsonl)",)),
+            ("Write", "~/.claude/projects/y.jsonl", ("Write(~/.claude*/projects/**/*.jsonl)",)),
+            ("Edit", "~/.claude1/projects/x/y.json", ()),
         ):
             with self.subTest(tool=tool, value=value):
                 self.assertEqual(matching_rules(tool, value), expected)
