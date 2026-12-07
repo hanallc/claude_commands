@@ -522,34 +522,10 @@ def decode_free_message(value: object, path: Path) -> FreeMessage:
     raise StateReadError(f"{path} has an invalid block record")
 
 
-def decode_legacy_block(values: dict[str, object], path: Path) -> MacBlockState:
-    required = {"holder", "session", "for", "since", "state"}
-    if set(values) != required:
-        raise StateReadError(f"{path} has an invalid block record")
-    holder = required_string(values, "holder", path)
-    reason = required_string(values, "for", path)
-    since = aware_timestamp(values.get("since"), path, "since")
-    delivery = decoded_delivery(values.get("session"), holder, path)
-    state = values.get("state")
-    if state == "pending":
-        return PendingMacBlock(
-            holder, reason, since, since + timedelta(hours=48), delivery,
-            NO_SHOWRUNNER, "still_on", WaitingOnLocalRun("a test"),
-        )
-    if state == "active":
-        return ActiveMacBlock(
-            holder, reason, since, since + timedelta(hours=48), delivery,
-            NO_SHOWRUNNER, "still_on", FREE_MESSAGE_NOT_NEEDED,
-        )
-    raise StateReadError(f"{path} has an invalid block record")
-
-
 def read_block(path: Path) -> MacBlockState:
     values = read_json_object(path)
     if values is None:
         return NO_MAC_BLOCK
-    if "version" not in values:
-        return decode_legacy_block(values, path)
     state = values.get("state")
     common_keys = {
         "version", "holder", "session", "showrunner", "for", "since",

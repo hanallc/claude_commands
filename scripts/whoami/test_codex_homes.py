@@ -157,19 +157,6 @@ class CodexHomesTests(unittest.TestCase):
         self.assertEqual(accounts.main(["set-role", "workers", label]), 0)
         return home
 
-    def test_legacy_codex_note_alone_keeps_login_resolution(self) -> None:
-        home = self.select_workers("codex2")
-        numbered = self.home / "codex2.md"
-        legacy = self.home / "codex 2.md"
-        _ = numbered.rename(legacy)
-        _ = legacy.write_text("---\nlogin: selected@example.invalid\n---\n")
-        identity = agent_accounts.codex_account(home)
-        self.assertIsInstance(identity, agent_accounts.KnownCodexAccount)
-        assert isinstance(identity, agent_accounts.KnownCodexAccount)
-        self.assertEqual(identity.label, "codex2")
-        self.assertEqual(agent_accounts.codex_account_home("codex2").home, home)
-        self.assertFalse(numbered.exists(), "readers must not migrate files")
-
     def legacy_selection(self) -> ClaudeAccountsInUse:
         return ClaudeAccountsInUse(UnreadableIdentity(Path.home() / ".claude", "fixture identity unavailable"), False, (), frozenset())
 

@@ -1550,12 +1550,6 @@ def recorded_releases(held: ReleaseLockHeld) -> list[RecordedRelease]:
 def release_records_for_change(held: ReleaseLockHeld) -> ReleaseRecordsForChange:
     """Read releases under the lock, preserving damaged pending records and continuing."""
     held.require()
-    # Migrate old receipts once; later releases read only one receipt per holder.
-    for path in [release_directory() / "completed-release.json",
-                 *sorted((release_directory() / "releases").glob("*/completed-release.json"))]:
-        intent = read_release_intent(path)
-        if not isinstance(intent, NoReleaseIntent):
-            complete_release_record(held, RecordedRelease(path, intent, "completed"))
     records: list[RecordedRelease] = []
     set_aside: list[DamagedRecordSetAside] = []
     for state in ("pending", "completed"):

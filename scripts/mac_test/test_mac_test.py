@@ -3041,35 +3041,6 @@ subprocess.run = expire_gh
         self.assert_command(unblocked, 0, "Mac unblocked.\n")
         self.assertEqual(self.logged_arguments("gh"), [])
 
-    def test_legacy_block_decodes_and_is_upgraded_during_settle(self) -> None:
-        since = (datetime.now(timezone.utc) - timedelta(hours=1)).replace(microsecond=0).isoformat()
-        self.state_directory.mkdir(parents=True)
-        _ = (self.state_directory / "block.json").write_text(
-            json.dumps(
-                {
-                    "holder": "alice",
-                    "session": None,
-                    "for": "rendering",
-                    "since": since,
-                    "state": "active",
-                }
-            ),
-            encoding="utf-8",
-        )
-        decoded = mac_test.read_block(self.state_directory / "block.json")
-        self.assertIsInstance(decoded, mac_test.ActiveMacBlock)
-        active = cast(mac_test.ActiveMacBlock, decoded)
-        self.assertEqual(active.since.isoformat(), since)
-        self.assertEqual(active.expires, active.since + timedelta(hours=48))
-        self.assertEqual(active.ci, "still_on")
-
-        status = self.command("status")
-        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
-        upgraded = self.block_state()
-        self.assertEqual(upgraded["version"], 2)
-        self.assertEqual(upgraded["since"], since)
-        self.assertEqual(upgraded["ci"], "off_by_this_block")
-
     def test_read_block_rejects_bad_json_missing_key_and_naive_time(self) -> None:
         self.state_directory.mkdir(parents=True)
         path = self.state_directory / "block.json"

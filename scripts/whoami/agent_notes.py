@@ -133,25 +133,6 @@ class QuotaUpdates:
 NO_REMOVED_FIELDS: frozenset[str] = frozenset()
 
 
-def rename_legacy_notes(directory: Path) -> list[str]:
-    messages: list[str] = []
-    for old in sorted(directory.glob("*.md")):
-        parsed = note_file.parse_account_label(old.stem)
-        if not isinstance(parsed, note_file.NumberedAccountLabel) or old.stem != f"{parsed.tool} {parsed.number}":
-            continue
-        new = directory / note_file.note_name(parsed.label)
-        try:
-            os.link(old, new)
-            os.unlink(old)
-        except FileExistsError:
-            messages.append(f"agents: {old.name} and {new.name} both exist; reading {new.name}")
-        except OSError as error:
-            messages.append(f"agents: could not rename {old.name}: {error}")
-        else:
-            messages.append(f"agents: renamed {old.name} to {new.name}")
-    return messages
-
-
 def local_reset(value: datetime) -> str:
     """Local wall time rounded to the minute, with its offset: the APIs jitter by fractions of a
     second, and the note travels to machines in other zones."""
@@ -499,8 +480,7 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
     from scripts.accounts import accounts
 
     accounts.sweep_claude_temp_files(datetime.now(timezone.utc))
-    messages = rename_legacy_notes(note_file.notes_dir())
-    messages.extend(_publish_mac_token())
+    messages = _publish_mac_token()
     if isinstance(workers_home, NoWorkersHome):
         messages.append(workers_home.reason)
     notes = note_file.read_notes()

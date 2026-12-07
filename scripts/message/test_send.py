@@ -9425,23 +9425,6 @@ with open(sys.argv[1], "a") as lock:
                 with mock.patch.object(send, "now", return_value=started + timedelta(seconds=limit + 2)):
                     self.assertEqual(send.send(options).outcome, "sent" if target == "recipient" else "skipped")
 
-    def test_legacy_pending_timestamp_uses_the_default_delivery_limit(self) -> None:
-        self.session("recipient", "Recipient")
-        started = send.now()
-        path = self.root / "keys.json"
-        state = {"last": {"staff:recipient": started.isoformat()},
-                 "pending": {"staff:recipient": started.isoformat()}}
-        _ = path.write_text(json.dumps({"notice": state}))
-        before = path.read_bytes()
-        options = local_options(["--to", "recipient", "--key", "notice", "--repeat-minutes", "30", "--text", "Notice"])
-        with mock.patch.object(send, "now", return_value=started + timedelta(seconds=send.delivery_timeout() - 1)):
-            self.assertEqual(send.send(options).outcome, "pending")
-        self.assertEqual(path.read_bytes(), before)
-        self.assertEqual(self.relayed, [])
-        with mock.patch.object(send, "now", return_value=started + timedelta(seconds=send.delivery_timeout() + 1)):
-            self.assertEqual(send.send(options).outcome, "sent")
-        self.assertEqual(len(self.relayed), 1)
-
     def test_staff_claim_blocks_its_successor_until_the_first_attempt_fails(self) -> None:
         self.session("before", "resources")
         member = staff.StaffRow(staff.StaffId("fixed"), "unit", "resources", staff.StaffRoot(),

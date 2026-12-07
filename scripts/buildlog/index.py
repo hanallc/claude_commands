@@ -67,9 +67,7 @@ LOCK_NAME = "index.lock"
 READ_STARTED_NAME = "index.read_started"
 INDEX_PREFIX = "index"
 INDEX_SUFFIX = ".sqlite"
-INDEX_PATTERN = re.compile(rf"{INDEX_PREFIX}(-[0-9a-f]{{64}})?{re.escape(INDEX_SUFFIX)}")
-# No current code opens this name. Remove this rule when no host holds the file.
-LEGACY_INDEX_NAME = f"{INDEX_PREFIX}{INDEX_SUFFIX}"
+INDEX_PATTERN = re.compile(rf"{INDEX_PREFIX}-[0-9a-f]{{64}}{re.escape(INDEX_SUFFIX)}")
 INDEX_SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
 BOOKKEEPING_TABLES = {
     "meta": "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)",
@@ -1354,7 +1352,7 @@ def cleanup_unused_indexes(root: Path, current: Path, settings: conf.ConfigRead)
         except FileNotFoundError:
             remove_index(path)
         else:
-            if path.name == LEGACY_INDEX_NAME or changed.st_mtime < cutoff:
+            if changed.st_mtime < cutoff:
                 remove_index(path)
 
 

@@ -110,6 +110,7 @@ HOLDER = f"pid {os.getpid()}: {shlex.join(sys.argv)}"
 NOW = datetime(2026, 10, 14, 12, tzinfo=timezone.utc)
 FIXTURE_REFRESH_EXPIRY = datetime(2100, 1, 1, tzinfo=timezone.utc)
 SOURCE_LOGIN = "source@example.invalid"
+FIXED_TEN_MINUTE_HOLD = next_moves.ResolvedHold(10, next_moves.FixedHold(10))
 TARGET_LOGIN = "target@example.invalid"
 def stored_group_labels(path: Path) -> dict[str, str]:
     raw = cast(dict[str, object], json.loads(path.read_text()))
@@ -707,7 +708,6 @@ class RefusalWatchTests(unittest.TestCase):
             ("account moved", replace(held, account="claude3")),
             ("transition moved away and back", replace(held, move_id="previous-selection")),
             ("threshold changed", replace(held, percent=2)),
-            ("legacy duration", replace(held, duration=refusal_watch.LegacyHoldDuration())),
             ("mode changed", replace(held, duration=next_moves.ResolvedHold(30, next_moves.FixedHold(30)))),
             ("group changed", replace(held, rule=refusal_watch.HoldRuleScope("showrunners", head.to, head.measure))),
             ("target changed", replace(held, rule=refusal_watch.HoldRuleScope.from_entry(later))),
@@ -855,27 +855,6 @@ class RefusalWatchTests(unittest.TestCase):
             self.assertEqual(next_moves.list_next_moves(), "units 1: at 1% → claude2, hold 10 min (1 min left)")
         self.assertEqual(refusal_watch._load_state().get("auto_move_holds"), {entry.id: held})  # pyright: ignore[reportPrivateUsage]
 
-    def test_legacy_fixed_hold_decodes_explicitly_and_elapses_from_its_original_start(self) -> None:
-        path = self.groups()
-        entry = self.hold_rule("legacy-fixed", minutes=10)
-        self.next_entries(entry)
-        state_file = self.home / ".local/state/accounts/refusal_watch.json"
-        _ = state_file.write_text(json.dumps({"sessions": {}, "notices": {}, "auto_move_holds": {
-            entry.id: {"account": "claude1", "at": (NOW - timedelta(minutes=9)).isoformat(),
-                       "move_id": "", "percent": 1}}}))
-        held = refusal_watch._load_state().get("auto_move_holds", {})[entry.id]  # pyright: ignore[reportPrivateUsage]
-        self.assertIsInstance(held.duration, refusal_watch.LegacyHoldDuration)
-        self.reading(SOURCE_LOGIN, 1)
-        self.assertEqual(self.cli()[0], 0)
-        held = refusal_watch._load_state().get("auto_move_holds", {})[entry.id]  # pyright: ignore[reportPrivateUsage]
-        self.assertEqual(held.duration, next_moves.ResolvedHold(10, next_moves.FixedHold(10)))
-        self.assertEqual(stored_group_labels(path)["units"], "claude1")
-        WatchTime.at = NOW + timedelta(minutes=1)
-        self.reading(SOURCE_LOGIN, 1, at=WatchTime.at)
-        self.reading("main@example.invalid", 80, at=WatchTime.at)
-        self.assertEqual(self.cli()[0], 0)
-        self.assertEqual(stored_group_labels(path)["units"], "claude2")
-
     def test_source_recovery_and_head_reorder_drop_a_half_point_hold(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "half_point_pace_minutes=31\n")
         _ = self.groups()
@@ -902,7 +881,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.groups()
         head, later = self.hold_rule("elapsed-head"), self.hold_rule("later")
         self.next_entries(head, later)
-        old = refusal_watch.HoldStarted("claude1", NOW - timedelta(minutes=50), accounts.NoGroupTransition(), 1)
+        old = refusal_watch.HoldStarted("claude1", NOW - timedelta(minutes=50), accounts.NoGroupTransition(), 1, FIXED_TEN_MINUTE_HOLD)
         refusal_watch._save_state(refusal_watch.WatchState(sessions={}, notices={},  # pyright: ignore[reportPrivateUsage]
             auto_move_holds={head.id: old, later.id: old}))
         _ = next_moves.update_next_move_hold("units", next_moves.GroupPosition(1), next_moves.FixedHold(10))
@@ -930,7 +909,7 @@ class RefusalWatchTests(unittest.TestCase):
                 # The list is read before the runner consumes the head.
                 self.assertIn("units 1: at 1% → claude2", next_moves.list_next_moves())
                 next_moves.remove_next_move("units", next_moves.GroupPosition(1))
-                held = refusal_watch.HoldStarted("claude1", NOW, accounts.NoGroupTransition(), 1)
+                held = refusal_watch.HoldStarted("claude1", NOW, accounts.NoGroupTransition(), 1, FIXED_TEN_MINUTE_HOLD)
                 refusal_watch._save_state(refusal_watch.WatchState(sessions={}, notices={},  # pyright: ignore[reportPrivateUsage]
                     auto_move_holds={second.id: held}, auto_move_notices={second.id: "delivered"}))
                 before_log = next_moves.next_moves_file().read_bytes()
@@ -959,7 +938,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.groups()
         head, later = self.hold_rule("elapsed-head"), self.hold_rule("later")
         self.next_entries(head, later)
-        old = refusal_watch.HoldStarted("claude1", NOW - timedelta(minutes=50), accounts.NoGroupTransition(), 1)
+        old = refusal_watch.HoldStarted("claude1", NOW - timedelta(minutes=50), accounts.NoGroupTransition(), 1, FIXED_TEN_MINUTE_HOLD)
         original = refusal_watch.WatchState(sessions={}, notices={}, auto_move_holds={head.id: old, later.id: old})
         refusal_watch._save_state(original)  # pyright: ignore[reportPrivateUsage]
         before = next_moves.next_moves_file().read_bytes()
@@ -1033,7 +1012,7 @@ class RefusalWatchTests(unittest.TestCase):
                         later = self.low_rule("next-head", group=group, target="claude3")
                     other = self.low_rule("unrelated-head", group="showrunners" if group == "units" else "units")
                     self.next_entries(head, other, later)
-                    hold = refusal_watch.HoldStarted("claude1", NOW, accounts.NoGroupTransition(), 1)
+                    hold = refusal_watch.HoldStarted("claude1", NOW, accounts.NoGroupTransition(), 1, FIXED_TEN_MINUTE_HOLD)
                     save_state(refusal_watch.WatchState(sessions={}, notices={},
                         auto_move_holds={head.id: hold, other.id: hold},
                         auto_move_notices={head.id: "delivered", other.id: "keep"}))
@@ -1065,7 +1044,7 @@ class RefusalWatchTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.next_entries(head, second, third)
                 original = refusal_watch.WatchState(sessions={}, notices={},
-                    auto_move_holds={head.id: refusal_watch.HoldStarted("claude1", NOW, accounts.NoGroupTransition(), 1)},
+                    auto_move_holds={head.id: refusal_watch.HoldStarted("claude1", NOW, accounts.NoGroupTransition(), 1, FIXED_TEN_MINUTE_HOLD)},
                     auto_move_notices={head.id: "keep"})
                 refusal_watch._save_state(original)  # pyright: ignore[reportPrivateUsage]
                 with quota_alert.state_file() as state:
@@ -1085,7 +1064,7 @@ class RefusalWatchTests(unittest.TestCase):
                 self.next_entries(head, later)
                 original = refusal_watch.WatchState(sessions={}, notices={},
                     auto_move_holds={head.id: refusal_watch.HoldStarted(
-                        "claude1", NOW - timedelta(minutes=20), accounts.NoGroupTransition(), 1)},
+                        "claude1", NOW - timedelta(minutes=20), accounts.NoGroupTransition(), 1, FIXED_TEN_MINUTE_HOLD)},
                     auto_move_notices={head.id: "delivered"})
                 refusal_watch._save_state(original)  # pyright: ignore[reportPrivateUsage]
                 with quota_alert.state_file() as state:
@@ -1131,7 +1110,7 @@ class RefusalWatchTests(unittest.TestCase):
         self.reading(SOURCE_LOGIN, 1)
         refusal_watch._save_state(refusal_watch.WatchState(sessions={}, notices={},  # pyright: ignore[reportPrivateUsage]
             auto_move_holds={head.id: refusal_watch.HoldStarted(
-                "claude1", NOW - timedelta(minutes=20), accounts.NoGroupTransition(), 1)},
+                "claude1", NOW - timedelta(minutes=20), accounts.NoGroupTransition(), 1, FIXED_TEN_MINUTE_HOLD)},
             auto_move_notices={head.id: "delivered"}))
         with quota_alert.state_file() as state:
             state["workers_move_notices"] = {head.id: "delivered"}
@@ -5420,11 +5399,11 @@ class RefusalWatchTests(unittest.TestCase):
         entry = next_moves.ClaudeGroupMove("half-point", "units", 1, next_moves.HalfPointHold(), "claude2", NOW)
         self.next_entries(entry)
         self.reading(SOURCE_LOGIN, 1)
-        for legacy in (False, True):
-            with self.subTest(legacy=legacy):
+        for stale_hold in (False, True):
+            with self.subTest(stale_hold=stale_hold):
                 holds = ({entry.id: refusal_watch.HoldStarted("claude1", NOW - timedelta(minutes=41),
-                                                              accounts.NoGroupTransition(), 1)}
-                         if legacy else {})
+                                                              accounts.NoGroupTransition(), 1, FIXED_TEN_MINUTE_HOLD)}
+                         if stale_hold else {})
                 refusal_watch._save_state(refusal_watch.WatchState(sessions={}, notices={}, auto_move_holds=holds))  # pyright: ignore[reportPrivateUsage]
                 with (patch.object(conf, "read", wraps=conf.read) as read,
                       patch.object(next_moves, "account_pace", return_value=next_moves.NoUsablePace())):

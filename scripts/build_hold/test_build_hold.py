@@ -1258,7 +1258,7 @@ class ReleaseDeliveryTests(IsolatedBuildHoldTest):
 
 class AtomicWriteTests(IsolatedBuildHoldTest):
     def test_release_recovery_requires_validated_holder_and_release_directories(self) -> None:
-        for operation in ("cycle", "migration", "completion", "damage"):
+        for operation in ("cycle", "completion", "damage"):
             for access in ("private", "shared", "shared holders", "shared releases", "changed holders"):
                 with self.subTest(operation=operation, access=access), tempfile.TemporaryDirectory() as temporary:
                     root = Path(temporary)
@@ -1277,8 +1277,7 @@ class AtomicWriteTests(IsolatedBuildHoldTest):
                         "holder_since": "2026-10-30T10:00:00+00:00", "holder_directory": str(holders),
                         "released_at": "2026-10-30T11:00:00+00:00", "notices": {"kind": "broadcast"},
                     }
-                    record_path = releases / ("completed-release.json" if operation == "migration"
-                                              else "pending-release.json")
+                    record_path = releases / "pending-release.json"
                     _ = record_path.write_text(json.dumps(intent))
 
                     def recover(held: build_hold.ReleaseLockHeld) -> None:
@@ -1288,11 +1287,6 @@ class AtomicWriteTests(IsolatedBuildHoldTest):
                             self.assertEqual(result.path.read_bytes(), b"damaged cycle\n")
                             self.assertIsInstance(build_hold.read_cycle(), build_hold.NoCycle)
                             self.assertIsInstance(build_hold.cycle_path(), build_hold.NoCycle)
-                        elif operation == "migration":
-                            migrated = build_hold.release_records_for_change(held)
-                            completed, = [record for record in migrated.records if record.state == "completed"]
-                            self.assertEqual(completed.intent, intent)
-                            self.assertNotEqual(completed.path, record_path)
                         elif operation == "completion":
                             build_hold.complete_release_record(held, build_hold.RecordedRelease(record_path, intent, "pending"))
                             completed, = build_hold.recorded_releases(held)
@@ -2240,26 +2234,6 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
                                      len(receipt_paths), "Keep only the latest receipt for each holder")
                     self.assertFalse(any(record.state == "pending" for record in records))
                     self.assertEqual(list((build_hold.release_directory() / "releases").glob("*")), [])
-
-    def test_legacy_receipts_keep_only_the_latest_release_for_a_holder(self) -> None:
-        self.begin()
-        result = invoke_hold(["release", "--holder", "holder"], dict(os.environ))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        with build_hold.release_lock() as held:
-            receipt, = build_hold.recorded_releases(held)
-        latest = datetime.fromisoformat(receipt.intent["released_at"]) + timedelta(seconds=2)
-        for index in (2, 1):
-            path = build_hold.release_directory() / "releases" / f"old-{index}" / "completed-release.json"
-            path.parent.mkdir(parents=True)
-            intent: build_hold.ReleaseIntent = {
-                **receipt.intent, "released_at": (latest - timedelta(seconds=2 - index)).isoformat(),
-            }
-            _ = path.write_text(json.dumps(intent))
-        with build_hold.release_lock() as held:
-            records = build_hold.recorded_releases(held)
-        self.assertEqual(len(records), 1)
-        self.assertEqual(records[0].intent["released_at"], latest.isoformat())
-        self.assertEqual(len(list(build_hold.release_directory().rglob("completed-release.json"))), 1)
 
     def test_older_pending_completion_keeps_the_newer_holder_receipt(self) -> None:
         self.leave_release_pending("holder", [("earlier waiter", "one")])

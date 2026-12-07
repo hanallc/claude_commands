@@ -779,18 +779,6 @@ class MoveJournalTests(unittest.TestCase):
         self.assertEqual(calls[1], calls[0][7:])
         self.assertEqual(moves.read_moves(), [self.requested()])
 
-    def test_legacy_claude_routing_fills_reason_from_cause_at_read_boundary(self) -> None:
-        path = moves.store_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _ = path.write_text(json.dumps({"kind": "routed to claude", "at": self.common()["at"],
-            "tool": "codex", "fallback_at": self.common()["at"], "owner": "codex1",
-            "cause": "refusal", "moved": ["direct"]}) + "\n")
-        rows = moves.read_journal()
-        self.assertEqual(len(rows), 1)
-        route = rows[0]
-        assert route["kind"] == "routed to claude"
-        self.assertEqual(route["why"], "refusal")
-
     def test_every_transition_kind_round_trips_without_losing_its_semantics(self) -> None:
         entries: list[moves.MoveWriteEntry] = [
             self.requested(),

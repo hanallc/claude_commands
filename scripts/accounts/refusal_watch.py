@@ -158,8 +158,8 @@ class HoldStartedDocument(TypedDict):
     group: NotRequired[accounts.ClaudeGroup]
     target: NotRequired[str]
     measure: NotRequired[str]
-    minutes: NotRequired[float]
-    source: NotRequired[dict[str, object]]
+    minutes: float
+    source: dict[str, object]
 
 
 class WatchStateDocument(TypedDict):
@@ -167,11 +167,6 @@ class WatchStateDocument(TypedDict):
     notices: dict[str, str]
     auto_move_notices: NotRequired[dict[str, str]]
     auto_move_holds: NotRequired[dict[str, HoldStartedDocument]]
-
-
-@dataclass(frozen=True)
-class LegacyHoldDuration:
-    """A pre-duration hold still uses its entry's fixed minutes."""
 
 
 @dataclass(frozen=True)
@@ -228,7 +223,7 @@ class HoldStarted:
     at: datetime
     move_id: str | accounts.NoGroupTransition
     percent: float
-    duration: next_moves.ResolvedHold | LegacyHoldDuration = LegacyHoldDuration()
+    duration: next_moves.ResolvedHold
     rule: HoldRuleScope | UnboundHoldRule = UnboundHoldRule()
 
     def __post_init__(self) -> None:
@@ -277,17 +272,12 @@ def _current_saved_hold(holds: Mapping[str, HoldStarted], rule: AutoMoveRule,
         return NoActiveAutoHold()
 
     mode = rule.when.hold_mode
-    duration = hold.duration
     if isinstance(mode, next_moves.FixedHold):
-        if mode.minutes == 0:
+        if mode.minutes == 0 or hold.duration.source != mode:
             return NoActiveAutoHold()
-        if isinstance(duration, LegacyHoldDuration):
-            duration = next_moves.ResolvedHold(mode.minutes, mode)
-        elif duration.source != mode:
-            return NoActiveAutoHold()
-    elif isinstance(duration, LegacyHoldDuration) or isinstance(duration.source, next_moves.FixedHold):
+    elif isinstance(hold.duration.source, next_moves.FixedHold):
         return NoActiveAutoHold()
-    return replace(hold, rule=scope, duration=duration)
+    return replace(hold, rule=scope)
 
 
 @dataclass(frozen=True)
@@ -375,9 +365,7 @@ def _decode_hold_rule(fields: dict[str, object]) -> HoldRuleScope | UnboundHoldR
     return HoldRuleScope(group, target, next_moves.parse_quota_measure(measure))
 
 
-def _decode_hold_duration(fields: dict[str, object]) -> next_moves.ResolvedHold | LegacyHoldDuration:
-    if "minutes" not in fields:
-        return LegacyHoldDuration()
+def _decode_hold_duration(fields: dict[str, object]) -> next_moves.ResolvedHold:
     minutes, source = fields.get("minutes"), fields.get("source")
     if (not isinstance(minutes, (int, float)) or isinstance(minutes, bool)
             or minutes < 0 or not math.isfinite(minutes) or not isinstance(source, dict)):
@@ -396,17 +384,18 @@ def _decode_hold_duration(fields: dict[str, object]) -> next_moves.ResolvedHold 
 
 
 def _hold_document(hold: HoldStarted) -> HoldStartedDocument:
-    document = HoldStartedDocument(account=hold.account, at=hold.at.isoformat(),
-                                   move_id=hold.move_id if isinstance(hold.move_id, str) else "", percent=hold.percent)
+    source = hold.duration.source
+    document = HoldStartedDocument(
+        account=hold.account, at=hold.at.isoformat(),
+        move_id=hold.move_id if isinstance(hold.move_id, str) else "", percent=hold.percent,
+        minutes=hold.duration.minutes,
+        source=({"kind": "pace", "points_per_hour": source.points_per_hour}
+                if isinstance(source, next_moves.PaceEstimate) else
+                {"kind": "no usable pace"} if isinstance(source, next_moves.NoUsablePace)
+                else {"kind": "fixed"}),
+    )
     if isinstance(hold.rule, HoldRuleScope):
         document.update(group=hold.rule.group, target=hold.rule.target, measure=hold.rule.measure.value)
-    if isinstance(hold.duration, next_moves.ResolvedHold):
-        document["minutes"] = hold.duration.minutes
-        source = hold.duration.source
-        document["source"] = ({"kind": "pace", "points_per_hour": source.points_per_hour}
-                              if isinstance(source, next_moves.PaceEstimate) else
-                              {"kind": "no usable pace"} if isinstance(source, next_moves.NoUsablePace)
-                              else {"kind": "fixed"})
     return document
 
 
@@ -448,7 +437,7 @@ def started_next_move_holds(entries: tuple[next_moves.NextMove, ...]) -> dict[st
         if entry.id not in holds:
             continue
         hold = _current_saved_hold(holds, AutoMoveRule.from_entry(entry), _group_selection(selected, entry.group))
-        if isinstance(hold, HoldStarted) and isinstance(hold.duration, next_moves.ResolvedHold):
+        if isinstance(hold, HoldStarted):
             started[entry.id] = next_moves.StartedHold(hold.at, hold.duration)
     return started
 
@@ -1902,8 +1891,7 @@ def _check_auto_move(rule: AutoMoveRule, selection: GroupSelection, observed_at:
             duration = next_moves.resolve_hold(mode, selection.account, now, account_config=account_config)
             hold_rule = HoldRuleScope(rule.group, rule.to, rule.when.measure)
             hold = HoldStarted(selection.account, observed_at, selection.move_id, rule.when.percent, duration, hold_rule)
-        if (isinstance(hold.duration, next_moves.ResolvedHold)
-                and (now - hold.at).total_seconds() / 60 < hold.duration.minutes):
+        if (now - hold.at).total_seconds() / 60 < hold.duration.minutes:
             return AutoMoveCheck(AutoMoveNotDue(), hold)
     return _chosen_auto_move(rule, selection.account, now, account_config, hold, dry_run=dry_run)
 

@@ -2288,16 +2288,7 @@ def _canonical_entry[Entry: MoveEntry](entry: Entry) -> Entry:
 
 
 def append_journal_line(descriptor: int, document: str) -> None:
-    role_map.append_journal_line(descriptor, document, valid_row=_valid_legacy_journal_row)
-
-
-def _valid_legacy_journal_row(value: object) -> bool:
-    if isinstance(value, dict):
-        fields = dict(cast(dict[str, object], value))
-        if fields.get("kind") == "routed to claude":
-            _ = fields.setdefault("why", fields.get("cause"))
-        return _valid(fields)
-    return False
+    role_map.append_journal_line(descriptor, document, valid_row=_valid)
 
 
 @dataclass(frozen=True)
@@ -2342,8 +2333,6 @@ def read_replay_evidence() -> MoveReplayEvidence | UnreadableMoveJournal:
                 if not isinstance(raw, dict):
                     raise ValueError("expected a move journal object")
                 row = cast(dict[str, object], worker_names.journal_entry(cast(dict[str, object], raw)))
-                if row.get("kind") == "routed to claude":
-                    _ = row.setdefault("why", row.get("cause"))
                 if not _valid(row):
                     raise ValueError("invalid move journal row")
                 rows.append(row)
@@ -2446,8 +2435,6 @@ def _resolve_journal_entries(journal: list[JournalEntry]) -> list[JournalEntry]:
         raw: dict[str, object] = dict(value)
         if raw["kind"] in ("routed to claude", "routed back", "routing not restored"):
             raw["owner"] = _routing_owner(raw["owner"])
-            if raw["kind"] == "routed to claude":
-                _ = raw.setdefault("why", raw["cause"])
             entries.append(cast(RoutingEntry, cast(object, raw)))
             continue
         entry = _canonical_entry(cast(MoveEntry, value))
@@ -2477,11 +2464,7 @@ def read_journal() -> list[JournalEntry]:
             if index == len(lines) - 1 and not line.endswith("\n"):
                 print(f"account moves: skipping torn final line in {store_file()}")
             continue
-        if isinstance(value, dict):
-            legacy = cast(dict[str, object], value)
-            if legacy.get("kind") == "routed to claude":
-                _ = legacy.setdefault("why", legacy.get("cause"))
-        if _valid(cast(object, value)):
+        if _valid(value):
             entries.append(cast(JournalEntry, value))
     return _resolve_journal_entries(entries)
 
