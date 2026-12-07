@@ -35,7 +35,7 @@ from scripts.direct.wait_for_test_state import wait_for_file
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lint import prebuild
 from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS,
-                                              write_config_fixture,
+                                              mac_on_configuration, write_config_fixture,
                                               write_config_fault, commit_config_fixture)
 
 from scripts.mac_test import (claim_state, eligibility, fix_return, floor_claims, linux_runner, mac_queue_run, mac_queue_worker,
@@ -4887,6 +4887,10 @@ class MirrorExcludeTests(unittest.TestCase):
 
 
 class BackoffReadTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(mac_on_configuration())
+
     def test_strict_read_names_an_unreadable_backoff_and_the_default_read_ignores_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "unreachable_until"
