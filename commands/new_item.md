@@ -16,6 +16,18 @@ The command still checks the type, assignee, and required words.
 
 If Send loses its reply, reopen New item in the same tab. Select Retry to recover the submitted item.
 
+## Title
+
+A title states the work to do. A Bug title states the fix.
+An Enhancement title states the new ability. Put results and details in the status.
+Use the first line for the title. The default limit is 200 characters.
+For a Scheduled item, use the instruction as the title.
+
+| Type | Bad title | Good title |
+| --- | --- | --- |
+| Bug | Bug: more than one start route exists for a Codex worker | Bug: allow only one start route for a Codex worker |
+| Enhancement | Enhancement: the List shows only open items | Enhancement: add a filter for closed List items |
+
 ## Steps
 
 1. With no arguments, run the CLI with no arguments. It shows the usage and exits 5. Show its output as is and stop.

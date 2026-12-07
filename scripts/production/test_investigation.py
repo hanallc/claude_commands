@@ -169,6 +169,15 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(investigation.load(OTHER.id, first.id), first)
         self.assertEqual(investigation.load(OWNER.id, second.id), second)
 
+    def test_file_refuses_a_long_title_before_it_saves(self) -> None:
+        _ = write_config_fixture(self.root / "config" / "the_list.conf", "max_chars.title=200\n")
+        result, output, errors = self.command("file", "--title", "Find the cause ".ljust(201, "x"),
+                                              "--question", "Why did it stop?")
+        self.assertEqual((result, output), (1, ""), errors)
+        self.assertIn("A title has 201 characters. The limit is 200.", errors)
+        self.assertEqual(investigation.records(OWNER.id), [])
+        self.assertEqual(the_list.records(LIST_KEEPER.id), [])
+
     def test_file_refuses_an_unreadable_staff_record(self) -> None:
         _ = (self.root / "staff.json").write_text("invalid staff record")
         with self.assertRaises(staff.StaffUnreadable):

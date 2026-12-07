@@ -36,7 +36,7 @@ from scripts.production import investigation, record_store, staff, the_list
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     change_page, for_you, new_item, new_item_dialog, review_actions, review_items, review_page, review_submissions,
-    test_new_item_dialog, test_review_submissions, test_serve,
+    send_hold, test_new_item_dialog, test_review_submissions, test_serve,
 )
 
 from scripts.review_links.browser_test_support import firefox_probe_results
@@ -128,6 +128,7 @@ class ServerFixture(unittest.TestCase):
         _ = self.config.write_text("# The producer of a showrunner or of a unit.\n", encoding="utf-8")
         _ = write_config_fixture(self.folder / "review_links.conf")
         _ = write_config_fixture(self.folder / "user_zone.conf")
+        _ = write_config_fixture(self.folder / "the_list.conf", "max_chars.title=200\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.folder),
                                                                         "NOTIFY_STATE_DIR": str(self.folder / "notify"),
                                                                         "XDG_STATE_HOME": str(self.folder / "state")})))
@@ -198,6 +199,19 @@ class NewItemTests(ServerFixture):
         with self.assertRaises(SystemExit):
             _ = self.run_main("chore", "bob", "Check the chart.")
 
+    def test_new_item_command_checks_title_before_saving_a_draft(self) -> None:
+        title = "Show the next check ".ljust(200 - len("Enhancement: "), "x")
+        code, output, error = self.run_main("enhancement", "bob", title + "x")
+        self.assertEqual((code, output), (new_item.Outcome.FAILED, ""))
+        self.assertIn("201 characters. The limit is 200.", error)
+        self.assertIn("An Enhancement title states the new ability.", error)
+        self.assertEqual(self.server.posts, [])
+        self.assertFalse((self.folder / "state").exists())
+        status = "Check " + "the display and " * 40 + "the settings."
+        code, _, error = self.run_main("enhancement", "bob", title + "\n" + status)
+        self.assertEqual((code, error), (new_item.Outcome.FILED, ""))
+        self.assertEqual(len(self.server.posts), 1)
+
     def test_scheduled_menu_and_custom_rules_save_the_named_owner_and_read_back(self) -> None:
         folder = self.config.parent
         staff_file = folder / "staff.json"
@@ -206,7 +220,7 @@ class NewItemTests(ServerFixture):
             row.to_json() for row in staff.active(members, "producer")
         ]}))
         _ = write_config_fixture(folder / "console.conf", f"page.list.owner={MORTY.id}\n")
-        _ = (folder / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        _ = write_config_fixture(folder / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
         _ = (folder / "review_links.conf").write_text(
             "review_attachments_root=review-attachments\npage_typing_quiet_seconds=2\n")
         self.map_row(NATEDEV, DWIGHT)
@@ -220,10 +234,13 @@ class NewItemTests(ServerFixture):
         now = datetime(2026, 11, 23, 18, tzinfo=UTC)
         first_words = "Set the time zone back to Eastern time."
         words = "Check the account predictions."
+        long_title = "Check the schedule ".ljust(199, "x") + "."
         monday = "Start Mon Nov 30 09:00."
         cases = (
             (NATEDEV, DWIGHT, first_words, "Start Fri Nov 27 13:00.", "",
              "2026-11-27T13:00:00-08:00", "", "Does not repeat"),
+            (NATEDEV, DWIGHT, long_title, monday, "",
+             "2026-11-30T09:00:00-08:00", "", "Does not repeat"),
             (NATEDEV, DWIGHT, "Check the queue?", monday, "",
              "2026-11-30T09:00:00-08:00", "", "Does not repeat"),
             (NATEDEV, DWIGHT, words, monday, "Does not repeat.",
@@ -268,6 +285,12 @@ class NewItemTests(ServerFixture):
               mock.patch.object(staff, "snapshot", return_value=members),
               mock.patch.object(the_list, "_send_assignment_notice", side_effect=send),
               mock.patch.object(the_list, "now", return_value=now)):
+            code, output, errors = self.run_main("scheduled", NATEDEV.name, f"{long_title[:-1]}x. {monday}")
+            self.assertEqual((code, output), (new_item.Outcome.REFUSED, ""))
+            self.assertIn("201 characters. The limit is 200.", errors)
+            self.assertIn("A title states the work to do.", errors)
+            self.assertEqual(the_list.records(MORTY.id), [])
+            self.assertEqual(notices, [])
             for number, (owner, producer, instruction, start_words, repeat, stamp, rule, readback) in enumerate(cases, 1):
                 with self.subTest(start=start_words, repeat=repeat):
                     notices.clear()
@@ -288,6 +311,7 @@ class NewItemTests(ServerFixture):
                         run, rrule = schedule, ""
                     self.assertEqual((item.owner, run.words, run.start.isoformat(), rrule),
                                      (owner.id, instruction, stamp, rule))
+                    self.assertEqual(item.title, instruction)
                     self.assertEqual(item.producer, producer.id)
                     self.assertEqual(item.unit, owner.name if owner.kind == "unit" else "")
                     self.assertEqual(item.log[0].source, "nate via /new_item")
@@ -335,7 +359,7 @@ class NewItemTests(ServerFixture):
 
     def test_scheduled_refuses_past_times_and_repeats_outside_the_menu(self) -> None:
         self.map_row(NATEDEV, BOB)
-        _ = (self.config.parent / "the_list.conf").write_text("# whole: 1..\nseries_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        _ = write_config_fixture(self.config.parent / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
         now = datetime(2026, 11, 23, 18, tzinfo=UTC)
         cases = (
             ("Start Fri Nov 20 13:00.", "The start must be in the future."),
@@ -897,6 +921,97 @@ class NewItemServerTests(unittest.TestCase):
                         if item_type in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT):
                             expected += "\n\n" + new_item_dialog.MOCKUP_FIRST
                         self.assertEqual(the_list.item_description(added), expected)
+
+    def test_new_item_send_checks_the_title_before_filing(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        cases: tuple[tuple[str, new_item_dialog.SubmissionKind | new_item_dialog.ListKind, str], ...] = (
+            ("list", new_item_dialog.SubmissionKind.BUG, ""),
+            ("review", "enhancement", "Enhancement: "),
+        )
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(change_page, "send_to_staff") as send):
+            for page, kind, prefix in cases:
+                with self.subTest(page=page, kind=kind):
+                    title = "Show the next check ".ljust(200 - len(prefix), "x")
+                    request_id = "r6-" + uuid4().hex
+                    request = new_item_dialog.NewItemRequest(
+                        request_id, kind, keeper.id, title + "x\nStatus.",
+                        new_item_dialog.NoEvidence(), page=page, page_recipient=new_item_dialog.PageRecipient.PRODUCER)
+                    before = the_list.records(keeper.id)
+                    send.reset_mock()
+                    refused_body = server.new_item_body(request)
+                    response = server.new_item_http(refused_body, finished=True)
+                    self.assertEqual(response.status, 400, response.body)
+                    self.assertIn(b"201 characters. The limit is 200.", response.body)
+                    self.assertIn(b"A Bug title states the fix.", response.body)
+                    self.assertIn(b"Put results and details in the status.", response.body)
+                    hold_id = send_hold.new_hold_id()
+                    hold_headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold_id}
+                    status, _, refused = server.held_http("POST", review_page.NEW_ITEM_PATH, refused_body, headers=hold_headers)
+                    self.assertEqual(status, 400, refused)
+                    self.assertEqual(refused["reason"], json.loads(response.body)["error"])
+                    self.assertFalse(server.server.send_holds.has_hold(hold_id))
+                    self.assertEqual(the_list.records(keeper.id), before)
+                    self.assertFalse(new_item.has_filing_record(request_id, receipt_only=False))
+                    send.assert_not_called()
+                    body = server.new_item_body(replace(request, words=title + "\n" + "Status. " * 40))
+                    if page == "list":
+                        status, _, held = server.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=hold_headers)
+                        self.assertEqual(status, 202, held)
+                        hold_path = f"{send_hold.HOLD_PATH}/{held['hold']}"
+                        self.assertEqual(server.held_http("POST", hold_path + "/send")[0], 200)
+                        status, _, filed = server.held_http("GET", hold_path)
+                        self.assertEqual(status, 200, filed)
+                    else:
+                        response = server.new_item_http(body, finished=True)
+                        self.assertEqual(response.status, 200, response.body)
+                        filed = cast(dict[str, object], json.loads(response.body))
+                    number = filed["list_number"]
+                    item = the_list.load(keeper.id, f"L{number}")
+                    self.assertEqual(item.title, (prefix + title)[:120])
+                    _ = write_config_fixture(conf.path("the_list"), "max_chars.title=199\n")
+                    replay = server.new_item_http(body, finished=True)
+                    self.assertEqual(replay.status, 200, replay.body)
+                    self.assertEqual(json.loads(replay.body)["list_number"], number)
+                    _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+
+    def test_scheduled_send_checks_instruction_title_before_filing(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        _ = server.review_fixture()
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=200\n")
+        title = "Check the schedule ".ljust(199, "x") + "."
+        request_id = "s1-" + uuid4().hex
+        request = {"token": server.server.new_item_token, "kind": new_item_dialog.SCHEDULED_KIND,
+                   "page": "list", "page_recipient": "producer", "recipient_id": keeper.id, "request_id": request_id}
+        refused_body = json.dumps({**request, "words": f"{title[:-1]}x. Start 2099-11-30T09:00Z."}).encode()
+        response = server.new_item_http(refused_body, finished=True)
+        self.assertEqual(response.status, 400, response.body)
+        self.assertIn(b"201 characters. The limit is 200.", response.body)
+        self.assertIn(b"A title states the work to do.", response.body)
+        self.assertEqual(the_list.records(keeper.id), [])
+        self.assertFalse(new_item.has_filing_record(request_id, receipt_only=False))
+        body = json.dumps({**request, "words": f"{title} Start 2099-11-30T09:00Z."}).encode()
+        response = server.new_item_http(body, finished=True)
+        self.assertEqual(response.status, 200, response.body)
+        identity = cast(dict[str, str], json.loads(response.body))["id"]
+        self.assertEqual(the_list.load(keeper.id, identity).title, title)
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.title=199\n")
+        replay = server.new_item_http(body, finished=True)
+        self.assertEqual((replay.status, replay.body), (200, response.body))
 
     def test_scheduled_send_checks_the_live_words_limit_only_on_first_filing(self) -> None:
         server = test_serve.ReviewLinksServerTests()

@@ -386,6 +386,7 @@ class ListDraftSend:
     prepare: Callable[[NewItemLimits], ListDraftFiling]
     check_first_send: Callable[[], None] = lambda: None
     preview: ListPreviewRequest = NoRequestedListPreview.ABSENT
+    title_refusal: FreshTitleRefusal | None = None
 
 
 @dataclass(frozen=True)
@@ -648,6 +649,10 @@ class DraftAlreadyFiled(SubmissionConflict):
 class DraftPending(SubmissionConflict):
     def __init__(self) -> None:
         super().__init__("Retry the original Send for this draft.")
+
+
+class FreshTitleRefusal(SubmissionError):
+    """Refuse a new title after checking for a saved item."""
 
 
 @dataclass(frozen=True)
@@ -2534,9 +2539,36 @@ def _submit_list_draft(send: ListDraftSend, members: staff.StaffSnapshot | None,
         if not new_item_dialog.is_list_submission_page(request.page) or request.request_id != send.request_id:
             raise SubmissionError("Invalid List draft request.")
         return _submit(request, members=members, limits=limits, screenshot=filing.screenshot,
-                       capture_requested=filing.capture_requested, refusal=filing.refusal,
+                       capture_requested=filing.capture_requested, refusal=filing.refusal or send.title_refusal,
                        capture_intent=capture_intent, capture_target=capture_target, initial_delivery=initial_delivery,
                        list_preview=send.preview)
+
+
+def _legacy_list_fingerprints(legacy_id: str, request: NewItemRequest, words: str,
+                              uploads: tuple[_ImageUpload, ...]) -> tuple[str, ...]:
+    exact = _legacy_draft_fingerprint(legacy_id, request, words, uploads)
+    if request.notice == new_item_dialog.SubmissionNotice("feedback"):
+        legacy = replace(request, notice=new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW)
+        return exact, _legacy_draft_fingerprint(legacy_id, legacy, words, uploads)
+    return (exact,)
+
+
+def may_recover_legacy_draft(request: NewItemRequest, limits: NewItemLimits) -> bool:
+    """Check for a legacy lookup path without writing any files."""
+    draft = request.request_id
+    on_list = new_item_dialog.is_list_submission_page(request.page)
+    migrated = is_draft_id(draft) and on_list
+    if not migrated and DRAFT_ID.fullmatch(draft) is None:
+        return False
+    if on_list:
+        folder = _request_folder(draft)
+        if (folder / "list-capture-target.json").is_file() or (migrated and (folder / "list-receipt-key").is_file()):
+            return True
+    words = new_item_dialog.request_words(request, limits.words_chars)
+    uploads = _decode_images(request.images, limits)
+    fingerprints = (_legacy_list_fingerprints("r2-" + draft[3:], request, words, uploads) if migrated
+                    else (_legacy_draft_fingerprint(draft, request, words, uploads),))
+    return any(_request_folder(f"r4-{fingerprint}").is_dir() for fingerprint in fingerprints)
 
 
 def _recover_pre_upgrade_native_draft(draft_folder: Path, address: SubmissionAddress, words: str,
@@ -2546,12 +2578,7 @@ def _recover_pre_upgrade_native_draft(draft_folder: Path, address: SubmissionAdd
                                       ) -> SavedSubmission | None:
     """Recover a native record from the base draft format."""
     legacy_id = "r2-" + address.request_id[3:]
-    exact = _legacy_draft_fingerprint(legacy_id, request, words, uploads)
-    fingerprints = [exact]
-    default_notice = new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW
-    if request.notice == new_item_dialog.SubmissionNotice("feedback"):
-        legacy = replace(request, notice=default_notice)
-        fingerprints.append(_legacy_draft_fingerprint(legacy_id, legacy, words, uploads))
+    fingerprints = _legacy_list_fingerprints(legacy_id, request, words, uploads)
     address = replace(address, request_id=legacy_id)
     for fingerprint in fingerprints:
         folder = _request_folder(f"r4-{fingerprint}")
@@ -2564,7 +2591,8 @@ def _recover_pre_upgrade_native_draft(draft_folder: Path, address: SubmissionAdd
                     if (item is None or item.destination.payload_hash != fingerprint
                             or address.recipient_id not in (item.destination.recipient_id, item.destination.owner)):
                         continue
-                    if fingerprint != exact and item.details.notice != default_notice:
+                    if (fingerprint != fingerprints[0]
+                            and item.details.notice != new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW):
                         continue
                     saved = item.destination
                     _check_capture_target(capture_target, saved)
@@ -2654,6 +2682,9 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             capture_target: ScopedSubmissionKey | new_item_dialog.NoBoundCaptureTarget,
             initial_delivery: InitialDelivery | NoInitialDelivery,
             list_preview: ListPreviewRequest = NoRequestedListPreview.ABSENT) -> SavedSubmission:
+    title_refusal = refusal if isinstance(refusal, FreshTitleRefusal) else None
+    if title_refusal is not None:
+        refusal = None
     check_recipient_id(request.recipient_id)
     request_id = read_request_id(request.request_id)
     submitted_draft_id = request_id
@@ -2691,6 +2722,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                                                     request=request, capture_target=capture_target)
         if previous is not None:
             return previous
+        if title_refusal is not None:
+            raise title_refusal
     state = request.page_state
     missing_capture = capture_requested and isinstance(screenshot, new_item_dialog.NoPageScreenshot)
     unverified = refusal is not None or missing_capture
@@ -2788,6 +2821,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                 return replace(completed, reused=True) if legacy_draft else completed
             if isinstance(capture_target, ScopedSubmissionKey):
                 raise SubmissionConflict("This screenshot belongs to another item.")
+            if title_refusal is not None:
+                raise title_refusal
             if refusal is not None:
                 raise refusal
             if isinstance(capture_intent, new_item_dialog.DeferredCaptureIntent) and len(uploads) >= limits.images:

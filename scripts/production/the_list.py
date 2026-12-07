@@ -2270,6 +2270,19 @@ def _validate_item_text(item: ListItem) -> None:
         _ = _field_text(value, name)
 
 
+def require_title_limit(title: str) -> None:
+    """Check a title supplied for a new or changed item."""
+    settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
+    try:
+        limit = settings.value("max_chars.title", conf.positive_whole, recover_invalid=False)
+    except conf.Unusable as error:
+        raise ListError(f"A title needs a valid max_chars.title in {settings.source}.") from error
+    if len(title) > limit:
+        raise ListError(f"A title has {len(title)} characters. The limit is {limit}. "
+                        + "A title states the work to do. A Bug title states the fix. "
+                        + "An Enhancement title states the new ability. Put results and details in the status.")
+
+
 def _validate(item: ListItem) -> None:
     if item.number < 1:
         raise ListError("number must be positive")
@@ -5150,7 +5163,7 @@ def file_cli_investigation(owner: staff.StaffId, title: str, words: str, reason:
                            members: staff.StaffSnapshot) -> Generator[str]:
     """File the List report and retain its native ID until the CLI prints it."""
     _ = report_route(owner, members)
-    with investigation.cli_filing(owner, title, words, reason) as (path, report):
+    with investigation.cli_filing(owner, title, words, reason, check_title=require_title_limit) as (path, report):
         finish_cli_investigation(path, members)
         yield report.id
 
@@ -7725,6 +7738,8 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         elif "description" in changes and any(
                 isinstance(entry.what, PageRequest) and entry.what.action == "edit-description" for entry in item.log):
             raise ListError("Nate saved this description in Studio. Only Nate can change it there.")
+        if "title" in changes and changes["title"] != item.title:
+            require_title_limit(changes["title"])
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED and not type_only:
             raise ListError("use close to record closing words and a time")
@@ -11764,6 +11779,8 @@ def main(argv: list[str] | None = None) -> int:
             if ItemMark.PAUSED in mark_edit.clear_marks:
                 source = caller.name
             changes = _cli_changes(args, record, add_evidence)
+            if (title := changes.get("title")) is not None and title != load(keeper, identity).title:
+                require_title_limit(title)
             if "description" in changes:
                 _check_cli_description_size(keeper, identity, changes["description"])
             review_keys = _review_cli_fields((keeper, identity), changes, add_evidence or "")
@@ -11860,6 +11877,8 @@ def main(argv: list[str] | None = None) -> int:
                 _ = _unlink_reviews(keeper, identity, resolved, source=source, open_only=uses_shown_id)
         elif name == "add":
             changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
+            title = cast(str, args.title)
+            require_title_limit(title)
             if changes.get("state") is ItemState.DELIVERED:
                 raise ListError(DELIVER_COMMAND)
             number = cast(dict[str, object], vars(args)).get("number")
@@ -11894,7 +11913,7 @@ def main(argv: list[str] | None = None) -> int:
                 _check_series_limit(schedule)
                 changes["schedule"] = schedule
                 _say_schedule(schedule)
-            item = add(keeper, cast(str, args.title), owner=owner, source=source,
+            item = add(keeper, title, owner=owner, source=source,
                        number=number if isinstance(number, int) else NextNumber.AVAILABLE, changes=changes,
                        assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args))
             for key in review_keys:
