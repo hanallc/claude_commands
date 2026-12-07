@@ -47,7 +47,6 @@ from scripts.agents.staff_record import (
     declares_merge_checkout as declares_merge_checkout,
     retain_local_staff_read as retain_local_staff_read,
 )
-from scripts.herdr import launch_records
 from scripts.lib import git_files, ssh_text
 from scripts.production.development_roles import is_test_role
 
@@ -4038,6 +4037,7 @@ def _producer_start(session: str, *,
                     process: SessionProcessGeneration | None = None) -> NativeOwnerStart | UnprovedNativeStart:
     """Read the family and time from a local native launch or its caller."""
     from scripts.agents import remote
+    from scripts.herdr import launch_records
 
     try:
         launch = launch_records.newest_publication(launch_records.record_directory(), (session,))

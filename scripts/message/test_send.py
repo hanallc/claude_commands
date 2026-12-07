@@ -6937,12 +6937,13 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         message = ["--key", key, "--once-per-key", "--text", "Continue where you stopped."]
         native = local_options(["--to", "session:recipient", *message])
         fixed = local_options(["--to", "recipient", "--recipient-kind", "unit", *message])
+        live_staff = local_options(["--to", "staff:7c0e5a3e-2f4b-4c1d-9a8e-3b6f1d2c4e5a", *message])
         self.assertEqual(send.send(native).outcome, "sent")
         self.assertTrue(send.once_accepted(key))
         with (mock.patch.object(staff, "local_snapshot", side_effect=AssertionError("unexpected staff read")),
               mock.patch.object(staff, "snapshot", side_effect=AssertionError("unexpected staff read")),
               mock.patch.object(staff, "authority_snapshot", side_effect=AssertionError("unexpected staff read"))):
-            for options in (native, fixed):
+            for options in (native, fixed, live_staff):
                 with self.subTest(target=options.to):
                     self.assertEqual(send.send_once(options, key), send.Result("skipped", send.ONCE_ACCEPTED))
 

@@ -7183,7 +7183,6 @@ def _once_uses_staff_receipt(options: Options) -> bool:
     if options.director_release or options.to == USER:
         return False
     return (bool(options.owner_generation or options.delivery_id)
-            or options.to.startswith(STAFF_PREFIX)
             or (isinstance(options.selection, FixedStaffLookup)
                 and isinstance(options.selection.owner, staff.StaffOwner)))
 
