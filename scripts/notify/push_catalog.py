@@ -5,6 +5,7 @@ import shlex
 from functools import partial
 from typing import cast
 
+from scripts.lib.display_text import display_field
 from scripts.notify.gpu_xid import XID_MEANINGS
 from scripts.notify.push_texts import (ActionTemplate, NoActionNeeded, PushExample, PushText, SessionTemplate,
                                        TemplateValues, decision_values, display_values)
@@ -21,6 +22,13 @@ PAID_CREDIT_ACTION_PREFIX = "To stop it, run in a natedev Claude session: /tune 
 def waiting_tests(count: int) -> str:
     """Name the tests that wait for the Mac."""
     return "1 test waits" if count == 1 else f"{count} tests wait"
+
+
+def mac_lock_values(given: dict[str, str]) -> TemplateValues:
+    """Use one line for the owner and purpose."""
+    return display_values(given | {
+        field: display_field(given.get(field, "")) or "unknown" for field in ("owner", "purpose")
+    })
 
 
 def mac_idle_unreachable_values(given: dict[str, str]) -> TemplateValues:
@@ -384,11 +392,12 @@ ENTRIES = (
             "recommendation_reason": "The small fix removes the stall without resuming the rest of the held cable work."}),),
         purpose="A decision with structured choices and a recommendation.", session=SessionTemplate("{session}"),
         agent_written=True, expand_values=decision_values),
-    PushText("hana_shot.mac_locked", "Hana screenshot", "blocked", "Hana screenshot waits for the Mac",
-        ActionTemplate("Unlock the Mac."),
-        "The screenshot starts when the Mac is ready. This alert stops on its own.",
-        (PushExample("typical", {}),),
-        purpose="A Hana screenshot waits for the Mac to unlock."),
+    PushText("hana_shot.mac_locked", "Hana screenshot", "blocked", "Mac lock blocks a Hana app screenshot",
+        ActionTemplate("Unlock the Mac or log in. This clears the alert."),
+        "The {owner} session needs a Hana app screenshot to continue its task ({purpose}).",
+        (PushExample("typical", {"owner": "phases", "purpose": "a window layout test"}),),
+        purpose="A locked Mac blocks a session's Hana app screenshot.",
+        expand_values=mac_lock_values),
     PushText("mac_idle.unreachable", "Mac idle watch", "blocked", "Mac does not answer; {tests}",
         ActionTemplate("Wake the Mac or check its network."),
         "",

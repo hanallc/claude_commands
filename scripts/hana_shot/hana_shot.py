@@ -933,13 +933,30 @@ def mac_lock_cleared(pid: int, start: str, remote: str | None) -> bool:
     return probe_mac_console(remote, timeout) is MacConsole.UNLOCKED
 
 
+def resolve_owner(owner: str) -> str:
+    """Use the given owner or the caller's owner in staff."""
+    if owner := owner.strip():
+        return owner
+    from scripts.production import staff
+
+    try:
+        current = staff.runtime_id()
+        if current and (row := staff.local_snapshot().owner_of(current)) is not None:
+            return row.name
+    except staff.StaffUnreadable:
+        pass
+    return ""
+
+
 class Session:
     """One script run against one Hana: the camera, caches, and run-wide settings."""
 
-    def __init__(self, brp: Brp, remote: str | None = None) -> None:
+    def __init__(self, brp: Brp, remote: str | None = None, *, owner: str = "", purpose: str = "") -> None:
         self.brp: Brp = brp
         self.settings: conf.ConfigRead = brp.settings
         self.remote: str | None = remote
+        self.owner: str = owner
+        self.purpose: str = purpose
         self.remote_shots: int = 0
         # For a remote host, start_capture() checks the system.
         self.macos: bool = remote is None and sys.platform == "darwin"
@@ -1022,7 +1039,7 @@ class Session:
         probe = [sys.executable, str(Path(__file__).resolve()), "--mac-lock-cleared", str(pid), identity.start]
         if self.remote is not None:
             probe.append(self.remote)
-        rendered = push_texts.render(MAC_LOCK_TEXT)
+        rendered = push_texts.render(MAC_LOCK_TEXT, owner=resolve_owner(self.owner), purpose=self.purpose)
         timeout = review.user_send_seconds() + self.settings.number("call_timeout_seconds")
         _ = push_texts.send_user_push(rendered, sender=rendered.sender, key=key, clears_when=shlex.join(probe),
                                       send_timeout_s=timeout)
@@ -2758,18 +2775,7 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
             + f"so this Hana runs that code: {build_paths_label(uncommitted_paths, hana_shot_settings=hana_shot_settings)}",
             file=sys.stderr,
         )
-    owner = owner.strip()
-    if not owner:
-        from scripts.production import staff
-        try:
-            current = staff.runtime_id()
-            if current:
-                record = staff.local_snapshot()
-                row = record.owner_of(current)
-                if row is not None:
-                    owner = row.name
-        except staff.StaffUnreadable:
-            pass
+    owner = resolve_owner(owner)
     with ExitStack() as cleanup:
         # Keep the folder after a successful launch. Hana still reads it.
         launch_folder = scratch.new(word=f"hana-shot-{port}")
@@ -3143,7 +3149,7 @@ def with_overrides(shot: Shot, args: Arguments, *,
 @contextmanager
 def capture_instance(args: Arguments, *, hana_shot_settings: conf.ConfigRead) -> Generator[Session]:
     """Use one session for the launch check and capture."""
-    session = Session(Brp(args.port, settings=hana_shot_settings), args.remote)
+    session = Session(Brp(args.port, settings=hana_shot_settings), args.remote, owner=args.owner, purpose=args.purpose)
     with instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner,
                   scene=args.scene, hana_shot_settings=hana_shot_settings, capture_session=session):
         _ = session.start_capture()

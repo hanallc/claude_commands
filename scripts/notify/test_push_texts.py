@@ -186,9 +186,15 @@ class PushTextTests(unittest.TestCase):
         self.assertEqual(example.name, "typical")
         push = push_texts.render_entry(entry, example.values)
         self.assertEqual(push.need, "blocked")
-        self.assertEqual(push.title, "Hana screenshot waits for the Mac")
-        self.assertEqual(push.action, ActionRequired("Unlock the Mac."))
-        self.assertEqual(push.body, "The screenshot starts when the Mac is ready. This alert stops on its own.")
+        self.assertEqual(push.title, "Mac lock blocks a Hana app screenshot")
+        self.assertEqual(push.action, ActionRequired("Unlock the Mac or log in. This clears the alert."))
+        self.assertEqual(push.body, "The phases session needs a Hana app screenshot to continue its task (a window layout test).")
+        self.assertLessEqual(len(push.phone_message), 150)
+
+        fallback = push_texts.render_entry(entry, {"owner": " "})
+        self.assertEqual(fallback.values, {"owner": "unknown", "purpose": "unknown"})
+        self.assertEqual(fallback.body, "The unknown session needs a Hana app screenshot to continue its task (unknown).")
+        self.assertEqual(fallback.action, push.action)
 
     def test_every_catalog_example_has_current_approval(self) -> None:
         entries = push_texts.catalog()
