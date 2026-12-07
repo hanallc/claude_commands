@@ -2943,8 +2943,8 @@ class Herdr:
         cwd = json_text(owner.cwd, "Codex launch cwd")
         if not Path(cwd).is_absolute():
             raise ValueError("Codex launch working folder is unavailable")
-        entry = pane_launch.launch(pane, session_id, cwd, legacy_identity.without_legacy_identity(environment),
-                                   ["codex", *arguments], kind="codex")
+        command = member_launch.codex_command(arguments, environment=legacy_identity.without_legacy_identity(environment))
+        entry = pane_launch.launch(pane, session_id, cwd, command.environment, command.argv, kind="codex")
         entry["pid"], entry["proc_start"] = owner.pid, started
         return entry
 
@@ -3046,6 +3046,9 @@ class Herdr:
                 except (TimeoutError, HerdrLaunchRefused) as error:
                     raise HerdrFailure(f"{name}: Claude did not become ready before the deadline", "agent_not_ready") from error
             else:
+                if kind == "codex":
+                    command = member_launch.codex_command(agent_arguments)
+                    kind, agent_arguments = command.program, command.arguments
                 while True:
                     result = self.start_command(
                         self.argv("agent", "start", _agent_name(name), "--kind", kind, "--pane", pane,
@@ -7419,7 +7422,10 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
         unset = (prepared.unset_environment | accounts.ACCOUNT_LAUNCH_VARIABLES) - env.keys()
         prepared = replace(prepared, env=env, unset_environment=frozenset(unset),
                            claude_home=pane_launch.SelectedClaudeAccount.USE_SELECTION)
-        agent_arguments = [*configured.arguments(), *member_launch.without_settings(configured.account.tool, agent_arguments)]
+        if kind == "codex":
+            agent_arguments = member_launch.codex_command(agent_arguments, settings=configured).arguments
+        else:
+            agent_arguments = [*configured.arguments(), *member_launch.without_settings("claude", agent_arguments)]
         if isinstance(opening, OpeningPrompt) and isinstance(opening.transcript, SessionTranscript) and kind == "claude":
             opening = replace(opening, transcript=replace(opening.transcript, config_dir=Path(selected["CLAUDE_CONFIG_DIR"])))
     if kind == "claude":

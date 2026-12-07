@@ -43,7 +43,7 @@ from scripts.production import log_backup, production_admission, production_doc,
 from scripts.production import tidy_wrapped
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.production_names import (
-    BACKUP_CHECKOUT, CARGO_LINER_PRODUCTION, GUARD_READY_FILE, LEGACY_COPIES, LIVE_DOCUMENT_SUFFIX,
+    BACKUP_CHECKOUT, CARGO_LINER_PRODUCTION, LEGACY_COPIES, LIVE_DOCUMENT_SUFFIX,
     MERGE_CHECKOUT_FIELD, MOVE_RECORD,
 )
 from scripts.usage import agents_log
@@ -52,7 +52,6 @@ from scripts.production.staff_test_support import StaffTestCase, unit_membership
 from scripts.production.production_lifecycle_test_support import LifecycleFixture
 from scripts.production.merge_checkpoint_test_support import save_promotion_verdict
 from scripts.production.cli_fixture import invoke_cli, production_paths
-from scripts.production.add_showrunner_test_support import write_guard_proof
 from scripts.lib import conf, finished_output, land_main, origin_deletion
 from scripts.lib.atomic_file import prepared_replacement
 from scripts.lib.git_test_support import fixture_git_environment
@@ -786,7 +785,7 @@ class LifecycleTests(LifecycleFixture):
                 denied = invoke_cli(update_registration, update_registration.main,
                     ["register", "--production", name], self.env, checkout, production_state=True)
                 self.assert_step(denied, "failed")
-                self.assertIn(GUARD_READY_FILE, denied.stdout)
+                self.assertIn("new productions require Merge checkout", denied.stdout)
                 usage.assert_not_called()
 
         for form in ("unlisted legacy", "legacy", "enrolled"):
@@ -814,7 +813,7 @@ class LifecycleTests(LifecycleFixture):
                     for arguments in (("load",), ("load", "--resume"), ("open",)):
                         result = self.run_lifecycle(arguments[0], *arguments[1:], "--production", newcomer.name)
                         self.assert_step(result, "failed")
-                        self.assertIn(GUARD_READY_FILE, result.stdout)
+                        self.assertIn("new productions require Merge checkout", result.stdout)
                     self.assertEqual((new_doc.read_bytes(), self.git("rev-parse", "HEAD"), self.calls()), before)
                     self.assertFalse((self.state / "showrunner/admission" / f"{newcomer.id}.json").exists())
                     continue
@@ -829,28 +828,13 @@ class LifecycleTests(LifecycleFixture):
                 receipt = self.state / "showrunner/admission" / f"{self.owner_id()}.json"
                 receipt.unlink()
                 live, integration = self.enroll_document()
-                before = live.read_bytes(), self.git("rev-parse", "HEAD", cwd=integration)
-                timer = self.state / "notifier" / f"showrunner-{self.owner_id()}"
-                saved_timer = timer.rename(timer.with_name("saved-fixture-timer"))
-                calls = self.calls()
-                assert_registration_refused("example", integration)
-                self.assertFalse(timer.exists())
-                self.assertEqual(self.calls(), calls)
-                for action in ("load", "open"):
-                    result = self.run_lifecycle(action)
-                    self.assert_step(result, "failed")
-                    self.assertIn(GUARD_READY_FILE, result.stdout)
-                _ = saved_timer.rename(timer)
-                self.assertEqual((live.read_bytes(), self.git("rev-parse", "HEAD", cwd=integration)), before)
-                write_guard_proof(self.root, self.state / "showrunner", self.checkout)
                 for name, folder in (("alpha", self.alpha), ("beta", self.beta)):
                     self.write(folder / ".unit.toml", f'plan = "docs/plans/{name}.md"\nresponsibilities = []\n')
                 _ = self.git("rm", "docs/plans/alpha.md", cwd=integration)
                 _ = self.git("commit", "-m", "Prepare an untracked unit plan", cwd=integration)
                 self.write(integration / "docs/plans/alpha.md", "# Alpha plan\n")
                 main = self.git("symbolic-ref", "HEAD"), self.git("rev-parse", "HEAD"), self.git("ls-files", "--stage")
-                with mock.patch.object(production_doc, "GUARD_REPOSITORY", self.checkout):
-                    result = self.run_lifecycle("open")
+                result = self.run_lifecycle("open")
                 self.assert_step(result, "ok")
                 self.assertIn("doc: ok — running", result.stdout)
                 self.assertEqual(self.git("ls-files", "--", str(live), str(self.log)), "")
@@ -860,7 +844,6 @@ class LifecycleTests(LifecycleFixture):
                 self.assertEqual(self.git("show", "--format=", "--name-only", "HEAD", cwd=integration),
                                  "docs/plans/alpha.md")
                 self.assertIn('"basis": "guard and document"', receipt.read_text())
-                (self.state / "showrunner" / GUARD_READY_FILE).unlink()
                 with mock.patch.object(agents_log, "append"):
                     registered = invoke_cli(update_registration, update_registration.main,
                         ["register", "--production", "example"], self.env, integration, production_state=True)
@@ -880,7 +863,6 @@ class LifecycleTests(LifecycleFixture):
             self.assert_step(result, "failed")
             self.assertIn("this showrunner has no admission receipt", result.stdout)
             self.assertIn(command, result.stdout)
-            self.assertNotIn(GUARD_READY_FILE, result.stdout)
         self.assertFalse((admission / f"{self.owner_id()}.json").exists())
 
     def test_open_skips_missing_plan_then_commits_it_on_rerun(self) -> None:

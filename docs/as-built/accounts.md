@@ -1277,9 +1277,8 @@ It shows the machine, end time in the user's time zone, days left, and state.
 The notes timer saves each local observation in `~/.local/state/github-unlock/<machine>.json`.
 The file name uses the configured workstation name.
 If another timer holds the publish lock, the timer skips this publish without waiting.
-It reads the unlock time and records the shorter of the two configured GPG cache lifetimes.
-It checks the SSH cache without starting the GPG agent.
-A missing agent or unlock file counts as locked. An unreadable unlock file gives an unknown state.
+It records the unlock time and checks the SSH cache without starting gpg-agent.
+A missing agent counts as locked. A warm cache with a missing unlock time has an unknown end.
 
 The timer uses SSH to run `scripts.whoami.github_unlock observe` on the other machine and save its observation locally.
 The `github_unlock_remote_read_minutes` key in `config/accounts.conf` sets the interval between SSH attempts.
@@ -1290,15 +1289,15 @@ The page reads the local workstation first and the peer second.
 The page ignores files for other names.
 The page treats an observation as stale after three intervals.
 The page accepts a check time up to 60 seconds after its own time.
-It adds the shorter of the cache lifetime and `github_unlock_days` to the unlock time to calculate the end.
-
-The `github_unlock_days` key in `config/accounts.conf` sets how many days one `github-warmup` unlock lasts, from 1 to 90.
-The default is 30 days. The Settings page changes it with a slider and Go.
-`python3 -m scripts.whoami.github_unlock relock` clears the gpg-agent cache with `RELOADAGENT` once the unlock is older than that.
-It runs no command before then, leaves a cold cache alone, and prints one line: `not due`, `already locked`, or `relocked`.
-It exits 1 when the key is unusable or the reload fails.
-The nixos repo must run the command every five minutes and set the gpg-agent cache ceiling to 90 days.
-Until it does, the shorter gpg-agent cache lifetime ends the unlock, and the page shows that end.
+The console and `github-warm-status` calculate the end from the last warm-up plus `github_unlock_days`.
+The setting accepts 1 to 90 whole days. The default is 30 days.
+Go saves the setting and updates the dates.
+`github-warm-status` reports warm credentials with an unavailable end if it cannot calculate the time.
+The agent has a fixed 91-day cache ceiling, one day above the largest setting value.
+Both machines run `github-relock` every five minutes.
+At the end, the job reloads the agent unless both credentials are confirmed cold.
+An unreadable token file also causes a reload at the end.
+The job exits 1 if it cannot read the setting or the reload fails.
 
 The `github_unlock_notice_days` key in `config/accounts.conf` sets when an unlocked machine first appears.
 The default is seven days.

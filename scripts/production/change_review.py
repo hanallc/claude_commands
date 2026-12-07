@@ -76,6 +76,7 @@ from scripts.review_links import image_store, question_path, review_events, revi
 from scripts.agents import remote
 
 if TYPE_CHECKING:
+    from scripts.notify import review
     from scripts.production import the_list
 
 TRAILER = "Change-Review"
@@ -5713,15 +5714,20 @@ def _list(options: CommandLine) -> Path:
     return Path(options.list).expanduser() if options.list else production_list(options.production)
 
 
-def _visible(options: CommandLine, identity: str) -> Visible:
+def _visible(options: CommandLine, key: review.QuestionKey) -> Visible:
     """The change, how to try it and what the user sees, from --change, --check and --see."""
     change = _words("change", options.change)
     for name, value in (("check", options.check), ("see", options.see)):
         if not value.strip():
             _ = _words(name, value)
     item = Visible(change, options.check.strip(), options.see.strip())
-    console_text.require(f"## {item.change}\n\n{item.check}\n\nYou see: {item.see}", "change",
-                         identity=identity, title=item.change, refusal=ChangeReviewError)
+    try:
+        console_text.require(f"## {item.change}\n\n{item.check}\n\nYou see: {item.see}", "change",
+                             identity=key, title=item.change, refusal=ChangeReviewError)
+    except ChangeReviewError as error:
+        if not key.refusal_scope:
+            raise
+        raise ChangeReviewError(f"{error}\nRepeat the add with --request-id {key.refusal_scope}.") from error
     return item
 
 
@@ -5937,8 +5943,9 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
     if operation == "edit":
         options.change, options.check, options.see = text("change"), text("check"), text("see")
         options.image, options.output = text("image"), text("output")
+        key = console_text.key_for_identity("change", f"{path}/{target.row}")
         item = (KeepRowText() if (options.image or options.output) and not any((options.change, options.check, options.see))
-                else _visible(options, f"{path}/{target.row}"))
+                else _visible(options, key))
         existing = next((row for row in review_rows(path) if row["#"] == target.row), None)
         if existing is None:
             raise RowNotListed(f"{target.row} is not on the list to review")
@@ -5957,6 +5964,8 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
             cells = dict(zip(columns, _cells(written)))
 
             def after() -> list[str]:
+                if isinstance(item, Visible):
+                    console_text.clear_refusal(key)
                 change.after()
                 final_columns, _, _ = _table(path, lines, SECTION)
                 return [_row(path, final_columns, {**dict.fromkeys(final_columns, ""), **cells})]
@@ -6135,7 +6144,8 @@ def _run(options: CommandLine) -> int:
             if merged:
                 _require_main(repo, merged)
             path = _list(options)
-            item, rank = _visible(options, f'{path.resolve()}/add'), _rank_option(options, path)
+            key = replace(console_text.key_for_identity("change", f"{path.resolve()}/add"), refusal_scope=request_id)
+            item, rank = _visible(options, key), _rank_option(options, path)
             record = staff.snapshot()
             production = production_doc(options.production, record=record)
             requested_item = _work_item(options.item.strip(), "--item") if options.item else NoWorkListItem.UNNAMED
@@ -6154,6 +6164,7 @@ def _run(options: CommandLine) -> int:
                                producers=[producer_at(repo, record)], record=record, repo=repo, added_at=stamp,
                                bind_items=True, request_id=request_id, automatic_image=automatic_image,
                                requested_item=requested_item)
+            console_text.clear_refusal(key)
             row = row_id(rows[0])
             print(row)
             for line in hold_for_row(path, row, options.hold or []):
@@ -6192,10 +6203,14 @@ def _run(options: CommandLine) -> int:
                 print(line)
         case "edit":
             target = _row_option(options)
+            key = console_text.key_for_identity("change", f"{target.path.resolve()}/{target.row}")
             edited_item = (KeepRowText() if (options.image or options.output) and not any((options.change, options.check, options.see))
-                           else _visible(options, f"{target.path.resolve()}/{target.row}"))
+                           else _visible(options, key))
             image = _register_image(options.image, options.output) if options.image or options.output else ""
-            print(edit_row(target.path, target.row, edited_item, today(), production_doc(options.production), image=image))
+            saved = edit_row(target.path, target.row, edited_item, today(), production_doc(options.production), image=image)
+            if isinstance(edited_item, Visible):
+                console_text.clear_refusal(key)
+            print(saved)
         case "show":
             if options.row:
                 target = _row_option(options)

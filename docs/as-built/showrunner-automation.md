@@ -1,7 +1,6 @@
 # Showrunner automation: unit start, checkpoint merge, lifecycle, questions and waits
 
 Codex code reviews use the unit's persistent `review` and `review2` workers through `assign.sh --role review`.
-The [daily simplify run](simplify-lens.md) uses a fresh Claude review.
 Pool maintenance paths do not dispatch new reviews.
 
 ## What it is
@@ -63,11 +62,6 @@ The command keeps Git refs and folders.
   It copies missing state from `/tmp/claude-*/*/<session id>/scratchpad` and writes no prompt file.
   Registration and the log and question commands call it before their work.
   Scheduled prompt delivery reads the current owner and document schedule without adopting state.
-
-### Showrunner write guard
-
-`max_shell_target_scopes` in `config/showrunner_write_guard.conf` defaults to 32.
-The guard merges alternative shell states when their count exceeds this limit.
 
 ### Unit start: `add_unit.py` and `/showrunner:add_unit`
 
@@ -334,8 +328,6 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
 - **Review numbers.** The unit obtains `--review-trial` from `progress_history.py review-trial`.
   The checkpoint command passes `--phase-id <phase id>` for the phase it checkpoints.
   [Review regime records](review-regime-trial.md) define the counts, times, types, and checkpoint parser.
-- **Held simplify items.** The checkpoint notice carries each held item and its ledger reference.
-  The [simplify lens](simplify-lens.md#findings-and-decisions) defines which items require user questions and which items the director settles.
 - **Merge tests** are the backticked spans before the first unquoted `(`. A missing field is refused. An empty field means no commands. The nightly run checks types.
 - **Steps:**
   1. *ancestry*: the checkpoint exists on an origin branch. Git ancestry identifies a checkpoint that already reached the merge branch. An already merged hash skips steps 2–7.
@@ -389,7 +381,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.
      Use `verify.sh test [<package>] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
      A pass alone continues with a LOG note in this case, or when Known flakes lists the package.
-     Otherwise, stop publication. Restore the private gate to the tip before the checkpoint merge for the base check.
+     For a remaining red, restore the private gate to the tip before the checkpoint merge for the base check.
      A failure names the failed nextest tests or the failed gate modules (`--- <suite>/<module> exit=<rc> ---`).
      A module green on its rerun alone is not a red name. The rerun's names replace the first run's names when it names any.
   8. *base check*: merge the same `origin/main` into the restored tip, and run each red command there once.
@@ -400,7 +392,12 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
       A green checkpoint runs no base check.
      A name red on the base too goes to the merge director. The run prints `merge director: <commands and names> red on base <commit> without the checkpoint; repair the base, then run the checkpoint again; test log: <log>`.
      The unit gets a repair line only for its own red names.
-     When every red name is also red on the base, the stop is `red: held`, and the unit's line tells it to send nothing.
+     If every red also occurs on the base and all red runs use the Mac Linux guest, restore the tested merge commit.
+     The check reads `Mac Linux guest gate failed` and named test failures from the checkpoint runs and the base run.
+     File one Bug per failed module for the production's showrunner. Print the Bug and module.
+     If the filing fails, print the error. Continue to push and promote the tested merge commit.
+     For other base-only reds, the stop is `red: held`. The unit's line tells it to send nothing.
+     A gate that could not start holds publication.
      A command with no red names is the base's red only when the whole command is red on the base.
      A command that the base does not select, such as a package the checkpoint adds or renames, stays the unit's red without a run.
      A command that cannot start on the base, and a main conflict, also leave the red with the unit.
@@ -866,7 +863,7 @@ Other producers can list only their own items, including with `--all`.
 If the directory or a record is unreadable, the producer's list reports an incomplete result and exits nonzero.
 The command shows any readable items in scope and omits details of the read error.
 Producers can use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, and `--next-check` on their own items.
-They can also use `--owner`, `--related-to`, `--blocked-by`, `--evidence`, `--add-evidence`, and `--description`.
+They can also use `--owner`, `--producer`, `--related-to`, `--blocked-by`, `--evidence`, `--add-evidence`, and `--description`.
 Their updates use the caller's staff name as the log source.
 Their `add` can set `--producer` to their own name or staff ID. The item goes to the caller by default.
 The CLI refuses another producer and `--number` on their `add`.
@@ -1515,9 +1512,33 @@ A unit uses its Unit value or its current session name.
 
 ### Status and stall watch
 
+The stall watch reads each live showrunner pane from the shared pane scan, including panes for wrapped productions.
+It checks the screen for a permission prompt and uses the same notice delay and phone alert grace as for a unit.
+For a child showrunner, it sends the prompt notice to the parent and assigns the RCA case to the parent production.
+For a top-level showrunner, it skips the parent notice and opens the RCA case for its own production after the phone alert.
+The phone alert names the blocked showrunner.
+Showrunner RCA cases group by staff ID and commands.
+New prompt alerts use a key that includes the staff ID and host name.
+The watcher sends and retires an older prompt's alert under its saved key.
+It can repeat the send under that key if it exits before it saves delivery confirmation.
+`migrate-staff-ids` moves old files to staff ID paths and preserves their saved keys.
+`rca.py fixed` retires each alert key that joined the case unless a newer saved prompt holds the key.
+The watcher checks for a pending tool call when an idle or done pane no longer shows the prompt.
+The watcher retires the key when the prompt clears or the scan confirms the pane is gone.
+The watcher checks showrunner panes only for permission prompts.
+
 Permission prompts notify their owning showrunner after 60 seconds, retrying until delivered; the saved `told` mark stops repeats. A still-blocked prompt alerts the user at its start plus 60 seconds plus `prompt_grace_seconds` from `config/stall_watch.conf`, independently of owner delivery. Missing or invalid grace prints an error and uses zero grace. A prompt cleared during the grace sends no push. Units whose showrunner is not running remain unwatched; notices grant no permission to answer another pane. Prompt state stores the owning session id, an immutable wall-clock observation-start time (taken before the pane and blocked-status reads), and its alert key; `since` only measures the wait. Stop and move call `stall_watch.retire_session_prompt`, which atomically publishes `{session_id, at}` without any lookup, watcher lock or send. At tick entry, the watcher scans saved prompts for that session and retires their stored keys only when `created <= at`. A prompt observed after a completed stop is untouched; a pane read that spans stop/resume can be retired, and the next tick observes the resumed prompt afresh. Launch deletion or parent changes cannot lose the old alert. The local write is synchronous; a failure is printed on its own line and never fails stop or move. Requests are removed after confirmed retirement, or when no matching prompt and no unresolved ownership remain. One reader classifies current, legacy and invalid prompt files for all consumers, reporting each bad file once per tick. Recoverable legacy ownership is migrated; orphan alerts with known keys retire independently of live unit discovery, and unusable keyless state is removed with a warning. Unreadable content and its cancellation obligation remain for retry without blocking identified retirements; each malformed request is reported and retained independently, including timestamp overflow, while other requests and alerts continue. Relays share the `sender_batch_seconds` limit (90 seconds in config), capped before the pass's 110-second deadline to leave `sender_cleanup_seconds` (two seconds in config) for cleanup. Showrunner discovery, owner socket lookup and RCA case locks share that deadline; failed work remains for the next pass. RCA first notices and reminders send concurrently within the remaining budget, below the notifier's 120-second watchdog.
 
-The pass shares one absolute monotonic deadline across discovery, pane text and agent-status reads, sends and RCA work. Each discovery lookup receives a share of the remaining time, reserving time for later productions and inspection; a failed lookup prints once and leaves healthy results available in the same pass. The discovery result carries each failed production and its reason alongside the rows; one formatter renders log diagnostics, while single-value callers receive reason text without the command prefix; the showrunner listing, name, address and tree commands, and stall-watch, finish their healthy work before returning non-zero when a lookup failed. Single-name and address APIs still raise on unknown liveness rather than treating it as a stopped showrunner; incomplete registrations keep their existing warning-and-skip behavior. Herdr caps each pane command at the smaller of its usual 10 seconds and the remaining pass time. Once inspection time expires, each skipped unit prints one line and retains its saved prompt and idle state for the next pass. A status read that exhausts the budget also leaves that unit unchanged. Inspection ends `delivery_reserve_seconds` before the pass deadline (10 seconds in `config/stall_watch.conf`, read at use). This leaves time to deliver alerts found in that pass. The process snapshot shares the inspection deadline and reserves the configured cleanup time within it. A failed, timed-out or unavailable `ps` produces one process-snapshot diagnostic and unknown liveness, never an empty process table. That pass retains pane prompt and idle state, sends already pending deliveries and retires, then exits non-zero. Snapshot and sender children start in separate process groups. On timeout the watcher signals the owned group through the shared checked process-group helper, bounds pipe draining and child reaping by the cleanup deadline, and closes pipes that still remain open. A timed-out retire keeps its state for retry; neither inherited output pipes nor sender cleanup can extend the pass deadline. The pass reads and validates both sender limits once from `config/stall_watch.conf`, then shares them between the snapshot and delivery batch. An invalid override prints one sender-config diagnostic and uses the packaged limits, so pending relays and retires still run within the pass deadline; the pass returns non-zero after that work. Scheduling uses one atomically written `inspection.cursor`, separate from alert state. Work is sorted by production and unit, then starts after the previous pass's first attempted unit, wrapping at the end. The first eligible pane about to be read advances the cursor once per pass, even if its text or status read exhausts the inspection budget. A pass that starts no inspection leaves the cursor unchanged. With a stable eligible set, every unit gets first access to the budget within at most one pass per unit. Exhausted and skipped units retain their alert state byte for byte. A partial discovery retains watchdog recovery evidence for unobserved productions and blocks safety decisions about children with unknown liveness. Inventory callers that require completeness reject the partial result with its plain reasons; observational reports keep the healthy rows with their visible failure status.
+The pass shares one absolute monotonic deadline across discovery, pane text and agent-status reads, sends and RCA work. Each discovery lookup receives a share of the remaining time, reserving time for later productions and inspection; a failed lookup prints once and leaves healthy results available in the same pass. The discovery result carries each failed production and its reason alongside the rows; one formatter renders log diagnostics, while single-value callers receive reason text without the command prefix; the showrunner listing, name, address and tree commands, and stall-watch, finish their healthy work before returning non-zero when a lookup failed. Single-name and address APIs still raise on unknown liveness rather than treating it as a stopped showrunner; incomplete registrations keep their existing warning-and-skip behavior. Herdr caps each pane command at the smaller of its usual 10 seconds and the remaining pass time. Once inspection time expires, each skipped unit prints one line and retains its saved prompt and idle state for the next pass. A status read that exhausts the budget also leaves that unit unchanged. Inspection ends `delivery_reserve_seconds` before the pass deadline (10 seconds in `config/stall_watch.conf`, read at use). This leaves time to deliver alerts found in that pass. The process snapshot shares the inspection deadline and reserves the configured cleanup time within it. A failed, timed-out or unavailable `ps` produces one process-snapshot diagnostic and unknown liveness, never an empty process table. That pass retains pane prompt and idle state, sends already pending deliveries and retires, then exits non-zero. Snapshot and sender children start in separate process groups. On timeout the watcher signals the owned group through the shared checked process-group helper, bounds pipe draining and child reaping by the cleanup deadline, and closes pipes that still remain open. A timed-out retire keeps its state for retry; neither inherited output pipes nor sender cleanup can extend the pass deadline. The pass reads and validates both sender limits once from `config/stall_watch.conf`, then shares them between the snapshot and delivery batch. An invalid override prints one sender-config diagnostic and uses the packaged limits, so pending relays and retires still run within the pass deadline; the pass returns non-zero after that work.
+
+The watcher sorts eligible unit and showrunner panes by production.
+It stores the first attempted pane for each pass in `inspection.cursor` before the read.
+It starts the next pass after that pane and returns to the start at the end of the list.
+The cursor stays at its saved position when a pass starts no inspection.
+With a stable set, each eligible pane goes first within one pass per eligible unit or showrunner pane.
+The watcher preserves alert state for each skipped pane and each pane that exhausts its inspection budget.
+
+A partial discovery retains watchdog recovery evidence for unobserved productions and blocks safety decisions about children with unknown liveness. Inventory callers that require completeness reject the partial result with its plain reasons; observational reports keep the healthy rows with their visible failure status.
 
 - **Paused units and external waits.** `stall_watch.status_defers_bump` checks the latest assistant turn-end status in the transcript. The pane supplies a fallback when the transcript has no usable status. A pause or an explicit external-owner wait resets the stretch without a bump or report, including near compaction. The watcher reads `paused_status_pattern`, `external_wait_pattern` and `external_owner_pattern` from `config/stall_watch.conf` at use. The `owner` group identifies the dependency. Live peer names and the showrunner's staff name also match. Matching ignores case. Other `holding:` lines prevent a bump only when they name an outside party anywhere in the line. The watcher reads those party words from `holding_party_pattern` at use and also checks the same peer names. The unit's own name, pane label, Claude session name and full session address do not count as outside parties. A party occurrence inside a complete own name does not count. A separate occurrence or a longer peer name still counts. The watcher reuses the pane labels from discovery through the shared pane snapshot. It makes no extra herdr read for labels. A failed label read produces one diagnostic per session per pass. Prompt checks continue without the label. Both checks keep the status text unchanged. Hyphens join words, so `user-interface` does not name the user. A sentence period ends a name; `.v2` continues it. Such a hold gets only the per-unit log line `inspected <showrunner name>/<name>: holding`. It sends no delivery to the unit or showrunner. The hold leaves `tell_sent` false, so a later idle unit can receive its bump and tell. A hold naming only its own worker, work order, tests or build receives the normal idle bump when nothing runs. Running work resets the stretch, and the unit reads `running`. Running work is one of these: a process that `work_running` finds; a busy pane worker whose staff parent is the director (`worker_panes.worker_state(observed) == "busy"`); or a live detached run of such a worker (`detached_runs.live_runs(<held run folder>/detached_runs, <worker name>)`). The watcher checks pane workers only for a unit with no process work, and detached runs only when no pane worker is busy. `read_busy_pane_worker_parents` makes one `worker_panes.observe_parents` read for all directors of the pass, on first need, and makes none when no watched director has staff workers. The held run folder is `unit_lookup.HeldRun.folder`, which can be a verified marker target outside `unit_runs.run_roots()`. A worker that waits on its own detached run reads idle in its pane, so only the detached-run check finds that work. A failed pane read or detached-run read counts as no work. It prints one `stall-watch: pane workers:` or `stall-watch: detached runs: <unit>:` line, and the pass continues. A resumed unit gets a fresh idle stretch. An override may omit status patterns; the watcher reads those patterns from the packaged config. Prompt grace still requires a valid value in the selected file. Invalid status rules print a diagnostic and suppress the unit's bump for that pass. Other units and pending deliveries continue. Missing, unmatched or empty `owner` captures are invalid. Run records still control eligibility. Herdr's `blocked` status follows the permission-prompt path above. Shutdown adds no unit-pause flag; stopped directors fail the live-session check.
 
@@ -1564,7 +1585,8 @@ Copied pane marks do not select rows.
 
 - Every refusal comes before any write: `add_unit.py` refuses in `launch_request`, the shutdown-state check (before `preflight`), `preflight` or the live herdr session name check before the stub, row or commit, and a shutdown refusal ends no session. The director resolves in `preflight`, so promotion never stops a session it cannot relaunch.
 
-- `merge_checkpoint.py` restores the tip before the checkpoint merge on red when origin still has its old tip.
+- On red, `merge_checkpoint.py` restores the tip before the checkpoint merge when origin still has its old tip.
+  After the Mac-only base check accepts the red, the merge uses the original tested tip.
   Rollback includes main merges from this run and preserves earlier unpublished work.
   Promotion targets the pushed merge-branch tip.
   Main is pushed only when it holds no commits outside `origin/main` and `origin/<merge branch>`.

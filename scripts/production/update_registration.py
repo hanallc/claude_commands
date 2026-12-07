@@ -42,12 +42,13 @@ from scripts.production.production_doc import (
 from scripts.production import change_routing, delivery_state, showrunners, session_staff, showrunner_tree, staff, unit_lookup
 from scripts.production.proposals_folder import issues_folder
 from scripts.production.store_owner import showrunner_id
+from scripts.console_text import check as console_text
 from scripts.production import investigation, new_item_answer, production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header
 from scripts.lib import urgency
 from scripts.lib.urgency import Urgency, UrgencyError
-from scripts.lib.atomic_file import existing_writer_lock, write_locked_atomic, write_text_atomic
+from scripts.lib.atomic_file import existing_writer_lock, sync_folder, write_locked_atomic, write_text_atomic
 from scripts.lib.git_exclude import require_untracked_ignored
 from scripts.lib.user_zone import user_zone
 
@@ -311,7 +312,16 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
         fields = cast(dict[str, object], entry)
         check_keys(fields, {"since", "text", "after", "question", "parts", "reviewed", "review_unavailable", "urgency",
                             "due", "marked", "follows", "asked_by", "followup", "followups", "review_id", "review_log", "waiting_why",
-                            "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal"}, where)
+                            "review_submission", "reply_log_positions", "answered_at", "request_key", "list_withdrawal",
+                            "closed_by", "permission_refusals", "permission_refusals_settled", "permission_refusal_reopened_by"}, where)
+        refusals = fields.get("permission_refusals", [])
+        if not isinstance(refusals, list) or any(not isinstance(key, str) for key in cast(list[object], refusals)):
+            raise InputError(f"{where}.permission_refusals: expected a list of refusal IDs")
+        if "permission_refusal_reopened_by" in fields and fields["permission_refusal_reopened_by"] not in refusals:
+            raise InputError(f"{where}.permission_refusal_reopened_by: expected a covered refusal ID")
+        settled = fields.get("permission_refusals_settled", [])
+        if not isinstance(settled, list) or any(key not in refusals for key in cast(list[object], settled)):
+            raise InputError(f"{where}.permission_refusals_settled: expected covered refusal IDs")
         details: new_item_dialog.SubmissionOrigin = new_item_dialog.NoReviewSubmission()
         if "review_submission" in fields:
             try:
@@ -443,6 +453,9 @@ class ListQuestionWithdrawalFields(TypedDict):
 
 
 class OutstandingItem(TypedDict):
+    permission_refusals: NotRequired[list[str]]
+    permission_refusals_settled: NotRequired[list[str]]
+    permission_refusal_reopened_by: NotRequired[str]
     waiting_why: NotRequired[str]
     review_id: NotRequired[str]
     review_log: NotRequired[str]
@@ -463,6 +476,7 @@ class OutstandingItem(TypedDict):
     followups: NotRequired[list[FollowupExchange]]
     reply_log_positions: NotRequired[dict[str, int]]
     answered_at: NotRequired[str]
+    closed_by: NotRequired[str]
     list_withdrawal: NotRequired[ListQuestionWithdrawalFields]
 
 
@@ -691,6 +705,8 @@ def answer_relay(production: QuestionScope, name: str, asker: QuestionAsker,
 
 
 def question_relay(record: QuestionRecord, production: QuestionScope, identities: QuestionStaff) -> AnswerRelay:
+    if "permission_refusals" in record.item and (asker := identities.record.by_id(record.asker)) is not None:
+        return AnswerRelay(f"relay: to {asker.name} (staff {asker.id})", asker.id, asker.name)
     return answer_relay(production, production.name, question_asker(record.item, OpenItemWithoutAsker(), identities),
                         identities)
 
@@ -845,6 +861,8 @@ class ScheduledUpdates(NamedTuple):
 
 
 DEFAULT_MINUTES = 15
+STALL_WATCH_INTERVAL_MINUTES = 1
+REFUSAL_SCAN_INTERVAL_MINUTES = 1
 
 
 class UpdatesOnDemand(NamedTuple):
@@ -948,7 +966,7 @@ def register(production: Production) -> None:
     _ = notifier(["stop", updates])
     if isinstance(instance("stall-watch"), InstanceAbsent):
         run = f"{Path.home()}/.claude/scripts/lib/py {Path.home()}/.claude/scripts/production/stall_watch.py"
-        _ = notifier(["new", "stall-watch", "--every", "1", "--run", run])
+        _ = notifier(["new", "stall-watch", "--every", str(STALL_WATCH_INTERVAL_MINUTES), "--run", run])
     report("register", "ok", f"{updates} registered; automatic reports are off")
 
 
@@ -1270,8 +1288,9 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
 
 
 def question_records_for_owner(owner: staff.StaffId, *, statuses: tuple[str, ...] = (),
-                               owner_ids: set[staff.StaffId] | None = None, strict: bool = False) -> list[QuestionRecord]:
-    paths = sorted(_known_question_paths(owner, strict=strict))
+                               owner_ids: set[staff.StaffId] | None = None, strict: bool = False,
+                               document: Path | None = None) -> list[QuestionRecord]:
+    paths = sorted(_known_question_paths(owner, document=document, strict=strict))
     return selected_question_records(paths, statuses, owner_ids, owner=owner, strict=strict)
 
 
@@ -1310,6 +1329,11 @@ def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[Qu
         status = issue.value("status")
         if status not in {"open", "closed"}:
             raise RegistrationFailure("questions", f"{path}: question status must be open or closed")
+        closed_by = issue.value("closed_by") or fields.get("closed_by", "")
+        if not isinstance(closed_by, str) or "\n" in closed_by or "\r" in closed_by:
+            raise RegistrationFailure("questions", f"{path}: invalid question closer")
+        if closed_by:
+            item["closed_by"] = closed_by
         owner = record_store.record_owner(record_store.RecordKind.QUESTION, issue, legacy_owner)
         records.append(QuestionRecord(path, owner, staff.StaffId(asker), item, status, parsed))
     return records
@@ -1321,12 +1345,14 @@ def pending_review_reply(record: QuestionRecord) -> bool:
 
 
 @contextmanager
-def wrap_question_locks(*owners: staff.StaffId, existing_only: bool = False) -> Generator[None]:
+def wrap_question_locks(*owners: staff.StaffId, existing_only: bool = False, wait: bool = True) -> Generator[None]:
     """Lock Question stores in staff ID order."""
     with ExitStack() as locks:
         for owner in sorted(set(owners)):
-            _ = locks.enter_context(outstanding_lock(outstanding_path_for_owner(owner), existing_only=existing_only))
-            _ = locks.enter_context(_question_number_lock(owner, existing_only=existing_only))
+            path = outstanding_path_for_owner(owner)
+            _ = locks.enter_context(outstanding_lock(path, existing_only=existing_only) if wait else
+                                    outstanding_lock(path, existing_only=existing_only, wait=False))
+            _ = locks.enter_context(_question_number_lock(owner, existing_only=existing_only, wait=wait))
         yield
 
 
@@ -1378,9 +1404,9 @@ def _known_question_paths(owner: staff.StaffId, *folders: Path, document: Path |
     return record_store.stored_paths(roots, strict=strict)
 
 
-def _question_number_lock(owner: staff.StaffId, *, existing_only: bool = False) -> AbstractContextManager[None]:
-    return outstanding_lock(state_root() / "review-folders" / owner / "question-numbers",
-                            existing_only=existing_only)
+def _question_number_lock(owner: staff.StaffId, *, existing_only: bool = False, wait: bool = True) -> AbstractContextManager[None]:
+    path = state_root() / "review-folders" / owner / "question-numbers"
+    return outstanding_lock(path, existing_only=existing_only) if wait else outstanding_lock(path, existing_only=existing_only, wait=False)
 
 
 class UnreadableQuestionNumber(OSError):
@@ -1396,15 +1422,18 @@ def question_number_at(path: Path) -> str:
         raise UnreadableQuestionNumber(str(error)) from error
 
 
-def question_numbers(*, existing_only: bool = False) -> AbstractContextManager[record_store.LockedRecordNumbers]:
-    return record_store.record_numbers(record_store.RecordKind.QUESTION, question_number_at,
-                                       existing_only=existing_only)
+def question_numbers(*, existing_only: bool = False, wait: bool = True) -> AbstractContextManager[record_store.LockedRecordNumbers]:
+    kind = record_store.RecordKind.QUESTION
+    if wait:
+        return record_store.record_numbers(kind, question_number_at, existing_only=existing_only)
+    return record_store.record_numbers(kind, question_number_at, existing_only=existing_only, wait=False)
 
 
 def _publish_question(record: QuestionRecord, *, record_history: Callable[[], None] | None = None,
-                      allow_unnumbered_reply: bool = False) -> str:
+                      allow_unnumbered_reply: bool = False, wait: bool = True) -> str:
     """Save the record and assign an ID if this is its first numbered write."""
-    with _committed_question_writes() as closed, question_numbers() as numbers:
+    sequence = question_numbers() if wait else question_numbers(wait=False)
+    with _committed_question_writes() as closed, sequence as numbers:
         identity = _numbered_question_id(record)
         if not identity:
             try:
@@ -1490,6 +1519,138 @@ def write_question_record(record: QuestionRecord, *, assign_id: bool = False,
     _write_question_text(record, text)
 
 
+@dataclass(frozen=True)
+class RefusalQuestionRead:
+    closed_refusals: frozenset[str]
+    open_question: QuestionRecord | NoOpenRefusalQuestion
+
+
+class NoOpenRefusalQuestion(Enum):
+    ABSENT = "no open refusal question"
+
+
+class RefusalOwnerFromStaff(Enum):
+    CURRENT = "resolve the current Review owner under the staff lock"
+
+
+def _refusal_owner(asker: staff.StaffRow, members: staff.StaffSnapshot) -> staff.StaffRow:
+    row = asker
+    while row.kind != "showrunner" and (parent := members.parent_of(row)) is not None:
+        row = parent
+    if row.kind == "showrunner" and row.id not in members.pending_retire:
+        return row
+    settings = conf.read_or_repository("console", missing_keys_from_repository=True)
+    identity = staff.StaffId(settings.values("owner.default").get("owner.default", ""))
+    owner = members.by_id(identity)
+    if owner is None or owner.kind != "showrunner" or owner.id in members.pending_retire:
+        raise ValueError("The configured default Review owner is unavailable.")
+    return owner
+
+
+def file_refusal_question(owner: staff.StaffRow | RefusalOwnerFromStaff, asker: staff.StaffRow, now: datetime,
+                          refusals: dict[str, str], *, ready: bool) -> RefusalQuestionRead:
+    """Resolve and save the unit's question under the staff and Review locks."""
+    if isinstance(owner, staff.StaffRow):
+        return _save_refusal_question(owner, asker, now, refusals, ready=ready, members=staff.snapshot())
+    with staff.slot_operation(asker.id, asker.name):
+        members = staff.snapshot()
+        current = members.by_id(asker.id)
+        if current is None:
+            raise ValueError(f"The staff row for {asker.name} is unavailable.")
+        return _save_refusal_question(_refusal_owner(current, members), current, now, refusals,
+                                      ready=ready, members=members)
+
+
+def _save_refusal_question(owner: staff.StaffRow, asker: staff.StaffRow, now: datetime,
+                          refusals: dict[str, str], *, ready: bool, members: staff.StaffSnapshot) -> RefusalQuestionRead:
+    def ids(record: QuestionRecord) -> list[str]:
+        return [f"{asker.id}/{key}" if key.count("/") == 1 else key
+                for key in record.item.get("permission_refusals", [])]
+
+    def append(record: QuestionRecord, additions: dict[str, str], *, destination: staff.StaffId,
+               reopen: bool = False) -> QuestionRecord:
+        item = record.item.copy()
+        lines = item.get("question", "").splitlines()
+        if reopen:
+            lines.extend(("", "The work stopped again.", ""))
+            lines.extend(dict.fromkeys(additions.values()))
+            item["permission_refusal_reopened_by"] = min(additions)
+            item["permission_refusals_settled"] = ids(record)
+            _ = item.pop("after", None)
+            _ = item.pop("followup", None)
+            _ = item.pop("closed_by", None)
+            item["waiting_why"] = ""
+            if (withdrawal := item.pop("list_withdrawal", None)) is not None:
+                log = review_events.decode(item.get("review_log", ""))
+                event = review_events.ReviewLog(datetime.fromisoformat(withdrawal["closed_at"]), withdrawal["caller"],
+                                                "Withdrawn: " + withdrawal["words"])
+                item["review_log"] = review_events.encode(review_events.append(log, event))
+        else:
+            lines.extend(dict.fromkeys(line for line in additions.values() if line not in lines))
+        item["question"] = "\n".join(lines)
+        item["permission_refusals"] = [*ids(record), *additions]
+        updated = replace(record, status="open", item=item)
+        if destination == record.owner:
+            _ = _publish_question(updated, wait=False)
+            return updated
+        path = record_store.default_question_folder(destination) / record.path.name
+        if path.exists():
+            raise record_store.OccupiedRecordPath(str(path))
+        updated = replace(updated, path=path, owner=destination)
+        with question_numbers(wait=False) as numbers, record_store.keep_file_on_error(record.path):
+            text = _question_text(updated, new_record=True)
+            def move(new_path: Path, words: str) -> None:
+                write_text_atomic(new_path, words)
+                record.path.unlink()
+                sync_folder(record.path.parent)
+
+            _write_question_text(updated, text, numbers, write=move)
+        return updated
+
+    prefix = f"question-{asker.id}-refusal-"
+    prior_owners = (staff.StaffId(folder.parent.name)
+                    for folder in record_store.owner_state_paths(state_root(), "questions", strict=True)
+                    if any(path.name.startswith(prefix) for path in folder.iterdir()))
+    owners = tuple(dict.fromkeys((owner.id, *prior_owners)))
+    with wrap_question_locks(*owners, wait=False):
+        records = [read_question_record(path, identity) for identity in owners
+                   for path in record_store.stored_paths((record_store.default_question_folder(identity),), strict=True)
+                   if path.name.startswith(prefix)]
+        records = [record for record in records if record.asker == asker.id and "permission_refusals" in record.item]
+        closed = frozenset(key for record in records for key in
+                           (ids(record) if record.status == "closed" else record.item.get("permission_refusals_settled", [])))
+        remaining = {key: line for key, line in refusals.items() if key not in closed}
+        for record in records:
+            if record.status != "open":
+                continue
+            covered = ids(record)
+            additions = {key: line for key, line in remaining.items() if key not in covered}
+            available = members.by_id(record.owner)
+            destination = (record.owner if record.owner == owner.id or
+                           available is not None and available.kind == "showrunner" and record.owner not in members.pending_retire
+                           else owner.id)
+            updated = append(record, additions, destination=destination) if additions or destination != record.owner else record
+            return RefusalQuestionRead(closed, updated)
+        if not ready or not remaining:
+            return RefusalQuestionRead(closed, NoOpenRefusalQuestion.ABSENT)
+        daily = [record for record in records if record.item["since"][:10] == now.date().isoformat()]
+        sessions = {key.rsplit("/", 1)[0] for key in remaining}
+        for record in daily:
+            if sessions.intersection(key.rsplit("/", 1)[0] for key in ids(record)):
+                return RefusalQuestionRead(closed, append(record, remaining, destination=owner.id, reopen=True))
+        title = f"How should {asker.name} proceed?"
+        digest = hashlib.sha256(min(remaining).encode()).hexdigest()
+        folder = record_store.default_question_folder(owner.id)
+        path = folder / f"question-{asker.id}-refusal-{digest}.md"
+        body = "The permission check refused these actions. The session has no recorded resume."
+        item = OutstandingItem(since=now.strftime("%Y-%m-%dT%H:%M"), text=title, asked_by=asker.id,
+                               permission_refusals=list(remaining),
+                               question=title + "\n\n" + body + "\n\n" + "\n".join(dict.fromkeys(remaining.values())))
+        record = QuestionRecord(path, owner.id, asker.id, item, "open")
+        _ = _publish_question(record, wait=False)
+        return RefusalQuestionRead(closed, record)
+
+
 @contextmanager
 def _committed_question_writes() -> Generator[list[Path]]:
     """Retire pushes after publication and rollback contexts exit successfully."""
@@ -1522,6 +1683,16 @@ def _write_question_text(record: QuestionRecord, text: str | None,
                 write(record.path, text)
         if not preview and record.status == "closed":
             committed.append(record.path)
+
+
+def _serialized_registration(item: OutstandingItem) -> str:
+    fields = item.copy()
+    _ = fields.pop("closed_by", None)
+    return json.dumps(fields, ensure_ascii=False)
+
+
+def _closer_header(item: OutstandingItem) -> str:
+    return f"closed_by: {json.dumps(who, ensure_ascii=False)}" if (who := item.get("closed_by")) else ""
 
 
 def _question_text(record: QuestionRecord, *, new_record: bool = False) -> str | None:
@@ -1561,10 +1732,11 @@ def _question_text(record: QuestionRecord, *, new_record: bool = False) -> str |
             raise RegistrationFailure("questions", "Move the question proof before editing this note.")
     if stored and replace(record, item=item) == stored[0]:
         return None
+    closer = [_closer_header(item)] if item.get("closed_by") else []
     return "\n".join([
         "---", "record_type: question", "tags: [question]", f"status: {record.status}",
-        f"production_id: {record.owner}", f"asked_by: {record.asker}",
-        "registration: " + json.dumps(item, ensure_ascii=False), "---", "",
+        f"production_id: {record.owner}", f"asked_by: {record.asker}", *closer,
+        "registration: " + _serialized_registration(item), "---", "",
         f"# {item['text']}", "", item["question"], "",
     ])
 
@@ -1589,7 +1761,12 @@ def _registration_text(record: QuestionRecord, item: OutstandingItem, text: str)
     fields = header.located_fields(frozenset(("registration",))).get("registration", [])
     if header.closing and fields and fields[-1].values:
         value = fields[-1].values[0]
-        return text[:value.start] + json.dumps(item, ensure_ascii=False) + text[value.start + len(value.text):]
+        end = len(header.opening) + sum(map(len, header.lines))
+        head = text[:value.start] + _serialized_registration(item) + text[value.start + len(value.text):end]
+        head = re.sub(r"(?m)^closed_by:[^\r\n]*(?:\r\n|\n|\r)", "", head)
+        newline = header.opening[len(header.opening.rstrip("\r\n")):]
+        closer = _closer_header(item)
+        return head + (closer + newline if closer else "") + text[end:]
     raise RegistrationFailure("questions", f"{record.path}: the registration field is missing")
 
 
@@ -1639,6 +1816,13 @@ def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun, legacy_owner
                          open_item=record.status == "open")
 
 
+def question_review_event(item: OutstandingItem, now: datetime, who: str, words: str) -> review_events.ReviewLog:
+    """Identify the answer for the current opening of a refusal question."""
+    event = item.get("permission_refusal_reopened_by", "") if who == "nate" and words.startswith(
+        ("answer: ", "feedback sent: ")) else ""
+    return review_events.ReviewLog(now.astimezone(user_zone()), who, words, event)
+
+
 def record_review_log(source: Path | QuestionRecord, words: str, who: str = "nate", *,
                       owner: staff.StaffId | None = None, check: Callable[[], object] | None = None) -> None:
     """Keep the user's action on the canonical question record."""
@@ -1656,7 +1840,7 @@ def record_review_log(source: Path | QuestionRecord, words: str, who: str = "nat
         if "list_withdrawal" in record.item and who == "nate" and words.startswith("answer: "):
             raise RegistrationFailure("answer", "This question is no longer open.")
         events = review_events.decode(record.item.get("review_log", ""))
-        event = review_events.ReviewLog(datetime.now().astimezone(user_zone()), who, words)
+        event = question_review_event(record.item, datetime.now().astimezone(user_zone()), who, words)
         record.item["review_log"] = review_events.encode(review_events.append(events, event))
         _ = _publish_question(record)
     if who == "nate" and words.startswith("answer: "):
@@ -1822,7 +2006,7 @@ _held_outstanding_locks: ContextVar[frozenset[Path]] = ContextVar("held_outstand
 
 
 @contextmanager
-def outstanding_lock(outstanding: Path, *, existing_only: bool = False) -> Generator[None]:
+def outstanding_lock(outstanding: Path, *, existing_only: bool = False, wait: bool = True) -> Generator[None]:
     """Lock the owner's records. Reuse the lock in the same call context."""
     path = outstanding.with_suffix(".lock").resolve()
     held = _held_outstanding_locks.get()
@@ -1835,7 +2019,7 @@ def outstanding_lock(outstanding: Path, *, existing_only: bool = False) -> Gener
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         token = _held_outstanding_locks.set(held | {path})
         try:
             yield
@@ -2254,6 +2438,7 @@ def ask(production: QuestionScope, text: str, parts: QuestionParts, unit: str, r
                                before_list=lambda: record_question_history(outstanding, [entry], now),
                                request=outgoing.request_key if isinstance(outgoing, KeyedStaffQuestion)
                                else reply_proofs.NO_STAFF_REQUEST)
+        console_text.clear_refusal(key)
         if isinstance(outgoing, KeyedStaffQuestion):
             saved = keyed_question(production, identities, outgoing.request_key)
             if saved is None:
@@ -2451,14 +2636,17 @@ def current_open_question(record: QuestionRecord, action: QuestionAction) -> Que
 
 def write_selected_item(selected: OpenItemRecord, production: QuestionScope, action: QuestionAction,
                         change: Callable[[OutstandingItem, datetime], None], *, close: bool = False,
-                        history: Callable[[Path, OutstandingItem, datetime], None] | None = None) -> OutstandingItem:
+                        history: Callable[[Path, OutstandingItem, datetime], None] | None = None,
+                        closed_by: str = "", protect_followup: bool = False) -> OutstandingItem:
     """Write one selected Question or reminder under its owner's lock."""
-    return _write_selected_item(selected, production.zone, action, change, close=close, history=history)
+    return _write_selected_item(selected, production.zone, action, change, close=close, history=history,
+                                closed_by=closed_by, protect_followup=protect_followup)
 
 
 def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: QuestionAction,
                          change: Callable[[OutstandingItem, datetime], None], *, close: bool,
-                         history: Callable[[Path, OutstandingItem, datetime], None] | None) -> OutstandingItem:
+                         history: Callable[[Path, OutstandingItem, datetime], None] | None,
+                         closed_by: str = "", protect_followup: bool = False) -> OutstandingItem:
     path = state_root() / "outstanding" / f"{selected.owner}.json"
     suffix = ".answered.jsonl" if action == "answer" else ".history.jsonl"
     retained_history = (nullcontext() if history is None
@@ -2466,9 +2654,18 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
     with outstanding_lock(path), retained_history:
         now = datetime.now(zone)
         if isinstance(selected, QuestionRecord):
-            with _question_number_lock(selected.owner):
+            followup_check: AbstractContextManager[Callable[[QuestionRecord], str] | None] = nullcontext(None)
+            if protect_followup:
+                locked_followup = cast(Callable[[str], AbstractContextManager[Callable[[QuestionRecord], str]]],
+                                       import_module("scripts.production.the_list").locked_staff_question_followup_check)
+                followup_check = locked_followup(f"question/{selected.owner}/{selected.path.name}")
+            with followup_check as check_followup, _question_number_lock(selected.owner):
                 current = current_open_question(selected, action)
+                if check_followup is not None and (reason := check_followup(current)):
+                    raise RegistrationFailure(action, reason)
                 change(current.item, now)
+                if close and closed_by:
+                    current.item["closed_by"] = closed_by
                 save_history = None if history is None else lambda: history(path, current.item, now)
                 saved = replace(current, status="closed") if close else current
                 _ = _publish_question(saved, record_history=save_history)
@@ -2509,7 +2706,8 @@ _FOLLOWUP_TO_ASKER = FollowupToAsker()
 
 def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, action: QuestionMutation,
                     identities: QuestionStaff, *, words: str = "", only_open: bool = False,
-                    adopt: bool = False, followup_recipient: staff.StaffId | FollowupToAsker = _FOLLOWUP_TO_ASKER
+                    adopt: bool = False, followup_recipient: staff.StaffId | FollowupToAsker = _FOLLOWUP_TO_ASKER,
+                    from_review: bool = False, closer_name: str | None = None
                     ) -> AnswerRelay:
     """Apply an action only after resolving and checking its selected item."""
     with select_question(production, selector, action, identities, only_open=only_open) as selected:
@@ -2519,7 +2717,8 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
             if action not in ("answer", "mark-important"):
                 raise RegistrationFailure(action, "This command cannot change a sent Question. Use Review.")
             scope = production if selected.owner == production.owner.id else question_scope(selected.owner, identities.record)
-            review_sent_question(selected, scope, "read" if action == "answer" else "mark-important", "")
+            closer = "nate" if from_review else production.owner.name if closer_name is None else closer_name
+            review_sent_question(selected, scope, "read" if action == "answer" else "mark-important", "", read_by=closer)
             report(action, "ok", f"Marked {open_item_key(selected)} {'read' if action == 'answer' else 'important'}.")
             return _NO_QUESTION_RELAY
 
@@ -2543,8 +2742,9 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
                 scope = production if selected.owner == production.owner.id else question_scope(selected.owner, identities.record)
                 item["asked_by"] = question_member(scope, item, identities).id
 
+        closed_by = "nate" if from_review else production.owner.name if closer_name is None else closer_name
         if action == "withdraw":
-            _withdraw_selected_item(selected, production.zone, record_asker)
+            _withdraw_selected_item(selected, production.zone, record_asker, closed_by=closed_by)
             adopt_state()
             report(action, "ok", f"{name}: {title}")
             return _NO_QUESTION_RELAY
@@ -2563,6 +2763,8 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
             match action:
                 case "answer":
                     record_asker(item)
+                    if "permission_refusals" in item:
+                        item["answered_at"] = now.isoformat()
                 case "mark-important":
                     mark_item_important(item, now)
                 case "followup":
@@ -2581,12 +2783,15 @@ def act_on_question(production: QuestionScope, selector: str | ByQuestionKey, ac
         close = action == "answer"
         updated = write_selected_item(selected, production, action, change, close=close,
                                       history=(lambda path, item, now: record_answer(path, name, item, now))
-                                      if close else None)
+                                      if close else None, closed_by=closed_by,
+                                      protect_followup=close and not from_review)
         adopt_state()
         if action == "followup":
             return followup_relay
         if action == "answer":
-            relay = answer_relay(production, name, question_asker(updated, OpenItemWithoutAsker(), identities), identities)
+            relay = (question_relay(replace(selected, item=updated), production, identities)
+                     if isinstance(selected, QuestionRecord) and "permission_refusals" in updated else
+                     answer_relay(production, name, question_asker(updated, OpenItemWithoutAsker(), identities), identities))
             print(relay.line)
             report(action, "ok", f"{name}: {title}")
             return relay
@@ -2601,10 +2806,10 @@ def mark_item_important(item: OutstandingItem, now: datetime) -> None:
 
 
 def answer(production: QuestionScope, words: str | ByQuestionKey, *, identities: QuestionStaff | None = None,
-           only_open: bool = False) -> AnswerRelay:
+           only_open: bool = False, from_review: bool = False) -> AnswerRelay:
     """Answer the selected item and resolve its asker's current staff row."""
     identities = identities if identities is not None else QuestionStaff.read()
-    return act_on_question(production, words, "answer", identities, only_open=only_open)
+    return act_on_question(production, words, "answer", identities, only_open=only_open, from_review=from_review)
 
 
 def withdraw(production: QuestionScope, words: str | ByQuestionKey, *, identities: QuestionStaff | None = None) -> None:
@@ -2614,12 +2819,12 @@ def withdraw(production: QuestionScope, words: str | ByQuestionKey, *, identitie
 
 
 def _withdraw_selected_item(selected: OpenItemRecord, zone: ZoneInfo,
-                            record_asker: Callable[[OutstandingItem], None]) -> None:
+                            record_asker: Callable[[OutstandingItem], None], *, closed_by: str) -> None:
     def history(path: Path, item: OutstandingItem, now: datetime) -> None:
         record_question_history(path, [item], now, withdrawn=True)
 
     _ = _write_selected_item(selected, zone, "withdraw", lambda item, now: record_asker(item),
-                             close=True, history=history)
+                             close=True, history=history, closed_by=closed_by, protect_followup=True)
 
 
 class NoCloserName(Enum):
@@ -2686,12 +2891,14 @@ def list_question_withdrawal(record: QuestionRecord) -> ListQuestionWithdrawal |
     raise ValueError(f"{record.path}: invalid List withdrawal")
 
 
-def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuestionWithdrawal) -> QuestionRecord:
+def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuestionWithdrawal, *,
+                                  replaces: ListQuestionWithdrawal | None = None) -> QuestionRecord:
     """Publish the withdrawal before filing. The caller holds the owner's lock."""
     with _question_number_lock(record.owner):
         if record.status == "closed":
             current = _current_question(record, "withdraw")
-            if current.status != "closed" or "list_withdrawal" in current.item:
+            expected = NoListQuestionWithdrawal.ABSENT if replaces is None else replaces
+            if current.status != "closed" or list_question_withdrawal(current) != expected:
                 raise RegistrationFailure("withdraw", "The source question changed. Try the close again.")
         else:
             current = current_open_question(record, "withdraw")
@@ -2704,6 +2911,7 @@ def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuesti
         if withdrawal.from_legacy_withdrawal:
             fields["from_legacy_withdrawal"] = True
         item["list_withdrawal"] = fields
+        item["closed_by"] = withdrawal.source
         saved = replace(current, item=item, status="closed")
         if current.status == "closed":
             text = current.path.read_text(encoding="utf-8", newline="")
@@ -2763,7 +2971,7 @@ def record_followup_reply(entry: OutstandingItem, words: str, who: str, *,
 def review_sent_question(record: QuestionRecord, scope: QuestionScope,
                          action: Literal["answer", "feedback", "question", "read", "mark-important"], words: str,
                          new_reply_proof: reply_tokens.ReplyTokenProof | reply_tokens.MintReplyProof
-                         = reply_tokens.MINT_REPLY_PROOF) -> None:
+                         = reply_tokens.MINT_REPLY_PROOF, *, read_by: str = "nate") -> None:
     """Apply the user's action to the exact sent question under its locks."""
     with outstanding_lock(outstanding_path(scope)), _question_number_lock(record.owner):
         current = current_open_question(record, "mark-important" if action == "mark-important" else "answer")
@@ -2785,7 +2993,8 @@ def review_sent_question(record: QuestionRecord, scope: QuestionScope,
         else:
             current = replace(current, status="closed")
         label = "feedback sent" if action == "feedback" else action
-        event = review_events.ReviewLog(now, "nate", "Marked read" if action == "read" else label + ": " + words)
+        event = (review_events.ReviewLog(now, read_by, "Marked read") if action == "read"
+                 else review_events.ReviewLog(now, "nate", label + ": " + words))
         current.item["review_log"] = review_events.encode(review_events.append(events, event))
         if action == "question":
             proof = new_reply_proof if isinstance(new_reply_proof, reply_tokens.ReplyTokenProof) else reply_tokens.mint()
@@ -2821,7 +3030,8 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the reply and return a function that checks and saves it."""
     selected, repeated = _submission_reply_target(path, key, words, token, owner)
-    unavailable = None if repeated else review_console_reply(selected, words, key.request_id)
+    review_key = reply_review_key(selected, key.request_id)
+    unavailable = None if repeated else review_console_reply(selected, words, key.request_id, key=review_key)
 
     def save() -> bool:
         with (outstanding_lock(state_root() / "outstanding" / (owner + ".json")),
@@ -2833,6 +3043,7 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
                 raise record_store.SubmissionError("The selected Question changed.")
             record_followup_reply(current.item, words, current.owner, review_unavailable=unavailable)
             write_question_record(current)
+            console_text.clear_refusal(review_key)
             return True
 
     return save
@@ -2873,7 +3084,9 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
         raise RegistrationFailure("reply", "the reply is empty")
     scope = question_scope(record.owner, identities.record)
     selected, exchange = _native_reply_target(record, text, question_id)
-    unavailable = review_console_reply(selected, text, question_id)
+    review_key = reply_review_key(selected, question_id)
+    unavailable = review_console_reply(selected, text, question_id, key=review_key)
+
     def save() -> None:
         with outstanding_lock(outstanding_path(scope)), _question_number_lock(record.owner):
             current, current_exchange = _native_reply_target(record, text, question_id)
@@ -2881,6 +3094,7 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
                 raise RegistrationFailure("reply", "The selected Question changed.")
             record_followup_reply(current.item, text, who, review_unavailable=unavailable)
             _ = _publish_question(current, allow_unnumbered_reply=True)
+        console_text.clear_refusal(review_key)
         _file_list_exchange(current, identities.record)
         report("reply", "ok", f"{scope.name}: {current.item['text']}: back on the open-questions list with the reply")
 
@@ -2997,6 +3211,8 @@ def keep_layout_fields(entry: OutstandingItem, stored: OutstandingItem) -> None:
     """Keep the parts and follow-ups that a showrunner's list does not carry."""
     if "parts" in stored:
         entry["parts"] = stored["parts"]
+    if "permission_refusals" in stored:
+        entry["permission_refusals"] = stored["permission_refusals"]
     if "followup" in stored:
         entry["followup"] = stored["followup"]
     if "followups" in stored:
@@ -3028,8 +3244,6 @@ AcceptedQuestion = ReviewedQuestion | ReviewUnavailableQuestion
 
 
 def review_open_question(key: review.QuestionKey, item: QuestionForReview) -> AcceptedQuestion | HeldRegistrationQuestion:
-    # Import the reviewer only when the command files a full question.
-    from scripts.console_text import check as console_text
     from scripts.notify import review
 
     outcome = console_text.check(item.question, "question", key=key, title=item.text)
@@ -3049,14 +3263,20 @@ def question_review_details(outcome: review.QuestionAwaitingFacts | review.Quest
     return reason
 
 
-def review_console_reply(record: QuestionRecord, text: str, exchange: str) -> str | None:
-    """Hold a failed draft or return the reason the reviewer was unavailable."""
-    from scripts.console_text import check as console_text
+def reply_review_key(record: QuestionRecord, exchange: str) -> review.QuestionKey:
+    """Use the saved review identity for a Question reply."""
     from scripts.notify import review
 
     item = open_item_key(record) or record.item["text"]
-    key = review.QuestionKey("reply", f"{record.owner}/{item}/{exchange}")
-    outcome = console_text.check(text, "reply", key=key)
+    return review.QuestionKey("reply", f"{record.owner}/{item}/{exchange}")
+
+
+def review_console_reply(record: QuestionRecord, text: str, exchange: str, *,
+                         key: review.QuestionKey | None = None) -> str | None:
+    """Hold a failed draft or return the reason the reviewer was unavailable."""
+    from scripts.notify import review
+
+    outcome = console_text.check(text, "reply", key=key or reply_review_key(record, exchange))
     if isinstance(outcome, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
         raise RegistrationFailure("reply", "reply held for review: " + question_review_details(outcome))
     return outcome.reason if isinstance(outcome, review.QuestionReviewUnavailable) else None
@@ -3090,7 +3310,7 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
     now = datetime.now(production.zone)
     since = now.strftime("%Y-%m-%dT%H:%M")
     entries: list[OutstandingItem] = []
-    pending: list[AcceptedQuestion] = []
+    pending: list[tuple[review.QuestionKey, AcceptedQuestion]] = []
     held: list[str] = []
     items_by_text: dict[str, OpenForUserItem] = {}
     for item in replacement.items:
@@ -3126,13 +3346,14 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
         elif isinstance(item, QuestionForReview):
             from scripts.notify import review
 
-            accepted = review_open_question(review.QuestionKey(production.name, item.text), item)
+            key = review.QuestionKey(production.name, item.text)
+            accepted = review_open_question(key, item)
             if isinstance(accepted, ReviewedQuestion):
                 entry["question"], entry["reviewed"] = item.question, accepted.reviewed
-                pending.append(accepted)
+                pending.append((key, accepted))
             elif isinstance(accepted, ReviewUnavailableQuestion):
                 entry["question"], entry["review_unavailable"] = item.question, accepted.reason
-                pending.append(accepted)
+                pending.append((key, accepted))
             else:
                 held.append(f"{item.text}: {accepted.details}")
         entries.append(entry)
@@ -3147,7 +3368,8 @@ def replace_outstanding(production: Production, outstanding: Path, replacement: 
     with record_store.keep_file_on_error(outstanding.with_suffix(".history.jsonl")):
         write_open_entries(production, entries, identities, last=tuple(entry for entry in added if "question" in entry),
                            before_list=lambda: record_question_history(outstanding, added, now))
-    for item in pending:
+    for key, item in pending:
+        console_text.clear_refusal(key)
         accepted_text = item.reviewed if isinstance(item, ReviewedQuestion) else item.question
         print("reviewed question: " + accepted_text)
 
@@ -3181,6 +3403,8 @@ def main() -> int:
             target = subcommand.add_mutually_exclusive_group(required=True)
             _ = target.add_argument("--item", help="the title of the selected item")
             _ = target.add_argument("--key", help="the full key of the selected item")
+            if action in ("answer", "withdraw"):
+                _ = subcommand.add_argument("--source", help="the name or staff ID of the caller")
             if action == "reply":
                 _ = subcommand.add_argument("--text", required=True, help="your reply to the user's follow-up")
                 _ = subcommand.add_argument(new_item_answer.NEW_ITEM_OPTION, default="",
@@ -3261,7 +3485,20 @@ def main() -> int:
                 raise RegistrationFailure(action, "the reply is empty")
             if action == "reply":
                 words = new_item_answer.checked_text(words, cast(str, args.new_item))
-            _ = act_on_question(scope, selector, action, identities, words=words, adopt=key is None)
+            closer_name = None
+            if action in ("answer", "withdraw"):
+                if source := cast(str | None, args.source):
+                    closer = identities.record.by_id(staff.StaffId(source))
+                    if closer is None:
+                        matches = [row for row in identities.record.rows if row.name == source]
+                        if len(matches) != 1:
+                            raise RegistrationFailure(action, "The source must name one staff member.")
+                        closer = matches[0]
+                else:
+                    session = staff.caller_identity()
+                    closer = identities.record.by_current_session(session) if session else None
+                closer_name = closer.name if closer is not None else ""
+            _ = act_on_question(scope, selector, action, identities, words=words, adopt=key is None, closer_name=closer_name)
             return 0
         if action == "questions-table":
             assert identities is not None

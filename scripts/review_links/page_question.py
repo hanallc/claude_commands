@@ -95,9 +95,10 @@ def answer(store: QuestionStore, item: str, question_id: str, text: str) -> Answ
     """Write one answer; the store checks the id again under its record lock."""
     if not text.strip():
         return AnswerRefused('Enter an answer first.')
-    question = next((question for question in store.questions(item) if question.question_id == question_id), None)
+    questions = store.questions(item)
+    question = next((question for question in questions if question.question_id == question_id), None)
     if question is None:
-        return AnswerRefused('Unknown question id.')
+        return AnswerRefused(_unknown_question_text(question_id, questions))
     if question.answer is not None:
         return AnswerRefused('This question already has an answer.')
     response = question_record.Answer(text.strip(), datetime.now(UTC).isoformat())
@@ -106,6 +107,14 @@ def answer(store: QuestionStore, item: str, question_id: str, text: str) -> Answ
     except question_record.AnswerRefused as error:
         return AnswerRefused(str(error))
     return Answered(replace(question, answer=response))
+
+
+def _unknown_question_text(question_id: str, questions: tuple[question_record.Question, ...]) -> str:
+    """Name the open questions, so a caller with a wrong id needs no guess."""
+    open_ids = [question.question_id for question in questions if question.answer is None]
+    if not open_ids:
+        return f'Unknown question id {question_id}. This item has no open question.'
+    return f'Unknown question id {question_id}. Open question: {", ".join(open_ids)}.'
 
 
 def open_question_html(question: question_record.Question, *, asked_time_html: str = "", failed: bool = False) -> str:

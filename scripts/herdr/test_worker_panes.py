@@ -1824,7 +1824,10 @@ class WorkerPaneTests(StaffTestCase):
                 arguments = self.world.requests[-1][1]
                 if family == "codex":
                     self.assertEqual(arguments[:2], ["resume", str(first.row.current_session)])
-                    self.assertEqual(arguments[arguments.index("--cd") + 1], str(self.root))
+                    for launch in (first_arguments, arguments):
+                        self.assertEqual(launch.count("-C"), 1)
+                        self.assertEqual(launch[launch.index("-C") + 1], str(self.root.resolve()))
+                        self.assertEqual(sum(argument.startswith("projects=") for argument in launch), 1)
                     self.assertNotIn("--autocompact", first_arguments)
                     self.assertNotIn("--autocompact", arguments)
                 else:

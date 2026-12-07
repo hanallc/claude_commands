@@ -424,6 +424,7 @@ class PairedTrialTests(CostFixture):
         for relative in ('scripts/aws_target/__init__.py', 'scripts/aws_target/gate_box.py',
                          'scripts/build_queue/admission_jobs.py', 'scripts/build_queue/snapshot_codec.py',
                          'scripts/buildlog/parse.py', 'scripts/lib/build_steps.py',
+                         'scripts/lib/copy_record.py',
                          'scripts/lib/proc_text.py', 'scripts/lib/process_group.py',
                          'scripts/production/gate_modules.py', 'scripts/production/gate_routes.py',
                          'scripts/test_times/gate_record.py'):

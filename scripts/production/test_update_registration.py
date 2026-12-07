@@ -134,35 +134,30 @@ class ProducerQuestionTests(RegistrationFixture):
         return invoke_cli(registration, registration.main, ["ask", *args], self.env, self.checkout,
                           production_state=True)
 
-    def test_ask_revision_preserves_passed_lines_and_rechecks_the_changed_title(self) -> None:
+    def test_ask_accepts_a_revised_title_after_one_model_refusal(self) -> None:
         initial = "Try again?"
         revised = "Retry the download?"
-        fact = "The download stopped."
-        self.use_console_verdicts((initial,), (revised, fact))
+        self.use_console_verdicts((initial,))
 
-        first = self.ask_with_review("--ask", initial, "--context", revised, "--item", fact)
+        first = self.ask_with_review("--ask", initial, "--item", "The download stopped.")
         self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
         self.assertIn(f"console-standard-4: {initial}", first.stdout)
-        second = self.ask_with_review("--revise-title", initial, "--ask", revised, "--item", fact)
-        self.assertEqual(second.returncode, 2, second.stdout + second.stderr)
-        self.assertIn(f"console-standard-4: {revised}", second.stdout)
-        self.assertNotIn(f"console-standard-4: {fact}", second.stdout)
+        second = self.ask_with_review("--revise-title", initial, "--ask", revised, "--item", "The download stopped.")
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn("filed question: " + revised, second.stdout)
 
-    def test_plain_ask_retry_preserves_passed_lines_with_the_same_title(self) -> None:
+    def test_ask_accepts_a_revised_body_after_one_model_refusal(self) -> None:
         title = "Try again?"
-        fact = "The download stopped."
         initial = "The first file is new."
         revised = "The first file is incomplete."
-        self.use_console_verdicts((initial,), (revised, title, fact))
+        self.use_console_verdicts((initial,))
 
-        first = self.ask_with_review("--ask", title, "--context", fact, "--item", initial)
+        first = self.ask_with_review("--ask", title, "--item", initial)
         self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
         self.assertIn(f"console-standard-4: {initial}", first.stdout)
-        second = self.ask_with_review("--ask", title, "--context", fact, "--item", revised)
-        self.assertEqual(second.returncode, 2, second.stdout + second.stderr)
-        self.assertIn(f"console-standard-4: {revised}", second.stdout)
-        self.assertNotIn(f"console-standard-4: {title}", second.stdout)
-        self.assertNotIn(f"console-standard-4: {fact}", second.stdout)
+        second = self.ask_with_review("--ask", title, "--item", revised)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn(revised, second.stdout)
 
     def test_held_ask_names_the_current_title_in_the_retry_hint(self) -> None:
         title = "Downloads"
@@ -173,27 +168,16 @@ class ProducerQuestionTests(RegistrationFixture):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("To change the title on a retry, pass --revise-title 'Downloads'.", result.stdout)
 
-    def test_ask_moves_the_former_title_over_an_existing_record_once(self) -> None:
-        initial = "Try again?"
-        revised = "Retry the download?"
-        fact = "The download stopped."
-        self.use_console_verdicts((initial,), (fact,), (revised, fact), (revised, fact))
-        folder = review.state_path() / "question-verdicts"
-        first = self.ask_with_review("--ask", initial, "--item", fact)
-        self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
-        former_path, = folder.glob("*.json")
-        new_title_args = ("--ask", revised, "--item", fact)
-        split = self.ask_with_review(*new_title_args)
-        self.assertEqual(split.returncode, 2, split.stdout + split.stderr)
-        self.assertIn(f"console-standard-4: {fact}", split.stdout)
-        new_path, = set(folder.glob("*.json")) - {former_path}
-
-        for _ in range(2):
-            result = self.ask_with_review("--revise-title", initial, *new_title_args)
-            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn(f"console-standard-4: {revised}", result.stdout)
-            self.assertNotIn(f"console-standard-4: {fact}", result.stdout)
-            self.assertEqual(list(folder.glob("*.json")), [new_path])
+    def test_ask_gives_each_draft_its_own_refusal(self) -> None:
+        self.use_console_verdicts(("Try again?",), ("Retry the download?",))
+        for title in ("Try again?", "Retry the download?"):
+            arguments = ("--ask", title, "--item", "The download stopped.")
+            first = self.ask_with_review(*arguments)
+            self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
+            self.assertIn(f"console-standard-4: {title}", first.stdout)
+            second = self.ask_with_review(*arguments)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertIn("filed question: " + title, second.stdout)
 
     def test_the_producer_page_count_and_next_share_the_question_store(self) -> None:
         self.file_question()
@@ -835,6 +819,7 @@ class QuestionIdentityTests(RegistrationFixture):
     def test_reply_reviews_without_record_locks_and_refuses_a_closed_question(self) -> None:
         self.file_question()
         words = "Use the layout settings."
+        other_reply = "Use the existing settings."
         question = self.question_record_path("Choose the layout")
         with mock.patch.dict(os.environ, self.env), production_paths(self.env):
             scope = read_production("example")
@@ -846,6 +831,10 @@ class QuestionIdentityTests(RegistrationFixture):
                 for path in (owner_lock, number_lock):
                     with path.open("r") as handle:
                         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(registration.RegistrationFailure, "while nate waits for a follow-up answer"):
+                    registration.withdraw(scope, "Choose the layout")
+                with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(other_reply)):
+                    registration.reply(scope, "Choose the layout", other_reply)
                 registration.withdraw(scope, "Choose the layout")
                 return review.QuestionAccepted(words)
 
@@ -855,6 +844,7 @@ class QuestionIdentityTests(RegistrationFixture):
             reader.assert_called_once()
         self.assertEqual(self.question_rows(), [])
         self.assertNotIn(words, question.read_text())
+        self.assertIn(other_reply, question.read_text())
 
     def test_selected_reply_refuses_an_unreadable_question_before_and_after_review(self) -> None:
         self.file_question()
@@ -892,6 +882,24 @@ class QuestionIdentityTests(RegistrationFixture):
                     self.assertIn(str(path), str(refusal.exception))
                     self.assertEqual(path.read_bytes(), broken)
                     reader.assert_called_once()
+
+    def test_reply_saves_an_edit_after_one_model_refusal(self) -> None:
+        self.file_question()
+        with mock.patch.dict(os.environ, self.env), production_paths(self.env):
+            _ = registration.followup(read_production("example"), "Choose the layout", "Where is the setting?")
+        first = "Use the layout settings."
+        revised = "Use the layout settings in the design panel."
+        with mock.patch.object(review, "review_question",
+                               return_value=review.QuestionReviewFailed(first, ("Name the panel.",))) as reader:
+            refused = self.run_command("reply", "--item", "Choose the layout", "--text", first)
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            self.assertIn("Name the panel.", refused.stdout)
+            self.assertNotIn("followups", self.question_rows()[-1])
+            saved = self.run_command("reply", "--item", "Choose the layout", "--text", revised)
+            self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+            exchanges = cast(list[registration.FollowupExchange], self.question_rows()[-1]["followups"])
+            self.assertEqual(exchanges[-1]["reply"], revised)
+            reader.assert_called_once()
 
     def test_reply_saves_the_reason_when_the_console_reviewer_times_out(self) -> None:
         self.file_question()
@@ -1068,17 +1076,11 @@ class QuestionIdentityTests(RegistrationFixture):
         })
 
     def test_question_review_and_defer_keep_the_fixed_asker(self) -> None:
-        held = review.QuestionAwaitingFacts("Keep the layout?", ("Which layout?",))
-        with mock.patch.object(review, "review_question", return_value=held):
-            result = self.run_command("ask", "--text", "Choose the layout", "--ask", "Keep the layout?",
-                                      "--unit", "alpha")
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("Which layout?", result.stdout + result.stderr)
-        self.assertEqual(list(self.issues.glob("*.md")), [])
-        with mock.patch.object(review, "review_question",
-                               return_value=review.QuestionReviewUnavailable("Keep the layout?", "fixture timeout")):
+        unavailable = review.QuestionReviewUnavailable("Keep the layout?", "fixture timeout")
+        with mock.patch.object(review, "review_question", return_value=unavailable) as reviewer:
             filed = self.run_command("ask", "--text", "Choose the layout", "--ask", "Keep the layout?",
                                      "--unit", "alpha")
+        reviewer.assert_called_once()
         self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
         state = self.question_state([{"text": "Choose the layout", "after": "2099-01-02T08:00"}])
         deferred = self.run_command("questions", "--state", str(state))

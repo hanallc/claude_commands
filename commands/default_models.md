@@ -109,3 +109,6 @@ It prints a `# set …` or `# cleared …` line, then `/default_models <function
 ```
 
 `/default_models cli.merge_branch sonnet` sets `merge_branch.claude.model` in `config/cli.conf` and uses Claude's default effort. To use that row, run `/default_models cli claude`.
+
+With the approved format, `/default_models direct.impl sol:high` saves the `worker.implement` profile in `[roles]`.
+Use `/set_model` to preview a group or change a named profile.

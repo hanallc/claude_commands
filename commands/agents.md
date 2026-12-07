@@ -56,7 +56,8 @@ Send messages to the clone by its new name.
 
 Use `agents add-producer NAME [--job TEXT]` to create a producer.
 Each producer starts with `producer_defaults.model` in `config/models.conf`. `agents set-model producers` writes it.
-It creates the README if needed and prints the staff id, account and tab.
+
+The creation command creates the README if needed and prints the staff ID, account and tab.
 Repeat the command with the same options after an interruption.
 
 First admission adopts one proved live Claude session or Codex thread with the producer name.
@@ -93,6 +94,21 @@ It saves the proved cleanup targets before the first change.
 A repeated command uses that record to complete failed steps.
 It deletes the cleanup record after every step completes.
 A repeated command prints `unchanged` when no cleanup record or selected resource remains.
+
+## Set a model
+
+`agents set-model units sol high` sets the group default. Add `--dry-run` to preview the change.
+
+`astra-designer` and `astra-reviewer` save the role default and update live sessions for that role.
+The command reports each session that it cannot update.
+Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
+`--request-id` identifies the request.
+Use the same request ID with `--preview-id` to submit or retry a model change.
+Use `agents move` for an account change.
+
+```sh
+agents set-model units sol high --account codex2 --request-id R --dry-run
+```
 
 ## Rename or retire a producer
 

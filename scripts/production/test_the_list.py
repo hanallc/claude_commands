@@ -50,6 +50,7 @@ UPKEEP_INTERVAL = timedelta(minutes=2)
 # The process tests stop a send after this many seconds; the live budget is send.py's.
 SHORT_SEND_SECONDS = 2.0
 LIST_TEXT_LIMITS = {
+    "max_chars.title": 200,
     "max_chars.latest_status": 80,
     "max_chars.next_step": 72,
     "max_chars.evidence_line": 90,
@@ -2696,6 +2697,110 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     saved = the_list.load(MORTY.id, identity)
                     self.assertEqual(getattr(saved, field), at_limit)
 
+    def test_list_fields_accept_edits_after_one_model_refusal(self) -> None:
+        item = self.add()
+        arguments = ("update", "--source", "nate", "--id", item.id)
+        first = ("--latest-status", "The page changed.", "--next-step", "Check the result.")
+        revised = ("--latest-status", "The preview stays open.", "--next-step", "Check the preview.")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question",
+                           return_value=review.QuestionReviewFailed("", ("Name the change.",))) as reader):
+            code, _, errors = self.command(*arguments, *first)
+            self.assertEqual(code, 1)
+            self.assertIn("latest_status: Revise the list field draft.", errors)
+            self.assertIn("next_step: Revise the list field draft.", errors)
+            self.assertIn("Name the change.", errors)
+            self.assertEqual(the_list.load(MORTY.id, item.id), item)
+            limit = LIST_TEXT_LIMITS["max_chars.latest_status"]
+            for _ in range(2):
+                code, _, errors = self.command(*arguments, "--latest-status", "x" * (limit + 1))
+                self.assertEqual(code, 1)
+                self.assertIn("--latest-status limit is", errors)
+            self.assertEqual(self.command(*arguments, *revised), (0, "", ""))
+            self.assertEqual(reader.call_count, 2)
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual((saved.latest_status, saved.next_step), (revised[1], revised[3]))
+
+    def test_automatic_list_add_refusals_use_distinct_draft_ids(self) -> None:
+        command = ("add", "--item-type", "Task", "--source", "nate", "--owner", RUNNER.id)
+        ids: list[str] = []
+        refused = review.QuestionReviewFailed("", ("Name the panel.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused) as reader):
+            for title in ("Keep the icons visible", "Show the current image"):
+                code, _, errors = self.command(*command, "--title", title)
+                self.assertEqual(code, 1)
+                match = re.search(r"--draft-id ([0-9a-f]{32})", errors)
+                assert match is not None, errors
+                ids.append(match[1])
+            self.assertNotEqual(ids[0], ids[1])
+            self.assertEqual(the_list.records(MORTY.id), [])
+            title = "Keep the settings icons visible"
+            code, output, errors = self.command(*command, "--title", title, "--draft-id", ids[0])
+            self.assertEqual((code, errors), (0, ""))
+            self.assertEqual(reader.call_count, 2)
+        self.assertEqual(the_list.load(MORTY.id, output.strip()).title, title)
+
+    def test_cli_add_and_update_check_title_length_before_saving(self) -> None:
+        title = "Review the source ".ljust(200, "x")
+        for action in ("add", "update"):
+            with self.subTest(action=action):
+                command = (("add", "--source", "nate", "--owner", RUNNER.id, "--item-type", "Task") if action == "add"
+                           else ("update", "--source", "nate", "--id", self.add().id))
+                before = the_list.records(MORTY.id)
+                code, output, error = self.command(*command, "--title", title + "x")
+                self.assertEqual((code, output), (1, ""))
+                self.assertIn("A title has 201 characters. The limit is 200.", error)
+                self.assertIn("A title states the work to do. A Bug title states the fix.", error)
+                self.assertIn("An Enhancement title states the new ability. Put results and details in the status.", error)
+                self.assertEqual(the_list.records(MORTY.id), before)
+                code, output, error = self.command(*command, "--title", title)
+                self.assertEqual((code, error), (0, ""))
+                identity = output.strip() if action == "add" else command[-1]
+                self.assertEqual(the_list.load(MORTY.id, identity).title, title)
+
+    def test_studio_checks_changed_title_length_before_saving(self) -> None:
+        item = self.add()
+        title = "Review the source ".ljust(200, "x")
+        request = uuid4().hex
+        with self.assertRaisesRegex(the_list.ListError, "201 characters.*limit is 200.*work to do"):
+            _ = the_list.save_title(MORTY.id, item.id, request, item.title, title + "x")
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+        saved = the_list.save_title(MORTY.id, item.id, request, item.title, title)
+        self.assertEqual(saved.title, title)
+
+    def test_cli_title_limit_applies_before_and_after_a_model_refusal(self) -> None:
+        item = self.add()
+        command = ("update", "--source", "nate", "--id", item.id, "--title")
+        too_long = "Review the source ".ljust(201, "x")
+        refused = review.QuestionReviewFailed("", ("Name the source.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused) as reader):
+            code, _, error = self.command(*command, too_long)
+            self.assertEqual(code, 1)
+            self.assertIn("A title has 201 characters. The limit is 200.", error)
+            reader.assert_not_called()
+            code, _, error = self.command(*command, "Review the source")
+            self.assertEqual(code, 1)
+            self.assertIn("Name the source.", error)
+            code, _, error = self.command(*command, too_long)
+            self.assertEqual(code, 1)
+            self.assertIn("A title has 201 characters. The limit is 200.", error)
+            self.assertEqual(the_list.load(MORTY.id, item.id), item)
+            self.assertEqual(self.command(*command, "Review the layout source"), (0, "", ""))
+            reader.assert_called_once()
+        self.assertEqual(the_list.load(MORTY.id, item.id).title, "Review the layout source")
+
+    def test_old_long_title_loads_and_survives_status_updates(self) -> None:
+        title = "Review the source ".ljust(201, "x")
+        item = self.add(title)
+        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+        self.assertEqual(self.command("update", "--source", "nate", "--id", item.id,
+                                      "--latest-status", "The source is ready."), (0, "", ""))
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual((saved.title, saved.latest_status), (title, "The source is ready."))
+        self.assertEqual(the_list.save_title(MORTY.id, item.id, uuid4().hex, title, title).title, title)
+
     def test_done_when_saves_every_result_on_add_and_update(self) -> None:
         done = ("The operator can open the List, find the correct item, and see who owns the next step. "
                 "The producer can update that step and confirm that the List shows the new text after a reload.")
@@ -2981,7 +3086,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     + f"Its showrunner is show.\nRun `{launcher} list --all --latest-status` to read it. "
                     + f"Run `{launcher} update --id L{number}` to update it. "
                     + "Use any of `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, "
-                    + "`--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, "
+                    + "`--eta`, `--state`, `--next-check`, `--owner`, `--producer`, `--related-to`, `--blocked-by`, "
                     + "`--evidence`, `--add-evidence`, `--needs-me-sentence`, `--item-type`, `--description`, "
                     + "`--mark`, `--clear-mark`."))
                 self.assertEqual(showrunner, (RUNNER.id, f"dwight is the producer of item {number}: Build plan. "
@@ -3414,14 +3519,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_update_refuses_fields_outside_the_callers_scope(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
-        fields = (("--producer", BOB.id), ("--producer", "invalid producer"), ("--requested-by", "nate"))
+        fields = (("--requested-by", "nate"),)
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             for field, *values in fields:
                 with self.subTest(field=field):
                     result, output, error = self.command("update", "--id", item.id, "--eta", "Paused", field, *values)
                     self.assertEqual((result, output), (1, ""))
                     self.assertIn("producers can update only --title, --done-when, --unit, --latest-status, "
-                                  + "--next-step, --eta, --state, --next-check, --owner, --related-to, --blocked-by, "
+                                  + "--next-step, --eta, --state, --next-check, --owner, --producer, --related-to, --blocked-by, "
                                   + "--evidence, --add-evidence, --needs-me-sentence, --item-type, --description, "
                                   + "--mark, --clear-mark.", error)
                     self.assertIn(f"Refused options: {field}", error)
@@ -3468,11 +3573,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (1, "", "the_list: owner must name a showrunner, unit or producer staff id\n"))
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
 
-    def test_producer_scoped_update_cannot_reassign_an_item(self) -> None:
+    def test_producer_reassigns_its_own_item_and_the_new_producer_gets_a_notice(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
-        with self.assertRaisesRegex(the_list.ListError, "Refused options: --producer"):
-            _ = scoped_update(MORTY.id, item.id, {"producer": BOB.id}, source=OTHER.name, assigned_to=OTHER, schedule_edits={})
-        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+            self.assertEqual(self.command("update", "--id", item.id, "--producer", BOB.id), (0, "", ""))
+        self.assertEqual(the_list.load(MORTY.id, item.id).producer, BOB.id)
+        self.assertEqual(self.notices[0][0], BOB.id)
+
+    def test_producer_scoped_update_reassigns_its_own_item(self) -> None:
+        item = self.add(changes={"producer": OTHER.id})
+        _ = scoped_update(MORTY.id, item.id, {"producer": BOB.id}, source=OTHER.name, assigned_to=OTHER, schedule_edits={})
+        self.assertEqual(the_list.load(MORTY.id, item.id).producer, BOB.id)
 
     def test_producer_scoped_update_logs_its_own_name(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
@@ -5067,7 +5178,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add()
         path = the_list.folder(MORTY.id) / f"{item.id}.md"
         before = path.read_bytes()
-        for identity, text, error in (("Q2", "The check passed.", "Unknown question id."),
+        for identity, text, error in (("Q2", "The check passed.", "Unknown question id Q2. This item has no open question."),
                                       ("Q1", " \t ", "Enter an answer first.")):
             with self.subTest(identity=identity, text=text):
                 self.assertEqual(self.command("answer", item.id, "--question", identity, "--text", text),
@@ -5215,41 +5326,54 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = path.write_text(path.read_text().replace("\n---\n", f"\nquestions: {field}\n---\n", 1))
 
     def test_close_archives_open_questions_without_requesting_an_answer(self) -> None:
-        item = self.add()
-        status = change_page.DeliveryStatus(self.root / "reviews")
-        request = the_list.PageRequest("ask", "question", "Which check passed?")
-        sent = the_list.ask_question(MORTY.id, item.id, request, status)
-        self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The page check."),
-                         (0, f"answered {item.id} Q1\n", ""))
-        pending = the_list.PageRequest("next", "question", "Which file changed?")
-        claimed = the_list.ask_question(MORTY.id, item.id, pending, status)
-        asked = the_list.load(MORTY.id, item.id)
-        closed = the_list.close(MORTY.id, item.id, "The report is retired.", source="nate")
-        self.assertEqual(the_list.load(MORTY.id, item.id), closed)
-        self.assertEqual(closed.questions, asked.questions[:1])
-        self.assertEqual(closed.log[-2].what, the_list.QuestionClosed(asked.questions[1]))
-        self.assertEqual(the_list.close(MORTY.id, item.id, closed.closing_words, source="nate"), closed)
-        self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "The report."),
-                         (1, "", "the_list: Unknown question id.\n"))
-        self.assertIsInstance(the_list.ask_question(MORTY.id, item.id, pending, status),
-                              change_page.NoMessageDelivery)
-        with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed"):
-            _ = the_list.ask_question(MORTY.id, item.id, replace(pending, request="unsaved"), status)
-        assert isinstance(sent, change_page.MessageDelivery) and isinstance(claimed, change_page.PageQuestionSend)
-        with patch.object(change_page, "send_question") as send:
-            list_page.deliver(list_page.ListQuestionDelivery(sent, status))
-            change_page.deliver(claimed, status)
-            path = status.path(claimed.page, claimed.row)
-            closed_attempt = change_page.read_question_attempt(path)
-            self.assertIs(closed_attempt.state, delivery_state.QuestionSendState.UNKNOWN)
-            self.assertIsInstance(closed_attempt.owner, delivery_state.NoQuestionSendOwner)
-            self.assertEqual(closed_attempt.error, "")
-            change_page.recover_page_question(status, path, closed_attempt)
-            send.assert_not_called()
-        _ = the_list.reopen(MORTY.id, item.id, source="nate")
-        _ = the_list.ask_question(MORTY.id, item.id, replace(pending, request="new"), status)
-        self.assertEqual([question.question_id for question in the_list.load(MORTY.id, item.id).questions],
-                         ["Q1", "Q3"])
+        for works in (False, True):
+            with self.subTest(works=works):
+                changes: the_list.ItemChanges = {"item_type": the_list.ItemType.BUG} if works else {}
+                item = self.add(changes=changes)
+                status = change_page.DeliveryStatus(self.root / "reviews")
+                request = the_list.PageRequest("ask", "question", "Which check passed?")
+                sent = the_list.ask_question(MORTY.id, item.id, request, status)
+                self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The page check."),
+                                 (0, f"answered {item.id} Q1\n", ""))
+                pending = the_list.PageRequest("next", "question", "Which file changed?")
+                claimed = the_list.ask_question(MORTY.id, item.id, pending, status)
+                asked = the_list.load(MORTY.id, item.id)
+                if works:
+                    closed = the_list.check_report(MORTY.id, item.id, the_list.ReportVerdict.WORKS, "",
+                                                   request="works", revision=asked.repair_revision)
+                else:
+                    closed = the_list.close(MORTY.id, item.id, "The report is retired.", source="nate")
+                self.assertIs(closed.state, the_list.ItemState.CLOSED)
+                self.assertEqual(the_list.load(MORTY.id, item.id), closed)
+                self.assertEqual(closed.questions, asked.questions[:1])
+                archived = the_list.QuestionClosed(asked.questions[1])
+                if works:
+                    self.assertEqual([entry.what for entry in closed.log[len(asked.log):]
+                                      if isinstance(entry.what, the_list.QuestionClosed)], [archived])
+                else:
+                    self.assertEqual(closed.log[-2].what, archived)
+                    self.assertEqual(the_list.close(MORTY.id, item.id, closed.closing_words, source="nate"), closed)
+                self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "The report."),
+                                 (1, "", "the_list: Unknown question id Q2. This item has no open question.\n"))
+                self.assertIsInstance(the_list.ask_question(MORTY.id, item.id, pending, status),
+                                      change_page.NoMessageDelivery)
+                with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed"):
+                    _ = the_list.ask_question(MORTY.id, item.id, replace(pending, request="unsaved"), status)
+                assert isinstance(sent, change_page.MessageDelivery) and isinstance(claimed, change_page.PageQuestionSend)
+                with patch.object(change_page, "send_question") as send:
+                    list_page.deliver(list_page.ListQuestionDelivery(sent, status))
+                    change_page.deliver(claimed, status)
+                    path = status.path(claimed.page, claimed.row)
+                    closed_attempt = change_page.read_question_attempt(path)
+                    self.assertIs(closed_attempt.state, delivery_state.QuestionSendState.UNKNOWN)
+                    self.assertIsInstance(closed_attempt.owner, delivery_state.NoQuestionSendOwner)
+                    self.assertEqual(closed_attempt.error, "")
+                    change_page.recover_page_question(status, path, closed_attempt)
+                    send.assert_not_called()
+                _ = the_list.reopen(MORTY.id, item.id, source="nate")
+                _ = the_list.ask_question(MORTY.id, item.id, replace(pending, request="new"), status)
+                self.assertEqual([question.question_id for question in the_list.load(MORTY.id, item.id).questions],
+                                 ["Q1", "Q3"])
 
     def test_close_stops_question_retries_and_keeps_confirmed_acceptance(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")
@@ -6494,10 +6618,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": BOB.current_session}):
             self.assertEqual(self.command("update", "--id", item.id, "--keeper", BOB.id, "--owner", RUNNER.id),
                              refusal)
-            status, output, errors = self.command("update", "--id", item.id, "--keeper", BOB.id, "--producer", "dwight")
-        self.assertEqual((status, output), (1, ""))
-        self.assertIn("producers can update only", errors)
-        self.assertIn("Refused options: --producer", errors)
+            self.assertEqual(self.command("update", "--id", item.id, "--keeper", BOB.id, "--producer", "dwight"),
+                             refusal)
         self.assertEqual(the_list.load(BOB.id, item.id), item)
         self.assertEqual(self.notices, [])
 

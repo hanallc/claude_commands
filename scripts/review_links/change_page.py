@@ -1982,8 +1982,8 @@ class DeliveryStatus:
         text = text.strip()
         if isinstance(self.question_for_reply(self.slots(page, row), question_id, text), AnsweredQuestion):
             return NO_ANSWER_TIME
-        console_text.require(text, "reply", identity=f"{page.review_list}/{row}/{question_id}",
-                             refusal=question_record.AnswerRefused)
+        key = console_text.key_for_identity("reply", f"{page.review_list}/{row}/{question_id}")
+        console_text.require(text, "reply", identity=key, refusal=question_record.AnswerRefused)
         with self.locked():
             slots = self.slots(page, row)
             question = self.question_for_reply(slots, question_id, text)
@@ -2003,7 +2003,8 @@ class DeliveryStatus:
             answered_at = datetime.now(user_zone())
             self.write_slots(page, row, replace(slots, question=completed(question_id, question.text, text)),
                              answered_at=answered_at, answered_by=author)
-            return answered_at
+        console_text.clear_refusal(key)
+        return answered_at
 
     @staticmethod
     def question_for_reply(slots: DeliverySlots, question_id: str, text: str) -> OpenQuestion | AnsweredQuestion:
@@ -4353,7 +4354,8 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
     selected = reply_target(record, slots)
     if not text:
         raise update_registration.RegistrationFailure("reply", "the reply is empty")
-    unavailable = (update_registration.review_console_reply(record, text, question_id)
+    review_key = update_registration.reply_review_key(record, question_id)
+    unavailable = (update_registration.review_console_reply(record, text, question_id, key=review_key)
                    if isinstance(selected, OpenQuestion) else None)
     with status.locked(), update_registration.wrap_question_locks(record.owner):
         current = read_current()
@@ -4400,6 +4402,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
         if finish_slot:
             answered = AnsweredQuestion(question_id, question.text, text)
             status.write_slots(status.metadata_page(page), row, replace(slots, question=answered))
+    console_text.clear_refusal(review_key)
     file_saved_question(current, members)
     return changed
 
@@ -4453,6 +4456,7 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
             return False
 
         save: Callable[[], bool | investigation.Investigation | None]
+        review_key = None
         if isinstance(source, review_items.QuestionSource):
             save = update_registration.prepare_reply_record(
                 source.record, words, who, identities=update_registration.QuestionStaff.read(), question_id=question_id)
@@ -4461,8 +4465,8 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
                 source.record.owner, source.record.id, words, question_id=question_id)
         else:
             save = decision_store.prepare_answer(item, words, who)
-            console_text.require(words, "reply", identity=f"{path}/{row}/{question_id}",
-                                 refusal=question_record.AnswerRefused)
+            review_key = console_text.key_for_identity("reply", f"{path}/{row}/{question_id}")
+            console_text.require(words, "reply", identity=review_key, refusal=question_record.AnswerRefused)
 
         with status.locked():
             slots = status.slots(page, row)
@@ -4480,6 +4484,8 @@ def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) 
                 if isinstance(question, OpenQuestion):
                     status.write_slots(page, row, replace(slots, question=AnsweredQuestion(question.question_id,
                                                                                            question.text, text)))
+        if review_key is not None:
+            console_text.clear_refusal(review_key)
         if file_decision_reply:
             file_exchange()
         return changed
