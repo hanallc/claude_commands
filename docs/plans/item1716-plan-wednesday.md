@@ -153,38 +153,20 @@ The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, 
 
 ### Phase 4 — Repair the second producer review  · status: done
 
-**Depends on:** Phase 3
+#### As-built
 
-brain's producer review of checkpoint `e86cf2d28f` confirms the first four faults are fixed and finds four more. Line numbers refer to that commit.
-
-#### Work Order
-
-**Goal:** `agents set-model` behaves as on main for the roles that exist today, and carries no code for options it does not offer.
-
-**Spec:**
-
-1. Restore the main behavior of `agents set-model astra-designer|astra-reviewer MODEL [EFFORT]` without preview options. It saves the default, updates the live design sessions and prints each failure, as `run` on `origin/main` does. Replace the save-only branch at `scripts/agents/set_model.py:642–647` with the `_apply_default` path. Keep `set-model workers MODEL` as on main (`scripts/agents/set_model.py:533–536`). A plan spec is not nate's word.
-2. Accept `--account` only with `--dry-run`, at the parser in `scripts/agents/shutdown.py:846`. Use argparse, so `set-model producers fable high --account claude2` exits with a usage error. Do not read `--account` on the plain path (`scripts/agents/set_model.py:639`).
-3. Remove the named-row write from `role-store` (`scripts/lib/models_registry.py:664–665`, `_store_role_profile`) and its test at `scripts/lib/test_models_registry.py:176`. A named key gets the existing owner check of the role default path. It returns with its reader in Phase 5.
-4. Remove what remains of `--remove-override`: `SelectProfileOverride`, `REMOVE_PROFILE_OVERRIDE` and `RemoveProfileOverride` (`scripts/lib/models_registry.py:521–531`), the removal branches at 585 and 592–604, the callable form of `current_owner` at 631–634, and the test at `scripts/lib/test_models_registry.py:716–728`. They return in Phase 5 with their consumer.
-5. Keep the argparse tests for `--member` and `--remove-override`. Keep the `Set ROLE to MODEL EFFORT` commit description.
-6. Correct `docs/as-built/agent-registry.md`, `commands/set_model.md` and `commands/agents.md` for items 1 and 2.
+- `agents set-model astra-designer|astra-reviewer MODEL [EFFORT]` without preview options runs `_apply_default`, as on main: it saves the default, updates the live design sessions and prints each failure.
+- The parser accepts `--account` only with `--dry-run`; otherwise argparse gives the usage error `--account requires --dry-run`.
+- `models_registry.py role-store` writes only role default keys through `prepare_profile_edit` and `apply_profile_edit`. A named key fails the owner check (`profile owner does not own ...`).
+- `prepare_profile_edit` takes only a `ProducerProfile` replacement, and `apply_profile_edit` takes the owner value. The override removal types do not exist.
 
 **Files:**
+- `scripts/agents/set_model.py`, `scripts/agents/shutdown.py` — the plain ad hoc path and the `--account` parser rule.
+- `scripts/lib/models_registry.py` — `role-store` and the profile edit without removal.
 
-- `scripts/agents/set_model.py` — fix owns the ad hoc save path.
-- `scripts/agents/shutdown.py` — fix owns the `--account` parser rule.
-- `scripts/lib/models_registry.py` — fix owns the removal of the named write and the override removal types.
-- `scripts/agents/test_set_model.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/lib/test_models_registry.py` — fix owns the tests of the changed behavior.
-- `commands/set_model.md`, `commands/agents.md`, `docs/as-built/agent-registry.md` — fix owns the usage text.
+**Binds later work:** The native starts phase restores `--member`, `--remove-override`, the override removal types and the `role-store` named write with their start reader.
 
-**Workers:** 1 writer
-
-- `fix` — hub: `scripts/agents/set_model.py`. Own every file above.
-
-**Constraints from prior phases:** Keep `decode_model_configuration`, the group conditional edit and its named-row check, and the dry-run zero-effect rule. Keep `prepare_profile_edit` with a `ProducerProfile` replacement, the owner types and the shell resolver.
-
-**Acceptance gate:** `agents set-model astra-designer astra xhigh` in a fixture with a live design session updates that session and prints `100 percent`, as on main. `set-model producers fable high --account claude2` is a usage error; with `--dry-run` it prints the preview. `grep -n "RemoveProfileOverride\|SelectProfileOverride\|_store_role_profile" scripts` finds nothing. Run `./scripts/lib/py -m unittest scripts.agents.test_set_model scripts.agents.test_shutdown_cli scripts.lib.test_models_registry`. Then run the affected gate on the joined commit.
+**Ruled out:** A save-only path for designer and reviewer defaults; a plan spec is not nate's word.
 
 ### Phase 5 — Resolve native starts, clones and pane publication  · status: todo
 
