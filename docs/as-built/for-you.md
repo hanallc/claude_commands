@@ -57,8 +57,9 @@ Run the following command from the staff session.
 ```
 
 Each card gives the command, the permission check reason, the unit's reason, and the effects of the answers.
-For you links to each open card.
-Review sends the answer to the unit.
+Each open card has an Open question link that opens its Studio item in a dialog.
+Escape closes the dialog and restores focus to the link.
+Studio sends the answer to the unit.
 The `owner.default` setting in `config/console.conf` assigns standalone questions to `sdlc`.
 
 The watch starts when the job or a command first reads a member state without a cutoff.

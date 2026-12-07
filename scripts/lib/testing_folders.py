@@ -69,7 +69,7 @@ def run_environment() -> dict[str, str]:
              SESSION_ROOT_ENV, SESSION_FORMER_ROOT_ENV, STATE_ROOT_ENV)
     kept = {name: os.environ[name] for name in names if name in os.environ}
     # A test that cleared its environment still runs in this process's run folder.
-    run = build_folders.active_test_run_folder()
+    run = build_folders.active_test_run_folder() or build_folders.started_test_run_folder()
     if run is not None:
         derived = private_roots(run)
         kept.update({name: derived[name] for name in names if name in derived and name not in kept})

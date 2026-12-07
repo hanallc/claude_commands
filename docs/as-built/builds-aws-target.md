@@ -116,7 +116,7 @@ Then run `deploy.py plan-identity --approve-resources` to create a new key.
 
 The policy allows setup reads, IAM simulation for users in the account, and S3 object listings in account buckets.
 The policy allows reads of applied service quotas and quota request history.
-The command prints the configured names and regions of the home, regional gate, and Hana stacks.
+The command prints the configured names and regions of the home stack and the regional gate stacks.
 The policy limits CloudFormation stack details and templates to those stacks.
 It allows creation and deletion of change sets named `aws-build-plan-*` on those stacks.
 The policy blocks the `TemplateURL` request parameter.
@@ -477,22 +477,36 @@ The queue syncs the ledger directory before it records closure.
 If AWS might have accepted a launch, the worker keeps its first token until it confirms the result.
 An open reservation or an unconfirmed launch keeps the assignment current until local records confirm its end.
 A confirmed Spot interruption before a final result starts another cloud attempt.
+A lost box or a result with the wrong attempt, commit, or tree uses the same retry budget.
+A result transfer fault or a deadline without a complete result uses the same retry budget.
+After the guest test deadline, the controller allows `result_margin_s` for the final log and result.
+At box expiry, the controller checks once for a final result before it records machine loss.
+A post-launch progress write fault uses the same retry budget.
 `spot_interruption_retries=2` permits two retries, which can reach another zone and then another region.
 The retry uses the next choice in the saved launch order.
 The route keeps its cloud slot across retries.
 The route saves the interruption count and the next choice in the claim state before each retry.
 Resume restores both values under the same claim.
-A repeat with a new claim can reset the retry budget until the recovery fix lands.
+A resume can use an unused retry after the ledger confirms the end of the previous box.
+A new AWS assignment gets its own retry budget.
 Each retry gets a new attempt ID and passes the existing spend and attempt checks.
-The worker confirms cleanup of the interrupted box and reservation before the retry.
+The worker confirms cleanup of the previous box and reservation before the retry.
+The ledger can confirm termination after finding the instance by its launch token.
+Only a Spot log tied to the run's launch and source can supply passed modules to the next box.
+The route checks the attempt, commit, and tree again before it restores saved passes.
 The final fallback row includes the interruption count when retries or capacity choices end.
 An assigned gate exits 79 when the journal confirms no launch.
-It exits 80 if a launch remains possible and no test verdict is available.
+It exits 75 when a known machine fault prevents a verdict and the AWS assignment cannot retry.
+A checkpoint without replacement placement stays blocked.
+It exits 80 when the route cannot classify the launch or the missing verdict. The route sends bob one alert per claim.
 A complete gate failure keeps its failed result and gets no retry.
 An uncertain launch or termination keeps its cost reservation until reconciliation confirms the end.
 The route reports pending settlement to the queue while the launch remains uncertain.
 A SIGTERM or SIGINT during permission or execution triggers settlement for the exact claim and holder.
 The route keeps a validated verdict for that claim before it imports the record or prints the log.
+The worker saves the verdict before it requests termination.
+After a termination timeout, the worker checks the instance state and repeats the stop within the cleanup deadline.
+If termination remains unconfirmed, the worker keeps the verdict and sends bob one alert for that attempt.
 If import or log output fails, the route prints the error and keeps the verdict.
 The route omits the fallback launch row when it has a validated verdict.
 The gate defers stop signals from the start of settlement through the report.
@@ -506,9 +520,12 @@ It continues cleanup for the other bookings.
 The queue reads settlement for the exact claim from its dispatch journal.
 The queue also checks deployment and Spot quota evidence from local files.
 The worker checks the current spending caps before each fresh assigned launch.
-A wrapper that owns the placement can request settlement after status 80.
-It keeps the episode for a replacement when the journal confirms no launch.
-The wrapper preserves status 80 if the settlement request or replacement fails.
+A wrapper that owns the placement can request settlement after status 75 or 80.
+It asks for replacement placement in the same episode.
+A prepared checkpoint requests replacement placement only after status 75.
+After a confirmed machine fault, the queue offers the next open target.
+The same AWS target can take a new assignment after the decline wait and a new availability reading.
+The wrapper preserves the status if the settlement request or replacement fails.
 When cleanup is due, the queue requests the reconcile service for an expired booking in the journal.
 The service uses the ledger directory and account settings from the assignment.
 The request returns before reconciliation completes.
@@ -686,7 +703,7 @@ An idle day skips usage linked to runs.
 The carry excludes Cost Explorer request rows. The ledger counts each day's Cost Explorer reads.
 The page, spending guard, and admission use the same idle-day rule.
 The guard keeps any higher established charges.
-The ledger and hours table exclude a closed Hana exposure only when its START record has a valid `start_refusal_code`.
+The ledger excludes a closed Hana exposure only when its START record has a valid `start_refusal_code`.
 A possible start or an observed acceptance in any generation of the exposure keeps the full exposure.
 Legacy cancellations and stopped states retain the full exposure when the journal has no refusal code.
 Reports keep the existing reconciliation floors.
@@ -742,11 +759,6 @@ The pane displays all other counted bills as “Billed, not final”.
 The pane displays other days as “Estimate”.
 An estimate can show the newest valid AWS amount in `aws_amount_so_far` while the day remains unsettled.
 The tooltip labels this value “AWS amount so far”.
-The pane's “Time on AWS” row reads `run_cost.hana_billed_hours` for one UTC day.
-The reader returns billed Spot hours for Hana's configured region and machine types.
-The file name, day label, and bounds must match the requested full UTC day.
-A valid bill with no matching usage gives zero hours.
-A missing or damaged bill gives no record.
 Missing cost rows contribute zero.
 The configured allowance supplies the cost when no needed bill rows exist or the S3 share has no launch count.
 The spending limits do not change.
@@ -928,13 +940,12 @@ It uses `run_cost.hours_checks` over the days with a bill in the configured wind
 When a higher bill exceeds the limit, the answer sums the displayed differences for those rows and gives their count.
 If only lower bills exceed the limit, the answer sums the displayed differences for those rows and gives their count.
 If all comparisons pass, the answer gives the total billed hours and the total recorded hours.
-If the answer is “No” and the displayed billed total is higher, a second sentence explains the limit and the Hana allowance.
+If the answer is “No” and the displayed billed total is higher, a second sentence gives the limit above each row's recorded hours.
 The visible table includes only higher bills that exceed the limit.
 The closed “All rows” control opens a table for every type and region with hours in the selected regions.
 The tables show billed hours, recorded hours and the signed difference to one decimal place.
 The difference subtracts the full values before rounding.
 If a marked difference or its sum rounds to zero, it shows as “less than 0.1 hours.”
-The Hana reserved column shows the hours set aside for Hana where the check uses them.
 If the bill for a row is due, the billed hours and the difference show a dash in “All rows.”
 The hours tables show checks for configured regions.
 
@@ -955,12 +966,31 @@ Month to date is the sum of the day cards of the month; the monthly limit counts
 The day is the UTC day.
 The hourly buildlog run collects AWS readings and publishes the page.
 `/tune`, main synchronization, publish setup and promotion start the AWS page reader when they change its configuration.
-The reader republishes from the saved readings.
+The reader uses saved data for the price, quota and spending tables.
 The reader uses `aws_page.conf`, `aws_target.conf`, `build_steps.conf`, `cloud_gate.conf`, `console.conf` and `user_zone.conf`.
 Changes to `aws_target.conf`, `build_steps.conf` and `cloud_gate.conf` also request a Builds report refresh on its next feed cycle.
 After each push to main, `.claude/config/post_push.sh` publishes it again
 when the push changes the page code and the pushing checkout is at the pushed commit, as the promotion step's ~/.claude is.
-The Prices and quotas card follows the Spend card.
+The Image storage card follows the Spend card (List 2478).
+It shows each owned `hana` and `claude_commands` image in the configured Spot regions.
+It shows the region code, region name, snapshot size in GiB, and image age in UTC days.
+It marks a copy as Replaced when a removal record names the copy and AWS still lists it.
+The page uses the scaler to read images with the deployment tag and their Standard snapshots.
+It also reads legacy CPU gate images by their saved IDs.
+The publisher keeps each successful regional read for 24 hours and reads again when the saved image IDs change.
+The hourly buildlog and image deployment commands start the publisher.
+Last read shows the time of the image read in the user's zone.
+Read now starts the same image read and refreshes the table.
+A failed read shows an error for that region. The next publish reads that region again.
+Day, Week, Month and Year show costs by UTC period.
+The estimate divides the monthly snapshot price by the days in each month.
+The estimate counts the image's creation day through the current day.
+All periods use the same rounded daily balances. The Total sums the displayed costs.
+CPU gate deployment records monthly prices from the AWS Price List in the cost ledger.
+The table also uses saved prices for old Hana images.
+Hana image removal drops the saved price after it confirms the snapshot is gone.
+A copy with no recorded cost shows `no price` in each cost column.
+The Prices and quotas card follows the Image storage card.
 Each successful regional Spot reading saves all requested instance types in `requested_types`.
 A failed read preserves the prior regional reading and its requested types.
 The card uses the regional snapshot's `requested_types` list to classify missing prices.
@@ -1244,7 +1274,7 @@ AWS failures still print the AWS error code and allow the next region's request.
 It uses `spot_quota_request_vcpus` from `cloud_gate.conf`.
 The configured request is 136 Standard Spot vCPUs per gate region.
 `lanes.claude-aws.claude_commands=8` in `build_targets.conf` limits concurrent cloud gates.
-`slots=9` in `cloud_gate.conf` limits the module count for one paired trial.
+`trial_module_limit=9` in `cloud_gate.conf` limits the module count for one paired trial.
 The same command requests G and VT Spot quota (`L-3819A6DF`) in each gate region from `regions`.
 A region in `spot_candidate_regions` only has no gate stack and gets no quota request.
 The GPU quota request uses `gpu_spot_quota_request_vcpus=32` for one GPU box up to 8xlarge.
@@ -1674,7 +1704,6 @@ After a failed read, the feed tries again on the next reading.
 
 A CPU gate row shows the box type pin or the only eligible configured type before selection.
 The gate's `launch.json` supplies the selected type before launch and the launched type after launch.
-The kept Hana CPU row uses the type in `hana/setup.json` for the assigned instance.
 The Machine cell shows `—` when the type is unknown.
 
 - `check`, `build` and `doc` run `cargo check`, `cargo build` and `cargo doc` on a standard Spot box.

@@ -692,7 +692,7 @@ New starts have five seconds of spacing through `recovery_start_seconds`.
 
 An ended step with another planned step retains its slot until the next grant.
 The service restores a planned slot when a restart completes a saved release.
-A request with no plan retains its slot for `slot_gap_seconds`, currently ten seconds.
+A request with no plan retains its slot for `next_step_gap_seconds`, currently ten seconds.
 A continuation reuses that slot without start spacing, even under pressure.
 A larger continuation requests only the extra memory before waiting runs.
 That extra requires sufficient room and clear readable pressure.
@@ -833,7 +833,7 @@ The feed uses local files for AWS launch timing and prices.
 The Cost cell shows `—` when the launch time or price is missing.
 A named module gate that uses a parent reservation reports `GateTargets` from the gate process.
 The parent row shows natedev while the reporting socket is open.
-The Because field shows `the gate uses its parent reservation` for Mac Linux and AWS.
+The Because field shows `runs on the machine of its main run` for Mac Linux and AWS.
 The queue restores the parent's targets and reasons when the socket closes.
 The queue groups a wait for one remote gate target with that target.
 When memory holds the first step in line, its hover adds a `First in line` table.
@@ -1973,26 +1973,25 @@ The hourly task can retry the exchange.
 ### Build hold (`scripts/build_hold/build_hold.py`, `commands/build/hold.md`)
 
 **Holder files.** `BUILD_HOLD_DIR` defaults to `~/.local/state/build-hold/`.
-Each holder has one file with one JSON line: `{holder, since, for, release_eta, keep, words}`.
+Each holder has one file with one JSON line: `{holder, since, for, release_eta, keep}`.
 `release_eta` stores the release instant; old `"unknown"` values remain readable.
 `keep` holds PID/start-time pairs and defaults to empty for old files.
-`words` holds Nate's verified quote, session record path, and UTC time.
 Installed scripts refuse directory overrides or a changed `HOME`.
 Unset the override or use a shell with the user's home.
 The shell guard also refuses a read-only `HOME`.
 Legacy free text remains readable.
 An unreadable or malformed regular file remains a hold.
-The types include `HolderIdentity`, `HoldState = NoHolders | ActiveHolders`, and `Holder`.
+The types include `HolderIdentity(key, name)`, `HoldState = NoHolders | ActiveHolders`, and `Holder(name, since, purpose, release, key, keep)`.
 `ReleaseEta = KnownReleaseEta | UnknownReleaseEta` describes the release time.
 `ReleaseRequest = NoReleaseEta | ClockReleaseEta | DatedReleaseEta` describes the request.
-`write_hold` and `start_hold` take the resolved identity and verified words.
+`write_hold` and `start_hold` take the resolved identity.
 Holder files supply state to status and Rust release checks.
 `home_holds(directory) -> HomeHolds(in_force)` reads holder files once and never reads the cycle.
 Every present holder file remains in force, including when the cycle has `released_at` or `release_started_at`.
 There is no releasing state.
 Only removal ends the holder's hold.
 
-**Drain.** `build_hold.py drain --for '<why>' --release-eta HH:MM --zone IANA --quote "<Nate's exact typed words>" --source <natedev session record>` keeps the natedev runs that work until they finish.
+**Drain.** `build_hold.py drain --for '<why>' --release-eta HH:MM --zone IANA` keeps the natedev runs that work until they finish.
 It captures outermost gates that work, CI `Runner.Worker` processes, and builds that the enforcer could stop.
 A gate works when it has a cargo child, an admission reservation, or a Mac or AWS claim.
 A live step record also counts as a claim when the call cannot run on natedev, or waits for or runs on the Mac or AWS.
@@ -2093,7 +2092,7 @@ The Builds page shows the count, limit, repository, and machine for a run-limit 
 The snapshot codec writes the gate wait as `BehindHead` with a `_run_limit` field, and current readers restore it.
 An existing CI reservation continues when the enforcer cannot stop its account.
 No process permission changes support these checks.
-**Clear.** `build_hold.py clear --for '<why>' --release-eta HH:MM --zone IANA --quote "<Nate's exact typed words>" --source <natedev session record>` stops queued gates and running work outside the hold's allow rules.
+**Clear.** `build_hold.py clear --for '<why>' --release-eta HH:MM --zone IANA` stops existing queued gates and running work outside the hold's allow rules.
 It retains explicit keep entries and their children.
 The command leaves the target held until release.
 `clear` and `drain` accept an optional positional target before their options.
@@ -2920,6 +2919,12 @@ A deferred request uses only a reading that starts at or after the request arriv
 An older reading leaves the request deferred.
 The reader sends exceptions to the loop and continues at the configured cadence.
 Direct test instances can supply a fixed reader.
+A second thread, `admission-memory-traces`, records program memory traces (`scripts/build_queue/memory_trace.py`).
+Admission writes one row for each traced local step in a trace table: at the grant, at the Hana test reserve, and at the release.
+Each write wakes the trace thread. The lock covers only a dict write or a copy, with no file or process reads.
+The release keeps the end time and the exit status in the row.
+Only the trace thread deletes an ended row, after it reads the row. A scope-loss expiry deletes its row under the lock.
+The thread samples each running step every `sample.seconds`. A step that ends before its first sample gets no trace.
 Persistence reuses each unchanged record's encoding.
 The state bytes, atomic writes, and lifecycle commit order stay the same.
 `query_timeout_seconds` stays 0.5.
@@ -3059,7 +3064,7 @@ If one hold is insufficient, the queue tests holds from largest to smallest unti
 After `EndStepPlanRequest`, the service saves the end of the plan until the caller exits.
 Steps that receive a grant after the plan ends leave no hold.
 The Stage column shows the next step and the count, such as `step 2 of 4`.
-With no plan, the slot lasts for `slot_gap_seconds`, currently 10 seconds.
+With no plan, the slot lasts for `next_step_gap_seconds`, currently 10 seconds.
 A timed hold records its expiry. A planned hold records the end time of the previous step.
 The codec keeps the old `expires_at` field and uses the saved plan to identify the lifetime.
 The slot keeps the caller name from the reservation, including when a continuation claims the slot.

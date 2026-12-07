@@ -39,7 +39,7 @@ from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
-from scripts.production import hold_words, staff
+from scripts.production import staff
 from scripts.production.staff import StaffId
 from scripts.lib.test_phase import (CallRecord as CallRecord, NoCallRecord as NoCallRecord,
                                    TestPhaseChargeUse as TestPhaseChargeUse)
@@ -166,6 +166,7 @@ class AdmissionTiming:
     """The timing limits control admission starts and estimate updates."""
     recovery_start_seconds: int
     estimate_refresh_seconds: int
+    # Installed clients decode this name from the snapshot; the config key is next_step_gap_seconds.
     slot_gap_seconds: int
     fresh_test_seconds: float
 
@@ -1339,7 +1340,6 @@ class HomeHeld:
     """A step waits for the release of a natedev hold."""
     holder: str
     purpose: str
-    words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
 
 HeadCause = (MemoryPressure | PressureUnavailable | ReadingUnavailable | StartSpacingWait | NeedsMemory | EstimateExpired
              | BehindHead | GpuSlotWait | RunLimitWait | ReadyForAdmission | BuildSpaceHold | placement.CargoFolderWait)
@@ -2284,8 +2284,10 @@ def read_memory_config(*, report: bool = True,
 
         try:
             running_interval = number("running_pass_seconds")
-            timing = AdmissionTiming(*(whole(key) for key in (
-                "recovery_start_seconds", "estimate_refresh_seconds", "slot_gap_seconds")), fresh_test_seconds=running_interval)
+            timing = AdmissionTiming(
+                recovery_start_seconds=whole("recovery_start_seconds"),
+                estimate_refresh_seconds=whole("estimate_refresh_seconds"),
+                slot_gap_seconds=whole("next_step_gap_seconds"), fresh_test_seconds=running_interval)
             pressure = PressurePolicy(*(number(key) for key in (
                 "full_pressure_limit", "some_pressure_limit")))
             kinds = {key.removeprefix("peak_hold_seconds."): whole(key)

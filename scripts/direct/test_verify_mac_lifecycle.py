@@ -6,7 +6,6 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import final
-from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.build_hold import build_hold
 from scripts.build_queue import admission_client, admission_protocol as wire, placement
@@ -101,7 +100,7 @@ class VerifyMacLifecycleTests(VerifyMacOffloadFixture):
         self.wait_for_memory_wait(process)
         with self.hold_environment():
             _ = build_hold.start_hold(Path(self.environment["BUILD_HOLD_DIR"]), build_hold.HolderIdentity("hana", "hana"),
-                                      "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone(), words=fixture_hold_words())
+                                      "render checks", build_hold.NoReleaseEta(), datetime.now().astimezone())
             cycle = build_hold.read_cycle()
             assert not isinstance(cycle, build_hold.NoCycle)
         cycle_path = self.root / "release" / cycle["id"] / "cycle.json"

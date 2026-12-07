@@ -15,10 +15,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import hold_words
-
-
-UNRECORDED_WORDS = hold_words.WordsNotRecorded()
 
 
 def write_idle_config(directory: Path, overrides: str = "") -> Path:
@@ -28,19 +24,15 @@ def write_idle_config(directory: Path, overrides: str = "") -> Path:
     return path
 
 
-def write_idle_alert(directory: Path, now: float, *, written_age: float = 0,
-                     words: hold_words.HoldWords | hold_words.WordsNotRecorded = UNRECORDED_WORDS) -> Path:
+def write_idle_alert(directory: Path, now: float, *, written_age: float = 0) -> Path:
     """One saved blocked-Mac fixture for both queue and target view tests."""
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "alert.json"
-    saved: dict[str, object] = {
+    _ = path.write_text(json.dumps({
         "version": 1, "written": now - written_age, "state": "idle", "since": now - 600, "changed": now - 600,
         "waiting": 7, "cause": "blocked", "holder": "research", "detail": "P15 F11 L0 run",
         "until": 0, "messaged": True,
-    }
-    if isinstance(words, hold_words.HoldWords):
-        saved["words"] = hold_words.words_record(words)
-    _ = path.write_text(json.dumps(saved))
+    }))
     return path
 
 
@@ -48,8 +40,7 @@ LiveClaim = Literal["none", "idle", "working"]
 
 
 def write_live_mac_state(directory: Path, *, block: bool = False, claim: LiveClaim = "none",
-                         unreachable_until: float = 0,
-                         words: hold_words.HoldWords | hold_words.WordsNotRecorded = UNRECORDED_WORDS) -> Path:
+                         unreachable_until: float = 0) -> Path:
     """Write the local Mac state that the alert line checks before it shows a saved condition.
 
     Set MAC_TEST_STATE_DIR to the returned folder. A call removes the state that it does not write.
@@ -66,7 +57,7 @@ def write_live_mac_state(directory: Path, *, block: bool = False, claim: LiveCla
         mac_test.write_block(directory / "block.json", mac_test.ActiveMacBlock(
             "research", "P15 F11 L0 run", since, since + timedelta(hours=4),
             mac_test.RecordedSession("research", "research"), mac_test.NO_SHOWRUNNER,
-            "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED, words=words))
+            "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED))
     if claim != "none":
         start = process_start.process_start(os.getpid())
         if not isinstance(start, process_start.Started):

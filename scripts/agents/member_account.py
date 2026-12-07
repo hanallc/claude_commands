@@ -9,13 +9,14 @@ from pathlib import Path
 import subprocess
 import sys
 
-from scripts.accounts import accounts
+from scripts.accounts import accounts, moves, role_map
 from scripts.agents.stop_results import SessionWithoutStaffRow, SESSION_WITHOUT_STAFF_ROW
 from scripts.whoami import agent_accounts
 from scripts.whoami import account
+from scripts.whoami.note_file import NumberedAccountLabel
 from scripts.herdr import pane_launch, herdr_types
 
-from scripts.production import staff
+from scripts.production import development_roles, staff
 
 if TYPE_CHECKING:
     from scripts.production.staff import StaffRow
@@ -30,15 +31,31 @@ def producer_account(kind: Literal["claude", "codex"], *, to: str = "") -> accou
 
 def resume_account(kind: Literal["claude", "codex"], row: StaffRow | SessionWithoutStaffRow = SESSION_WITHOUT_STAFF_ROW,
                    *, to: str | accounts.AccountSelection = "") -> accounts.AccountSelection:
-    """Keep an account selection or select the requested label or role account."""
+    """Select the requested, saved, pinned or group account for a resume."""
     if isinstance(to, (accounts.NamedAccount, accounts.CodexWorkersAccount)):
         return to
     if to:
         return (accounts.CodexWorkersAccount(to, agent_accounts.codex_account_home(to).home)
                 if kind == "codex" else accounts.NamedAccount(to, accounts.account_dir(to)))
-    if not isinstance(row, SessionWithoutStaffRow) and row.kind == "session" and isinstance(row.home, staff.SessionHome):
-        return (accounts.CodexWorkersAccount(agent_accounts.codex_home_role_label(row.home.path), row.home.path)
-                if kind == "codex" else accounts.NamedAccount(accounts.claude_config_label(row.home.path), row.home.path))
+    if not isinstance(row, SessionWithoutStaffRow):
+        test_role = development_roles.is_test_role(row.name)
+        if row.kind == "session" or (test_role and isinstance(row.design_claim, staff.DesignWorkerClaim)):
+            if isinstance(row.home, staff.SessionHome):
+                return (accounts.CodexWorkersAccount(agent_accounts.codex_home_role_label(row.home.path), row.home.path)
+                        if kind == "codex"
+                        else accounts.NamedAccount(accounts.claude_config_label(row.home.path), row.home.path))
+        elif test_role:
+            role = role_map.member_account_role(moves.member_group(row), kind)
+            pin: NumberedAccountLabel | moves.FollowMemberGroup = moves.FollowMemberGroup()
+            try:
+                pin = moves.member_pin(row.id, role, test_pin=True)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                if role_map.is_role_map_host():
+                    raise
+            if isinstance(pin, NumberedAccountLabel):
+                if pin.tool == "codex":
+                    return accounts.CodexWorkersAccount(pin.label, agent_accounts.codex_account_home(pin.label).home)
+                return accounts.NamedAccount(pin.label, accounts.claude_account_dir(pin.label))
     if kind == "codex":
         return accounts.role_account("workers")
     if not isinstance(row, SessionWithoutStaffRow) and row.kind == "producer":

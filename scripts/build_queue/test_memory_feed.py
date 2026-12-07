@@ -42,11 +42,9 @@ from scripts.accounts import outage_alerts
 from scripts.aws_target import aws_cli, config as aws_config, gate_dispatch, gpu_size_trial, ledger
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings, numeric_settings, text_setting
-from scripts.build_hold import build_hold
-from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.buildlog import aws_costs, charts, cost_actions, costs, index, machine_facts, memory, parse, store
-from scripts.buildlog.mac_idle_test_support import UNRECORDED_WORDS, write_idle_alert, write_idle_config, write_live_mac_state
+from scripts.buildlog.mac_idle_test_support import write_idle_alert, write_idle_config, write_live_mac_state
 from scripts.build_queue import admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator, progress_profile, queue_lines, queue_view, queue_snapshot, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue import kill_action, memory_trace, rustc_cpu
@@ -77,7 +75,7 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, HAND_MADE,
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.build_steps import OTHER_COMMAND, RECORDED_STEP_NAMES, RECORDED_VERBS, StepNames, command_job, live_process_arguments, read_step_names
 from scripts.message import sessions, unit_labels
-from scripts.production import hold_words, staff
+from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.production.gate import SuiteMode
 from scripts.review_links import staff_names
@@ -5589,7 +5587,6 @@ const refresh = createPageRefresh(tick);
             ("scripts/build_queue/memory_feed.py", True),
             ("scripts/buildlog/charts.py", True),
             ("scripts/buildlog/holds.py", True),
-            ("scripts/production/hold_words.py", True),
             ("scripts/build_queue/memory_live.html", True),
             ("config/memory_feed.conf", True),
             ("config/build_steps.conf", False),
@@ -5637,23 +5634,12 @@ const refresh = createPageRefresh(tick);
         self.assertEqual(page["read_at"], 200_001)
 
     def test_each_wait_state_keeps_its_reason_and_the_other_readings(self) -> None:
-        words = fixture_hold_words()
-        with mock.patch.object(store, "host_name", return_value="natedev"), AdmissionFixture() as fixture, fixture.loop_turn():
-            _ = build_hold.write_hold(fixture.root / "holders", build_hold.HolderIdentity("research", "research"),
-                "a disk walk", build_hold.NoReleaseEta(), datetime.fromtimestamp(fixture.clock.now(), UTC), words=words)
-            request = fixture.service_request()
-            waiting, = fixture.server.handle_request(request)
-            assert isinstance(waiting, wire.Wait)
-            held_step, = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.waiting
-        assert isinstance(held_step.reason, admission_records.HomeHeld)
-        hold_reason = "natedev is held by research for a disk walk; waiting for release"
         reasons = (
             (admission_records.PressureUnavailable("cannot read /private/proc/pressure/memory"), "/private/proc/pressure/memory", False),
             (admission_records.StartSpacingWait(200_010), "another step just started; the queue waits a few seconds between starts", False),
             (placement.CargoFolderWait(), placement.CARGO_FOLDER_WAIT_REASON, False),
             (admission_records.BehindHead("first", 1, "head-session"), "behind", False),
             (admission_records.BehindHead("compiler", 2, "second-session"), "behind compiler: nextest, which waits for free memory", True),
-            (held_step.reason, hold_reason + " | " + hold_words.words_line(words), False),
         )
         for reason, expected, has_blocker in reasons:
             with self.subTest(reason=reason):
@@ -5669,8 +5655,6 @@ const refresh = createPageRefresh(tick);
                     page = memory_feed.reading()
                 row = page["waiters"][-1 if has_blocker else 0]
                 self.assertIn(expected, row["reason"])
-                if isinstance(reason, admission_records.HomeHeld):
-                    self.assertEqual(row.get("why"), "build hold")
                 if isinstance(reason, placement.CargoFolderWait):
                     self.assertEqual(row["name"], "fixture: nextest")
                 if has_blocker:
@@ -6457,7 +6441,7 @@ const refresh = createPageRefresh(tick);
         from scripts.mac_test import eligibility
 
         with PlacementFixture() as fixture:
-            fixture.configure(slot_gap_seconds=60)
+            fixture.configure(next_step_gap_seconds=60)
             _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=0\n")
             _ = fixture.run_pass()
             fixture.clock.advance(1)
@@ -6488,7 +6472,7 @@ const refresh = createPageRefresh(tick);
         from scripts.mac_test import eligibility
 
         with PlacementFixture() as fixture:
-            fixture.configure(slot_gap_seconds=60)
+            fixture.configure(next_step_gap_seconds=60)
             _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=1\n")
             _ = fixture.run_pass()
             _ = only_admitted(fixture.server.handle_request(fixture.request(step="test-affected")))
@@ -6792,14 +6776,13 @@ const refresh = createPageRefresh(tick);
                          ["natedev or mac", "natedev only",
                           "natedev only"])
 
-        legacy_words = " | nate's words: not recorded"
-        hold = "build hold by fixture owner until released — fixture hold" + legacy_words
+        hold = "build hold by fixture owner until released — fixture hold"
         disk = "the target needs more disk space"
         cases: tuple[tuple[Literal["claim", "hold", "outage", "free", "staging hold", "two holds"],
                            bool, bool, str, str, str, bool], ...] = (
             ("claim", True, False, "", "Mac: busy with nextest hana_catalyst", "busy with nextest hana_catalyst", False),
             ("claim", False, False, "", "Mac: busy with nextest hana_catalyst", "—", False),
-            ("hold", False, False, "", "Mac: blocked by fixture owner until released" + legacy_words, hold, False),
+            ("hold", False, False, "", "Mac: blocked by fixture owner until released", hold, False),
             ("hold", False, True, "", "", hold, False),
             ("hold", False, False, "blocked", "", hold, False),
             ("staging hold", False, False, "blocked", "", "blocked", False),
@@ -6823,7 +6806,7 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(rows[0]["machine_waits"], [*waits,
                     memory_feed.MachineWait(machine="mac", place=1, reason=mac_reason)])
 
-        staging_hold = "build hold by staging owner until released — fixture hold" + legacy_words
+        staging_hold = "build hold by staging owner until released — fixture hold"
         pinned_cases: tuple[tuple[Literal["hold", "two holds", "staging only", "staging second"],
                                   bool, str, str, str], ...] = (
             ("two holds", False, "mac-staging", "", staging_hold),
@@ -7156,28 +7139,25 @@ const refresh = createPageRefresh(tick);
         _ = write_idle_config(self.root)
         reading = captured_reading()
         now = reading.explanation.now
-        words = fixture_hold_words()
-        blocked = ("MAC BLOCKED by research since 07:23 (P15 F11 L0 run): 7 steps wait for the Mac, "
-                   + "idle 10 min; /build:mac unblock clears it.")
         cases = (
-            ("idle", 0, words, blocked + " | " + hold_words.words_line(words)),
-            ("idle", 0, UNRECORDED_WORDS, blocked + " | nate's words: not recorded"),
-            ("busy", 0, UNRECORDED_WORDS, ""),
-            ("unreachable", 0, UNRECORDED_WORDS, "MAC UNREACHABLE until 07:38: 7 steps wait for the Mac."),
-            ("unreadable", 0, UNRECORDED_WORDS, "MAC IDLE WATCH: Mac state unreadable: P15 F11 L0 run."),
-            ("idle", 301, UNRECORDED_WORDS, "MAC IDLE WATCH: no reading since 07:28; check buildlog-sample.timer."),
-            ("absent", 0, UNRECORDED_WORDS, ""),
+            ("idle", 0, "MAC BLOCKED by research since 07:23 (P15 F11 L0 run): 7 steps wait for the Mac, "
+                + "idle 10 min; /build:mac unblock clears it."),
+            ("busy", 0, ""),
+            ("unreachable", 0, "MAC UNREACHABLE until 07:38: 7 steps wait for the Mac."),
+            ("unreadable", 0, "MAC IDLE WATCH: Mac state unreadable: P15 F11 L0 run."),
+            ("idle", 301, "MAC IDLE WATCH: no reading since 07:28; check buildlog-sample.timer."),
+            ("absent", 0, ""),
         )
-        for state, written_age, recorded, expected in cases:
-            with self.subTest(state=state, written_age=written_age, words=recorded):
-                path = write_idle_alert(self.root / "mac-idle", now, written_age=written_age, words=recorded)
+        for state, written_age, expected in cases:
+            with self.subTest(state=state, written_age=written_age):
+                path = write_idle_alert(self.root / "mac-idle", now, written_age=written_age)
                 if state == "absent":
                     path.unlink()
                 else:
                     saved = cast(dict[str, object], json.loads(path.read_text()))
                     saved.update(state=state, until=now + 300)
                     _ = path.write_text(json.dumps(saved))
-                live = write_live_mac_state(self.root / "mac-state", block=state == "idle", words=recorded,
+                live = write_live_mac_state(self.root / "mac-state", block=state == "idle",
                                             unreachable_until=now + 300 if state == "unreachable" else 0)
                 with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)), \
                      mock.patch.object(time, "time", return_value=now), \
@@ -7197,12 +7177,9 @@ const refresh = createPageRefresh(tick);
             replace(row, route=target_config.ANY_ELIGIBLE_TARGET) for row in reading.view.waiting)))
         now = reading.explanation.now
         since = datetime.fromtimestamp(now - 600, UTC)
-        words = fixture_hold_words()
-        block = targets.Held("research", "P15 F11 L0 run", since, targets.UntilReleased(),
-                             targets.HolderSession("mac-owner"), words=words)
-        snapshots = (
-            targets.TargetSnapshot(SshTarget("mac", "macos", self.root / "mac.conf"), (block,), (), eligibility.NO_BACKOFF),
-            targets.TargetSnapshot(LocalTarget("natedev", "linux"), (targets.Free(),), (), eligibility.NO_BACKOFF))
+        block = targets.Held("research", "P15 F11 L0 run", since, targets.UntilReleased(), targets.HolderSession("mac-owner"))
+        snapshots = (targets.TargetSnapshot(SshTarget("mac", "macos", self.root / "mac.conf"), (block,), (), eligibility.NO_BACKOFF),
+                     targets.TargetSnapshot(LocalTarget("natedev", "linux"), (targets.Free(),), (), eligibility.NO_BACKOFF))
         labels = {"mac-owner": unit_labels.UnitLabels("director", "hana", "research")}
         background = limits_view.Background(frozenset({"https://example.invalid/team/hana"}),
                                             limits_view.Metric("money", None, None, "USD"))
@@ -7225,8 +7202,7 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(limits.mac.state, "Held")
                 self.assertEqual([(row.name, row.mac.used, row.mac.limit) for row in limits.repositories],
                                  [("hana", 0, 1)])
-                reason = "P15 F11 L0 run | " + hold_words.words_line(words)
-                self.assertEqual(page["targets"], [{"target": "mac", "state": "Blocked", "reason": reason,
+                self.assertEqual(page["targets"], [{"target": "mac", "state": "Blocked", "reason": "P15 F11 L0 run",
                     "holder": "research", "unit": "research", "showrunner": "hana", "since": "since " + since.strftime("%H:%M UTC"),
                     "until": "until released"}])
                 self.assertEqual({waiter.get("runs_on") for waiter in page["waiters"]}, {"natedev or mac"})
