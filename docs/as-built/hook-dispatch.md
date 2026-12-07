@@ -10,7 +10,11 @@ PostToolUse, and a Stop started 4. Each interpreter pays its start-up and
 import cost again.
 
 `scripts/hooks/hook_dispatch.py <event>` starts one Python interpreter for the event.
-The events are `pre_tool_use`, `post_tool_use` and `stop`.
+Claude registers `pre_tool_use`, `post_tool_use`, and `stop`.
+Private Codex accounts also register `codex_pre_tool_use`, `codex_role_start`, `codex_role_prompt`, and `codex_stop`.
+The private Codex shell dispatcher checks Bash calls.
+The private Codex role handlers restore session context, apply pause and hold rules, and continue director runs.
+Both private clients register the PreToolUse role check through `codex_hooks.py role-tool`.
 The dispatcher reads stdin once and starts the matching hooks in table order.
 Each hook runs in a child process.
 The dispatcher reports an invalid deadline or result frame as a hook error.

@@ -277,8 +277,9 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/post-tool-use-sendmessage-miss.py` | read | snapshot |
 | `scripts/hooks/review_hold_delivery.py` | read | StaffSnapshot (type), RetiredProducer; key_in gives a producer row its message group key |
 | `scripts/hooks/session-start-review-hold.py` | read | local_snapshot, StaffSnapshot; imports a legacy review hold of the session's producer row |
-| `scripts/hooks/session-start-pane-record.py` | read | runtime_id |
-| `scripts/hooks/session-start-direct-resume.py` | read | local_by_current_session, unit_command |
+| `scripts/hooks/session-start-pane-record.py` | write | runtime_id, native_id, session_staff.record_membership. On Claude startup, staff_start.record_hook_start records the staff start. |
+| `scripts/hooks/session-start-direct-resume.py` | read | local_by_current_session, unit_command. Private Codex and Claude hooks restore the current role and run instructions. |
+| `scripts/hooks/showrunner-compaction.py` | read | showrunners.production_of selects the current production. Private hooks read the director hold through conversation_pause.director_turn. |
 | `scripts/hooks/showrunner_footer.py` | read | snapshot |
 | `scripts/hooks/staff_session_identity.py` | write | initial_snapshot, native_id, runtime_id, update_current_session |
 | `scripts/hooks/staff_start.py` | write | local_snapshot, runtime_id, native_id, record_start |
