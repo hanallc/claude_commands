@@ -30,13 +30,14 @@ from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit,
                                            command_daily_limit)
+from scripts.build_queue.admission_test_support import caller_admission
 from scripts.production import merge_checkpoint
 from scripts.direct import phase_reservation
 from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import production_doc
 
-from scripts.lib import build_folders, finished_output, main_publish, scratch
+from scripts.lib import build_folders, conf_fixture, finished_output, main_publish, scratch
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -158,6 +159,32 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.env.update({key: value for key, value in fixture_git_environment(root.parent).items()
                          if key.startswith("GIT_")})
         self.env["GIT_CONFIG_SYSTEM"] = os.devnull
+
+    def test_bump_places_a_gate_while_the_parent_keeps_the_copy_lease(self) -> None:
+        self.prepare_bump_gate(blocked=False)
+        self.env["BUILDLOG_DIR"] = str(self.root / "buildlog")
+        self.env["BUILDLOG_GATE_TARGETS"] = "natedev"
+        queue = self.root / "queue"
+        queue.mkdir()
+        registry = "targets=natedev\nlanes.natedev.origin=unlimited\n"
+        for folder in (self.root, queue):
+            _ = write_config_fixture(folder / "build_targets.conf", registry)
+        _ = caller_admission(self, queue, self.env)
+        self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py --tests-only`")
+        launched = self.state / "gate-started"
+        checkpoint = self.checkpoint("scripts/production/gate.py", "\n".join((
+            "import os, subprocess",
+            "from pathlib import Path",
+            "os.fstat(int(os.environ['NUMBERED_COPY_LOCK_FD']))",
+            "assert Path(os.environ['BUILDLOG_PLACEMENT_FILE']).is_file()",
+            f"Path({str(launched)!r}).write_bytes(subprocess.check_output(['git', 'rev-parse', 'HEAD']))",
+        )))
+        result = self.run_checkpoint(checkpoint, "--bump")
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        record = self.wait_bump_result(tip)
+        self.assertEqual(record["result"], "green", record)
+        self.assertEqual(launched.read_text().strip(), tip)
 
     def test_legacy_git_push_to_main_submits_one_sweep(self) -> None:
         _ = self.git("commit", "--allow-empty", "-m", "Publish the tested checkpoint",
@@ -382,6 +409,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 build = self.root / "build"
                 _ = write_config_fixture(self.root / "build_folders.conf",
                                          f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n"
+                                         + conf_fixture.main_checkout_setting("origin", self.checkout)
                                          + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
                 trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty", "absent")}
                 for unit in ("landed", "dirty", "absent"):
@@ -1611,11 +1639,12 @@ raise SystemExit(1)
             self.assertNotIn("env", options)
             self.assertEqual(os.environ["BUILDLOG_UNIT"], "fixture-merge-unit")
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), original_tip)
-            self.assertEqual(command[:2], ["env", "HERDR_BIN=/nonexistent/herdr"])
-            self.assertEqual(command[4:8], ["run", "--repo", str(self.gate_checkout), "--commit"])
             tip = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
-            self.assertEqual(command[8:15], [tip, "--", "python3", "scripts/production/gate.py",
-                                            "--checkout", "{tree}", "--tests-only"])
+            self.assertEqual(command[2:15], [
+                "run", "--repo", str(self.gate_checkout), "--commit", tip,
+                "env", "HERDR_BIN=/nonexistent/herdr", "--",
+                "python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only",
+            ])
             _ = self.git("merge-base", "--is-ancestor", main, tip)
             tested.append(tip)
             if len(tested) < 3:

@@ -672,8 +672,9 @@ raise SystemExit(build_targets_status())
         _ = Path(self.environment["LINT_CONFIG_READER"]).write_text(
             "lint_config_enabled() { return 0; }\n_lint_config_raw() { echo 1; }\n")
         proof = self.runner_state / "gpu-lint"
-        cargo = self.bin_directory / "cargo"
-        self.write_executable(cargo, cargo.with_name("cargo-python").read_text().replace("arguments = sys.argv[1:]", r'''
+        self.environment["TEST_CARGO_LINT_PROOF"] = "1"
+        cargo = self.bin_directory / "cargo-python"
+        _ = cargo.write_text(cargo.read_text().replace("arguments = sys.argv[1:]", r'''
 arguments = sys.argv[1:]
 if arguments[:1] in (["mend"], ["clippy"]) and "--version" not in arguments:
     assert os.environ.get("BUILDLOG_RESERVED_STEP"), "Cargo needs a reservation"

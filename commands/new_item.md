@@ -9,7 +9,7 @@ argument-hint: "<type> <assignee> <description> [extra, such as a time]"
 
 The CLI is `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/review_links/new_item.py"`. Run it with the sandbox off.
 
-The model can refuse a draft once and show feedback. Use the `--draft-id` from the feedback to file an edit.
+The model can refuse a draft once and show feedback. Repeat the command with the same or revised words.
 Keep the same type, assignee, and session for the edit.
 The fixed text rules apply on each call. The command keeps nate's words. It uses the first line as the title for the model and includes that line once.
 The command still checks the type, assignee, and required words.
@@ -51,7 +51,7 @@ For a Scheduled item, use the instruction as the title.
    `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/producer_map.py" set <assignee> <producer> --user-words "<nate's answer>"`
    Add `--unit-only` when nate says "<producer> for <unit> only". Send nate the "Saved:" line, then do step 3 again. On a nonzero exit, show nate the error line and stop.
 6. Exit 4: the output asks about the name. Nothing is filed. Send nate the output as is. On "yes", do step 3 again with the name that the output guessed. Else use the name he gives.
-7. On a model refusal, show nate the feedback. If he gives revised words, run the CLI with those words and `--draft-id`.
+7. On a model refusal, show nate the feedback. If he gives revised words, run the CLI with those words.
    On another exit 1 or 2, show nate the error and stop.
 8. If the result line says "this session", do the work now. Send no "On deck" line.
    Else return to the open point. Name it in one full sentence in nate's words.

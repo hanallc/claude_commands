@@ -1,7 +1,7 @@
 """Check the cutover with private roots and one live process."""
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Collection, Generator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import ctypes
 import errno
@@ -19,7 +19,7 @@ import unittest
 from unittest import mock
 from typing import cast, override
 
-from scripts.lib import copy_record, scratch, session_folder, session_move
+from scripts.lib import build_folders, copy_record, scratch, session_folder, session_move
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lint import tmp_sweep
@@ -116,6 +116,30 @@ class SessionMoveTests(unittest.TestCase):
         self.assertEqual(list(target.iterdir()), [])
         self.assertFalse((self.root / session_folder.LOCK).exists())
         self.assertFalse(self.holds.with_name(self.holds.name + ".lock").exists())
+
+    def test_a_held_source_prevents_the_selection_lock_and_move_records(self) -> None:
+        source = self.leaf("recorded")
+        target = self.index(source.name, "demo")
+        roots = session_move.MoveRoots.configured()
+        names = session_move.source_publication_names(roots, source)
+        hold_names = build_folders.hold_publication_names
+
+        @contextmanager
+        def independent_source(changes: Collection[build_folders.PublicationName], *,
+                               extend: bool = False) -> Generator[build_folders.PublicationHold]:
+            with hold_names(changes, extend=extend, borrow=tuple(changes) != names) as held:
+                yield held
+
+        with (build_folders.hold_publication_names(names),
+              mock.patch.object(session_folder, "selection_lock") as select,
+              mock.patch.object(build_folders, "hold_publication_names", independent_source)):
+            status, _, errors = self.invoke()
+        self.assertEqual(status, 1, errors)
+        self.assertIn("publication name is held", errors)
+        select.assert_not_called()
+        self.assertTrue(source.is_dir())
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertFalse((self.root / session_move.JOURNAL).exists())
 
     def test_real_run_keeps_a_folder_with_no_transcript_and_moves_the_others(self) -> None:
         kept = self.leaf("a-missing-transcript")

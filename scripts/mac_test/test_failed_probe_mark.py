@@ -701,7 +701,10 @@ class StepRecoveryTests(VerifyLintScopeFixture):
             + 'with Path(os.environ["PACKAGE_ROOT"], "script-copies").open("a") as output:\n'
             + '    output.write(json.dumps(sys.argv[1:]) + "\\n")\n')
         # The gate can set TMPDIR inside a scratch root that rejects fixed build folders.
-        build_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-build-", dir="/tmp"))).resolve()
+        private = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-build-", dir="/tmp"))).resolve()
+        build_root = private / "build"
+        # The fake Mac keeps its publication locks in the private folder, as a test run.
+        self.environment[build_folders.GATE_MODULE_TEMP_DIR] = str(private)
         build_config = self.root / "build_folders.conf"
         _ = write_config_fixture(build_config, "forms.build.mac=per-repository\n")
         write_private_build_roots(build_config, build_root)
