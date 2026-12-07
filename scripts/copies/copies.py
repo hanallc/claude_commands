@@ -1428,7 +1428,9 @@ def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
                      command_use: build_folders.CommandFolderUse = build_folders.ALLOCATE_FOLDER_ONLY) -> Generator[Path]:
     """Freeze the requested files for admission without taking a numbered copy."""
     with ExitStack() as lifetime, ExitStack() as claims:
-        folder = lifetime.enter_context(build_folders.tool_folder("copies-source", command_use=command_use))
+        # The snapshot is a full checkout, so it goes in the build root, not in the session temporary folder.
+        folder = lifetime.enter_context(build_folders.tool_folder("copies-source", build_folders.build_root(),
+                                                                  command_use=command_use))
         _ = claims.enter_context(snapshot_inputs(source, policy, movable=release is not None))
         tree = folder / "source"
         tree.mkdir()

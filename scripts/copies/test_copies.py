@@ -1568,6 +1568,11 @@ class StandingTests(unittest.TestCase):
         self.assertEqual(len(launched), 2)
         self.assertEqual(published, [launched[0], launched[1] / "source"])
 
+    def test_requested_source_puts_the_snapshot_in_the_build_root(self) -> None:
+        with copies.requested_source(self.source, copies.CommittedSource(self.head), copies.NO_MERGE) as snapshot:
+            self.assertEqual(snapshot.parent.parent, build_folders.build_root())
+            self.assertFalse(snapshot.is_relative_to(build_folders.inherited_temporary_parent()))
+
     def test_scratch_recorder_clones_a_snapshot_with_an_inherited_hold(self) -> None:
         scratch_root = self.base / "scratch"
         scratch_root.mkdir(exist_ok=True)
