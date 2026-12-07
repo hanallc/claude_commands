@@ -1834,8 +1834,8 @@ class OperatingSystemReader:
         else:
             shape = memory_trace.GeneralTraceShape(host, record.repo_identity or record.worktree or record.repo,
                                                   record.step, argv)
-        worker.submit(memory_trace.TraceGrant(record.reservation_id, shape, reservation_row(record),
-                                              wall, self.clock.monotonic(), record.trace_sampling))
+        worker.start(memory_trace.TraceGrant(record.reservation_id, shape, reservation_row(record),
+                                             wall, self.clock.monotonic(), record.trace_sampling))
 
     def release_trace(self, record: ReservationRecord, ending: ReservationEnding,
                       wall: float) -> None:
@@ -1852,7 +1852,7 @@ class OperatingSystemReader:
                         and "reservation_id" in row and isinstance(entry.step.measured, records.MeasuredMemory)
                         and isinstance(entry.step.measured.peak_history, records.TestPhaseStarted)}
             if reserves:
-                self.traces.submit(reserves)
+                self.traces.record_reserves(reserves)
 
     def raise_failure(self) -> None:
         with self.lock:
