@@ -3742,6 +3742,81 @@ sys.exit(7)
         self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['instance_types'],
                          ['m7a.8xlarge', 'c7a.4xlarge'])
 
+    def test_gate_trial_commands_change_only_the_home_stack_type_parameter(self) -> None:
+        subject = self.deployment()
+        configuration = self.root / 'cloud_gate.conf'
+        original = configuration.read_bytes()
+        stack_id = 'fixture-stack'
+        settings = aws_config.read_deployment_settings(self.settings)
+        _ = (self.state / 'deployment.json').write_text(json.dumps({'stack_id': stack_id}))
+        manifest = self.state / 'gate-deployment.json'
+        base = ['m7a.8xlarge', 'm7a.4xlarge', 'fixture-live-type']
+        saved: dict[str, object] = {'instance_types': base, 'gpu_instance_types': ['g6.2xlarge'],
+            'regions': [{'region': settings.region, 'image': 'ami-home'}, {'region': 'eu-west-1', 'image': 'ami-eu'}],
+            'revision': 'fixture-revision'}
+        cloud_gate.save(manifest, saved)
+        parameters = {'GateInstanceTypes': ','.join(base), 'GateRootGiB': '81', 'VpcId': 'vpc-live',
+                      'GateImage': 'ami-home', 'GateGpuInstanceTypes': 'g6.2xlarge'}
+        commands: list[str] = []
+        desired = ''
+        policy_change: dict[str, object] = {'LogicalResourceId': 'GateScalerPolicy', 'Action': 'Modify',
+                                            'Replacement': 'False'}
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal desired
+            args = list(arguments)
+            self.assertEqual(args[3:6], ['--region', settings.region, 'cloudformation'])
+            self.assertEqual(args[args.index('--stack-name') + 1], stack_id)
+            operation = args[6]
+            commands.append(operation)
+            reply: dict[str, object] = {}
+            if operation == 'describe-stacks':
+                reply = {'Stacks': [{'StackId': stack_id, 'StackStatus': 'UPDATE_COMPLETE', 'Outputs': [],
+                    'Parameters': [{'ParameterKey': key, 'ParameterValue': value} for key, value in parameters.items()]}]}
+            elif operation == 'create-change-set':
+                self.assertIn('--use-previous-template', args)
+                self.assertNotIn('--template-body', args)
+                rows = ledger.rows({'rows': cast(object, json.loads(args[args.index('--parameters') + 1]))}, 'rows')
+                changes = {ledger.text(row, 'ParameterKey'): row for row in rows}
+                desired = ledger.text(changes.pop('GateInstanceTypes'), 'ParameterValue')
+                self.assertEqual(changes, {key: {'ParameterKey': key, 'UsePreviousValue': True}
+                                           for key in parameters if key != 'GateInstanceTypes'})
+            elif operation == 'describe-change-set':
+                reply = {'Status': 'CREATE_COMPLETE', 'Changes': [{'ResourceChange': policy_change}]}
+            elif operation == 'execute-change-set':
+                parameters['GateInstanceTypes'] = desired
+            else:
+                self.assertIn(operation, ('wait', 'delete-change-set'))
+            return subprocess.CompletedProcess(args, 0, json.dumps(reply), '')
+
+        _ = self.enterContext(mock.patch.object(subject, '_api',
+            return_value=aws_target.AwsCli('fixture-admin', settings.region, 1, execute=execute)))
+        expected: list[tuple[list[str], list[str]]] = [
+            (['c7a.large', 'c7a.xlarge'], base + ['c7a.large', 'c7a.xlarge']),
+            (['c7a.large'], base + ['c7a.large']),
+            ([], base),
+        ]
+        for types, installed in expected:
+            with self.subTest(types=types):
+                commands.clear()
+                arguments = ['deploy.py', 'up', '--workload', 'gates', '--approve-resources', '--trial-instance-types-only']
+                for size in types:
+                    arguments.extend(('--trial-instance-type', size))
+                with (mock.patch.object(sys, 'argv', arguments), mock.patch.object(deploy, 'Deployment', return_value=subject),
+                      mock.patch.dict(os.environ)):
+                    self.assertEqual(deploy.main(), 0)
+                self.assertEqual(commands, ['describe-stacks', 'create-change-set', 'wait', 'describe-change-set',
+                                            'execute-change-set', 'wait'])
+                self.assertEqual(parameters['GateInstanceTypes'], ','.join(installed))
+                self.assertEqual(remote.read_record(manifest), {**saved, 'instance_types': installed})
+        policy_change['LogicalResourceId'] = 'GateLaunchTemplate'
+        commands.clear()
+        with self.assertRaisesRegex(deploy.DeploymentRefused, 'must only modify GateScalerPolicy'):
+            subject.gate_trial_types(['c7a.large'], approve_resources=True)
+        self.assertNotIn('execute-change-set', commands)
+        self.assertEqual(remote.read_record(manifest), saved)
+        self.assertEqual(configuration.read_bytes(), original)
+
     def test_gate_deployment_preserves_rust_parameters_and_records_scoped_resources(self) -> None:
         subject, commands = self.gate_fixture()
         text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-east-2 eu-west-1')
