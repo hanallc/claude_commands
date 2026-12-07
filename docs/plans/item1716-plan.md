@@ -16,7 +16,7 @@
 - **Affected gate:** `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo . --commit HEAD -- ./scripts/lib/py scripts/production/gate.py --affected`.
 - **Invariants:** Preserve the hierarchy, identity, checkout and authorized work of each continuing member. Keep immediate hand moves and restart unfinished work for those members. See `docs/as-built/hierarchy.md:11–33` and `docs/direct/restart_takeover.md:14–33`.
 
-**Role lifetime.** Producers, showrunners, unit directors and ordinary workers can change family. The new session reads what the old session holds since its last compaction: the summary and the later turns. A Codex summary is encrypted, so a Codex session writes a short handoff note before it moves to Claude. Each unit keeps its named ordinary workers. Close their panes between assignments and resume them when needed. A producer, showrunner or unit director can start a designer or reviewer for one job. Each job starts a fresh conversation. Give it the plan or code, earlier findings and rulings, and Nate’s decisions. Keep the brief and reply as documents. The reviewer can read only. The designer can write only the plan files named in the brief.
+**Role lifetime.** Producers, showrunners, unit directors and ordinary workers can change family. The new session reads what the old session holds since its last compaction: the summary, where one exists, and the later turns. Each unit keeps its named ordinary workers. Close their panes between assignments and resume them when needed. A producer, showrunner or unit director can start a designer or reviewer for one job. Each job starts a fresh conversation. Give it the plan or code, earlier findings and rulings, and Nate’s decisions. Keep the brief and reply as documents. The reviewer can read only. The designer can write only the plan files named in the brief.
 
 **Test isolation for every phase.** Give each test member a fresh name and staff ID. Use a distinct `i1716-<run>-<phase>-<name>` prefix. Create its own staff row, private registry, configuration, account state, checkout and work queue. Use test parents and fixture transports on both hosts. Use a private console, List store, timers and message destinations. Refuse a group action, send, stop or write if any target falls outside the test IDs or private paths. Generate histories and pending work from test tasks. Real staff never serve as targets or controls.
 
@@ -78,9 +78,9 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 4. Run at least 20 matched pairs per direction. Match role, work, host, turns since the last compaction and starting state.
 5. Cover both hosts, busy and idle members, and members with and without a compaction.
 6. Require median and nearest-rank p95 times to equal or beat their matched account controls in each direction.
-7. Per direction on each host, test the member with the most turns since its last compaction. Include a Codex-to-Claude move with its handoff note.
+7. Per direction on each host, test the member with the most turns since its last compaction. Include a Codex member that moves directly after a compaction.
 8. Require each long trial to meet its own matched control. For 20 trials, p95 uses result 19.
-9. Record failed and unproved attempts. For the four continuing roles, verify ownership, permissions, receipt counts, and that the new session has the summary or handoff note and the turns since the last compaction. For each ad hoc role, verify a fresh session, the document inputs, the write limits and one reply under each family.
+9. Record failed and unproved attempts. For the four continuing roles, verify ownership, permissions, receipt counts, and that the new session has the summary, where one exists, and the turns since the last compaction. For each ad hoc role, verify a fresh session, the document inputs, the write limits and one reply under each family.
 10. Compare matched work in two consecutive 24-hour windows after functional acceptance. Phase 6 test parents schedule fresh work for each window. Phase 7 reads their receipts.
 
 On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1-second p95. Their timer ended at the move result. Use fresh controls with an actual work receipt. The source is `~/.local/state/accounts/move-progress/` on natedev.
@@ -174,11 +174,13 @@ wednesday phase 1 supplies the encoded row writer and public CLI. pugsley phase 
 **Spec:**
 
 1. Add `catch_up.py NATIVE_ID --since-compaction`. Print every block after the last compaction record. For Claude, print the summary block first. For Codex, print the compaction time line first. With no compaction, print from the start. Use the configured message and tool line limits.
-2. Keep the default output and the `--user-prompts` mode unchanged.
-3. Test a Claude transcript with two compactions (only the second summary and its later turns print), a Codex transcript with one compaction, and a transcript with no compaction. Test that a final assistant reply (the handoff note) prints last.
-4. Document the option in `docs/as-built/shutdown-and-restart.md`.
+2. When fewer than `blocks` blocks (`config/catch_up.conf`) follow the last compaction, also print the blocks before it, up to `blocks` in total. A Codex session that moves directly after a compaction then has turns to read.
+3. Read from the end in windows that double from `window_bytes`. Read from the start only when the file holds no compaction.
+4. Keep the default output and the `--user-prompts` mode unchanged.
+5. Test a Claude transcript with two compactions (only the second summary and its later turns print), a Codex transcript with one compaction, a transcript with no compaction, a compaction with few later blocks, and a compaction older than the first window.
+6. Document the option in `docs/as-built/shutdown-and-restart.md`.
 
-**Binds later work (gomez phase 2, the switch):** Before it stops a Codex session that moves to Claude, the switch sends the idle session one prompt: "Write a short handoff note: your task, its state, open items and the next step." It waits up to `group_stop_drain_seconds` in `config/accounts.conf`. A busy session gets no prompt. When the session is busy or does not reply in time, the move continues with the turns alone, and the move result says "no handoff note". The new Claude session reads `catch_up.py --since-compaction`, and the note prints after the turns. Moves in other directions send no note.
+**Binds later work (gomez phase 2, the switch):** The new session reads `catch_up.py --since-compaction` in each direction. The switch sends no prompt to the old session before the move.
 
 **Files:**
 
