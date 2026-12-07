@@ -214,17 +214,11 @@ class MakeWorktreeTests(unittest.TestCase):
                                 capture_output=True, check=False, timeout=15)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
-        heading, *lines = result.stderr.splitlines()
-        path_lines = lines[:len(paths)]
-        steps = lines[len(paths):len(paths) + 3]
-        commands = lines[len(paths) + 3:]
-        self.assertEqual(heading, f"{unit} has finished worktrees.")
-        self.assertCountEqual(path_lines, [str(path) for path in paths])
-        self.assertEqual(steps, ["1. Get the showrunner's yes for each exact path.",
-                                 "2. Write each record in ~/.local/state/removal-lists/by-hand.log as " +
-                                 "~/.claude/docs/as-built/removal-by-hand.md specifies.",
-                                 "3. Run one removal command per path."])
-        self.assertCountEqual(commands, [f"git -C '{source}' worktree remove '{path}'" for path in paths])
+        heading, *commands = result.stderr.splitlines()
+        self.assertEqual(heading, f"{unit} has an idle worktree. Finish it before you make a new one:")
+        self.assertCountEqual(commands, [
+            f"~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish {shlex.quote(str(path))}"
+            for path in paths])
 
 
 class ExitingThreadScanTests(unittest.TestCase):

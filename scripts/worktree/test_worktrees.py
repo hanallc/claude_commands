@@ -6175,6 +6175,86 @@ raise SystemExit(2)
         self.assert_ended(tree, branch)
         self.assertFalse(path.exists())
 
+    def finish_worktree(self, tree: Path, *, directories: tuple[Path, ...] = ()) -> subprocess.CompletedProcess[str]:
+        """Run worktrees.py finish with a fixed process scan."""
+        scan = finished_worktrees.ProcessDirectoriesRead(directories)
+        with patch.object(finished_worktrees, "process_directories", lambda: scan):
+            return self.command(self.repository, [sys.executable, str(WORKTREES), "finish", str(tree)])
+
+    def on_main(self, tree: Path, branch: str) -> str:
+        tip = self.commit(tree, "code.txt", f"{branch}\n")
+        self.publish(tree, branch)
+        self.land(branch)
+        _ = self.git(self.merge_tree, "push", "origin", "integration:main")
+        return tip
+
+    def test_finish_removes_a_worktree_on_main_and_its_branches(self) -> None:
+        for name in ("landed", "no-own-commit"):
+            with self.subTest(name=name):
+                if name != "landed":
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / name
+                self.make(tree, name)
+                if name == "landed":
+                    _ = self.on_main(tree, name)
+
+                result = self.finish_worktree(tree)
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, f"finished {tree}: removed the checkout, its build output and "
+                                                + f"branch {name} here and on origin\n")
+                self.assert_ended(tree, name)
+
+    def test_finish_removes_the_assigned_build_output(self) -> None:
+        self.layout_fixture(source=self.repository)
+        tree, branch = self.trees / "origin/demo/probe", "demo-probe"
+        with patch.dict(os.environ, self.environment, clear=True):
+            layout = worktrees.output_record("origin", "demo", "probe")
+            _ = worktrees.create_checkout(tree, self.repository, build_folders.NewWorktreeBranch(branch, "HEAD"),
+                                          layout, owner="demo", merge_branch="integration")
+        _ = (layout.output / "artifact").write_text("build output")
+        _ = self.on_main(tree, branch)
+
+        result = self.finish_worktree(tree)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(os.path.lexists(layout.output))
+        self.assertFalse(os.path.lexists(tree))
+        self.assert_ended(tree, branch)
+
+    def test_finish_keeps_a_worktree_that_is_not_finished(self) -> None:
+        for case in ("uncommitted", "pushed", "local", "in-use"):
+            with self.subTest(case=case):
+                if case != "uncommitted":
+                    self.setUp()
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                         f"roots.workspace={self.trees}\n")
+                tree = self.trees / case
+                self.make(tree, case)
+                if case in ("uncommitted", "in-use"):
+                    _ = self.on_main(tree, case)
+                tip = self.commit(tree, "work.txt", "work\n") if case in ("pushed", "local") else ""
+                if case == "pushed":
+                    self.publish(tree, case)
+                if case == "uncommitted":
+                    _ = (tree / "notes.txt").write_text("unsaved\n")
+                before = self.repository_state()
+
+                result = self.finish_worktree(tree, directories=(tree / "src",) if case == "in-use" else ())
+
+                expected = {
+                    "uncommitted": (4, f"{tree} kept: dirty worktree: ?? notes.txt. Ask nate what to do with this work."),
+                    "pushed": (3, f"{tree} kept: the branch is on origin and not on main: "
+                                  + f"{case}: work has not reached main (local, origin): {tip}. Send this line to bob."),
+                    "local": (1, f"{tree} kept: {case}: work has not reached main (local): {tip}"),
+                    "in-use": (1, f"{tree} kept: a process works in the checkout"),
+                }[case]
+                self.assertEqual((result.returncode, result.stdout), (expected[0], expected[1] + "\n"), result.stderr)
+                self.assertEqual(self.repository_state(), before)
+                self.assertTrue(tree.is_dir())
+
     def landed_on_main_for_another_merge_branch(self) -> tuple[Path, str, Path, worktree_records.WorktreeRecord, str]:
         tree, branch = self.trees / "other-production", "other-production"
         self.make(tree, branch)

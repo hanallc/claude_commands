@@ -31,9 +31,10 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from functools import cached_property, partial
+from importlib import import_module
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from uuid import uuid4
 
 from scripts.lib import (
@@ -75,7 +76,7 @@ from scripts.worktree.worktree_records import (
 )
 
 if TYPE_CHECKING:
-    from scripts.lib import land_main, removal_guard, scratch
+    from scripts.lib import git_merge_tree, land_main, removal_guard, scratch
     from scripts.lint import tmp_sweep
     from scripts.production import staff
 
@@ -101,6 +102,15 @@ class Ended:
 class Kept:
     path: Path
     reason: str
+
+
+@dataclass(frozen=True)
+class NotOnMain:
+    """Main lacks a branch tip; pushed tells if origin has the branch."""
+
+    path: Path
+    reason: str
+    pushed: bool
 
 
 @dataclass(frozen=True)
@@ -959,8 +969,12 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
 
 
 def check_landed_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot,
-                        registered: dict[Path, str]) -> Kept | None:
-    """Check the worktree and its branch before landing cleanup."""
+                        registered: dict[Path, str], *, keep_without_own_work: bool = True) -> Kept | None:
+    """Check the worktree and its branch before landing cleanup.
+
+    A scan keeps a tree with no work of its own, because a unit can use it before its first commit.
+    An explicit finish passes keep_without_own_work=False: its process check proves the tree unused.
+    """
     from scripts.agents import remote
     from scripts.production import production_doc, session_staff
 
@@ -982,6 +996,8 @@ def check_landed_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot,
                    if peer != path and name == record.branch), None)
     if holder is not None:
         return Kept(path, f"Git registers branch {record.branch} at {holder}")
+    if not keep_without_own_work:
+        return None
     if has_branch(repo, record.branch) and not git(
             repo, "rev-list", "-n", "1", f"{record.base}..refs/heads/{record.branch}").stdout.strip():
         # A tree with no commit of its own can be in use before its first commit.
@@ -1015,7 +1031,24 @@ def worktree_record_revision(path: Path) -> tuple[int, int, int]:
     return status.st_dev, status.st_ino, status.st_ctime_ns
 
 
-def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads) -> Ended | Kept:
+def main_cleanup_tips(record: WorktreeRecord, heads: merged_branch.AdvertisedHeads,
+                      ) -> tuple[git_merge_tree.GitRunner, merged_branch.CleanupTips] | NotOnMain | Kept:
+    """Read the local and origin tips of the branch and require each one on main."""
+    path, branch = Path(record.path), record.branch
+    run = partial(git, Path(record.repo), "--no-replace-objects", check=False)
+    try:
+        evidence = merged_branch.read_cleanup_tips(run, branch, heads)
+        try:
+            merged_branch.require_on_main(run, evidence, heads=heads)
+        except merged_branch.NotReached as error:
+            return NotOnMain(path, f"{branch}: {error}", isinstance(evidence.push_tip, merged_branch.PresentTip))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return Kept(path, f"{branch}: {' '.join(str(error).splitlines())}")
+    return run, evidence
+
+
+def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads, *,
+                      keep_without_own_work: bool = True) -> Ended | Kept:
     from scripts.lib import origin_deletion
 
     record = pending.record
@@ -1023,16 +1056,16 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
     registered = worktree_branches(repo)
     if os.path.lexists(path) or path in registered:
         return Kept(path, "the worktree returned during cleanup")
-    if kept := check_landed_record(record, staff_record(), registered):
+    if kept := check_landed_record(record, staff_record(), registered, keep_without_own_work=keep_without_own_work):
         return kept
     branch = record.branch
     ref = f"refs/heads/{branch}"
-    run = partial(git, repo, "--no-replace-objects", check=False)
-    try:
-        evidence = merged_branch.read_cleanup_tips(run, branch, heads)
-        merged_branch.require_on_main(run, evidence, heads=heads)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return Kept(path, f"{branch}: {' '.join(str(error).splitlines())}")
+    found = main_cleanup_tips(record, heads)
+    if isinstance(found, NotOnMain):
+        return Kept(path, found.reason)
+    if isinstance(found, Kept):
+        return found
+    run, evidence = found
     tips = evidence.branches
 
     def protection(snapshot: staff.StaffSnapshot, *, local_only: bool = False) -> str:
@@ -1128,7 +1161,8 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
     return results
 
 
-def finish_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads) -> Ended | Kept:
+def finish_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.AdvertisedHeads, *,
+                         keep_without_own_work: bool = True) -> Ended | Kept:
     """Keep a failed record for the next scan."""
     from scripts.production import staff
 
@@ -1141,7 +1175,7 @@ def finish_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Adver
             record = staff.authority_snapshot()
             if record.completeness is staff.StaffCompleteness.INCOMPLETE:
                 return Kept(path, "the staff authority snapshot is incomplete")
-            return end_absent_record(pending, heads)
+            return end_absent_record(pending, heads, keep_without_own_work=keep_without_own_work)
     except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused, subprocess.SubprocessError) as error:
         return Kept(path, " ".join(str(error).splitlines()))
 
@@ -4999,6 +5033,17 @@ def print_retirement(local: CheckedLocalTip, origin: OriginBranchAbsent | Origin
     else:
         print("absent")
 
+class _FinishedWorktrees(Protocol):
+    def main(self, arguments: list[str]) -> int: ...
+
+    def finish_command(self, path: Path) -> int: ...
+
+
+def _finished_worktrees() -> _FinishedWorktrees:
+    """Load finished_worktrees at the time of use: it imports this module."""
+    return cast(_FinishedWorktrees, cast(object, import_module("scripts.worktree.finished_worktrees")))
+
+
 def main() -> int:
     from scripts.agents import remote
     from scripts.production import staff
@@ -5017,6 +5062,8 @@ def main() -> int:
     _ = flat.add_argument("--json", action="store_true")
     repair_branch = commands.add_parser("record-branch")
     _ = repair_branch.add_argument("path", type=Path)
+    finish = commands.add_parser("finish", help="remove a finished worktree, its build output and its branches")
+    _ = finish.add_argument("path", type=Path)
     remove = commands.add_parser("remove")
     _ = remove.add_argument("path", type=Path)
     _ = remove.add_argument("--repo", metavar="WORD", help="select the repository by name (default: use the path)")
@@ -5196,9 +5243,11 @@ def main() -> int:
             case "retire":
                 retire(cast(str, arguments.unit))
             case "make":
-                path = make(cast(str, arguments.repo), cast(str, arguments.unit),
-                            cast(str, arguments.short_name), staff_record())
-                print(path)
+                # One make path: the idle-worktree refusal runs before each new worktree.
+                return _finished_worktrees().main([cast(str, arguments.repo), cast(str, arguments.unit),
+                                                   cast(str, arguments.short_name)])
+            case "finish":
+                return _finished_worktrees().finish_command(cast(Path, arguments.path))
             case "move":
                 with redirect_stdout(sys.stderr):
                     path = move_worktree(cast(Path, arguments.path), MoveRepository.FROM_ORIGIN,
