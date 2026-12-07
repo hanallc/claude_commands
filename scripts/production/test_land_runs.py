@@ -50,9 +50,9 @@ class LandRunTests(unittest.TestCase):
             seen.append(land_runs.running_lands())
             return 0
 
-        requests = (SimpleNamespace(commit="a" * 40, production=SimpleNamespace(checkout=self.root, name="sdlc"),
+        requests = (SimpleNamespace(commit="a" * 40, production=SimpleNamespace(checkout=self.root, name="sdlc", merge_branch="sdlc"),
                                     unit=SimpleNamespace(name="shelled"), phase="7"),
-                    SimpleNamespace(commit="b" * 40, production=SimpleNamespace(checkout=self.root, name="sdlc"),
+                    SimpleNamespace(commit="b" * 40, production=SimpleNamespace(checkout=self.root, name="sdlc", merge_branch="sdlc"),
                                     unit=SimpleNamespace(name="phases"), phase="30"))
         with (patch.object(sys, "argv", ["merge_checkpoint.py", "--production", "sdlc", "--batch", str(self.root / "batch.txt")]),
               patch.object(merge_checkpoint, "batch_requests", return_value=requests),
