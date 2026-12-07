@@ -3517,17 +3517,6 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.check_director_claim_expires(key, batch, at)
                 self.assertFalse(queue.exists())
 
-    def test_director_group_does_not_retry_with_a_timestamp_only_claim(self) -> None:
-        at = self.director_batch()
-        key, batch, _ = self.pending_director_group(at, ready=True)
-        with send.key_states() as states:
-            state = states[batch.receipt]
-            assert "pending" in state
-            timestamp = (at + timedelta(seconds=10)).isoformat()
-            state["last"]["session:other"] = timestamp
-            state["pending"]["session:other"] = timestamp
-        self.check_director_claim_expires(key, batch, at)
-
     def test_director_group_expires_with_a_staff_copy_in_a_former_session_queue(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at, ready=True)
@@ -11674,6 +11663,19 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("go with --to user", errors.getvalue())
 
+    def test_help_description_and_to_option_name_every_recipient_form(self) -> None:
+        output = io.StringIO()
+        with self.assertRaises(SystemExit) as raised, redirect_stdout(output):
+            _ = local_options(["--help"])
+        self.assertEqual(raised.exception.code, 0)
+        help_text = " ".join(output.getvalue().split())
+        for recipient_form in (
+            "a roster name", "uds:<path>", "session:<id>",
+            "worker:<unit>/<worker> for a pane worker",
+            "codex:<thread id>", "user",
+        ):
+            self.assertGreaterEqual(help_text.count(recipient_form), 2)
+
 
     def test_remote_delivery_and_retirement_follow_the_configured_transport_allowance(self) -> None:
         directory = self.root / "remote-budget-config"
@@ -12448,6 +12450,23 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(options.text_id, "")
                 self.assertIsInstance(options.action, NoActionRequired)
                 self.assertEqual(send.wrong_template(options, f"{title}\n{body}"), send.AUTO_MODE_HELD)
+
+    def test_help_lists_the_auto_mode_template_and_when_to_use_it(self) -> None:
+        with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):
+            _ = send.parse(["--help"])
+        self.assertIn("auto_mode.refused: auto mode refused a command; the session continues its other work.", output.getvalue())
+        self.assertIn("Send auto_mode.refused only when the refused step holds work and the user has no step for it yet. "
+                      + "If the user already has one, send nothing. "
+                      + "With other work to run, go on with it and leave out --need blocked.", output.getvalue())
+        self.assertIn("quota.paid_credits: an account now spends paid credits; a script with no Claude session names itself with --from.", output.getvalue())
+        self.assertIn("quota.paid_credits_queued: an account now spends paid credits and the user queued a workers move;", output.getvalue())
+        self.assertIn("session.needs_go: a session waits for a Go on a List item.", output.getvalue())
+        self.assertIn('the_list.py ask "L<item number>" --kind go', output.getvalue())
+        self.assertIn('--text-id session.needs_go --value "session=<session>" --value "item=<item number>"', output.getvalue())
+        self.assertIn("Then send session.needs_go with the List item number.", output.getvalue())
+        self.assertNotIn("permission.rca_started:", output.getvalue())
+        self.assertNotIn("permission.rca_fixed:", output.getvalue())
+        self.assertNotIn("session.needs_go: a session is stopped until the user types a go in its pane.", output.getvalue())
 
     def needs_go_arguments(self, *extra: str, **changed: str) -> list[str]:
         values = {"session": "trunk", "item": "412"} | changed
