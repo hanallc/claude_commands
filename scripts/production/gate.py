@@ -1954,12 +1954,14 @@ class PassedTreeLedger:
                     if (record.get("kind", "full") == "full"
                             and record["tree"] == self.tree.tree and record["host"] == host_name()
                             and record["suites"] == self.suites):
+                        at = datetime.fromisoformat(cast(str, record["at"]))
+                        if gate_record.module_failed_after(self.tree.tree, at):
+                            return False
                         if report:
-                            at = datetime.fromisoformat(cast(str, record["at"]))
                             when = at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
                             print(f"tests reused from {self.tree.tree[:12]} ({when}, {record['source']}, {record['checkout']})", flush=True)
                         return True
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, TypeError) as error:
             self.report_error(error)
         return False
 
@@ -2579,7 +2581,10 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     def record(status: int, aborted: bool) -> None:
         with cancellation.defer_cleanup_signals():
             if named and shared:
-                gate_record.write_pass_invalidations((job.suite, job.module) for job in executions if job.ordinary_failure)
+                gate_record.write_pass_invalidations(
+                    ((job.suite, job.module) for job in executions if job.ordinary_failure),
+                    tree=tested_tree.tree if isinstance(tested_tree, CleanTestTree) else "",
+                )
             end = gate_run_end(status)
             if ledger is None or admission is None or isinstance(selection, NamedModules) or (
                     aborted and not job_started and end != "sigterm"):
@@ -5181,9 +5186,11 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             raise MacLinuxTookNoRun(f"Mac Linux guest took no run: {outcome.reason}")
         first_failures = {job.name: job for job in reversed(outcome.executions)
                           if job.kind is GateJobKind.TEST_MODULE and job.returncode and not job.restart}
-        if named and isinstance(record, NoGateRecord):
-            gate_record.write_pass_invalidations((job.suite, job.module) for job in outcome.executions or outcome.jobs
-                                                 if job.ordinary_failure)
+        if named and isinstance(record, NoGateRecord) and isinstance(selection, TreeSelection):
+            gate_record.write_pass_invalidations(
+                ((job.suite, job.module) for job in outcome.executions or outcome.jobs if job.ordinary_failure),
+                tree=selection.tree,
+            )
         outcomes = outcome.module_outcomes()
         for job in outcome.jobs:
             if (outcomes.get(job.name) is ModuleOutcome.FLAKE

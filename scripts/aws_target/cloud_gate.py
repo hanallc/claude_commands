@@ -2471,7 +2471,10 @@ def lost_box(repo: Path, folder: Path, *, aws_ended: bool, head: str, tree: str)
                 names = {path.removeprefix('scripts/') for path in cast(list[object], paths)
                          if isinstance(path, str) and path.startswith('scripts/')}
                 failures = (name.partition('/') for name in progress.failed & names)
-                gate_record.write_pass_invalidations((suite, module) for suite, _, module in failures if module)
+                gate_record.write_pass_invalidations(
+                    ((suite, module) for suite, _, module in failures if module),
+                    tree=tree if request.get('tree') == tree else '', at=log.stat().st_mtime,
+                )
     # The worker writes launch.json when AWS accepts the box, and gate.log when it reads a new push.
     ended = log if log.exists() else outcome
     return {'attempt': folder.name, 'region': saved.get('region', ''), 'zone': saved.get('zone', ''),

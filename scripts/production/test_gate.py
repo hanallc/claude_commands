@@ -31,7 +31,7 @@ import tempfile
 from textwrap import dedent
 import time
 import traceback
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from typing import IO, cast, final, override
 from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from contextvars import ContextVar
@@ -996,17 +996,21 @@ class DirectGatePlacementTests(unittest.TestCase):
         job = gate.GateJobResult("fixture", "test_example.py", 1, 1, "red")
         passed = replace(job, returncode=0)
         run = gate.GateRun((passed,), 1, 0, executions=(job, passed))
-        invalidated: list[tuple[str, str]] = []
+        invalidated: list[tuple[tuple[str, str], str]] = []
+
+        def record_invalidations(modules: Iterable[tuple[str, str]], *, tree: str) -> None:
+            invalidated.extend((module, tree) for module in modules)
+
         with (mock.patch.object(conf, "read", return_value=mock.Mock(value=mock.Mock(return_value=True))),
               mock.patch.object(gate, "read_gate_checkout", return_value=("fixture-tree", set())),
               mock.patch.object(mac_linux, "route", return_value=run) as route,
-              mock.patch.object(gate_record, "write_pass_invalidations", side_effect=invalidated.extend),
+              mock.patch.object(gate_record, "write_pass_invalidations", side_effect=record_invalidations),
               mock.patch.object(gate_record, "write_gate_run") as write_run,
               redirect_stderr(io.StringIO())):
             result = gate.run_gate_suites(source, target=gate.MacLinuxAssignment(assignment), named=(job.name,))
         self.assertTrue(result.passed)
         self.assertIsInstance(cast(object, route.call_args.kwargs["record"]), NoGateRecord)
-        self.assertEqual(invalidated, [(job.suite, job.module)])
+        self.assertEqual(invalidated, [((job.suite, job.module), "fixture-tree")])
         write_run.assert_not_called()
 
     def admission(self, source: Path, command: tuple[str, ...], *, target: str = "mac-linux"
