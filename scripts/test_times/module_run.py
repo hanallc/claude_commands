@@ -47,6 +47,7 @@ import unittest.case as unittest_case
 from scripts.lib.python_startup.sitecustomize import UnverifiedGateParent, checkout_root, gate_parent
 
 if TYPE_CHECKING:
+    from scripts.lib import conf
     from scripts.lib.testing_folders import PreparedTestRunsParent
     from scripts.test_times.gate_record import TestStatus, TestTime
 
@@ -101,9 +102,12 @@ class ModuleToolProfile:
     host: ModuleHostKind
     versions: ModuleToolVersions
     nix_profile: tuple[str, ...] = ()
+    bootstrap_python: str | None = None
 
     def complete(self) -> bool:
-        return all(version.strip() for version in self.versions) and _known_nix_profile(self.host, self.nix_profile)
+        return (all(version.strip() for version in self.versions)
+                and (self.bootstrap_python is None or bool(self.bootstrap_python.strip()))
+                and _known_nix_profile(self.host, self.nix_profile))
 
 
 def _known_nix_profile(host: ModuleHostKind, paths: tuple[str, ...]) -> bool:
@@ -118,8 +122,11 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
     """Read the versions once on the machine that runs the modules."""
     if not _known_nix_profile(host, nix_profile):
         return UnknownModuleInput.UNKNOWN
-    commands = (os.environ.get("GATE_PYTHON", str(repo / "scripts/lib/py")), "git",
-                os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "node", "google-chrome")
+    bootstrap = str(repo / "scripts/lib/py")
+    python = os.environ.get("GATE_PYTHON", bootstrap)
+    commands = (python, "git", os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "node", "google-chrome")
+    if python != bootstrap:
+        commands += (bootstrap,)
     versions: list[str] = []
     for command in commands:
         try:
@@ -131,10 +138,12 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
         if probe.returncode or not version:
             return UnknownModuleInput.UNKNOWN
         versions.append(version)
-    return ModuleToolProfile(host, ModuleToolVersions(*versions), nix_profile)
+    bootstrap_version = versions.pop() if python != bootstrap else None
+    return ModuleToolProfile(host, ModuleToolVersions(*versions), nix_profile, bootstrap_version)
 
 
-def live_config_hash(source: Path) -> str | NoLiveConfig | UnknownModuleInput:
+def live_config_hash(source: Path, digests: dict[Path, tuple[conf.ConfigurationStamp, str]]
+                     ) -> str | NoLiveConfig | UnknownModuleInput:
     """Hash the same live file bytes that conf reads."""
     from scripts.lib import conf
 
@@ -146,14 +155,20 @@ def live_config_hash(source: Path) -> str | NoLiveConfig | UnknownModuleInput:
         return UnknownModuleInput.UNKNOWN
     if not stat.S_ISREG(info.st_mode):
         return UnknownModuleInput.UNKNOWN
+    stamp = conf.ConfigurationStamp.from_stat(info)
+    previous = digests.get(source)
+    if previous is not None and previous[0] == stamp:
+        return previous[1]
     try:
         contents = conf.read_bytes(source)
         _ = contents.data.decode("utf-8")
-        if contents.stamp != conf.ConfigurationStamp.from_stat(source.stat()):
+        if contents.stamp != stamp or conf.file_stamp(source) != stamp:
             return UnknownModuleInput.UNKNOWN
     except (OSError, ValueError):
         return UnknownModuleInput.UNKNOWN
-    return sha256(contents.data).hexdigest()
+    digest = sha256(contents.data).hexdigest()
+    digests[source] = (stamp, digest)
+    return digest
 
 
 @final
@@ -331,7 +346,7 @@ WATCH_MASK: Final = IN_CLOSE_NOWRITE | IN_CREATE | IN_MOVED_TO
 EVENT_HEADER: Final = struct.Struct("iIII")
 
 
-def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
+def install_used_read_log(roots: tuple[str, ...], log: str, config_folders: tuple[str, ...] = ()) -> None:
     """Log each repository or temporary path that this process reads, imports, lists or starts.
 
     The function holds its own imports, because the Python child startup file holds a copy of its source.
@@ -345,6 +360,7 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
     read_link, current_directory = os.readlink, os.getcwd
     file_status, is_regular, decode = os.stat, stat.S_ISREG, os.fsdecode
     normalize, join = os.path.normpath, os.path.join
+    realpath, dirname = os.path.realpath, os.path.dirname
     prefixes = tuple(root.rstrip("/") + "/" for root in roots)
     written: set[str] = set()
     state = {"descriptor": -1, "device": -1, "inode": -1}
@@ -403,6 +419,18 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
             del frame
         return copy, imports
 
+    def in_config_reader(*functions: str) -> bool:
+        frame = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # documented CPython API
+        try:
+            while frame is not None:
+                code = frame.f_code
+                if code.co_name in functions and code.co_filename.endswith("/scripts/lib/conf.py"):
+                    return True
+                frame = frame.f_back
+            return False
+        finally:
+            del frame
+
     def audit(event: str, arguments: tuple[object, ...]) -> None:
         if event not in {"open", "os.scandir", "os.listdir", "subprocess.Popen"}:
             return
@@ -414,6 +442,9 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
                         or isinstance(mode, str) and (not mode.startswith("r") or "+" in mode)):
                     return
                 path = absolute(arguments[0], cwd)
+                if (config_folders and path.endswith(".conf") and in_config_reader("_read_file", "_read_repository")
+                        and realpath(dirname(path)) not in config_folders):
+                    emit("unknown", "config path")
                 if not under_roots(path) or not is_file(path):
                     return
                 copy, _ = frames()
@@ -422,6 +453,8 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
             elif event == "subprocess.Popen":
                 command = arguments[1]
                 values: list[object] = [*command] if isinstance(command, (list, tuple)) else [command]
+                if values and values[0] == "git" and "rev-parse" in values and in_config_reader("_committed_files"):
+                    emit("unknown", "config recovery")
                 directory = absolute(arguments[2], cwd) if arguments[2] is not None else cwd
                 for value in values:
                     if not isinstance(value, (str, bytes, os.PathLike)):
@@ -590,6 +623,8 @@ def add_used_reads(times: Path, log: Path, watch: ChildReadWatch, repository: Pa
         if not isinstance(decoded, dict):
             return
         entries = log.read_text(encoding="utf-8", errors="surrogateescape").splitlines() if log.is_file() else []
+        if any(line.startswith("unknown\t") for line in entries):
+            return
         record = cast_record(cast(dict[object, object], decoded))
         record[TIMES_KEY] = used_paths(entries, watch.reads, os.path.realpath(repository),
                                        os.path.realpath(watch.root))
@@ -711,9 +746,16 @@ def guard_live_config(folder: Path, startup_folder: Path, violation_log: Path) -
     violation_log = violation_log.absolute()
     hook = startup_folder.absolute() / "sitecustomize.py"
     used_log = os.environ.get(USED_READS_LOG, "")
-    roots = record_roots(Path(__file__).absolute().parents[2], Path(os.environ.get("TMPDIR", "/tmp")))
-    used_hook = ("\n" + getsource(install_used_read_log)
-                 + f"\ninstall_used_read_log({roots!r}, {used_log!r})\n") if used_log else ""
+    repository = Path(__file__).absolute().parents[2]
+    roots = record_roots(repository, Path(os.environ.get("TMPDIR", "/tmp")))
+    config_folders: tuple[str, ...] = ()
+    used_hook = ""
+    if used_log:
+        from scripts.lib import conf
+
+        config_folders = (os.path.realpath(repository / "config"), os.path.realpath(conf.directory()))
+        used_hook = ("\n" + getsource(install_used_read_log)
+                     + f"\ninstall_used_read_log({roots!r}, {used_log!r}, {config_folders!r})\n")
     _ = hook.write_text(
         """from __future__ import annotations
 import fcntl
@@ -744,6 +786,8 @@ if spec is not None and spec.loader is not None:
                                 else os.pathsep.join((str(hook.parent), previous)))
     install_live_config_guard(str(folder), str(violation_log), str(hook))
     try:
+        if used_log:
+            install_used_read_log(roots, used_log, config_folders)
         yield
     finally:
         if previous is None:
@@ -1287,8 +1331,6 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
             used_log = os.environ.pop(USED_READS_LOG, "")
             roots = record_roots(Path(__file__).absolute().parents[2],
                                             Path(os.environ.get("TMPDIR", "/tmp")))
-            if used_log:
-                install_used_read_log(roots, used_log)
             suite = unittest.defaultTestLoader.loadTestsFromNames(names)
             result = TimedRunner(warnings=None if cast(list[str], sys.warnoptions) else "default").run(suite)
             if used_log:

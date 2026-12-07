@@ -25,6 +25,7 @@ from unittest import mock
 from weakref import ref
 
 from scripts.buildlog import index as buildlog_index
+from scripts.lib import conf
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
 from scripts.production import source_facts
@@ -61,7 +62,7 @@ class ModuleInputKeyTests(unittest.TestCase):
         for path in (
             self.module, "scripts/lib/py", "scripts/lib/package_root.py",
             "scripts/lib/python_startup/sitecustomize.py", "scripts/test_times/module_run.py",
-            "scripts/production/gate.py", "data/read.txt", "data/listed/first.txt",
+            "scripts/production/gate.py", "scripts/aws_target/gate_box.py", "data/read.txt", "data/listed/first.txt",
             "data/listed/nested/deep.txt", "data/unread.txt", "config/demo.conf",
         ):
             self.write(path, "initial\n")
@@ -79,14 +80,14 @@ class ModuleInputKeyTests(unittest.TestCase):
         self.git("commit", "-qm", "Fixture changes")
 
     def key(self, reads: object = (), configs: object = (),
-            profile: module_run.ModuleToolProfile | None = None
+            profile: module_run.ModuleToolProfile | None = None, *, candidate: affected.ModuleInputTree | None = None
             ) -> affected.ModuleInputKey | module_run.UnknownModuleInput:
-        candidate = affected.ModuleInputTree.read(self.repo, "HEAD", self.config_dir)
+        tree = candidate if candidate is not None else affected.ModuleInputTree.read(self.repo, "HEAD", self.config_dir)
         tools = profile if profile is not None else module_run.ModuleToolProfile(
             module_run.ModuleHostKind.NATEDEV,
             module_run.ModuleToolVersions("3.13.1", "2.51.0", "1.31.0", "22.0.0", "141.0.0"),
         )
-        return affected.module_input_key(candidate, self.module, [] if reads == () else reads,
+        return affected.module_input_key(tree, self.module, [] if reads == () else reads,
                                          [] if configs == () else configs, tools)
 
     def test_changes_to_a_read_file_module_or_runner_change_the_key(self) -> None:
@@ -122,6 +123,43 @@ class ModuleInputKeyTests(unittest.TestCase):
         self.commit()
         self.assertNotEqual(self.key(["data/listed/"]), direct)
 
+    def test_git_listing_keeps_carriage_returns_and_non_utf8_bytes(self) -> None:
+        path = os.fsdecode(b"data/listed/a\rb\xff")
+        self.write(path, "contents\n")
+        self.commit()
+        reads = ["data/listed/"]
+        before = self.key(reads)
+        self.assertIsInstance(before, affected.ModuleInputKey)
+        _ = (self.repo / path).rename(self.repo / path.replace("\r", "\n"))
+        self.commit()
+        after = self.key(reads)
+        self.assertIsInstance(after, affected.ModuleInputKey)
+        self.assertNotEqual(after, before)
+
+    def test_aws_guest_launcher_changes_the_key(self) -> None:
+        self.commit()
+        versions = module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141")
+        tools = module_run.ModuleToolProfile(module_run.ModuleHostKind.AWS, versions,
+                                             ("/nix/store/system", "/nix/store/tools/bin"))
+        before = self.key(profile=tools)
+        self.assertIsInstance(before, affected.ModuleInputKey)
+        self.write("scripts/aws_target/gate_box.py", "changed fonts\n")
+        self.commit()
+        after = self.key(profile=tools)
+        self.assertIsInstance(after, affected.ModuleInputKey)
+        self.assertNotEqual(after, before)
+
+    def test_config_file_override_gives_no_key_for_the_read_stem(self) -> None:
+        self.write("config/models.conf", "value=repository\n")
+        self.commit()
+        before = self.key(configs=["models"])
+        self.assertIsInstance(before, affected.ModuleInputKey)
+        override = self.config_dir.parent / "models.conf"
+        _ = override.write_text("value=pinned\n")
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(override)}):
+            self.assertIs(self.key(configs=["models"]), module_run.UnknownModuleInput.UNKNOWN)
+            self.assertIsInstance(self.key(configs=["demo"]), affected.ModuleInputKey)
+
     def test_config_fallback_and_live_override_each_change_the_key(self) -> None:
         self.commit()
         baseline = self.key(configs=["demo"])
@@ -139,6 +177,23 @@ class ModuleInputKeyTests(unittest.TestCase):
         self.commit()
         self.assertNotEqual(self.key(configs=["demo"]), live)
 
+    def test_live_config_digest_checks_the_stamp_before_reuse(self) -> None:
+        self.commit()
+        source = self.config_dir / "demo.conf"
+        _ = source.write_text("value=first\n")
+        candidate = affected.ModuleInputTree.read(self.repo, "HEAD", self.config_dir)
+        assert isinstance(candidate, affected.ModuleInputTree)
+        with mock.patch.object(conf, "read_bytes", wraps=conf.read_bytes) as read_bytes:
+            before = self.key(configs=["demo"], candidate=candidate)
+            self.assertIsInstance(before, affected.ModuleInputKey)
+            self.assertEqual(self.key(configs=["demo"], candidate=candidate), before)
+            self.assertEqual(read_bytes.call_count, 1)
+            _ = source.write_text("value=second\n")
+            after = self.key(configs=["demo"], candidate=candidate)
+            self.assertIsInstance(after, affected.ModuleInputKey)
+            self.assertNotEqual(after, before)
+            self.assertEqual(read_bytes.call_count, 2)
+
     def test_tool_versions_host_kind_and_nix_profile_change_the_key(self) -> None:
         self.commit()
         versions = module_run.ModuleToolVersions("3.13.1", "2.51.0", "1.31.0", "22.0.0", "141.0.0")
@@ -150,6 +205,8 @@ class ModuleInputKeyTests(unittest.TestCase):
                 changed = module_run.ModuleToolVersions(*(
                     "changed" if position == index else value for position, value in enumerate(versions)))
                 self.assertNotEqual(self.key(profile=replace(tools, versions=changed)), original)
+        bootstrap = replace(tools, bootstrap_python="3.12.1")
+        self.assertNotEqual(self.key(profile=bootstrap), original)
         mac = replace(tools, host=module_run.ModuleHostKind.MAC_LINUX)
         self.assertNotEqual(self.key(profile=mac), original)
         aws = replace(tools, host=module_run.ModuleHostKind.AWS, nix_profile=("/nix/store/a-system", "/nix/store/b-tools/bin"))
