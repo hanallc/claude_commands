@@ -1021,7 +1021,7 @@ The route keeps its cloud slot across retries.
 The route saves the interruption count and the next choice in the claim state before each retry.
 Resume restores both values under the same claim.
 A resume can use an unused retry after the ledger confirms the end of the previous box.
-A repeat with a new claim can reset the retry budget until the recovery fix lands.
+A new AWS assignment gets its own retry budget.
 Each retry gets a new attempt ID and passes the existing spend and attempt checks.
 The worker confirms cleanup of the previous box and reservation before the retry.
 The ledger can confirm termination after finding the instance by its launch token.
@@ -1055,6 +1055,8 @@ The queue also checks deployment and Spot quota evidence from local files.
 The worker checks the current spending caps before each fresh assigned launch.
 A wrapper that owns the placement can request settlement after status 75 or 80.
 It asks for replacement placement in the same episode.
+After a confirmed machine fault, the queue offers the next open target.
+The same AWS target can take a new assignment after the decline wait and a new availability reading.
 The wrapper preserves the status if the settlement request or replacement fails.
 When cleanup is due, the queue requests the reconcile service for an expired booking in the journal.
 The service uses the ledger directory and account settings from the assignment.

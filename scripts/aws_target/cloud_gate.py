@@ -3332,6 +3332,8 @@ def report_assigned_gate(assignment: placement.PlacementAssignment, dispatch: As
     elif settled == 'no launch':
         kind = outcome.decline_kind if isinstance(outcome, CloudDeclined) else 'temporary'
         disposition = placement.PrelaunchRefused(f'AWS gate took no run. {outcome.reason}', kind)
+    elif isinstance(outcome, CloudMachineFailure):
+        disposition = placement.AWS_GATE_MACHINE_FAILURE
     elif isinstance(settled, placement.DispatchPathPending):
         disposition = placement.AttemptDeclined(outcome.reason)
     else:

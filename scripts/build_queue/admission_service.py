@@ -7710,7 +7710,9 @@ done
         if (isinstance(retry, placement.RetryAt)
                 and (destination.provider == "scaler" or guest)
                 and isinstance(report, placement.TerminalAttemptReport)
-                and isinstance(report.outcome, placement.PrelaunchRefused)
+                and (isinstance(report.outcome, placement.PrelaunchRefused)
+                     or isinstance(report.outcome, placement.AttemptDeclined)
+                     and report.outcome == placement.AWS_GATE_MACHINE_FAILURE)
                 and not (guest and report.outcome == GUEST_SETTLED_WITHOUT_START)):
             # The decline wait closes the target first; after it, the target needs a reading taken after the decline.
             if retry.deadline > self.clock.now():
@@ -9341,6 +9343,8 @@ done
                 return False
         refusal: placement.AttemptCancelled | placement.PrelaunchRefused | gate_dispatch.NoWorkerRefusal = (
             gate_dispatch.NoWorkerRefusal())
+        machine_failure = (isinstance(report, placement.TerminalAttemptReport)
+                           and report.outcome == placement.AWS_GATE_MACHINE_FAILURE)
         if (saved.aws_refusal != "none" and isinstance(report, placement.TerminalAttemptReport)
                 and isinstance(report.outcome, placement.AttemptCancelled)):
             refusal = report.outcome
@@ -9349,11 +9353,11 @@ done
             refusal = gate_dispatch.worker_refusal(record.folders[-1])
         key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
         if (isinstance(refusal, placement.AttemptCancelled) and saved.aws_refusal == "none"
-                or isinstance(refusal, placement.PrelaunchRefused)
+                or isinstance(refusal, placement.PrelaunchRefused) and not machine_failure
                 and (isinstance(report, placement.NoTerminalReport)
                      or isinstance(report.outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
                      and report.outcome != refusal)):
-            # The worker runs main code, so its final refusal takes precedence over an old caller's retryable decline.
+            # The worker's refusal takes precedence over a generic decline from an old caller.
             report = (replace(report, outcome=refusal) if isinstance(report, placement.TerminalAttemptReport)
                       else placement.TerminalAttemptReport(refusal,
                           placement.DispatchPathPending("launch settlement is pending"), self.clock.now()))
@@ -9379,6 +9383,7 @@ done
         path = placement.DispatchPathSettled()
         if (isinstance(report, placement.TerminalAttemptReport)
                 and (isinstance(refusal, placement.AttemptCancelled) or isinstance(report.outcome, placement.AttemptCompleted)
+                     or settlement == "launch ended" and report.outcome == placement.AWS_GATE_MACHINE_FAILURE
                      or settlement == "no launch" and isinstance(report.outcome, placement.PrelaunchRefused)
                      or settlement == "no launch" and isinstance(report.outcome, placement.AttemptCancelled)
                      and isinstance(report.path, placement.DispatchPathSettled))):

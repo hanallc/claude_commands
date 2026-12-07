@@ -8313,6 +8313,124 @@ class PlacementRestartTests(unittest.TestCase):
 
 
 class AwsGateReportingTests(unittest.TestCase):
+    def test_aws_machine_failure_keeps_placement_until_a_gate_reports_a_verdict(self) -> None:
+        from scripts.aws_target import cloud_gate, gate_dispatch, ledger
+        from scripts.build_queue import first_step
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, aws_gate_request, coordinator_holder, local_candidate, placement_request,
+            read_aws_gate_evidence, scaler_launch,
+        )
+        from scripts.lib.build_steps import GATE_MACHINE_FAILURE_STATUS
+        from scripts.production import gate as gate_runner
+
+        for replacement_target in ("natedev", "claude-aws"):
+            with (self.subTest(replacement=replacement_target), PlacementFixture() as fixture,
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}),
+                  mock.patch.object(service.HostEvidenceWorker, "dispatch_pending", return_value=True)):
+                request = aws_gate_request(fixture)
+                local = replacement_target == "natedev"
+                if local:
+                    request = replace(request, route=placement_request(fixture).route,
+                        constraints=replace(request.constraints,
+                                            candidates=(*request.constraints.candidates, local_candidate(fixture))))
+                _ = read_aws_gate_evidence(fixture, request)
+                initial, = fixture.server.handle_request(request)
+                assert isinstance(initial, wire.Assignment), initial
+                assignment = initial.assignment
+                assignment_path = fixture.root / "assignment.json"
+                client.write_assignment(assignment_path, initial)
+                binding, folder = scaler_launch(fixture, request, assignment)
+                holder = coordinator_holder(assignment)
+                book = ledger.CostLedger(binding.directory)
+
+                def settle_launch() -> None:
+                    book.resolve_gate(folder.name, ledger.GateTerminated(int(fixture.clock.now()), "i-ended"))
+
+                # A failed last launch can follow other boxes that used the retry limit.
+                fault = (cloud_gate.CloudMachineFailure("The machine lost its verdict") if local else
+                         cloud_gate.CloudMachineFailure("The Spot interruption retry limit is reached", "aws_closed"))
+                if not local:
+                    cloud_gate.save(folder / "outcome.json", cloud_gate.worker_declined(fault))
+                    settle_launch()
+
+                def report_execution(report: wire.ExecutionReport) -> wire.DispatchStatus:
+                    decoded = wire.parse_request(wire.encode_request(report).encode())
+                    assert isinstance(decoded, wire.ExecutionReport), decoded
+                    reply, = fixture.server.handle_request(decoded)
+                    assert isinstance(reply, wire.DispatchStatus), reply
+                    return reply
+
+                def consume_permission(consume: wire.ConsumePermission) -> wire.FirstAuthorization:
+                    reply, = fixture.server.handle_request(consume)
+                    assert isinstance(reply, wire.FirstAuthorization), reply
+                    return reply
+
+                def request_settlement(settlement: wire.SettlementRequest) -> None:
+                    self.assertEqual(settlement.assignment, assignment)
+                    self.assertEqual(fixture.server.handle_request(settlement), [wire.Ok()])
+
+                def place_again(same_request: wire.PlacementRequest) -> None:
+                    self.assertIs(same_request, request)
+                    waiting, = fixture.server.handle_request(request)
+                    assert isinstance(waiting, wire.PlacementWait), waiting
+                    self.assertEqual((waiting.episode, waiting.since), (request.episode, request.since))
+                    key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+                    if local:
+                        self.assertIsInstance(fixture.server.assignments[key].state, placement.CurrentAssignment)
+                        settle_launch()
+                        self.assertEqual(fixture.server.handle_request(wire.SettlementRequest(assignment)), [wire.Ok()])
+                    saved = fixture.server.assignments[key]
+                    self.assertEqual(saved.state, placement.ClosedAssignment(placement.AWS_GATE_MACHINE_FAILURE.reason))
+                    self.assertEqual(gate_dispatch.GateDispatchJournal(binding.journal).read().state, "launch ended")
+                    if not local:
+                        assert isinstance(saved.retry, placement.RetryAt), saved.retry
+                        fixture.clock.advance(saved.retry.deadline - fixture.clock.now() + 1)
+                    _ = read_aws_gate_evidence(fixture, request)
+                    grant, = fixture.server.handle_request(request)
+                    assert isinstance(grant, (wire.Assignment, wire.LocalPlacementGranted)), grant
+                    self.assertEqual(grant.assignment.destination.target, replacement_target)
+                    client.write_assignment(assignment_path, grant)
+
+                verdict = 1 if local else 0
+                run = gate_runner.GateRun((gate_runner.GateJobResult("fixture", "test_ok.py", verdict, 1, ""),), 1, 2)
+                statuses: list[int] = []
+
+                def run_gate() -> subprocess.CompletedProcess[str]:
+                    grant = client.read_assignment(assignment_path)
+                    placed = grant.assignment
+                    if isinstance(grant, wire.LocalPlacementGranted):
+                        self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest(
+                            "verdict", grant.grant.reservation, verdict)), [wire.Ok()])
+                        status = verdict
+                    else:
+                        if placed == assignment:
+                            dispatch = cloud_gate.AssignedCloudGate(binding, holder)
+                            outcome = fault
+                        else:
+                            next_binding, _ = scaler_launch(fixture, request, placed)
+                            dispatch = cloud_gate.AssignedCloudGate(next_binding, coordinator_holder(placed))
+                            ledger.CostLedger(next_binding.directory).resolve_gate(
+                                placed.attempt, ledger.GateTerminated(int(fixture.clock.now()), "i-replacement"))
+                            outcome = cloud_gate.CloudCompleted(run)
+                        with (mock.patch.object(cloud_gate, "begin_assigned_gate", return_value=dispatch),
+                              mock.patch.object(cloud_gate, "run", return_value=outcome)):
+                            try:
+                                result = cloud_gate.route(fixture.root, mode=gate_runner.SuiteMode.GATE, full=True,
+                                                         module_time_limit_s=10, assignment=placed)
+                            except cloud_gate.AwsGateUnavailable as error:
+                                status = error.status
+                            else:
+                                status = int(not result.passed)
+                    statuses.append(status)
+                    return subprocess.CompletedProcess(request.constraints.command, status, "", "")
+
+                with (mock.patch.object(client, "report_execution", side_effect=report_execution),
+                      mock.patch.object(client, "request_settlement", side_effect=request_settlement),
+                      mock.patch.object(client, "consume_permission", side_effect=consume_permission)):
+                    result = first_step.run_gate_with_placement(run_gate, assignment_path, request, place_again)
+                self.assertEqual(statuses, [GATE_MACHINE_FAILURE_STATUS, verdict])
+                self.assertEqual(result.returncode, verdict)
+
     @staticmethod
     def second_scaler(fixture: PlacementFixture, first: placement.PlacementCandidate
                       ) -> placement.PlacementCandidate:
