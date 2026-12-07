@@ -153,7 +153,7 @@ async function sendSaved() {
    type(__DISPLAY_WORDS__);
    document.querySelector('#new-item-title').tabIndex = -1;
    document.querySelector('#new-item-title').focus();
-   check(dialog.open && dialog.offsetWidth === Math.min(560, innerWidth - 32), 'Screenshot dialog width');
+   check(dialog.open && dialog.offsetWidth === Math.min(700, innerWidth - 32), 'Screenshot dialog width');
   } else {
    await open();
    check(dialog.open && dialog.matches(':modal'), 'The dialog opens as a native modal.');
@@ -168,9 +168,18 @@ async function sendSaved() {
 
    const bounds = dialog.getBoundingClientRect();
    check(innerWidth === __WIDTH__, 'Firefox uses the requested viewport width.');
-   check(bounds.width === Math.min(560, innerWidth - 32), 'The dialog fits the viewport.');
+   check(bounds.width === Math.min(700, innerWidth - 32), 'The dialog fits the viewport.');
    check(Math.abs(bounds.left - (innerWidth - bounds.right)) < 1 &&
          Math.abs(bounds.top - (innerHeight - bounds.bottom)) < 1, 'The dialog is centered on both axes.');
+   const chips = [...dialog.querySelectorAll('.new-item-chip[data-kind]')];
+   const group = chips[0].parentElement.getBoundingClientRect();
+   const boxes = chips.map(chip => chip.getBoundingClientRect());
+   check(boxes[0].left === group.left && boxes.every(box => box.right <= group.right),
+         'The type icons fit and align at the left.');
+   check(boxes.every((box, index) => index === 0 || box.top !== boxes[index - 1].top ||
+         box.left - boxes[index - 1].right === 8), 'The type icons use 8 px gaps.');
+   check(innerWidth < 700 || boxes.every(box => box.top === boxes[0].top),
+         'The desktop dialog shows the type icons on one row.');
    const details = dialog.querySelector('[data-sent-details]');
    check(details.getBoundingClientRect().top > textarea.getBoundingClientRect().bottom,
          'The page details follow the words.');
@@ -727,8 +736,14 @@ OWNER_OPTIONS_PROBE = r"""
   buttons[0].click();
   if (!dialog.open) throw new Error('The owner button must open the dialog.');
   await loaded;
-  const types = [...dialog.querySelectorAll('[data-kind-label]')].map(label => label.textContent);
-  check(types.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Task,Scheduled', 'All seven types appear in order.');
+  const types = [...dialog.querySelectorAll('input[name="kind"]')];
+  check(types.map(input => input.getAttribute('aria-label')).join(',') ===
+        'Bug,Enhancement,Investigation,Proposal,Question,Scheduled,Task', 'The types are in alphabetical order.');
+  check(types.every(input => {
+   const chip = input.closest('label');
+   return chip.title === input.getAttribute('aria-label') && !chip.textContent.trim() &&
+          chip.querySelector('svg[aria-hidden="true"]');
+  }), 'Each type has an icon, a tooltip, and a matching accessible name.');
   check(dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug starts selected.');
   const inputs = () => [...recipients.querySelectorAll('input')];
   check(inputs().map(input => input.value).join() === __RECIPIENTS__.map(row => row.id).join(),
