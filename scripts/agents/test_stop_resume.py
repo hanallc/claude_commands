@@ -5291,17 +5291,24 @@ class StopResumeTests(unittest.TestCase):
     def test_result_and_retry_skip_an_unavailable_staff_authority_without_claims(self) -> None:
         identity = self.entry["session_id"]
         batch = "a" * 32
-        for command, exact in (("result", False), ("retry", False), ("retry", True)):
-            with (self.subTest(command=command, exact=exact),
-                  patch.object(staff, "initial_snapshot", side_effect=OSError("Fixture authority is unavailable.")) as initial,
-                  patch.object(staff, "local_snapshot", wraps=staff.local_snapshot) as local,
-                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
-                arguments = [command, batch, identity] if exact else [command]
-                self.assertEqual(stop_resume.main(arguments), int(exact), errors.getvalue())
-                self.assertEqual(output.getvalue(), "" if exact else "No sessions need a move.\n")
-                self.assertEqual(errors.getvalue(), f"{identity}: no matching pending move request\n" if exact else "")
-                initial.assert_not_called()
-                local.assert_not_called()
+        claims = moves.store_file().parent / "member-move-claims"
+        for claim_state in ("absent", "empty", "finished"):
+            if claim_state == "empty":
+                claims.mkdir(parents=True)
+            elif claim_state == "finished":
+                test_member = fixture_member("showrunner", name="i1716-gomez-7-finished")
+                atomic_file.write_text_atomic(claims / moves.native_row_key(test_member.id), '{"generation": 1}')
+            for command, exact in (("result", False), ("retry", False), ("retry", True)):
+                with (self.subTest(claim_state=claim_state, command=command, exact=exact),
+                      patch.object(staff, "initial_snapshot", side_effect=OSError("Fixture authority is unavailable.")) as initial,
+                      patch.object(staff, "local_snapshot", wraps=staff.local_snapshot) as local,
+                      redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                    arguments = [command, batch, identity] if exact else [command]
+                    self.assertEqual(stop_resume.main(arguments), int(exact), errors.getvalue())
+                    self.assertEqual(output.getvalue(), "" if exact else "No sessions need a move.\n")
+                    self.assertEqual(errors.getvalue(), f"{identity}: no matching pending move request\n" if exact else "")
+                    initial.assert_not_called()
+                    local.assert_not_called()
 
     def test_live_result_and_retry_use_only_the_base_staff_reads(self) -> None:
         identity = self.entry["session_id"]

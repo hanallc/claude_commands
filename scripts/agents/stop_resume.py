@@ -4485,6 +4485,7 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                 batch.target = account
                 record = staff.initial_snapshot()
                 ready: dict[str, MoveStopTarget] = {}
+                test_sessions: set[str] = set()
                 for session, row in tuple(locks.items()):
                     batch.destinations[session] = account
                     prepared = _prepare_move(row, account, record, check_presence=check_presence)
@@ -4492,6 +4493,8 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                     test_role = owner is not None and development_roles.is_test_role(owner.name)
                     if isinstance(prepared, MoveStopTarget):
                         ready[session] = prepared
+                        if test_role:
+                            test_sessions.add(session)
                         if isinstance(prepared.source, LiveMoveSource):
                             batch.source_accounts[session] = prepared.source.session.account
                     else:
@@ -4524,16 +4527,26 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                     for session in tuple(ready):
                         if not _claim_move_request(locks[session], batch, target, new=False):
                             del ready[session]
+                            test_sessions.discard(session)
                             _write_move_progress(batch, session, results[session])
                     if ready:
-                        for session in ready:
-                            _write_move_progress(batch, session, moves.MemberMoving(datetime.now(timezone.utc), account))
-                        moved = _move_now(list(ready), account, why=why, requester=requester,
-                                          cause=cause, source_accounts=source_accounts, plans=ready, locks=locks,
-                                          admitted_record=record)
-                        results.update(zip(ready, moved))
-                        for session, result in zip(ready, moved):
-                            _write_move_progress(batch, session, result)
+                        groups = (ready,)
+                        if (0 < len(test_sessions) < len(ready) and not batch.preserves_saved_request()
+                                and (isinstance(batch.intent, moves.SelectedGroupMove)
+                                     or batch.intent is moves.ExplicitMoveTarget.GROUP_ACCOUNT
+                                     and account.startswith("codex"))
+                                and not role_map.is_role_map_host()):
+                            groups = ({session: plan for session, plan in ready.items() if session not in test_sessions},
+                                      {session: plan for session, plan in ready.items() if session in test_sessions})
+                        for group in groups:
+                            for session in group:
+                                _write_move_progress(batch, session, moves.MemberMoving(datetime.now(timezone.utc), account))
+                            moved = _move_now(list(group), account, why=why, requester=requester,
+                                              cause=cause, source_accounts=source_accounts, plans=group, locks=locks,
+                                              admitted_record=record)
+                            results.update(zip(group, moved))
+                            for session, result in zip(group, moved):
+                                _write_move_progress(batch, session, result)
             break
     for session in sessions:
         identity = batch.native_sessions.get(session, session)
@@ -5015,13 +5028,15 @@ def _reconcile_move(identity: str, name: str, destination: str, request: moves.L
         return StopFailed(identity, str(error))
 
 
-def _retained_move_rows() -> tuple[StaffRow, ...]:
-    if not moves.member_move_claim_folder().is_dir():
-        return ()
+def _local_development_move_rows() -> tuple[StaffRow, ...]:
     try:
         return tuple(row for row in staff.local_snapshot().rows if development_roles.is_test_role(row.name))
     except staff.StaffUnreadable:
         return ()
+
+
+def _retained_move_rows(request_id: str) -> tuple[StaffRow, ...]:
+    return _local_development_move_rows() if moves.has_pending_member_move(request_id) else ()
 
 
 def _pending_move_command(command: str, request_id: str, native_session: str = "") -> int:
@@ -5042,8 +5057,8 @@ def _pending_move_command(command: str, request_id: str, native_session: str = "
         if isinstance(state, moves.MoveWaitingForRow) and command != "result" and isinstance(current, moves.LatestMoveRequest):
             # The retry is a user command, so it waits for the busy row in move_sessions.
             try:
-                test_request = current.generation and development_roles.is_test_role(member.name.rpartition("/")[2])
-                development_member = (next((row.id for row in _retained_move_rows() if row.current_session == identity), None)
+                test_request = bool(current.generation) and moves.is_development_move_name(member.name)
+                development_member = (next((row.id for row in _local_development_move_rows() if row.current_session == identity), None)
                                       if test_request else None)
                 state = _pending_destination(identity, destination, current, development_member=development_member)
             except (OSError, ValueError) as error:
@@ -5100,8 +5115,8 @@ def _pending_move_command(command: str, request_id: str, native_session: str = "
                 reconcile(exact.member, exact.request.target, exact)
                 return code
             if (not isinstance(exact, moves.PendingMoveRequest)
-                    or development_roles.is_test_role(exact.member.name.rpartition("/")[2])):
-                owner = next((row for row in _retained_move_rows() if row.current_session == native_session), None)
+                    or moves.is_development_move_name(exact.member.name)):
+                owner = next((row for row in _retained_move_rows(request_id) if row.current_session == native_session), None)
                 if owner is not None:
                     retained(owner)
                 if found:
@@ -5111,7 +5126,7 @@ def _pending_move_command(command: str, request_id: str, native_session: str = "
         for item in sorted(moves.pending_move_requests(), key=lambda item: item.member.name):
             if not request_id or item.request.request_id == request_id:
                 reconcile(item.member, item.request.target, item)
-        for row in _retained_move_rows():
+        for row in _retained_move_rows(request_id):
             retained(row)
         for batch_id in (request_id,) if request_id else moves.legacy_batch_ids():
             try:
