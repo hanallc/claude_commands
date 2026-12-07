@@ -10,7 +10,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from enum import StrEnum
 from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
@@ -112,6 +112,14 @@ class ForYouRow:
     def is_question_card(self) -> bool:
         return bool(self.question_href) or self.key.startswith(("question/", "list-go/"))
 
+    def request_time(self, zone: tzinfo) -> datetime | None:
+        """Read the request time. Legacy refusal times use the user's zone."""
+        if not self.created_at:
+            return None
+        if self.key.startswith("question/"):
+            moment = datetime.fromisoformat(self.created_at)
+            return moment if moment.tzinfo is not None else moment.replace(tzinfo=zone)
+        return need.request_time(self.created_at)
 
     @property
     def clear_id(self) -> str:
