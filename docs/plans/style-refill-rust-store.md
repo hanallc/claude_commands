@@ -725,8 +725,8 @@ Phase 9 must compare those behaviors before the native selector replaces them.
 | --- | --- | --- |
 | Style configuration | Effective repository and local `*.conf` files | Private `CONF_DIR`; only its reader setting changes |
 | Global rules | Every `rust/*.md` file | `STYLE_HISTORY_NATE_STYLE_DIR` selects captured files |
-| Staff rows | The staff JSON file | `STAFF_FILE` selects the captured file |
-| Staff configuration | Explicit staff configuration, when set | Existing `STAFF_CONFIG` selects the captured file |
+| Staff rows | Live staff record | Read the local authority through a read-only mount. Keep the caller's `STAFF_FILE` setting. |
+| Staff configuration | Effective `staff.conf` and its recovery commit | Read the captured configuration through the private `CONF_DIR`. |
 | Lint configuration | Global cargo-mend configuration | Existing `XDG_CONFIG_HOME` selects the captured file |
 | Git XDG configuration | The Git configuration under the original XDG root | Existing `XDG_CONFIG_HOME` selects the captured file |
 | Ripgrep configuration | Configured file and referenced ignore files | Existing `RIPGREP_CONFIG_PATH` selects captured configuration; referenced ignore paths retain hash comparison |
@@ -741,6 +741,12 @@ Phase 9 must compare those behaviors before the native selector replaces them.
 | Board | JSON from `cargo-berth board --json`, including a nonzero-status envelope | Read the board again and compare the JSON hash |
 | Revisions | Resolved named references and presence | Resolve again and report changed IDs or presence |
 | Git objects | IDs and availability | Keep the source object store; the existing reader handles missing objects |
+
+For item 1683, read the full status from each comparison.
+Keep the difference log when the status is `staff changed`.
+Count that attempt as one retry and repeat the same unit and mode.
+Exclude the attempt from the 20 comparisons.
+Stop on `differ` and report an unresolved comparison when staff changes exhaust the retry limit.
 
 Replay compares unconfigured inputs before selection.
 It reports differences and adds no refusal.

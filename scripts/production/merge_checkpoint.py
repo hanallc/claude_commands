@@ -1345,12 +1345,12 @@ def checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...], che
     has_base = bool(before_merge_tip) and git(production.checkout, "merge-base", "--is-ancestor",
                                                 checkpoint, before_merge_tip).returncode == 1
     return run_checkpoint_tests(production, paths, merge_tests, flakes, flaky_tests, log, merge_head, before_merge_tip,
-                                base_tip=before_merge_tip if has_base else "", ledger=ledger)
+                                checkpoint=checkpoint, base_tip=before_merge_tip if has_base else "", ledger=ledger)
 
 
 def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
                          merge_tests: tuple[tuple[str, ...], ...], flakes: frozenset[str], flaky_tests: frozenset[str],
-                         log: Path, merge_head: str, before_merge_tip: str, *, base_tip: str,
+                         log: Path, merge_head: str, before_merge_tip: str, *, checkpoint: str, base_tip: str,
                          ledger: ProductionDocument | None = None) -> str:
     """Append test output and undo an unpublished red checkpoint.
 
@@ -1364,7 +1364,11 @@ def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
         if not base_tip:
             raise
         main_commit = tested_main_commit(production, base_tip, merge_head)
-        raise base_red_check(production, error, log, base_tip, paths, merge_tests, main_commit) from error
+        result = base_red_check(production, error, log, base_tip, paths, merge_tests, main_commit,
+                                checkpoint=checkpoint, tested_tip=merge_head)
+        if isinstance(result, checkpoint_gate.Stop):
+            raise result from error
+        return result
     except checkpoint_gate.Stop as error:
         if isinstance(production, GateProduction):
             _ = require_tested_tip(production, merge_head)
@@ -1375,7 +1379,7 @@ def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
 
 def base_red_check(production: ProductionDocument, red: checkpoint_gate.RedCheckpointTests, log: Path,
                    base_tip: str, paths: tuple[str, ...], merge_tests: tuple[tuple[str, ...], ...],
-                   main_commit: str | None) -> checkpoint_gate.Stop:
+                   main_commit: str | None, *, checkpoint: str, tested_tip: str) -> checkpoint_gate.Stop | str:
     """Run the red commands on the base tip and classify the red.
 
     Main merges as it did in the tested tree. A main conflict leaves the red as the unit's red.
@@ -1397,6 +1401,13 @@ def base_red_check(production: ProductionDocument, red: checkpoint_gate.RedCheck
     if not split.base:
         return red
     base_labels = checkpoint_gate.red_labels(split.base)
+    if not split.unit and all(item.mac_only for item in split.base):
+        _ = require_tested_tip(production, base_tip)
+        _ = good(git(checkout, "reset", "--keep", tested_tip), "red")
+        file_mac_base_bugs(production, checkpoint, base, log, split.base)
+        detail = f"Mac-only base red on {base}"
+        checkpoint_gate.report("red", "ok", detail)
+        return detail
     print(f"merge director: {base_labels} red on base {base} without the checkpoint; "
           + f"repair the base, then run the checkpoint again; test log: {log}", flush=True)
     if split.unit:
@@ -1404,6 +1415,24 @@ def base_red_check(production: ProductionDocument, red: checkpoint_gate.RedCheck
     return checkpoint_gate.Stop("red", "held", f"{base_labels} red on base {base}; log {log}",
                                 "your checkpoint adds no red; the merge director repairs the base red "
                                 + "and runs your checkpoint again, so send nothing")
+
+
+def file_mac_base_bugs(production: ProductionDocument, checkpoint: str, base: str,
+                       log: Path, red: tuple[checkpoint_gate.RedStep, ...]) -> None:
+    from scripts.review_links import new_item
+
+    owner = production.owner if isinstance(production, Production) else owner_for(production.name)
+    for module in sorted({name for item in red for name in item.names}):
+        words = (f"Mac-only base red in {module}\n\nBase commit {base}. Test log {log}.\n"
+                 + "Mac-only base red; the merge went on (item 2429)")
+        key = f"merge-checkpoint-mac-base-red:{owner.id}:{checkpoint}:{module}"
+        try:
+            bug = new_item.file_bug(owner.id, words, request_key=key)
+        except (new_item.ServerUnavailable, staff.StaffRefused, OSError, ValueError) as error:
+            reason = " ".join(str(error).splitlines())
+            print(f"merge director: Bug filing failed for {module}. {reason}", file=sys.stderr, flush=True)
+        else:
+            print(f"merge director: {bug} for {module}", flush=True)
 
 
 def merge_main(production: ProductionDocument, *,

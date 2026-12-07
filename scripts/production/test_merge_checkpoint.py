@@ -1887,8 +1887,6 @@ raise SystemExit(1)
                             ("--review-minutes", "14"), ("--ux-check-minutes", "4"),
                             ("--ux-repair-minutes", "1")):
             self.assertEqual(review[0][review[0].index(flag) + 1], value)
-        self.assertNotIn("--simplify-findings", review[0])
-        self.assertNotIn("--simplify-minutes", review[0])
         self.assertNotIn("--note", review[0])
 
     def test_a_checkpoint_merge_adds_a_review_row_beside_an_older_row(self) -> None:

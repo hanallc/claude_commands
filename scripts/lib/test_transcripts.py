@@ -7,6 +7,7 @@ from hashlib import sha256
 import io
 import json
 from pathlib import Path
+import errno
 import os
 import subprocess
 import sys
@@ -26,6 +27,31 @@ from scripts.usage import transcript_retention
 
 
 class TranscriptTests(unittest.TestCase):
+    def test_config_dirs_keeps_aliases_and_the_configured_override(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            default = home / ".claude"
+            default.mkdir()
+            alias = home / ".claude2"
+            alias.symlink_to(default, target_is_directory=True)
+            (home / ".claude3").touch()
+            missing = home / "missing"
+            (home / ".claude4").symlink_to(missing, target_is_directory=True)
+            with mock.patch.dict(os.environ, {"HOME": str(home), "CLAUDE_CONFIG_DIR": "~/.claude2"}):
+                self.assertEqual(transcripts.config_dirs(), [default, alias])
+                os.environ["CLAUDE_CONFIG_DIR"] = "~/missing"
+                self.assertEqual(transcripts.config_dirs(), [default, alias, missing])
+
+                stat = Path.stat
+
+                def read_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+                    if path == default:
+                        raise OSError(errno.EIO, "Fixture account stat failed")
+                    return stat(path, follow_symlinks=follow_symlinks)
+
+                with mock.patch.object(Path, "stat", autospec=True, side_effect=read_stat):
+                    self.assertEqual(transcripts.config_dirs(), [alias, missing])
+
     def test_transcript_lines_reads_plain_and_compressed_files_without_temp_storage(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -76,6 +102,16 @@ class TranscriptTests(unittest.TestCase):
                     with self.assertRaises(FileNotFoundError):
                         with open_transcript(root / name):
                             self.fail("The reader opened a missing transcript.")
+
+    def test_missing_plain_transcript_with_a_looping_archive_reports_eloop(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            plain = Path(directory) / "session.jsonl"
+            archive = plain.with_suffix(".jsonl.zst")
+            archive.symlink_to(archive.name)
+            with self.assertRaises(OSError) as failure:
+                with open_transcript(plain):
+                    self.fail("The reader opened a looping archive.")
+            self.assertEqual(failure.exception.errno, errno.ELOOP)
 
     def test_plain_and_compressed_streams_keep_bytes_offsets_and_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

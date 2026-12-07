@@ -3208,7 +3208,9 @@ function laneReading(limits, machine, identity) {
 }
 function gpuLimitCell(limits, machine) {
   if (machine === "aws") return limits.aws_hana_gpu ?? {};
-  if (machine === "natedev") return limits.repositories.find(row => row.name === "hana")?.natedev.gpu ?? {};
+  if (machine === "natedev") {
+    return limits.natedev_hana_gpu ?? limits.repositories.find(row => row.name === "hana")?.natedev.gpu ?? {};
+  }
   return {limit:0};
 }
 function limitTooltipRows(key, limits) {
@@ -3307,8 +3309,13 @@ function renderBuildLimits(limits) {
         return `<td data-tip="${esc(`limit:${kind}:${key}:${row.name}`)}" data-lane-id="${esc(id)}">
           ${limitCell(cell, words, key, label, setting, saved, route)}</td>`;
       }).join("")}</tr>`;
+  const hanaGpu = {name:"hana GPU tests"};
+  const hasHana = limits.repositories.some(row => row.name === "hana");
+  const showGpu = hasHana || limits.natedev_hana_gpu || limits.aws_hana_gpu
+    || laneReading(limits, "natedev", hanaGpu.name).setting || laneReading(limits, "aws", hanaGpu.name).setting;
   const rows = limits.repositories.map(row => limitRow(row)
-    + (row.name === "hana" ? limitRow({name:"hana GPU tests"}, "gpu") : "")).join("");
+    + (row.name === "hana" ? limitRow(hanaGpu, "gpu") : "")).join("")
+    + (!hasHana && showGpu ? limitRow(hanaGpu, "gpu") : "");
   const legend = [["run", "legend_run"], ["kept", "legend_kept"], ["merge", "merge_above"]]
     .filter(([kind]) => rows.includes(`data-lane-mark="${kind}"`) || headings.includes(`lucide-${kind === "run" ? "loader-circle" : kind}"`)
       || kind === "kept" && headings.includes("build-limit-mark kept"));
@@ -3317,7 +3324,7 @@ function renderBuildLimits(limits) {
   const html = `<div class="build-limits-scroll"><table class="build-limits-table" aria-label="${esc(words.table)}">
     <thead><tr><th scope="col">${esc(words.repository)}</th>${headings}</tr></thead><tbody>${rows}</tbody></table></div>
     ${limitWaitBadge(limits.unplaced, "limit:unplaced")}
-    ${limits.history_unavailable ? `<p class="build-limit-note">${esc(words.not_available)}</p>` : ""}
+    ${limits.repositories_unavailable ? `<p class="build-limit-note">${esc(words.not_available)}</p>` : ""}
     <div class="build-limit-legend"><span>Lanes at one time · 0 is off</span>
       ${legend.map(([kind, word]) => `<span>${limitMarks(kind)}${esc(words[word])}</span>`).join("")}</div>`;
   if (lastBuildLimitsHtml === html) return;

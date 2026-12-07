@@ -51,7 +51,6 @@ from scripts.lib.transcripts import open_transcript, transcript_paths
 from scripts.message import session_records, session_send
 from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, remote, shutdown_record, worker_lifecycle
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
-from scripts.agents.codex_trust import trust_arguments
 from scripts.herdr import pane_launch
 from scripts.production import staff
 from scripts.production.staff import member_machine as member_machine
@@ -323,7 +322,8 @@ def _producer_start_request(row: StaffRow) -> ProducerFirstStart:
 def _reserve_producer_pane(request: ProducerFirstStart, kind: Literal["claude", "codex"], home: Path,
                            client: herdr.Herdr) -> PendingProducerAdmission:
     workspace = conf.read_or_repository("staff").text("producer_workspace")
-    environment = account_reader.named_account_environment(home) if kind == "claude" else {"CODEX_HOME": str(home)}
+    environment = (account_reader.named_account_environment(home) if kind == "claude"
+                   else member_launch.codex_command(codex_home=home).environment)
     prepared = herdr.prepare_agent_environment(str(request.folder), environment)
     if isinstance(prepared, nix_env.Refused):
         raise OSError(str(prepared))
@@ -473,7 +473,8 @@ def producer_adoption_launch(identity: str, pane: str, client: herdr.Herdr) -> p
             raise ValueError(daemon.sessions.reason)
         for thread in daemon.sessions:
             if thread.thread_id == identity and Path(thread.cwd).is_absolute():
-                entry = pane_record.launch("", identity, thread.cwd, {"CODEX_HOME": str(daemon.owner.home)}, ["codex"], kind="codex")
+                command = member_launch.codex_command(codex_home=daemon.owner.home)
+                entry = pane_record.launch("", identity, thread.cwd, command.environment, command.argv, kind="codex")
                 entry["config_dir"] = str(daemon.owner.home)
                 return entry
     raise ValueError("producer has no proved live native conversation")
@@ -765,7 +766,11 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             else:
                 arguments = starter.producer_arguments(request.name, settings, configuration)
                 if isinstance(member, staff.StaffRow) and isinstance(opening, PendingProducerOpening):
-                    arguments[:0] = ["resume" if kind == "codex" else "--resume", str(member.current_session)]
+                    if kind == "codex":
+                        arguments = member_launch.codex_command(arguments, operation="resume",
+                            identity=member.current_session).arguments
+                    else:
+                        arguments[:0] = ["--resume", str(member.current_session)]
                     if not isinstance(herdr.read_conversation(member.current_session, kind), herdr.StoppedConversation):
                         raise ValueError("the admitted producer conversation is not proved stopped")
             shell_setup = ":"
@@ -786,8 +791,10 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             started_at = monotonic()
             work = f"first start of producer {request.name}: {kind} start not confirmed"
             try:
+                if kind == "codex":
+                    arguments = member_launch.codex_command(arguments, trust_folder=request.folder).arguments
                 outcome = herdr.start_agent(client.session, pending.pane, kind,
-                    trust_arguments(kind, str(request.folder), arguments), herdr.NoOpeningPrompt(),
+                    arguments, herdr.NoOpeningPrompt(),
                     int(start_seconds * 1000), agent=request.name,
                     claude_pane=herdr.ClaudePaneLaunch(folder_member, pending.terminal))
             except Exception:
@@ -1680,19 +1687,21 @@ def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, ac
                  else Path(environment.get("CLAUDE_CONFIG_DIR") or _launch_home(entry).path))
         herdr.trust_claude_launch(Path(entry["cwd"]), trust)
     program = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "exec", account]
-    if kind == "codex":
-        environment["CODEX_HOME"] = environment.get("CODEX_HOME") or str(_launch_home(entry).path)
-        binary = agent_program.resolve_program(kind, environment={**os.environ, **environment})
-        program = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "exec-prepared", kind, binary]
     if kind == "claude" and configuration is None:
         configuration = models_registry.optional_launch_snapshot()
     arguments = resume_arguments(entry, configuration=configuration, mode=mode)
+    if kind == "codex":
+        command = member_launch.codex_command(arguments, trust_folder=entry["cwd"], environment=environment,
+            codex_home=environment.get("CODEX_HOME") or _launch_home(entry).path)
+        environment, arguments = command.environment, command.arguments
+        binary = agent_program.resolve_program(kind, environment={**os.environ, **environment})
+        program = [sys.executable, str(SCRIPTS / "accounts/accounts.py"), "exec-prepared", kind, binary]
     if configuration is not None:
         environment = configuration.environment(environment)
     return ["env", *(argument for key in unset for argument in ("-u", key)),
             *(f"{key}={value}" for key, value in environment.items()),
             "sh", "-c", 'cd -- "$1" && shift && exec "$@"', "resume", entry["cwd"],
-            *program, *trust_arguments(kind, entry["cwd"], arguments)]
+            *program, *arguments]
 
 
 def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch,
@@ -1721,14 +1730,16 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
         code_mode.ensure_launch(environment)
         herdr.trust_claude_launch(Path(entry["cwd"]), trust)
     else:
-        environment["CODEX_HOME"] = environment.get("CODEX_HOME") or str(_launch_home(entry).path)
+        environment = member_launch.codex_command(environment=environment,
+            codex_home=environment.get("CODEX_HOME") or _launch_home(entry).path).environment
     program = agent_program.resolve_program(kind, environment=environment)
     if kind == "claude" and configuration is None:
         configuration = models_registry.optional_launch_snapshot()
     arguments = resume_arguments(entry, configuration=configuration, mode=mode)
     if configuration is not None:
         arguments = models_registry.claude_arguments(arguments, configuration.environment(environment))
-    command = [program, *trust_arguments(kind, entry["cwd"], arguments)]
+    command = (member_launch.codex_command(arguments, program=program, trust_folder=entry["cwd"]).argv
+               if kind == "codex" else [program, *arguments])
     os.chdir(entry["cwd"])
     record = staff.initial_snapshot()
     row = record.by_member_reference(entry["session_id"])
@@ -2122,7 +2133,8 @@ def _unrecorded_codex_launch(identity: str) -> pane_record.PaneLaunch | SessionN
     with open_transcript(path) as stream, TextIOWrapper(stream, encoding="utf-8") as transcript:
         meta = herdr.json_object(cast(object, json.loads(transcript.readline())), "Codex rollout metadata")
     folder = herdr.json_text(herdr.json_object(meta.get("payload"), "Codex session metadata").get("cwd"), "Codex rollout cwd")
-    return pane_record.launch("", identity, folder, environment, [kind, *arguments], kind=kind)
+    command = member_launch.codex_command(arguments, environment=environment)
+    return pane_record.launch("", identity, folder, command.environment, command.argv, kind=kind)
 
 
 def _resume(session: str, *, why: str = "resumed by name", to: str | None = None, requester: str = "",
@@ -2359,8 +2371,9 @@ def _start_codex_resume(client: herdr.Herdr, tab: herdr.TabSession, entry: pane_
     began = monotonic()
     work = f"resume of Codex session {identity}: start not confirmed"
     try:
+        arguments = member_launch.codex_command(resume_arguments(entry), trust_folder=entry["cwd"]).arguments
         launched = herdr.launch_prepared_agent(client.session, herdr.ExistingPane(tab.pane_id, ""), prepared, "codex",
-            trust_arguments("codex", entry["cwd"], resume_arguments(entry)), herdr.NoOpeningPrompt(),
+            arguments, herdr.NoOpeningPrompt(),
             int(allowed * 1000), agent=entry["name"] or identity, client=client, configured=configured)
     except Exception:
         _record_start_spent(start_seconds, allowed, began, work)
@@ -2560,7 +2573,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         copied_from = ""
         if isinstance(selected, accounts.CodexWorkersAccount):
             target_dir, label = selected.home, selected.label
-            account_environment = {"CODEX_HOME": str(target_dir)}
+            account_environment = member_launch.codex_command(codex_home=target_dir).environment
         else:
             target_dir, label = selected.dir, selected.label
             account_environment = ({} if isinstance(implicit, pane_launch.ImplicitClaudeHome)

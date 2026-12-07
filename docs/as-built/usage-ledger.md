@@ -18,10 +18,14 @@ The [worker design](long-lived-workers.md#staff-membership-and-dispatch) defines
 The code that assigns a role records it when it assigns it, in an append-only `<state_dir>/agents.jsonl` on each machine. `state_dir()` is `USAGE_STATE_DIR` when set, else `~/.local/state/usage-model`.
 
 - A line is `{"id", "role", "at"}`, plus `"lens"` when known and `"approximate": true` for a backfilled line. `id` is a Claude session id, a Claude subagent id (`a` + 16 hex), a Codex thread id, or the 8-hex prefix of a worker's transcript uuid.
-- `Role = Literal["showrunner", "director", "impl", "test", "fix", "review", "worker", "interactive", "subagent"]`; `Lens = Literal["adversary", "contract", "craft", "ux", "rerun", "simplify"]`. The CLI refuses any other value with exit 2.
+- `Role = Literal["showrunner", "director", "impl", "test", "fix", "review", "worker", "interactive", "subagent"]`.
+  `Lens = Literal["adversary", "contract", "craft", "ux", "rerun"]`.
+  The CLI refuses any other value with exit 2.
 - `append(agent_id, role, lens, at, approximate=False)` writes under an exclusive `fcntl.flock` and starts a new line after a truncated tail.
 - `register_default(agent_id, role, at) -> bool` reads the log and appends under the same lock, only when no line already names the agent. A line names it when its id equals `agent_id`, or when its id is 8 hex characters and a prefix of `agent_id`. Concurrent deliveries write one line.
-- `assignments(path) -> RoleLog(assignments, problems)` reads the file as bytes and decodes each line inside its own handler. A malformed or undecodable line is a counted `problems` entry; the reader never raises.
+- `assignments(path) -> RoleLog(assignments, problems)` reads and decodes one line at a time.
+  It records one problem for each invalid line, including a saved row with an unknown lens.
+  For a saved row with the retired lens, it keeps the role and time and omits the lens.
 - `role_at(log, agent_id, at) -> Assignment | Unassigned` returns the latest assignment at or before `at`.
   For a full id, it merges history under `agent_id[:8]` when that prefix is a recorded 8-hex id.
   Old worker lines under that prefix still count.

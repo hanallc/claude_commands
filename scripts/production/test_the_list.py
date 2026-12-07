@@ -2981,7 +2981,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     + f"Its showrunner is show.\nRun `{launcher} list --all --latest-status` to read it. "
                     + f"Run `{launcher} update --id L{number}` to update it. "
                     + "Use any of `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, "
-                    + "`--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, "
+                    + "`--eta`, `--state`, `--next-check`, `--owner`, `--producer`, `--related-to`, `--blocked-by`, "
                     + "`--evidence`, `--add-evidence`, `--needs-me-sentence`, `--item-type`, `--description`, "
                     + "`--mark`, `--clear-mark`."))
                 self.assertEqual(showrunner, (RUNNER.id, f"dwight is the producer of item {number}: Build plan. "
@@ -3414,14 +3414,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_update_refuses_fields_outside_the_callers_scope(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
-        fields = (("--producer", BOB.id), ("--producer", "invalid producer"), ("--requested-by", "nate"))
+        fields = (("--requested-by", "nate"),)
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
             for field, *values in fields:
                 with self.subTest(field=field):
                     result, output, error = self.command("update", "--id", item.id, "--eta", "Paused", field, *values)
                     self.assertEqual((result, output), (1, ""))
                     self.assertIn("producers can update only --title, --done-when, --unit, --latest-status, "
-                                  + "--next-step, --eta, --state, --next-check, --owner, --related-to, --blocked-by, "
+                                  + "--next-step, --eta, --state, --next-check, --owner, --producer, --related-to, --blocked-by, "
                                   + "--evidence, --add-evidence, --needs-me-sentence, --item-type, --description, "
                                   + "--mark, --clear-mark.", error)
                     self.assertIn(f"Refused options: {field}", error)
@@ -3468,11 +3468,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              (1, "", "the_list: owner must name a showrunner, unit or producer staff id\n"))
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
 
-    def test_producer_scoped_update_cannot_reassign_an_item(self) -> None:
+    def test_producer_reassigns_its_own_item_and_the_new_producer_gets_a_notice(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
-        with self.assertRaisesRegex(the_list.ListError, "Refused options: --producer"):
-            _ = scoped_update(MORTY.id, item.id, {"producer": BOB.id}, source=OTHER.name, assigned_to=OTHER, schedule_edits={})
-        self.assertEqual(the_list.load(MORTY.id, item.id), item)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+            self.assertEqual(self.command("update", "--id", item.id, "--producer", BOB.id), (0, "", ""))
+        self.assertEqual(the_list.load(MORTY.id, item.id).producer, BOB.id)
+        self.assertEqual(self.notices[0][0], BOB.id)
+
+    def test_producer_scoped_update_reassigns_its_own_item(self) -> None:
+        item = self.add(changes={"producer": OTHER.id})
+        _ = scoped_update(MORTY.id, item.id, {"producer": BOB.id}, source=OTHER.name, assigned_to=OTHER, schedule_edits={})
+        self.assertEqual(the_list.load(MORTY.id, item.id).producer, BOB.id)
 
     def test_producer_scoped_update_logs_its_own_name(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
@@ -6494,10 +6500,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": BOB.current_session}):
             self.assertEqual(self.command("update", "--id", item.id, "--keeper", BOB.id, "--owner", RUNNER.id),
                              refusal)
-            status, output, errors = self.command("update", "--id", item.id, "--keeper", BOB.id, "--producer", "dwight")
-        self.assertEqual((status, output), (1, ""))
-        self.assertIn("producers can update only", errors)
-        self.assertIn("Refused options: --producer", errors)
+            self.assertEqual(self.command("update", "--id", item.id, "--keeper", BOB.id, "--producer", "dwight"),
+                             refusal)
         self.assertEqual(the_list.load(BOB.id, item.id), item)
         self.assertEqual(self.notices, [])
 
