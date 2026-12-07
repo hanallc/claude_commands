@@ -150,7 +150,7 @@ class MergeGateTypesTests(GateSuitesFixture):
             gate_config = Path(self.environment["CONF_DIR"]) / "gate.conf"
             long_line = f"{source}:1:1 - error: " + "漢" * byte_limit
             for case in ("assigned", "unknown", "test red", "long report", "wide files", "notice failure",
-                         "unusable display limit", "recorded producer"):
+                         "unusable display limit", "AWS paths", "recorded producer"):
                 with self.subTest(case=case):
                     display_limit = 2 if case == "unusable display limit" else byte_limit
                     _ = write_config_fixture(gate_config, f"nightly.type_line_bytes={display_limit}\n")
@@ -167,7 +167,12 @@ class MergeGateTypesTests(GateSuitesFixture):
                         routed_lines.append(f"{hidden_source}:1:1 - error: omitted file")
                     if case == "wide files":
                         routed_lines.append(f"{wide_source}:1:1 - error: wide path")
-                    lines = [*routed_lines, fast_line]
+                    reported_fast_line = fast_line
+                    if case == "AWS paths":
+                        remote_root = "/var/lib/gate-trial/repo"
+                        routed_lines = [f"{remote_root}/{line}" for line in routed_lines]
+                        reported_fast_line = f"{remote_root}/{fast_line}"
+                    lines = [*routed_lines, reported_fast_line]
                     if case == "unknown":
                         lines.append(unknown_line)
                     output = "\n".join([*lines, f"{len(lines)} errors, 0 warnings, 0 notes"])
@@ -220,11 +225,11 @@ class MergeGateTypesTests(GateSuitesFixture):
                         self.assertEqual(recheck, f"Run `basedpyright {source}` to see every diagnostic in these files.")
                     self.assertEqual(shown, expected)
                     self.assertEqual(second_text.splitlines()[1:], [
-                        fast_line, "Run `basedpyright scripts/fast.py` to see every diagnostic in these files."])
+                        reported_fast_line, "Run `basedpyright scripts/fast.py` to see every diagnostic in these files."])
                     self.assertIn("Fix it in your next phase.", first_text)
                     notice.assert_called_once()
                     heading = f"Sent to {expected_author.name}:"
-                    self.assertIn(heading + "\n" + "\n".join(receipt_lines), notice_text)
+                    self.assertIn(heading + "\n" + "\n".join(routed_lines[:len(receipt_lines)]), notice_text)
                     if case == "long report":
                         author_lines = notice_text[notice_text.index(heading):].splitlines()
                         self.assertEqual(author_lines, [heading, *shown[:limit - 1], "5 other diagnostic lines omitted."])
@@ -233,7 +238,7 @@ class MergeGateTypesTests(GateSuitesFixture):
                         self.assertNotIn(wide_source, notice_text)
                         self.assertIn("Sent to fast:\n" + fast_line, notice_text)
                     else:
-                        self.assertIn("Sent to fast:\n" + fast_line, notice_text)
+                        self.assertIn("Sent to fast:\n" + reported_fast_line, notice_text)
                     path, = (Path(self.environment["GATE_STATE_DIR"]) / "nightly-red").glob("*.json")
                     saved = gate.read_nightly_red(path)
                     if case not in ("unknown", "test red"):

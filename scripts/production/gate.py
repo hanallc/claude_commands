@@ -130,6 +130,7 @@ from scripts.build_queue.queue_place import (  # noqa: E402
 
 if TYPE_CHECKING:
     # Only some gate paths use these modules, so each such function imports them; tests that load gate skip the cost.
+    from scripts.build_queue import first_step
     from scripts.production import change_review, promotion
 
 DEFAULT_MAX_RUNNING_JOBS = max(1, (os.cpu_count() or 2) // 2)
@@ -226,7 +227,14 @@ class NightlyChildState(Enum):
     OWNED = auto()
 
 
+@dataclass
+class NightlyChild:
+    state: NightlyChildState = NightlyChildState.NOT_STARTED
+    placement_failure: str = ""
+
+
 _NIGHTLY_START_FD_ENV = "CLAUDE_NIGHTLY_START_FD"
+_NIGHTLY_CHILD_MESSAGE_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -3312,10 +3320,10 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         os.environ[admission_records.BUILDLOG_UNIT] = args.unit
         try:
             with admission_records.default_owner(args.unit), gate_suite_target(args, repo, target) as assigned:
-                suites = run_gate_suites(repo, module_time_limit_s=float(args.module_time_limit_s),
-                                         source="checkpoint", full=args.full, gate_job=args.gate_job, target=assigned,
-                                         daily_limit=daily_limit_scope(args.daily_limit_words),
-                                         pin=gate_pin(args.box_type_pin, args.region_pin))
+                suites = run_on_gate_target(assigned, lambda current: run_gate_suites(
+                    repo, module_time_limit_s=float(args.module_time_limit_s), source="checkpoint", full=args.full,
+                    gate_job=args.gate_job, target=current, daily_limit=daily_limit_scope(args.daily_limit_words),
+                    pin=gate_pin(args.box_type_pin, args.region_pin)))
         finally:
             if previous_unit is None:
                 _ = os.environ.pop(admission_records.BUILDLOG_UNIT, None)
@@ -4129,6 +4137,9 @@ class NightlyUnitDiagnostic:
     path: Path
 
 
+AWS_GATE_REPO_ROOT = Path("/var/lib/gate-trial/repo")
+
+
 def _nightly_diagnostic_line(line: str, limit: int) -> str:
     encoded = line.encode()
     if len(encoded) <= limit:
@@ -4171,7 +4182,8 @@ def _notify_nightly_type_authors(repo: Path, tip: str, result_id: str, type_fail
             try:
                 path = Path(filename)
                 if path.is_absolute():
-                    path = path.relative_to(repo)
+                    root = repo if path.is_relative_to(repo) else AWS_GATE_REPO_ROOT
+                    path = path.relative_to(root)
                 blame = checked_git(repo, "blame", "--porcelain", "-L", f"{number},{number}", tip, "--", str(path))
                 blamed = blame.split(" ", 1)[0]
                 if blamed not in authors:
@@ -4298,6 +4310,10 @@ def report_nightly_red(args: GateArguments, repo: Path, commit: str, tree: str, 
             print(f"Assign the fix: gate.py nightly-assigned --result {identity} --unit UNIT", flush=True)
 
 
+class NightlyTypeCheckNotRun(GateRefused):
+    """The queue could not obtain a type check result."""
+
+
 def type_check(args: GateArguments, repo: Path, target: Callable[[], GateTarget]) -> int:
     """Type check this checkout on its queue placement, and report a red as the nightly run does.
 
@@ -4306,22 +4322,26 @@ def type_check(args: GateArguments, repo: Path, target: Callable[[], GateTarget]
     from scripts.build_queue import first_step
     from scripts.production import nightly_run
     result_sent = False
+
+    def run_types(assigned: GateTarget) -> GateRun:
+        try:
+            return run_gate_suites(repo, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
+                                   full=True, gate_job=args.gate_job, target=assigned, nightly_types=True,
+                                   types_only=True)
+        except (GatePlacementIncomplete, NightlyTypeCheckNotRun):
+            raise
+        except (GateRefused, first_step.FirstStepRefused, OSError, subprocess.SubprocessError) as error:
+            print(f"Type check runner failed: {error}", flush=True)
+            return GateRun((GateJobResult("runner", "suite-run", 1, 0, str(error),
+                                          kind=GateJobKind.RUNNER_FAILURE),), 0, 0)
+
     try:
         commit = checked_git(repo, "rev-parse", "HEAD")
         tree = checked_git(repo, "rev-parse", "HEAD^{tree}")
         owner = nightly_owner(args)
         with gate_cleanup_scope() as cleanup:
             assigned = cleanup.enter_context(gate_suite_target(args, repo, target()))
-            try:
-                run = run_gate_suites(repo, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
-                                      full=True, gate_job=args.gate_job, target=assigned, nightly_types=True,
-                                      types_only=True)
-            except GatePlacementIncomplete:
-                raise
-            except (GateRefused, first_step.FirstStepRefused, OSError, subprocess.SubprocessError) as error:
-                print(f"Type check runner failed: {error}", flush=True)
-                run = GateRun((GateJobResult("runner", "suite-run", 1, 0, str(error),
-                                            kind=GateJobKind.RUNNER_FAILURE),), 0, 0)
+            run = run_on_gate_target(assigned, run_types)
         result_sent = True
         if run.passed:
             push_nightly_result(args, run, tests_due=False)
@@ -4366,7 +4386,7 @@ def _nightly_unit(args: GateArguments) -> str:
 
 
 @contextmanager
-def _stop_nightly_child_on_error(child: subprocess.Popen[bytes]) -> Generator[None]:
+def _stop_nightly_child_on_error(child: subprocess.Popen[str] | subprocess.Popen[bytes]) -> Generator[None]:
     try:
         yield
     except BaseException as error:
@@ -4378,12 +4398,54 @@ def _stop_nightly_child_on_error(child: subprocess.Popen[bytes]) -> Generator[No
         raise
 
 
+def run_nightly_child(command: Sequence[str], clone: Path, child_start: NightlyChild, *,
+                      prepared: bool) -> subprocess.CompletedProcess[str]:
+    """Record when the child takes responsibility for the result."""
+    from scripts.build_queue import first_step
+
+    child_start.state = NightlyChildState.NOT_STARTED
+    child_start.placement_failure = ""
+    child: subprocess.Popen[str] | subprocess.Popen[bytes] | None = None
+    with ExitStack() as handshake:
+        with cancellation.deferred_stops():
+            read_fd, write_fd = os.pipe()
+            _ = handshake.callback(os.close, read_fd)
+            confirm = handshake.enter_context(os.fdopen(write_fd, "wb", buffering=0))
+            os.set_blocking(read_fd, False)
+        try:
+            with ExitStack() as running:
+                with cancellation.deferred_stops():
+                    environment = {**os.environ, _NIGHTLY_START_FD_ENV: str(write_fd)}
+                    descriptors = (*copies.COMMAND_LOCKS.get(), write_fd)
+                    child = (copies.start_prepared_gate(command, cwd=clone, environment=environment,
+                                                        descriptors=descriptors, start_new_session=True)
+                             if prepared else subprocess.Popen(command, cwd=clone, env=environment,
+                                                                start_new_session=True, pass_fds=descriptors))
+                    _ = running.enter_context(_stop_nightly_child_on_error(child))
+                    child_start.state = NightlyChildState.STARTED
+                    confirm.close()
+                status = child.wait()
+        finally:
+            relinquished = (prepared and child is not None and child.returncode is not None
+                            and first_step.is_gate_placement_exit(child.returncode))
+            if child_start.state is NightlyChildState.STARTED:
+                with suppress(BlockingIOError):
+                    message = os.read(read_fd, _NIGHTLY_CHILD_MESSAGE_BYTES)
+                    if message.startswith(b"1"):
+                        if relinquished:
+                            child_start.placement_failure = message[1:].decode(errors="replace")
+                        else:
+                            child_start.state = NightlyChildState.OWNED
+    return subprocess.CompletedProcess(command, status)
+
+
 def launch_nightly(args: GateArguments) -> int:
     """Hold the tested copy until its gate process exits."""
+    from scripts.build_queue import first_step
     from scripts.production import nightly_run
-    unit = _nightly_unit(args)
-    state = NightlyChildState.NOT_STARTED
+    child_start = NightlyChild()
     status: int | None = None
+    placement_failure = ""
 
     def report_not_run(reason: BaseException) -> None:
         if not _GATE_RECEIVED_SIGTERM.get():
@@ -4393,6 +4455,13 @@ def launch_nightly(args: GateArguments) -> int:
                 _sweep_nightly_build_folders()
 
     try:
+        unit = _nightly_unit(args)
+    except KeyboardInterrupt:
+        report_not_run(GateRefused("interrupted by SIGINT"))
+        raise
+
+    try:
+        replaces = copies.replaced_runs(os.environ.pop(copies.NIGHTLY_REPLACES_ENV, "").split())
         repo = Path(args.repo).expanduser().resolve()
         with scratch.copy_lock(repo), admission_records.default_owner(unit):
             _ = nightly_git(repo, "check-ref-format", f"refs/heads/{args.merge_branch}")
@@ -4405,37 +4474,36 @@ def launch_nightly(args: GateArguments) -> int:
                     raise GateRefused(f"Nightly gate script not found: {script}")
                 command = [str(python_shim(clone)), str(script), *args.command[1:],
                            "--nightly-copy-commit", commit]
-                with ExitStack() as handshake:
-                    with cancellation.deferred_stops():
-                        read_fd, write_fd = os.pipe()
-                        _ = handshake.callback(os.close, read_fd)
-                        confirm = handshake.enter_context(os.fdopen(write_fd, "wb", buffering=0))
-                        os.set_blocking(read_fd, False)
-                    try:
-                        with ExitStack() as running:
-                            with cancellation.deferred_stops():
-                                environment = {**os.environ, _NIGHTLY_START_FD_ENV: str(write_fd)}
-                                child = subprocess.Popen(command, cwd=clone, env=environment, start_new_session=True,
-                                                         pass_fds=(*copies.COMMAND_LOCKS.get(), write_fd))
-                                _ = running.enter_context(_stop_nightly_child_on_error(child))
-                                state = NightlyChildState.STARTED
-                                confirm.close()
-                            status = child.wait()
-                    finally:
-                        if state is NightlyChildState.STARTED:
-                            with suppress(BlockingIOError):
-                                if os.read(read_fd, 1) == b"1":
-                                    state = NightlyChildState.OWNED
+                targets = gate_placement_targets(args, clone)
+
+                run = partial(run_nightly_child, command, clone, child_start, prepared=bool(targets.names))
+
+                if targets.names:
+                    with (admission_client.declared_step(admission_records.StepPlan(1, 1)),
+                          first_step.admitted_run(args.command, clone, targets=targets, replaces=replaces) as admitted):
+                        admitted.handoff(clone)
+                        result = admitted.run_gate(run)
+                        status = result.returncode
+                        if result.stderr:
+                            _ = sys.stderr.write(result.stderr)
+                        if first_step.is_gate_placement_exit(status):
+                            placement_failure = "\n".join(filter(None, (child_start.placement_failure, result.stderr)))
+                            if not placement_failure:
+                                placement_failure = f"The queue ended the nightly with status {status}"
+                else:
+                    status = run().returncode
     except (Exception, KeyboardInterrupt) as error:
         if status is None or isinstance(error, KeyboardInterrupt):
-            if state is not NightlyChildState.OWNED:
+            if child_start.state is not NightlyChildState.OWNED:
                 reason = GateRefused("interrupted by SIGINT") if isinstance(error, KeyboardInterrupt) else error
                 report_not_run(reason)
             raise
         print(f"Nightly copy cleanup failed: {error}", file=sys.stderr, flush=True)
     assert status is not None
     status = status if status >= 0 else 128 - status
-    if state is not NightlyChildState.OWNED:
+    if placement_failure:
+        report_not_run(GateRefused(placement_failure))
+    elif child_start.state is not NightlyChildState.OWNED:
         report_not_run(GateRefused(f"The nightly child exited with status {status} before it confirmed startup"))
     return status
 
@@ -4450,22 +4518,24 @@ def nightly(args: GateArguments, clone: Path) -> int:
     run: GateRun | NightlyRunState = NightlyRunState.NOT_STARTED
     result_sent = False
     owns_nightly = False
+    parent_retries = args.prepared_copy and bool(os.environ.get(_NIGHTLY_START_FD_ENV))
+    confirm: BinaryIO | None = None
     try:
         with cancellation.deferred_stops():
             if descriptor := os.environ.pop(_NIGHTLY_START_FD_ENV, ""):
-                with os.fdopen(int(descriptor), "wb", buffering=0) as confirm:
-                    _ = confirm.write(b"1")
+                confirm = os.fdopen(int(descriptor), "wb", buffering=0)
+                _ = confirm.write(b"1")
             owns_nightly = True
         tree = checked_git(clone, "rev-parse", "HEAD^{tree}")
         owner = nightly_owner(args)
         target = checked_gate_target(args)
         try:
             with gate_suite_target(args, clone, target) as assigned:
-                run = run_gate_suites(clone, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
-                                      full=True, gate_job=args.gate_job, target=assigned, nightly_types=True,
-                                      daily_limit=daily_limit_scope(args.daily_limit_words),
-                                      pin=gate_pin(args.box_type_pin, args.region_pin))
-        except GatePlacementIncomplete:
+                run = run_on_gate_target(assigned, lambda current: run_gate_suites(
+                    clone, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s, full=True,
+                    gate_job=args.gate_job, target=current, nightly_types=True,
+                    daily_limit=daily_limit_scope(args.daily_limit_words)))
+        except (GatePlacementIncomplete, NightlyTypeCheckNotRun):
             raise
         except (GateRefused, first_step.FirstStepRefused, OSError, subprocess.SubprocessError) as error:
             print(f"Nightly suite runner failed: {error}", flush=True)
@@ -4497,6 +4567,12 @@ def nightly(args: GateArguments, clone: Path) -> int:
         record_main_red(clone, run, owner_told=True)
         return 1
     except (Exception, KeyboardInterrupt) as error:
+        if isinstance(error, GatePlacementIncomplete) and parent_retries:
+            owns_nightly = False
+            if confirm is not None:
+                with suppress(OSError):
+                    _ = confirm.write(str(error).encode()[:_NIGHTLY_CHILD_MESSAGE_BYTES - 1])
+            raise
         if not result_sent and isinstance(run, GateRun) and run.passed:
             push_nightly_result(args, run)
         elif owns_nightly and not result_sent and not isinstance(run, GateRun):
@@ -4504,6 +4580,9 @@ def nightly(args: GateArguments, clone: Path) -> int:
             nightly_run.tell_not_run(args.merge_branch, args.production, nightly_run.not_run_reason(reason))
         raise
     finally:
+        if confirm is not None:
+            with suppress(OSError):
+                confirm.close()
         if owns_nightly and not _GATE_RECEIVED_SIGTERM.get():
             _sweep_nightly_build_folders()
 
@@ -4555,68 +4634,110 @@ class GateAssignmentRefused(GateRefused):
     """The gate could not verify the placement supplied by the caller."""
 
 
-DIRECT_GATE_TARGETS_ONLY = "direct gates require natedev or mac-linux"
+@dataclass(frozen=True)
+class DirectGatePlacement:
+    """The gate owns the queue request and can take replacement assignments."""
+
+    admission: first_step.FirstStepAdmission
+    check_target: Callable[[], GateTarget]
+
+
+def run_on_gate_target[T: (int, GateRun)](target: GateTarget | DirectGatePlacement, run: Callable[[GateTarget], T]) -> T:
+    if not isinstance(target, DirectGatePlacement):
+        return run(target)
+
+    outcomes: list[T | GatePlacementIncomplete] = []
+
+    def attempt() -> subprocess.CompletedProcess[str]:
+        try:
+            value = run(target.check_target())
+        except GatePlacementIncomplete as error:
+            outcomes.append(error)
+            return subprocess.CompletedProcess((), error.status, stderr=f"{error}\n")
+        outcomes.append(value)
+        return subprocess.CompletedProcess((), value if isinstance(value, int) else 0)
+
+    result = target.admission.run_gate(attempt, settlement_request_failure="Cannot request launch settlement.")
+    outcome = outcomes[-1]
+    if isinstance(outcome, GatePlacementIncomplete):
+        detail = (result.stderr or "").rstrip()
+        if not detail or detail == str(outcome):
+            raise outcome
+        message = detail if detail.startswith(f"{outcome}\n") else f"{outcome}\n{detail}"
+        raise type(outcome)(message) from outcome
+    if result.stderr:
+        _ = sys.stderr.write(result.stderr)
+    return outcome
 
 
 def gate_placement_targets(args: GateArguments, source: Path) -> placement.GateTargets:
-    """Limit direct gates to natedev and Mac Linux."""
+    """Use the queue's eligible targets for this gate."""
     from scripts.build_queue import first_step
-    from scripts.build_targets.gate_targets import home_only_reason
+    from scripts.build_targets.gate_targets import home_only_reason, is_claude_gate_source, uses_parent_reservation
 
     requested = first_step.gate_targets(args.command, source)
-    if not requested.names:
-        return requested
     flag = gate_natedev_only_flag(args.command)
+    if not requested.names:
+        if flag is None and not uses_parent_reservation(args.command) and is_claude_gate_source(source):
+            raise GateAssignmentRefused("The Claude gate has no queue targets")
+        return requested
     if flag is not None:
         reason = home_only_reason(flag)
         if "natedev" not in requested.names:
             raise GateAssignmentRefused(reason)
         return requested.restrict(("natedev",), reason)
-    targets = first_step.direct_gate_targets(requested.names)
-    if not targets:
-        raise GateAssignmentRefused(DIRECT_GATE_TARGETS_ONLY.capitalize())
-    return requested.restrict(targets, DIRECT_GATE_TARGETS_ONLY)
+    return requested
 
 
 @contextmanager
-def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> Generator[GateTarget]:
+def gate_suite_target(args: GateArguments, source: Path, target: GateTarget) -> Generator[GateTarget | DirectGatePlacement]:
     """Keep the placement for the test checkout until the suites end."""
     from scripts.build_queue import first_step
     if not isinstance(target, NoGateAssignment):
         yield target
         return
-    if args.prepared_copy:
-        yield "natedev"
-        return
     targets = gate_placement_targets(args, source)
     if not targets.names:
         yield "natedev"
         return
+    with gate_target_from_admission(args, source, targets,
+                                    first_step.admitted_run(args.command, source, targets=targets)) as assigned:
+        yield assigned
+
+
+@contextmanager
+def gate_target_from_admission(args: GateArguments, source: Path, targets: placement.GateTargets,
+                               admission: AbstractContextManager[first_step.FirstStepAdmission]
+                               ) -> Generator[GateTarget | DirectGatePlacement]:
+    from scripts.build_queue import first_step
+
     with gate_cleanup_scope() as cleanup:
         _ = cleanup.enter_context(admission_client.declared_step(admission_records.StepPlan(1, 1)))
-        admitted = cleanup.enter_context(first_step.admitted_run(args.command, source, targets=targets))
-        grant = admitted.grant
-        if not isinstance(grant, first_step.GatePlacement):
+        admitted = cleanup.enter_context(admission)
+        if not isinstance(admitted.grant, first_step.GatePlacement):
             raise GateAssignmentRefused("The queue returned no gate placement")
-        assignment = grant.grant.assignment
-        if assignment.destination.target not in targets.names:
-            raise GateAssignmentRefused("The queue returned a target outside the gate request")
         admitted.handoff(source)
         mode = SuiteMode.TARGETED if args.affected else SuiteMode.GATE
-        placed = current_gate_placement(mode, args.gate_job, source=source if args.tests_only or args.affected else None)
-        if isinstance(placed, NoGateAssignment):
-            raise GateAssignmentRefused("The queue returned no gate placement")
-        if placed != grant.grant:
-            raise GateAssignmentRefused("The gate placement changed after handoff")
-        try:
-            yield placement_target(placed)
-        except GateSettlementPending as error:
-            if isinstance(grant, first_step.OwnedGatePlacement):
-                try:
-                    admission_client.request_settlement(admission_wire.SettlementRequest(assignment))
-                except (OSError, admission_wire.AdmissionUnavailable) as settlement_error:
-                    raise type(error)(f"{error}\nCannot request launch settlement. {settlement_error}") from settlement_error
-            raise
+        checked_source = source if (args.tests_only or args.affected or args.types_only
+                                    or args.nightly_copy_commit is not None) else None
+
+        def check_target() -> GateTarget:
+            grant = admitted.grant
+            if not isinstance(grant, first_step.GatePlacement):
+                raise GateAssignmentRefused("The queue returned no gate placement")
+            if grant.grant.assignment.destination.target not in targets.names:
+                raise GateAssignmentRefused("The queue returned a target outside the gate request")
+            placed = current_gate_placement(mode, args.gate_job, source=checked_source)
+            if isinstance(placed, NoGateAssignment):
+                raise GateAssignmentRefused("The queue returned no gate placement")
+            if placed != grant.grant:
+                raise GateAssignmentRefused("The gate placement changed after handoff")
+            return placement_target(placed)
+
+        if isinstance(admitted.grant, first_step.OwnedGatePlacement):
+            yield DirectGatePlacement(admitted, check_target)
+        else:
+            yield check_target()
 
 
 def checked_gate_target(args: GateArguments) -> GateTarget:
@@ -4625,7 +4746,8 @@ def checked_gate_target(args: GateArguments) -> GateTarget:
     A mode that cannot route takes only a natedev assignment.
     Keep the local grant through the handoff and the suite run.
     """
-    source = Path(args.repo).expanduser().resolve() if args.affected or args.tests_only else None
+    source = (Path(__file__).resolve().parents[2] if args.nightly_copy_commit is not None
+              else Path(args.repo).expanduser().resolve() if args.affected or args.tests_only else None)
     placed = current_gate_placement(SuiteMode.TARGETED if args.affected else SuiteMode.GATE, args.gate_job, source=source)
     target = placement_target(placed)
     if isinstance(target, AwsGateAssignment) and not args.prepared_copy:
@@ -4824,6 +4946,42 @@ def write_gate_claim_failure(failure: admission_wire.ClaimFailure) -> None:
     write_text_atomic(path.with_name(path.name + CLAIM_FAILURE_SUFFIX), admission_wire.encode_request(failure))
 
 
+def has_type_check(run: GateRun) -> bool:
+    return any(job.kind is GateJobKind.TYPE_CHECK for job in run.jobs)
+
+
+def run_queued_nightly_types(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float,
+                             gate_job: StepJob | GateJobNotRecorded, daily_limit: DailyLimitScope) -> GateRun:
+    """Place a type check after the remote test run ends without one."""
+    from scripts.build_queue import first_step
+
+    branch = gate_job.branch if isinstance(gate_job, StepJob) else ""
+    command = ("gate.py", "--types-only", "--merge-branch", branch)
+    args = GateArguments(command=command, types_only=True, gate_job=gate_job_for_command(command))
+    targets = first_step.gate_targets(command, repo, registry_default=True)
+    tried: set[str] = set()
+
+    def run_types(assigned: GateTarget) -> GateRun:
+        run = run_gate_suites(repo, type_dirs, module_time_limit_s, full=True, target=assigned,
+                              gate_job=args.gate_job, nightly_types=True, types_only=True,
+                              daily_limit=daily_limit, place_missing_nightly_types=False)
+        if isinstance(assigned, (MacLinuxAssignment, AwsGateAssignment)):
+            tried.add(assigned.assignment.destination.target)
+        return run
+
+    while targets.names:
+        admission = first_step.admitted_run(command, repo, targets=targets, inherit_placement=False)
+        with gate_target_from_admission(args, repo, targets, admission) as assigned:
+            run = run_on_gate_target(assigned, run_types)
+        if has_type_check(run):
+            return run
+        remaining = tuple(name for name in targets.names if name not in tried)
+        if remaining == targets.names:
+            break
+        targets = targets.restrict(remaining, "the target returned no type check")
+    raise NightlyTypeCheckNotRun("No target returned a nightly type check result")
+
+
 def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                     module_time_limit_s: float = DEFAULT_MODULE_TIME_LIMIT_S, *,
                     source: Literal["tests-only", "checkpoint"] = "tests-only", full: bool = False,
@@ -4831,7 +4989,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED,
                     target: GateTarget, nightly_types: bool = False, named: Sequence[str] = (),
                     types_only: bool = False, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
-                    pin: GatePin = NO_PIN) -> GateRun:
+                    pin: GatePin = NO_PIN, place_missing_nightly_types: bool = True) -> GateRun:
     """Run the test selection on the assigned target. With types_only, run the type check and no test module.
 
     A pinned run takes only an AWS assignment, so it never runs on another machine.
@@ -4849,10 +5007,26 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         return run_suites(repo, types, module_time_limit_s, source=source, full=full,
                           mode=mode, selected=SelectedModules(paths))
 
-    def finish_remote(outcome: GateRun) -> GateRun:
-        # A box with the type tools returns its own type check; natedev runs it only when the box did not.
-        if (not type_dirs or outcome.time_limit_report
-                or any(job.kind is GateJobKind.TYPE_CHECK for job in outcome.jobs)):
+    def finish_remote(outcome: GateRun, *, local_fallback: bool = True) -> GateRun:
+        from scripts.build_queue import first_step
+        from scripts.build_targets.gate_targets import is_claude_gate_source
+
+        if not type_dirs or outcome.time_limit_report or has_type_check(outcome):
+            return outcome
+        if nightly_types and is_claude_gate_source(repo):
+            if not place_missing_nightly_types:
+                return outcome
+            try:
+                check = run_queued_nightly_types(repo, type_dirs, module_time_limit_s, gate_job, daily_limit)
+            except (GateRefused, first_step.FirstStepRefused, OSError, subprocess.SubprocessError) as error:
+                notice = f"Nightly type check did not run. {error}"
+                if not types_only and not outcome.passed:
+                    print(notice, file=sys.stderr, flush=True)
+                    return outcome
+                raise NightlyTypeCheckNotRun(notice) from error
+            combined = combine_gate_runs(outcome, check, seconds=outcome.seconds + check.seconds)
+            return replace(combined, tests_reused=outcome.tests_reused)
+        if not local_fallback:
             return outcome
         number = 1 if outcome.tests_reused or not outcome.jobs else 2
         with admission_client.declared_step(admission_records.StepPlan(number, number)):
@@ -4863,10 +5037,10 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                   _record: RecordSelection | NoGateRecord) -> GateRun:
         # The AWS box names its own record selection from the request mode.
         try:
-            # Only a type check run has the box install the type checker; other runs check types on natedev.
+            # The box installs the checker for the nightly and for a type check run.
             outcome = cloud_route().route(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
                                           selected=selection, gate_job=gate_job,
-                                          type_dirs=type_dirs if types_only else (),
+                                          type_dirs=type_dirs if types_only or nightly_types else (),
                                           assignment=assignment, daily_limit=daily_limit, pin=pin)
         except AwsGateTookNoRun as error:
             claim = placement.assigned_claim_reference(assignment)
@@ -4936,7 +5110,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             head = checked_git(repo, "rev-parse", "HEAD")[:10]
             print(f"Mac Linux guest gate passed: {modules} modules in {minutes} min {seconds} s (checkout HEAD {head})",
                   flush=True)
-        return finish_remote(outcome) if local_types else outcome
+        return finish_remote(outcome, local_fallback=local_types)
 
     def run_routed(select: Callable[[RoutedGateTree, set[str]], GateRun]) -> GateRun:
         cloud = cloud_route()
@@ -5298,9 +5472,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_gate_arguments(arguments, parser, repo_default=str(Path.cwd()))
     args.command = ("gate.py", *arguments)
     args.gate_job = gate_job_for_command(args.command)
-    args.prepared_copy = bool(handed_off and prepared and Path(prepared) == Path(args.repo).expanduser().resolve())
+    source = (Path(__file__).resolve().parents[2] if args.nightly_copy_commit is not None
+              else Path(args.repo).expanduser().resolve())
+    copy_checkout = Path(prepared) if prepared else None
+    copy_command = bool(os.environ.get("COPIES_STEP_OWNER"))
+    if (args.affected and (handed_off or copy_command) and copy_checkout is not None
+            and source != copy_checkout and source.is_relative_to(copy_checkout)):
+        with suppress(git_files.GitFilesError, OSError):
+            if git_files.locate(source).toplevel == copy_checkout:
+                source = copy_checkout
+                args.repo = str(source)
+    in_copy_checkout = source == copy_checkout
+    args.prepared_copy = handed_off and in_copy_checkout
+    in_copy_command = in_copy_checkout and copy_command
     try:
-        if args.affected and not args.prepared_copy:
+        if args.affected and not (args.prepared_copy or in_copy_command):
             try:
                 checkout = Path(args.repo).expanduser().resolve()
                 repo = Path(checked_git(checkout, "rev-parse", "--show-toplevel"))
@@ -5383,7 +5569,7 @@ def run_gate_command(args: GateArguments, target: GateTarget) -> int:
         outer_run = _affected_gate_folder(gate_suite_parent(source, CHECKOUT_TEST_RUNS)) if args.affected else nullcontext()
         with gate_cleanup_scope(outer_run) as cleanup:
             assigned = cleanup.enter_context(gate_suite_target(args, source, target))
-            return run_tests_only(args, mode, assigned)
+            return run_on_gate_target(assigned, lambda current: run_tests_only(args, mode, current))
     try:
         if args.nightly:
             if args.nightly_copy_commit is None:

@@ -78,13 +78,13 @@ LEGACY_WORKER_HOLD_REASON = "legacy crate worker"
 CLONE_STAGE = ".gate-clone"
 active_remote_leases: ContextVar[tuple[tuple[Path, str], ...]] = ContextVar("active_remote_leases", default=())
 PREPARED_GATE_FD = "BUILDLOG_PREPARED_GATE_FD"
-OUTSIDE_GATE_TARGETS_ONLY = "a gate outside the copy requires natedev or mac-linux"
+NIGHTLY_REPLACES_ENV = "BUILDLOG_NIGHTLY_REPLACES"
 # A gate reads its placement from these. The gate takes them from its own first step.
 CALLER_PLACEMENT_VARIABLES = ("BUILDLOG_PLACEMENT_FILE", "BUILDLOG_PLACEMENT_EPISODE", "BUILDLOG_PLACEMENT_SIDECAR")
 # copies.py run and a first step export these to their command. A gate that sees them routes
 # to the caller's placement, so a test module, which can run gate code, never gets them.
 CALLER_ROUTE_VARIABLES = (
-    "BUILDLOG_GATE_TARGETS", "BUILDLOG_PREPARED_COPY",
+    "BUILDLOG_GATE_TARGETS", "BUILDLOG_PREPARED_COPY", NIGHTLY_REPLACES_ENV,
     "BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE",
     *CALLER_PLACEMENT_VARIABLES,
 )
@@ -1939,7 +1939,8 @@ def _command_copy(
                 check_source = None
                 policy = CommittedSource(commit_at(repo, "HEAD"))
                 merge = NO_MERGE
-            if isinstance(job, StepJob) and (named or not uses_parent_reservation(tuple(command))):
+            if (isinstance(job, StepJob) and not first_step.nightly_launch_command(command)
+                    and (named or not uses_parent_reservation(tuple(command)))):
                 source = Path(repo).expanduser().resolve()
                 if release_source is None and (check_source is not None or named
                         or place_unnamed_gate and command_program(command) in GATE_SCRIPTS
@@ -4020,8 +4021,8 @@ def take_prepared_gate_handoff() -> bool:
         return False
 
 
-def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
-                      environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def start_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
+                        environment: dict[str, str], start_new_session: bool = False) -> subprocess.Popen[str]:
     """Bind the prepared gate token to the child process."""
     with ExitStack() as pipes:
         reader, writer = os.pipe()
@@ -4029,18 +4030,23 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
         _ = pipes.callback(os.close, writer)
         environment[PREPARED_GATE_FD] = str(reader)
 
-        def start() -> subprocess.Popen[str]:
-            child = subprocess.Popen(command, cwd=cwd, pass_fds=(*descriptors, reader), env=environment, text=True)
-            try:
-                _ = os.write(writer, f"{child.pid}\n".encode("ascii"))
-                pipes.close()
-            except BaseException:
-                child.kill()
-                _ = child.wait()
-                raise
-            return child
+        child = subprocess.Popen(command, cwd=cwd, pass_fds=(*descriptors, reader), env=environment, text=True,
+                                 start_new_session=start_new_session)
+        try:
+            _ = os.write(writer, f"{child.pid}\n".encode("ascii"))
+        except BaseException:
+            child.kill()
+            _ = child.wait()
+            raise
+        return child
 
-        return subprocess.CompletedProcess(command, wait_command_child(start))
+
+def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[int, ...],
+                      environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    def start() -> subprocess.Popen[str]:
+        return start_prepared_gate(command, cwd=cwd, descriptors=descriptors, environment=environment)
+
+    return subprocess.CompletedProcess(command, wait_command_child(start))
 
 
 def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ...]:
@@ -4060,6 +4066,7 @@ def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ..
 def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, merge: MergePolicy) -> int:
     """Run verify from a snapshot and other commands under a numbered copy lease."""
     from scripts.build_queue import first_step
+    from scripts.build_targets.gate_targets import uses_parent_reservation
 
     program = parse_command_program(command)
     if not isinstance(program, OtherCommand) and program[0] in GATE_SCRIPTS:
@@ -4073,6 +4080,10 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     owner = checked_owner(args.owner) if args.owner else caller_owner()
     source = Path(args.repo or "").expanduser().resolve()
     check_source = gate_command_source_check(command, numbered_copy=True)
+    launcher = parse_command_program(command, keep_path=True)
+    installed_gate = (check_source is not None and not isinstance(launcher, OtherCommand)
+                      and Path(launcher[0]).is_absolute())
+    nightly_launcher = first_step.nightly_launch_command(command)
     verification = verify_command(command)
     replaces = replaced_runs(args.replaces)
     if replaces and isinstance(verification, VerifyCommand):
@@ -4117,21 +4128,18 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 captured = environment["COPIES_STEP_OUTPUT"] = str(output)
         else:
             source_arguments = [part.replace("{tree}", str(source)) for part in command]
-            targets = first_step.gate_targets(source_arguments, source, args.targets)
-            if targets.names and not launches_copy_gate(command):
-                # Only the copy's own gate script takes the prepared handoff, so another gate cannot take AWS.
-                direct = first_step.direct_gate_targets(targets.names)
-                if not direct:
-                    raise CopyError(OUTSIDE_GATE_TARGETS_ONLY.capitalize())
-                targets = targets.restrict(direct, OUTSIDE_GATE_TARGETS_ONLY)
+            prepares_gate = not nightly_launcher and (installed_gate or launches_copy_gate(command))
+            targets = first_step.gate_targets(source_arguments, source, args.targets) if prepares_gate else None
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
                                                          gate_targets=targets, check_source=check_source,
-                                                         replaces=replaces, release_source=release_source))
+                                                         replaces=replaces, release_source=release_source,
+                                                         place_unnamed_gate=prepares_gate))
             tree = prepared.tree
             environment = {"PYTHONDONTWRITEBYTECODE": "1", "COPIES_STEP_OWNER": owner,
                            "BUILDLOG_PREPARED_COPY": str(tree)}
-            if args.targets and command_program(source_arguments) not in GATE_SCRIPTS:
-                # A program before gate.py hides the gate from placement, so a gate inside reads the named targets.
+            if (args.targets and not prepares_gate and not nightly_launcher
+                    and not uses_parent_reservation(tuple(source_arguments))):
+                # A gate that starts inside the command reads the caller's targets.
                 environment["BUILDLOG_GATE_TARGETS"] = args.targets
             target = tree / "target"
             locks = COMMAND_LOCKS.get()
@@ -4148,7 +4156,10 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
         def launch() -> subprocess.CompletedProcess[str]:
             child_environment = {**os.environ, **environment}
             _ = child_environment.pop(PREPARED_GATE_FD, None)
-            if not first_step.canonical_gate_command(arguments, tree):
+            _ = child_environment.pop(NIGHTLY_REPLACES_ENV, None)
+            if nightly_launcher and replaces:
+                child_environment[NIGHTLY_REPLACES_ENV] = " ".join(f"{run.pid}:{run.start_time}" for run in replaces)
+            if nightly_launcher or not (installed_gate or first_step.canonical_gate_command(arguments, tree)):
                 return launch_command(arguments, cwd=tree, pass_fds=locks, env=child_environment, text=True)
             return run_prepared_gate(arguments, cwd=tree, descriptors=locks, environment=child_environment)
 
@@ -4187,20 +4198,22 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
     if check := gate_command_source_check(expanded):
         check(source)
         command = expanded
-    targets = first_step.gate_targets(command, source, args.targets)
-
     def run() -> subprocess.CompletedProcess[str]:
         environment = {**os.environ, "BUILDLOG_PREPARED_COPY": str(source)}
         return run_prepared_gate(command, cwd=source, descriptors=tuple(args.lease_fd), environment=environment)
 
-    if not targets.names and uses_parent_reservation(tuple(command)):
+    if first_step.nightly_launch_command(command):
         result = run()
     else:
-        with (admission_client.declared_step(admission_records.StepPlan(1, 1)),
-              first_step.admitted_run(command, source, targets=targets) as admitted):
-            admitted.handoff(source)
+        targets = first_step.gate_targets(command, source, args.targets)
+        if not targets.names and uses_parent_reservation(tuple(command)):
             result = run()
-            admitted.preserve_exit_status = first_step.is_gate_placement_exit(result.returncode)
+        else:
+            with (admission_client.declared_step(admission_records.StepPlan(1, 1)),
+                  first_step.admitted_run(command, source, targets=targets) as admitted):
+                admitted.handoff(source)
+                result = run()
+                admitted.preserve_exit_status = first_step.is_gate_placement_exit(result.returncode)
     if result.stderr:
         _ = sys.stderr.write(result.stderr)
     return result.returncode if result.returncode >= 0 else 128 - result.returncode

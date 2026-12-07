@@ -1,7 +1,7 @@
 """Route gate commands through the queue assignment."""
 from __future__ import annotations
 
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import io
@@ -42,7 +42,9 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.mac_test.claim_state import WHOLE_MAC
 from scripts.production import gate, nightly_run
 from scripts.production.gate_routes import GateResultUnknown, ModuleCoverage
-from scripts.production.gate_test_support import nightly_child_checkout, nightly_child_process, write_nightly_child_fixture
+from scripts.production.gate_test_support import (
+    nightly_child_checkout, nightly_child_process, write_nightly_child_fixture, write_nightly_child_program,
+)
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -155,7 +157,10 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 source = fixture.root / 'checkout'
                 source.mkdir()
                 environment = fixture_git_environment(fixture.root)
-                environment['BUILDLOG_GATE_TARGETS'] = target
+                if '--nightly' in arguments:
+                    _ = write_config_fixture(fixture.root / 'build_targets.conf', 'enabled.mac-linux=off\n')
+                else:
+                    environment['BUILDLOG_GATE_TARGETS'] = target
                 for name in ('BUILDLOG_PLACEMENT_FILE', 'BUILDLOG_PLACEMENT_EPISODE', 'BUILDLOG_PREPARED_COPY'):
                     _ = environment.pop(name, None)
                 _ = subprocess.run(['git', 'init', '-q'], cwd=source, env=environment, check=True,
@@ -438,7 +443,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 calls: list[str] = []
                 prepared = arguments == ['--affected']
                 environment = {'BUILDLOG_GATE_TARGETS': 'natedev,mac-linux,aws'}
-                expected_targets = ('natedev', 'mac-linux')
+                expected_targets = ('natedev', 'mac-linux', 'aws')
                 if prepared:
                     environment['BUILDLOG_PREPARED_COPY'] = str(Path.cwd())
 
@@ -446,8 +451,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 def admit(command: Sequence[str], source: Path, *, targets: placement.GateTargets) -> Generator[first_step.FirstStepAdmission]:
                     self.assertEqual(list(command), ['gate.py', *arguments])
                     self.assertEqual(source, Path.cwd())
-                    self.assertEqual(targets, placement.GateTargets(expected_targets,
-                        (('aws', gate.DIRECT_GATE_TARGETS_ONLY),), caller_supplied=True))
+                    self.assertEqual(targets, caller_gate_targets(expected_targets))
                     calls.append('admit')
                     try:
                         yield inherited_admission(placed('natedev'))
@@ -461,7 +465,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
 
                 def merge(args: gate.GateArguments, target: gate.GateTarget) -> int:
                     with gate.gate_suite_target(args, Path.cwd(), target) as assigned:
-                        return run(args, gate.SuiteMode.GATE, assigned)
+                        return gate.run_on_gate_target(assigned, lambda current: run(args, gate.SuiteMode.GATE, current))
 
                 with (mock.patch.dict(os.environ, environment, clear=True),
                       mock.patch.object(copies, 'take_prepared_gate_handoff', return_value=prepared),
@@ -476,7 +480,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(scratch, 'copy_lock', return_value=nullcontext()),
                       mock.patch.object(gate, 'gate_recovery', return_value=nullcontext())):
                     self.assertEqual(gate.main(arguments), 0)
-                self.assertEqual(calls, ['run'] if prepared else ['admit', 'run', 'release'])
+                self.assertEqual(calls, ['admit', 'run', 'release'])
 
     def test_default_gate_uses_the_real_placement_request_builder(self) -> None:
         with TemporaryDirectory() as directory:
@@ -710,7 +714,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 """)
         self.assertEqual(status, 0)
 
-    def test_copied_gate_without_an_assignment_runs_locally(self) -> None:
+    def test_unassigned_copied_gate_uses_the_queue_assignment(self) -> None:
         with TemporaryDirectory() as directory:
             status = self.run_copy_fixture_gate(Path(directory), "scripts/production/gate.py", """\
                 from contextlib import nullcontext
@@ -719,19 +723,25 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 from scripts.aws_target import cloud_gate
                 from scripts.build_queue import first_step
                 from scripts.production import gate
+                from scripts.production.test_gate_default_placement import inherited_admission, placed
 
+                assignment = placed("claude-aws")
                 result = gate.GateRun((), 1, 0, tests_reused=True)
-                with (mock.patch.object(first_step, "admitted_run") as admit,
+                with (mock.patch.object(first_step, "admitted_run",
+                                        return_value=nullcontext(inherited_admission(assignment))) as admit,
+                      mock.patch.object(gate, "current_gate_placement",
+                                        side_effect=[gate.NO_GATE_ASSIGNMENT, assignment]),
                       mock.patch.object(gate.scratch, "copy_lock", return_value=nullcontext()),
                       mock.patch.object(gate, "gate_recovery", return_value=nullcontext()),
                       mock.patch.object(gate.copies, "source_owner", return_value=""),
                       mock.patch.object(gate, "run_suites", return_value=result) as local,
                       mock.patch.object(cloud_gate, "working_tree", return_value=("tree", set())),
-                      mock.patch.object(cloud_gate, "route") as aws):
+                      mock.patch.object(cloud_gate, "route", return_value=result) as aws):
                     assert gate.main(["--tests-only"]) == 0
-                admit.assert_not_called()
-                aws.assert_not_called()
-                local.assert_called_once()
+                admit.assert_called_once()
+                aws.assert_called_once()
+                assert aws.call_args.kwargs["assignment"] == assignment.assignment
+                local.assert_not_called()
                 """)
         self.assertEqual(status, 0)
 
@@ -776,34 +786,52 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     """, targets="natedev,claude-aws")
                 self.assertEqual(status, 0)
 
-    def test_a_gate_inside_a_copy_shell_requires_direct_placement(self) -> None:
+    def test_a_gate_inside_a_copy_shell_uses_its_aws_placement(self) -> None:
         with TemporaryDirectory() as directory:
-            tree = Path(directory)
-            command = ["sh", "-c", "gate.py --tests-only"]
+            tree = Path(directory).resolve()
+            environment = fixture_git_environment(tree)
+            _ = subprocess.run(["git", "init", "-q", directory], check=True, env=environment)
+            _ = commit_repository(tree, "Copy shell checkout", allow_empty=True, env=environment)
+            subdirectory = tree / "scripts"
+            subdirectory.mkdir()
+            assignment = placed("claude-aws")
 
-            def launch(arguments: Sequence[str], *, cwd: Path, pass_fds: tuple[int, ...],
-                       env: dict[str, str], text: bool) -> subprocess.CompletedProcess[str]:
-                self.assertEqual(arguments, command)
-                self.assertEqual(cwd, tree)
-                self.assertTrue(text)
-                self.assertEqual(pass_fds, ())
-                with mock.patch.dict(os.environ, env, clear=True):
-                    status = gate.main(["--tests-only", "--repo", directory])
-                return subprocess.CompletedProcess(arguments, status)
+            for flag, mode, start in (("--tests-only", gate.SuiteMode.GATE, tree),
+                                      ("--affected", gate.SuiteMode.TARGETED, tree),
+                                      ("--affected", gate.SuiteMode.TARGETED, subdirectory)):
+                with self.subTest(flag=flag, start=start):
+                    entry = [flag, "--repo", directory] if start == tree else [flag]
+                    command = ["sh", "-c", f"gate.py {flag}" if start == tree else f"cd scripts && gate.py {flag}"]
 
-            with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "aws"}, clear=True),
-                  mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                  mock.patch("scripts.copies.copies._command_copy",
-                             return_value=nullcontext(copies.DirectCommandCopy(tree))),
-                  mock.patch.object(copies, "launch_command", side_effect=launch),
-                  mock.patch.object(gate, "run_tests_only", return_value=0) as run,
-                  mock.patch.object(first_step, "admitted_run") as admit,
-                  redirect_stderr(io.StringIO()) as errors):
-                args = copies.CopyArguments(repo=directory)
-                self.assertEqual(copies.run_copy(args, command, copies.CommittedSource("HEAD"), copies.NO_MERGE), 1)
-            self.assertIn("Direct gates require natedev or mac-linux", errors.getvalue())
-            run.assert_not_called()
-            admit.assert_not_called()
+                    def launch(arguments: Sequence[str], *, cwd: Path, pass_fds: tuple[int, ...],
+                               env: dict[str, str], text: bool) -> subprocess.CompletedProcess[str]:
+                        self.assertEqual(arguments, command)
+                        self.assertEqual(cwd, tree)
+                        self.assertTrue(text)
+                        self.assertEqual(pass_fds, ())
+                        with mock.patch.dict(os.environ, env, clear=True), chdir(start):
+                            status = gate.main(entry)
+                        return subprocess.CompletedProcess(arguments, status)
+
+                    with (mock.patch.dict(os.environ, {**environment, "BUILDLOG_GATE_TARGETS": "claude-aws"}, clear=True),
+                          mock.patch.object(copies, "caller_owner", return_value="fixture"),
+                          mock.patch("scripts.copies.copies._command_copy",
+                                     return_value=nullcontext(copies.DirectCommandCopy(tree))),
+                          mock.patch.object(copies, "launch_command", side_effect=launch),
+                          mock.patch.object(gate, "_affected_gate_folder", return_value=nullcontext()),
+                          mock.patch.object(gate, "gate_suite_parent", return_value=PreparedTestRunsParent(tree)),
+                          mock.patch.object(gate, "run_tests_only", return_value=0) as run,
+                          mock.patch.object(first_step, "admitted_run",
+                                            return_value=nullcontext(inherited_admission(assignment))) as admit,
+                          mock.patch.object(gate, "current_gate_placement",
+                                            side_effect=[gate.NO_GATE_ASSIGNMENT, assignment])):
+                        args = copies.CopyArguments(repo=directory)
+                        status = copies.run_copy(args, command, copies.CommittedSource("HEAD"), copies.NO_MERGE)
+                        self.assertEqual(status, 0)
+                    admit.assert_called_once_with(("gate.py", *entry),
+                                                  tree, targets=caller_gate_targets(("claude-aws",)))
+                    self.assertEqual(Path(cast(gate.GateArguments, run.call_args.args[0]).repo), tree)
+                    self.assertEqual(run.call_args.args[-2:], (mode, gate.AwsGateAssignment(assignment.assignment)))
 
     def test_each_assignment_runs_its_route(self) -> None:
         result = gate.GateRun((), 1, 0, selection_certified=True)
@@ -820,15 +848,18 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 self.assertEqual([local.call_count, guest.call_count, aws.call_count],
                                  [int(target == name) for name in ('natedev', 'mac-linux', 'aws')])
 
-    def test_direct_gate_refuses_aws_as_its_only_target(self) -> None:
-        with (mock.patch.dict(os.environ, {'BUILDLOG_GATE_TARGETS': 'aws'}, clear=True),
-              mock.patch.object(first_step, 'admitted_run') as place,
-              mock.patch.object(gate, 'run_tests_only') as run,
-              redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(gate.main(['--tests-only']), 1)
-        self.assertIn('Direct gates require natedev or mac-linux', errors.getvalue())
-        place.assert_not_called()
-        run.assert_not_called()
+    def test_direct_gate_uses_its_aws_placement(self) -> None:
+        assignment = placed("claude-aws")
+        with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "claude-aws"}, clear=True),
+              mock.patch.object(first_step, "admitted_run",
+                                return_value=nullcontext(inherited_admission(assignment))) as admit,
+              mock.patch.object(gate, "current_gate_placement",
+                                side_effect=[gate.NO_GATE_ASSIGNMENT, assignment]),
+              mock.patch.object(gate, "run_tests_only", return_value=0) as run):
+            self.assertEqual(gate.main(["--tests-only"]), 0)
+        admit.assert_called_once_with(("gate.py", "--tests-only"), Path.cwd(),
+                                      targets=caller_gate_targets(("claude-aws",)))
+        self.assertEqual(run.call_args.args[-1], gate.AwsGateAssignment(assignment.assignment))
 
     def test_direct_gate_refuses_an_aws_assignment(self) -> None:
         with (mock.patch.dict(os.environ, clear=True),
@@ -1084,24 +1115,56 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 if target == 'aws':
                     self.assertEqual(aws.call_args.kwargs['type_dirs'], ('scripts',))
 
-    def test_only_a_type_check_run_asks_the_aws_box_for_the_type_check(self) -> None:
+    def test_aws_gate_requests_the_type_check_for_nightly_and_types_only(self) -> None:
         with TemporaryDirectory() as directory:
             repo = Path(directory)
             (repo / 'scripts').mkdir()
-            for types_only in (True, False):
-                with (self.subTest(types_only=types_only),
+            environment = fixture_git_environment(repo)
+            _ = subprocess.run(["git", "init", "-q", directory], check=True, env=environment)
+            _ = subprocess.run(["git", "-C", directory, "remote", "add", "origin",
+                                "https://example.invalid/claude_commands.git"], check=True, env=environment)
+            registry_environment = scaler_registry(repo)
+            _ = write_config_fixture(repo / "build_targets.conf", "enabled.natedev=off\n")
+            _ = write_config_fixture(repo / "mac_linux.conf", "ssh.hops=fixture-mac fixture-guest\nguest.user=fixture\n")
+            backup = placed('mac-linux')
+            test = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, '')
+            for types_only, nightly in ((True, False), (False, False), (False, True), (True, True)):
+                tests = (test,) if nightly and not types_only else ()
+                type_check = gate.GateJobResult('types', 'basedpyright', int(types_only), 0, '',
+                                                kind=gate.GateJobKind.TYPE_CHECK)
+                with (self.subTest(types_only=types_only, nightly=nightly),
+                      mock.patch.dict(os.environ, registry_environment),
                       mock.patch.object(cloud_gate, 'working_tree', return_value=('tree', set())),
                       mock.patch.object(gate, 'checked_git', return_value='fixture-commit'),
-                      mock.patch.object(conf, 'read', return_value=mock.Mock(value=mock.Mock(return_value=True))),
                       mock.patch.object(cloud_gate, 'route',
-                                        return_value=gate.GateRun((), 1, 0, selection_certified=True)) as aws,
+                                        return_value=gate.GateRun(tests, 1, 0, selection_certified=True)) as aws,
+                      mock.patch.object(first_step, 'admitted_run',
+                                        return_value=nullcontext(inherited_admission(backup))) as admit,
+                      mock.patch.object(gate, 'current_gate_placement', return_value=backup),
+                      mock.patch.object(gate, 'guest_has_type_tools', return_value=True),
+                      mock.patch.object(mac_linux, 'route', return_value=gate.GateRun((type_check,), 1, 0)) as guest,
                       mock.patch.object(gate, 'run_suites',
                                         return_value=gate.GateRun((), 1, 0, selection_certified=True)) as local):
-                    _ = gate.run_gate_suites(repo, ('scripts',), full=True, types_only=types_only,
-                                             target=gate.placement_target(placed('aws')))
-                self.assertEqual(aws.call_args.kwargs['type_dirs'], ('scripts',) if types_only else ())
-                # A box result with no type check leaves the check to natedev.
-                self.assertEqual(local.call_args.args[1], ('scripts',))
+                    result = gate.run_gate_suites(repo, ('scripts',), full=True, types_only=types_only,
+                                                  nightly_types=nightly, target=gate.placement_target(placed('aws')))
+                self.assertEqual(aws.call_args.kwargs['type_dirs'], ('scripts',) if types_only or nightly else ())
+                if nightly:
+                    local.assert_not_called()
+                    admit.assert_called_once()
+                    self.assertIn('--types-only', cast(Sequence[str], admit.call_args.args[0]))
+                    self.assertEqual(admit.call_args.args[1], repo)
+                    candidates = cast(placement.GateTargets, admit.call_args.kwargs['targets'])
+                    self.assertIn('mac-linux', candidates.names)
+                    self.assertIn(('natedev', 'off'), candidates.exclusions)
+                    self.assertFalse(admit.call_args.kwargs['inherit_placement'])
+                    guest.assert_called_once()
+                    self.assertEqual(guest.call_args.kwargs['selected'], gate.TreeSelection((), 'tree'))
+                    self.assertEqual(guest.call_args.kwargs['type_dirs'], ('scripts',))
+                    self.assertEqual(result.jobs, (*tests, type_check))
+                    self.assertEqual(result.passed, not types_only)
+                else:
+                    self.assertEqual(local.call_args.args[1], ('scripts',))
+                    admit.assert_not_called()
 
     def test_box_installs_the_requested_type_checker_with_uv(self) -> None:
         start = subprocess.run
@@ -1173,7 +1236,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 self.assertEqual(gate.type_checker_requirement(), expected)
             self.assertEqual(cast(tuple[list[str]], run.call_args.args)[0][1:], ['--version'])
 
-    def test_nightly_places_the_fetched_checkout_before_running_suites(self) -> None:
+    def test_nightly_runs_the_fetched_checkout_on_its_queue_placement(self) -> None:
         with TemporaryDirectory() as directory:
             repo = Path(directory)
             clone = repo / 'nightly'
@@ -1184,23 +1247,33 @@ class GateDefaultPlacementTests(unittest.TestCase):
                        '--nightly-copy-commit', commit)
             args = gate.GateArguments(repo=str(repo), merge_branch='main', unit='fixture', command=command,
                                       nightly_copy_commit=commit)
-            assignment = placed('mac-linux')
-            admitted = inherited_admission(assignment)
-            with (mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
-                  mock.patch.object(gate, '_sweep_nightly_build_folders'),
-                  mock.patch.object(gate, 'gate_state_dir', return_value=repo),
-                  mock.patch.object(gate, 'push_nightly_result') as publish,
-                  mock.patch.object(first_step, 'gate_targets',
-                                    return_value=placement.GateTargets(('mac-linux', 'natedev'), ())),
-                  mock.patch.object(first_step, 'admitted_run', return_value=nullcontext(admitted)) as admit,
-                  mock.patch.object(gate, 'current_gate_placement', side_effect=[gate.NO_GATE_ASSIGNMENT, assignment]),
-                  mock.patch.object(gate, 'run_gate_suites', return_value=gate.GateRun((), 0, 0, tests_reused=True)) as run):
-                self.assertEqual(gate.nightly(args, clone), 0)
-            admit.assert_called_once_with(command, clone, targets=placement.GateTargets(
-                ('mac-linux', 'natedev'), (('aws', gate.DIRECT_GATE_TARGETS_ONLY),)))
-            self.assertEqual(run.call_args.args[0], clone)
-            self.assertEqual(run.call_args.kwargs['target'], gate.MacLinuxAssignment(assignment.assignment))
-            publish.assert_called_once()
+            for names, target in ((("claude-aws",), "claude-aws"),
+                                  (("claude-aws", "natedev"), "claude-aws"),
+                                  (("claude-aws", "natedev"), "natedev"),
+                                  (("mac-linux", "natedev"), "mac-linux")):
+                assignment = placed(target)
+                admitted = inherited_admission(assignment)
+                targets = placement.GateTargets(names, ())
+                with (self.subTest(names=names, target=target),
+                      mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
+                      mock.patch.object(gate, '_sweep_nightly_build_folders'),
+                      mock.patch.object(gate, 'gate_state_dir', return_value=repo),
+                      mock.patch.object(gate, 'push_nightly_result') as publish,
+                      mock.patch.object(first_step, 'gate_targets',
+                                        return_value=targets),
+                      mock.patch.object(first_step, 'admitted_run', return_value=nullcontext(admitted)) as admit,
+                      mock.patch.object(gate, 'current_gate_placement', side_effect=[gate.NO_GATE_ASSIGNMENT, assignment]),
+                      mock.patch.object(gate, 'run_gate_suites', return_value=gate.GateRun((), 0, 0, tests_reused=True)) as run):
+                    self.assertEqual(gate.nightly(args, clone), 0)
+                    admit.assert_called_once_with(command, clone, targets=targets)
+                    self.assertEqual(run.call_args.args[0], clone)
+                    expected = {
+                        "claude-aws": gate.AwsGateAssignment(assignment.assignment),
+                        "mac-linux": gate.MacLinuxAssignment(assignment.assignment),
+                        "natedev": "natedev",
+                    }
+                    self.assertEqual(run.call_args.kwargs['target'], expected[target])
+                    publish.assert_called_once()
 
     def test_nightly_keeps_placement_status_through_cleanup(self) -> None:
         with TemporaryDirectory() as directory:
@@ -1249,6 +1322,113 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     self.assertIn(str(error), str(published))
                     self.assertEqual(publish.call_args.args[2], nightly_run.not_run_reason(published))
                     self.assertFalse((repo / 'full-required').exists())
+
+    def test_timer_nightly_hands_the_aws_placement_to_the_fetched_gate(self) -> None:
+        with TemporaryDirectory() as directory:
+            repo = Path(directory).resolve()
+            environment = fixture_git_environment(repo)
+            _ = subprocess.run(["git", "init", "-q", directory], check=True, env=environment)
+            commit = commit_repository(repo, "Nightly checkout", allow_empty=True, env=environment)
+            _ = subprocess.run(["git", "-C", directory, "update-ref", "refs/remotes/origin/main", commit],
+                               check=True, env=environment)
+            write_nightly_child_fixture(repo)
+            write_nightly_child_program(repo, dedent("""\
+                import os
+                from unittest import mock
+
+                from scripts.build_queue import first_step
+                from scripts.production.test_gate_default_placement import placed
+
+                assignment = placed("claude-aws")
+                assert os.environ["BUILDLOG_PLACEMENT_EPISODE"] == assignment.assignment.episode
+                result_path = entry.parents[2] / "nightly-result"
+                with (mock.patch.object(gate, "current_gate_placement", return_value=assignment),
+                      mock.patch.object(first_step, "admitted_run", side_effect=AssertionError("second admission")),
+                      mock.patch.object(gate, "nightly_owner", return_value="fixture"),
+                      mock.patch.object(gate, "_sweep_nightly_build_folders"),
+                      mock.patch.object(gate, "gate_state_dir", return_value=entry.parents[2]),
+                      mock.patch.object(gate, "record_main_red"),
+                      mock.patch.object(gate, "push_nightly_result",
+                                        side_effect=lambda *_: result_path.write_text("green")),
+                      mock.patch.object(gate, "run_gate_suites",
+                                        return_value=gate.GateRun((), 0, 0, tests_reused=True)) as run):
+                    assert gate.main() == 0
+                assert run.call_args.args[0] == entry.parents[2]
+                assert run.call_args.kwargs["target"] == gate.AwsGateAssignment(assignment.assignment)
+                assert not run.call_args.kwargs.get("pin", gate.NO_PIN).pinned
+                """))
+            assignment = placed("claude-aws")
+            targets = placement.GateTargets(("claude-aws",), (("natedev", "off"), ("mac-linux", "off")))
+            arguments = ["--nightly", "--merge-branch", "main", "--unit", "fixture", "--repo", directory,
+                         "--box-type", "c7a.8xlarge"]
+            with (mock.patch.object(gate, "nightly_git"), mock.patch.object(nightly_run, "tell_not_run") as not_run,
+                  mock.patch.object(gate, "_sweep_nightly_build_folders"),
+                  mock.patch.object(scratch, "copy_lock", return_value=nullcontext()),
+                  mock.patch.object(copies, "standing", return_value=nullcontext(repo)),
+                  mock.patch.object(first_step, "gate_targets", return_value=targets),
+                  mock.patch.object(first_step, "admitted_run",
+                                    return_value=nullcontext(inherited_admission(assignment))) as admit,
+                  mock.patch.dict(os.environ, {**environment, "BUILDLOG_GATE_TARGETS": "", "UNIT_DETACHED_RUN": ""},
+                                  clear=True)):
+                self.assertEqual(gate.main(arguments), 0)
+            admit.assert_called_once_with(("gate.py", *arguments), repo, targets=targets, replaces=())
+            self.assertEqual((repo / "nightly-result").read_text(), "green")
+            not_run.assert_not_called()
+
+    def test_interrupt_during_nightly_replacement_reports_once(self) -> None:
+        self.check_nightly_child_refusal(interrupt=True)
+
+    def test_nightly_notice_keeps_the_guest_settlement_reason(self) -> None:
+        self.check_nightly_child_refusal(interrupt=False)
+
+    def check_nightly_child_refusal(self, *, interrupt: bool) -> None:
+        with TemporaryDirectory() as directory:
+            repo = Path(directory).resolve()
+            environment = fixture_git_environment(repo)
+            _ = subprocess.run(["git", "init", "-q", directory], check=True, env=environment)
+            commit = commit_repository(repo, "Nightly checkout", allow_empty=True, env=environment)
+            _ = subprocess.run(["git", "-C", directory, "update-ref", "refs/remotes/origin/main", commit],
+                               check=True, env=environment)
+            write_nightly_child_fixture(repo)
+            error_type = "AwsGateTookNoRun" if interrupt else "GateSettlementPending"
+            reason = "fixture decline" if interrupt else "The fixture guest did not confirm settlement"
+            write_nightly_child_program(repo, dedent(f"""\
+                from unittest import mock
+
+                from scripts.production import nightly_run
+                from scripts.production.test_gate_default_placement import placed
+
+                with (mock.patch.object(gate, "checked_gate_target", return_value=gate.placement_target(placed("aws"))),
+                      mock.patch.object(gate, "nightly_owner", return_value="fixture"),
+                      mock.patch.object(gate, "run_gate_suites", side_effect=gate.{error_type}({reason!r})),
+                      mock.patch.object(nightly_run, "tell_not_run") as not_run,
+                      mock.patch.object(gate, "_sweep_nightly_build_folders") as sweep):
+                    status = gate.main()
+                    not_run.assert_not_called()
+                    sweep.assert_not_called()
+                    raise SystemExit(status)
+                """))
+            admitted = inherited_admission(placed("aws"))
+
+            def run_placement(run: Callable[[], subprocess.CompletedProcess[str]]) -> subprocess.CompletedProcess[str]:
+                result = run()
+                if interrupt:
+                    self.assertEqual(result.returncode, GATE_PRELAUNCH_REFUSED_STATUS)
+                    raise KeyboardInterrupt
+                return result
+
+            args = ["--nightly", "--merge-branch", "main", "--unit", "fixture", "--repo", directory]
+            with (mock.patch.dict(os.environ, environment, clear=True),
+                  mock.patch.object(gate, "nightly_git"), mock.patch.object(scratch, "copy_lock", return_value=nullcontext()),
+                  mock.patch.object(copies, "standing", return_value=nullcontext(repo)),
+                  mock.patch.object(first_step, "gate_targets", return_value=caller_gate_targets(("aws",))),
+                  mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)),
+                  mock.patch.object(admitted, "run_gate", side_effect=run_placement),
+                  mock.patch.object(nightly_run, "tell_not_run") as not_run,
+                  mock.patch.object(gate, "_sweep_nightly_build_folders") as sweep):
+                self.assertEqual(gate.main(args), 128 + signal.SIGINT if interrupt else GATE_UNSETTLED_LAUNCH_STATUS)
+            not_run.assert_called_once_with("main", "", "interrupted by SIGINT" if interrupt else reason)
+            sweep.assert_called_once()
 
     def test_prepared_guest_no_run_ends_with_79_without_replacement(self) -> None:
         self.check_prepared_guest_refusal(mac_linux.GuestNotStarted('fixture no run'), GATE_PRELAUNCH_REFUSED_STATUS)

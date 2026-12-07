@@ -11,6 +11,7 @@ from typing import cast
 import unittest
 from unittest import mock
 
+from scripts.aws_target import gate_pin
 from scripts.aws_target.config import AwsOff, cloud_gate_off_reason
 from scripts.build_hold import build_hold
 from scripts.build_hold.owning_session import NoOwningSession
@@ -25,9 +26,12 @@ from scripts.build_queue.placement_test_support import (
     local_candidate, mac_linux_candidate, placement_request, publish_candidate, register_scaler,
 )
 from scripts.copies import copies
+from scripts.production import gate
 from scripts.lib import build_folders, conf
 from scripts.lib.build_copies import CopyQueuePosition
-from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, command_job
+from scripts.lib.build_steps import (
+    CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, command_job, gate_target_kind,
+)
 from scripts.mac_test import claim_state
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -516,13 +520,39 @@ class FirstStepTests(unittest.TestCase):
                 self.assertEqual(copies.main(["gate-step", "--repo", str(source), "--", *command]), 17)
             report.assert_called_once_with(parent)
 
-    def test_direct_nightly_default_excludes_aws_when_cloud_gates_are_enabled(self) -> None:
+    def test_direct_and_nightly_gates_offer_the_enabled_targets(self) -> None:
+        for mode, natedev, expected in (("--nightly", "off", ("claude-aws",)),
+                                       ("--nightly", "on", ("claude-aws", "natedev")),
+                                       ("--tests-only", "off", ("claude-aws",))):
+            with self.subTest(mode=mode, natedev=natedev), PlacementFixture() as fixture:
+                source = gate_source(fixture, "claude_commands", enabled="off")
+                _ = register_scaler(fixture)
+                _ = write_config_fixture(fixture.root / "build_targets.conf", f"enabled.natedev={natedev}\n")
+                command = (*GATE_COMMAND[:2], mode)
+                args = gate.GateArguments(command=command)
+                with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
+                    selected = gate.gate_placement_targets(args, source)
+                excluded = dict(selected.exclusions)
+                startable = tuple(name for name in selected.names if (gate_target_kind(name) or "aws") not in excluded)
+                self.assertEqual(startable, expected)
+
+    def test_nightly_uses_the_registry_even_with_caller_targets(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
-            command = (*GATE_COMMAND[:2], "--nightly")
-            _ = write_config_fixture(fixture.root / "build_targets.conf", "enabled.claude-aws=on\n")
+            _ = register_scaler(fixture)
+            for explicit, pin in (("", ()), ("natedev", ()), ("", ("--box-type", "c7a.8xlarge"))):
+                command = (*GATE_COMMAND[:2], "--nightly", *pin)
+                with (self.subTest(explicit=explicit, pin=pin),
+                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
+                      mock.patch.object(gate_pin, "read_pin_refusal", return_value=None)):
+                    self.assertEqual(first_step.gate_targets(command, source, explicit).names,
+                                     (SCALER_TARGET_NAME, "mac-linux", "natedev"))
+
+    def test_default_gate_reports_an_unregistered_aws_target(self) -> None:
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, "claude_commands")
             with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": ""}):
-                selected = first_step.gate_targets(command, source)
+                selected = first_step.gate_targets(GATE_COMMAND, source)
             self.assertEqual(selected.names, ("mac-linux", "natedev"))
             self.assertEqual(selected.exclusions, (("aws", gate_targets.TARGET_NOT_CONFIGURED),))
 

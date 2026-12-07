@@ -84,11 +84,13 @@ The gate reads the target from the bounded assignment file at `BUILDLOG_PLACEMEN
 The assignment must match the gate's placement episode and submitting process.
 The queue must confirm that the saved attempt is current.
 The gate checks a supplied assignment at startup.
-For `--tests-only` and `--affected`, the assignment source key must match the resolved `--repo` checkout.
+The assignment source key must match the test checkout for `--tests-only`, `--affected` and the nightly.
 Without a supplied assignment, a direct gate asks `first_step.admitted_run` to place the test checkout.
-The queue offers natedev and the Mac Linux guest for eligible direct gates.
+The queue offers all targets that are on and can run the gate, including AWS.
+A gate inside `copies.py run -- sh -c ...` uses the numbered copy and requests its own placement.
+This includes `--affected`, which selects and runs the affected tests in that copy.
 A direct integrate job asks after it creates the merge tree.
-The nightly gate asks after it prepares the fetched checkout.
+The nightly asks after it prepares the fetched checkout.
 The gate keeps merge writes, validation, push, promotion and nightly publication on natedev.
 The local runner keeps the queue grant until the suites end.
 The suites publish progress to the sidecar from the granted request.
@@ -99,7 +101,8 @@ Copy wrappers apply this rule before target overrides.
 Named module results supply no pass certificate.
 If the gate cannot verify a supplied assignment, it reports the reason and starts no runner.
 An assignment to `natedev` runs the gate on natedev.
-A prepared gate with an AWS assignment runs the tests in AWS.
+A gate that receives a verified AWS assignment runs the tests on AWS.
+`copies.py run` passes the assignment to the copy's gate script or an installed production gate script.
 The AWS route reports the result or refusal to the queue.
 An assignment to `mac-linux` runs the whole test selection in the Mac Linux guest when `enabled.mac-linux=on`.
 The guest streams the suite report while the gate runs.
@@ -112,7 +115,7 @@ The report includes the time-limit details when the gate reaches its time limit.
 On success, the report includes the pass summary.
 The structured result determines the verdict, and its report can repeat streamed lines.
 The nightly gate uses the guest for type checks when it finds `basedpyright` and `uv` there.
-If the guest lacks either tool, the nightly gate runs its type checks on natedev.
+If the guest lacks either tool, the nightly gate uses the local type check when its lane is on.
 For a targeted run, natedev selects the affected modules once, prints the `affected:` line, and sends that module list to the guest.
 The guest runs only the listed modules and does no selection. natedev refuses a guest result with a different module list.
 If natedev cannot select the modules (`GraphError`), it refuses the gate and the guest does not start.
@@ -155,11 +158,15 @@ In merge mode, it undoes the merge and reports the rollback.
 Status 79 identifies a refusal before tests started.
 Status 80 identifies a run with no verdict or a launch that still needs settlement.
 A completed AWS run with open settlement keeps its verdict and prints one warning on standard error.
-A direct gate or `copies.py gate-step` uses one placement.
+A direct gate uses the same placement retry as `copies.py run`.
+When the queue permits a retry, it keeps the original queue request and can assign another target.
+`copies.py gate-step` uses one placement.
 `copies.py run` and `copies.py gate-step` preserve status 79 or 80 if cleanup fails.
 They report the cleanup error on standard error.
 Checkpoint and bump treat these statuses as blocked.
 A nightly gate reports the refusal to its production owner and records no red test result.
+The nightly uses the same prepared handoff and queue retry as `copies.py run`.
+It reports a placement refusal if the queue ends the run.
 When `copies.py run` owns placement, it reports the claim failure to the queue on status 79.
 The queue checks that the gate process ended before accepting a no-run report after launch permission was used.
 An attempt can still require guest proof before the queue releases it.
@@ -824,6 +831,11 @@ Types, admission, isolated reruns, and later checks on the merge keep their exis
 
 **Nightly.** `gate.py --nightly --merge-branch B [--production <showrunner name>] [--checkout DIR]` fetches `origin/B`.
 It uses the production's standing checkout through `copies.standing(owner, repo, copies.CommittedSource(commit))`.
+It requests placement for the fetched checkout and uses the registry's default targets.
+The nightly ignores caller target lists and AWS box and region pins.
+`copies.py run` and `copies.py gate-step` launch the nightly without reserving a gate target.
+`copies.py run --replace` forwards the waiting run IDs to the fetched checkout's queue request.
+The nightly stays in the queue when no eligible target can start it.
 It runs all test modules and basedpyright over `NIGHTLY_TYPE_DIRS`, which names `scripts` and includes hooks.
 The 03:00 timer calls this path.
 Each green exit sends `nightly.result`.
@@ -858,6 +870,7 @@ Every red nightly waits for the result lock before it saves its result.
 It then notifies the production owner through the existing messaging path.
 `nightly_owner` selects the owner for both the standing checkout and the notice.
 The gate sends each author unit its own type diagnostics.
+The gate maps absolute AWS checkout paths to the local test checkout before it runs Git blame.
 Git blame identifies the commit for each diagnostic on the tested tree.
 The gate checks for a `fast-track(<unit>)` subject first.
 For other commits, it uses the earliest checkpoint receipt whose merge added the commit.
@@ -877,14 +890,16 @@ The copy owner is the configured `owner.nightly`.
 `gate.py --types-only` runs basedpyright over `NIGHTLY_TYPE_DIRS` and starts no test module.
 The job name is the test nightly job.
 The Mac Linux guest runs the type check itself when it has `basedpyright` and `uv`.
-On AWS, only a types-only request names `type_dirs` and `type_checker`, which is natedev's `basedpyright --version` as a pip requirement.
+An AWS nightly or types-only request names `type_dirs` and `type_checker`.
+The checker requirement comes from natedev's `basedpyright --version`.
 The box installs that version with `uv pip install --no-deps` into `type-checker` under the gate state folder and logs the install seconds.
 The wheel's own `node` cannot start on the NixOS box, so a launcher in that folder runs basedpyright with the box `node`.
 The launcher gives `node` the `type_checker_heap_mib` heap limit from `gate.conf`.
 A box with no `node` or `sh` installs nothing.
 The AWS result check accepts one type check job only when the request names `type_dirs`.
-Other AWS gate runs check types on natedev, as before.
-When an AWS box returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the box result.
+If a remote runner returns no nightly type check, the gate queues a types-only run for the same checkout.
+The type check uses the registry defaults and keeps the completed test results.
+The nightly reports an unavailable type check as a run without a verdict.
 The Mac Linux guest refuses the run when it cannot install the type checker, for example when `type_checker_heap_mib` is not usable.
 A green run sends `nightly.result`, with the tests shown as `not part of this check`.
 A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.

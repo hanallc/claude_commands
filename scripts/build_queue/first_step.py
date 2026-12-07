@@ -88,6 +88,9 @@ class InheritedGatePlacement:
 GatePlacement = OwnedGatePlacement | InheritedGatePlacement
 
 
+SETTLEMENT_BLOCKED = 'Gate placement blocked during launch settlement.'
+
+
 def is_gate_placement_exit(status: int) -> bool:
     return status in (GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS)
 
@@ -148,10 +151,12 @@ class FirstStepAdmission:
         client.write_assignment(self.assignment_file, self.grant.grant)
         self._hand_gate(self.grant)
 
-    def run_gate(self, run: Callable[[], subprocess.CompletedProcess[str]]) -> subprocess.CompletedProcess[str]:
+    def run_gate(self, run: Callable[[], subprocess.CompletedProcess[str]], *,
+                 settlement_request_failure: str = SETTLEMENT_BLOCKED) -> subprocess.CompletedProcess[str]:
         """Run the gate and retry only when the queue permits a new attempt."""
         grant = self.grant
-        result = (run_gate_with_placement(run, self.assignment_file, grant.request, self.place_again)
+        result = (run_gate_with_placement(run, self.assignment_file, grant.request, self.place_again,
+                                          settlement_request_failure=settlement_request_failure)
                   if isinstance(grant, OwnedGatePlacement) else run())
         self.preserve_exit_status = is_gate_placement_exit(result.returncode)
         return result
@@ -265,6 +270,7 @@ def run_gate_with_placement(
     assignment_file: Path,
     request: wire.PlacementRequest,
     place_again: Callable[[wire.PlacementRequest], None],
+    *, settlement_request_failure: str = SETTLEMENT_BLOCKED,
 ) -> subprocess.CompletedProcess[str]:
     """Retry a gate within the scope that owns its original placement request.
 
@@ -274,6 +280,7 @@ def run_gate_with_placement(
         result = run()
         if not is_gate_placement_exit(result.returncode):
             return result
+        settlement_failure = SETTLEMENT_BLOCKED
         try:
             previous = read_assignment(assignment_file).assignment
             if not assignment_matches_request(previous, request):
@@ -310,7 +317,9 @@ def run_gate_with_placement(
                 retry_notice = (f'placement: retry — {destination.host} ({destination.target}) {reason}. '
                                 + 'Received a replacement assignment.')
             else:
+                settlement_failure = settlement_request_failure
                 client.request_settlement(wire.SettlementRequest(previous))
+                settlement_failure = SETTLEMENT_BLOCKED
                 if mac_linux:
                     return result
                 waiting_for_settlement = True
@@ -325,7 +334,7 @@ def run_gate_with_placement(
                 print(retry_notice, flush=True)
         except Exception as error:
             if result.returncode == GATE_UNSETTLED_LAUNCH_STATUS:
-                detail = f'Gate placement blocked during launch settlement. {error}\n'
+                detail = f'{settlement_failure} {error}\n'
                 stderr = f'{result.stderr.rstrip()}\n{detail}' if result.stderr else detail
                 return subprocess.CompletedProcess(request.constraints.command, result.returncode, result.stdout, stderr)
             if not isinstance(error, (OSError, ValueError, wire.AdmissionUnavailable, FirstStepRefused)):
@@ -366,11 +375,6 @@ def canonical_gate_command(command: Sequence[str], source: Path) -> bool:
     return path == canonical and path.resolve() == canonical
 
 
-def direct_gate_targets(targets: tuple[str, ...]) -> tuple[str, ...]:
-    """Keep the targets that a gate without the prepared handoff can take: natedev and Mac Linux."""
-    return tuple(name for name in targets if name in ("natedev", "mac-linux"))
-
-
 def gate_module_mode_error(*, has_modules: bool, tests_only: bool, affected: bool) -> str:
     """Return the error for named modules in an incompatible gate mode."""
     if has_modules and not (tests_only or affected):
@@ -378,9 +382,21 @@ def gate_module_mode_error(*, has_modules: bool, tests_only: bool, affected: boo
     return ""
 
 
-def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> placement.GateTargets:
+def nightly_launch_command(command: Sequence[str]) -> bool:
+    """A nightly launcher fetches its test checkout before it requests placement."""
+    program = parse_command_program(command)
+    if isinstance(program, OtherCommand) or program[0] not in GATE_SCRIPTS:
+        return False
+    arguments = program[1]
+    return '--nightly' in arguments and not any(word == '--nightly-copy-commit'
+        or word.startswith('--nightly-copy-commit=') for word in arguments)
+
+
+def gate_targets(command: Sequence[str], source: Path, requested: str = "", *,
+                 registry_default: bool = False) -> placement.GateTargets:
     """Read the caller's gate targets or the source repository's default."""
-    if command_program(command) not in GATE_SCRIPTS:
+    program = parse_command_program(command)
+    if isinstance(program, OtherCommand) or program[0] not in GATE_SCRIPTS:
         return placement.GateTargets((), ())
     from scripts.build_targets.gate_targets import (
         NoEnabledTarget, caller_gate_targets, eligible_gate_targets, uses_parent_reservation,
@@ -389,19 +405,20 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> p
     arguments = tuple(command)
     if uses_parent_reservation(arguments):
         return placement.GateTargets((), ())
-    pin = _gate_pin_module().command_pin(arguments)
-    names = requested or os.environ.get('BUILDLOG_GATE_TARGETS', '')
+    registry_default = registry_default or '--nightly' in program[1]
+    pin = None if registry_default else _gate_pin_module().command_pin(arguments)
+    names = '' if registry_default else requested or os.environ.get('BUILDLOG_GATE_TARGETS', '')
     if names:
         selected = caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
     else:
         try:
-            eligible = eligible_gate_targets(source, arguments, keep_closed=not pin.pinned)
+            eligible = eligible_gate_targets(source, arguments, keep_closed=pin is None or not pin.pinned)
         except conf.Unusable as error:
             raise FirstStepRefused(str(error)) from error
         if isinstance(eligible, NoEnabledTarget):
             raise FirstStepRefused(eligible.reason)
         selected = eligible
-    return selected if not pin.pinned else pinned_gate_targets(selected, pin)
+    return selected if pin is None or not pin.pinned else pinned_gate_targets(selected, pin)
 
 
 def pinned_gate_targets(selected: placement.GateTargets, pin: RunPin) -> placement.GateTargets:
@@ -540,6 +557,7 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
 def admitted_run(command: Sequence[str], source: Path, *,
                  targets: placement.GateTargets | tuple[str, ...] | None = None,
                  place_unnamed_gate: bool = True,
+                 inherit_placement: bool = True,
                  replaces: tuple[wire.RunIdentity, ...] = ()) -> Generator[FirstStepAdmission]:
     """Admit the first step before any caller takes or prepares a copy.
 
@@ -554,7 +572,8 @@ def admitted_run(command: Sequence[str], source: Path, *,
         raise FirstStepRefused('named gate targets require a gate command')
     if gate and not PROC_ROOT.is_dir():
         raise FirstStepRefused('gate.py runs only on Linux; this host has no /proc')
-    inherited = os.environ.get('BUILDLOG_PLACEMENT_FILE') if gate else None
+    inherited = (os.environ.get('BUILDLOG_PLACEMENT_FILE')
+                 if gate and inherit_placement and not nightly_launch_command(command) else None)
     if inherited is not None:
         try:
             file = Path(inherited)
