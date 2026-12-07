@@ -21,6 +21,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TextIO, cast, final, override
 from unittest.mock import patch
+from uuid import uuid4
 
 from scripts.lib import land_main, live_settings, main_push_lock, models_registry, names, registry_rows, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
@@ -299,6 +300,73 @@ merge_branch.claude.model=opus:high
                                         environment, self.repo)
                     self.assertEqual((result.returncode, result.stderr), (0, ""))
                     self.assertEqual(result.stdout.strip(), tier)
+
+    def test_pilot_commit_keeps_pending_rows_and_checks_the_retirement_revision(self) -> None:
+        name = f"i1716-{uuid4().hex}-9-pilot"
+        parent_id, control_id = staff.StaffId(str(uuid4())), staff.StaffId(str(uuid4()))
+        parent = staff.StaffRow(parent_id, "showrunner", name + "-parent", staff.STAFF_ROOT,
+                                current_session=parent_id)
+        control = staff.StaffRow(control_id, "unit", "fixture-control", staff.ReportsTo(parent_id),
+                                 current_session=control_id)
+        record = staff.StaffSnapshot((parent, control))
+        owner = models_registry.prospective_unit_owner(name, parent_id, uuid4().hex, record)
+        pilot = models_registry.parse_role_profile("codex:astra:xhigh")
+        path = write_registry(self.repo / "config/models.conf", {
+            "roles": {"unit": "claude:opus:high", "showrunner": "claude:opus:high"},
+        })
+        self.seed()
+        original = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = write_registry(path, {"roles": {"showrunner": "claude:sonnet:high"}}, update=True)
+        _ = self.git("commit", "-qam", "Change the showrunner default")
+        peer = self.git("rev-parse", "HEAD").stdout.strip()
+        _ = self.git("reset", "--hard", original)
+        local = path.read_text()
+        draft = registry_text({"roles": {"designer": "codex:gpt-test:medium"}}, base_text=local)
+        environment = {**self.environment, "CONF_DIR": str(path.parent), "XDG_STATE_HOME": str(self.root / "state"),
+                       "MODELS_CONFIG_PUBLISH": "1", "MODELS_CONFIG_TIER_ONLY": "1"}
+        with patch.dict(os.environ, environment, clear=True), patch.object(models_registry, "DEFAULT_PATH", path):
+            with patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "later"}):
+                pending = models_registry.save_registry(path, local, draft, "Save an unrelated draft")
+            self.assertEqual(pending.publication, models_registry.RegistryPublication.DEFERRED)
+            snapshot = models_registry.preview_snapshot()
+            control_owner = models_registry.resolve_profile_owner("unit", control.id, record)
+            control_before = models_registry.resolve_owned_profile(control_owner, snapshot)
+            edit = models_registry.prepare_profile_edit("unit", owner, "", snapshot, pilot)
+            _ = self.git("push", "-q", "origin", f"{peer}:main")
+            saved = models_registry.apply_pilot_profile_edit(edit, lambda: owner)
+            self.assertEqual(saved.publication, models_registry.RegistryPublication.SHARED, saved.detail)
+            tip = self.git("--git-dir", str(self.remote), "rev-parse", "main").stdout.strip()
+            self.assertEqual(saved.commit_id, tip)
+            self.assertEqual(self.git("rev-parse", f"{tip}^").stdout.strip(), peer)
+            shared = self.git("show", f"{tip}:config/models.conf").stdout
+            prior = self.git("show", f"{peer}:config/models.conf").stdout
+            self.assertEqual(registry_rows.changes(prior, shared),
+                             [registry_rows.RowChange("roles", owner.key, f"{owner.key}={pilot.value()}")])
+            self.assertEqual(registry_rows.values(path.read_text())["roles", "designer"], "codex:gpt-test:medium")
+            control_after = models_registry.resolve_owned_profile(control_owner, models_registry.preview_snapshot())
+            self.assertEqual((control_after.key, control_after.triple), (control_before.key, control_before.triple))
+            self.assertEqual(control_after.triple.value(), "claude:opus:high")
+
+            with main_push_lock.merge_lock(self.repo, "pilot-registry-test"):
+                retry = models_registry.apply_pilot_profile_edit(edit, lambda: owner)
+                self.assertEqual(retry.publication, models_registry.RegistryPublication.DEFERRED)
+                self.assertIn("merge", retry.detail)
+                self.assertEqual(retry.commit_id, tip)
+            self.assertEqual(self.git("--git-dir", str(self.remote), "rev-parse", "main").stdout.strip(), tip)
+
+            pilot_id = staff.StaffId(str(uuid4()))
+            enrolled = staff.StaffRow(pilot_id, "unit", name, staff.ReportsTo(parent_id), current_session=pilot_id)
+            enrolled_owner = models_registry.resolve_profile_owner("unit", pilot_id, staff.StaffSnapshot((*record.rows, enrolled)))
+            retire = models_registry.prepare_profile_edit(
+                "unit", enrolled_owner, "", models_registry.preview_snapshot(), models_registry.RemoveProfileOverride(owner.key))
+            changed = models_registry.prepare_profile_edit("unit", enrolled_owner, "", models_registry.preview_snapshot(),
+                                                           models_registry.parse_role_profile("codex:astra:high"))
+            other = models_registry.apply_profile_edit(changed, enrolled_owner)
+            self.assertEqual(other.publication, models_registry.RegistryPublication.SHARED, other.detail)
+            before = path.read_bytes(), self.git("--git-dir", str(self.remote), "rev-parse", "main").stdout
+            with self.assertRaisesRegex(ValueError, "configuration.*changed after preview"):
+                _ = models_registry.apply_profile_edit(retire, enrolled_owner)
+            self.assertEqual((path.read_bytes(), self.git("--git-dir", str(self.remote), "rev-parse", "main").stdout), before)
 
     def test_role_store_refuses_a_named_row_for_a_live_role(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {"roles": {"unit": "claude:opus:high"}})

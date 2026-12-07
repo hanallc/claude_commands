@@ -112,7 +112,7 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 - An active first Stop leaves no receipt.
 - The installer guard misses the login home when `HOME` points elsewhere.
 
-### Phase 2 — Keep named profiles through rename and transfer  · status: todo
+### Phase 2 — Keep named profiles through rename and transfer  · status: done
 
 **Depends on:** none
 **Waits for:** wednesday phase 1 and pugsley phase 1 on `familyplan-worktree`.
@@ -475,6 +475,10 @@ wednesday phase 5 supplies both installed publication receipts. Phase 7 finishes
 **Constraints from prior phases:** Keep both wednesday phase 5 receipts and the closed observation record from Phase 7. Preserve both live configuration files and the observed rollout results during strict-reader deployment. These are on `familyplan-worktree` before this phase starts: wednesday phase 5.
 
 **Acceptance gate:** Run `./scripts/lib/py -m unittest scripts.lib.test_models_registry scripts.lib.test_models_registry_fixture scripts.agents.test_models_conf_publish scripts.direct.test_assign_claude_effort` and the affected gate. Run `bash scripts/agents/test_models_config.sh` with private homes. Repeat the wednesday phase 5 launch, pacer and named pin checks with the strict reader. Run the hold-history, hold-wait and token-wait tests. Verify newly recorded task keys through the public recorder. Exercise both CLI entry points and generated help. Run `git grep` across the entire tracked tree for retired sections, task literals, constructed prefixes and command examples. Classify each match, including matches outside this file list. Require zero active old-form writers, readers, instructions or positive fixtures. Keep refusal examples and historical evidence identifiable. Verify both host receipts and zero production member actions.
+
+### Phase 9 — Write the pilot launch code  · status: done
+
+The code of wednesday Phase 7, specs 2, 3, 4, 5, 8, 9 and 11 (part F, showrunner ruling Dec 7 10:09). The Work Order is in `docs/plans/item1716-plan-wednesday.md` Phase 7. It runs on branch `morticia-pf` from wednesday's Phase 5 join `c6b6802660`. wednesday keeps the live pilot.
 
 ## Sequencing
 

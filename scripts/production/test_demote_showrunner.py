@@ -24,6 +24,7 @@ from scripts.lib import build_folders, conf, models_registry, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
+from scripts.lint.memory_test_support import write_private_build_roots
 from scripts.production import add_unit, demote_showrunner as demote, production_lifecycle, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
 from scripts.production.production_doc import Production, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
@@ -1028,7 +1029,8 @@ class ProfileDemotionTests(unittest.TestCase):
                                    ("restore", "staff"), ("demote", "collision"), ("restore", "later edit"),
                                    ("restore", "legacy destination"), ("restore", "no registry change"),
                                    ("demote", "operator edit"), ("restore", "operator edit"),
-                                   ("demote", "session change"), ("restore", "session change")):
+                                   ("demote", "session change"), ("restore", "session change"),
+                                   ("demote", "managed registry")):
             with self.subTest(direction=direction, stop_at=stop_at), self.fixture() as case:
                 session = case.child.current_session
                 names = (case.child_name + "-alpha", case.child_name + "-beta")
@@ -1051,6 +1053,20 @@ class ProfileDemotionTests(unittest.TestCase):
                 if stop_at == "collision":
                     baseline += f"{new_keys[1]}=claude:opus:high\n"
                 write_text_atomic(models, baseline)
+                managed = stop_at == "managed registry"
+                if managed:
+                    write_private_build_roots(Path(os.environ["CONF_DIR"]) / "build_folders.conf", case.root)
+                    _ = case.git("-C", str(case.child_tree), "branch", "temporary-branch")
+
+                    def stop_after_branch_change(name: str, marked: unit_lookup.LabeledSession,
+                                                 claude: unit_lookup.LiveClaude) -> bool:
+                        self.assertTrue(case.stop_child(name, marked, claude))
+                        _ = case.git("-C", str(case.child_tree), "switch", "temporary-branch")
+                        return True
+
+                    case.stop.side_effect = stop_after_branch_change
+                publication_names = build_folders.checkout_publication_names(case.child_tree) if managed else ()
+                before_publications = staff.authority_snapshot().publication_receipts if managed else None
 
                 if stop_at == "collision":
                     code, _, errors = case.run_command()
@@ -1098,7 +1114,7 @@ class ProfileDemotionTests(unittest.TestCase):
                         continue
                     self.assert_group_profiles(case, children, new_keys, old_keys, triples, case.parent.id)
 
-                target = staff.ProfilePublished if stop_at == "registry" else staff.ProfileComplete
+                target = staff.ProfilePublished if stop_at in ("registry", "managed registry") else staff.ProfileComplete
                 save_stage = staff.record_profile_stage
 
                 def interrupt(identity: str, stage: staff.ProfilePublished | staff.ProfileComplete | staff.ProfileRejected) -> None:
@@ -1117,6 +1133,10 @@ class ProfileDemotionTests(unittest.TestCase):
                     self.assertEqual(code, 1, errors)
                     self.assertIn(f"interrupt after {stop_at}", errors)
                     self.assert_group_profile_pending(children, old_keys, new_keys, control)
+                    if before_publications is not None:
+                        self.assertEqual(case.git("-C", str(case.child_tree), "branch", "--show-current"), case.child_branch)
+                        self.assertEqual(staff.authority_snapshot().publication_receipts, before_publications)
+                        self.assertIn("remains unresolved", build_folders.publication_removal_use(publication_names))
                     if stop_at == "session change":
                         session = staff.native_id(str(uuid4()))
                         _ = staff.update_current_session(case.child.current_session, session)
@@ -1124,6 +1144,11 @@ class ProfileDemotionTests(unittest.TestCase):
                         case.start.return_value = 0
                     self.assertEqual(case.run_command()[0], 0)
                     self.assertEqual(case.run_command()[0], 2)
+                    if before_publications is not None:
+                        receipts = staff.authority_snapshot().publication_receipts
+                        self.assertEqual([receipt.outcome for identity, receipt in receipts.items()
+                                          if identity not in before_publications], [staff.PublicationOutcome.COMMITTED])
+                        self.assertEqual(build_folders.publication_removal_use(publication_names), "")
                     case.start.assert_called_once()
                     self.assertIn(session, cast(list[str], case.start.call_args.args[0]))
                     self.assert_group_profiles(case, children, new_keys, old_keys, triples, case.parent.id)

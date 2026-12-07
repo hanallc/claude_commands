@@ -278,8 +278,6 @@ class UnitTransferTests(UnitTransferFixture):
                             receipt = cast(dict[str, object], json.loads(path.read_text()))
                             self.assertEqual(receipt["notice"], "unsent")
                             self.assertEqual(len(self.messages()[notice_count:]), 1)
-                            receipt["notice"] = "started"
-                            self.write(path, json.dumps(receipt) + "\n")
                             raise OSError("interrupt after notice acceptance")
                         record_delivery(operation, state)
 
