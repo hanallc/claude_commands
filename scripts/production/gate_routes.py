@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING, Literal, Protocol, override
 
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
@@ -92,6 +93,42 @@ class ModuleCoverage(Enum):
 ALL_MODULES = AllModules()
 
 
+class ModuleOutcome(StrEnum):
+    PASSED = "passed"
+    RED = "red"
+    STOPPED = "stopped"
+    DID_NOT_RUN = "did-not-run"
+
+
+MODULE_OUTCOME_LINE = re.compile(r"Module outcome: (\S+) (passed|red|stopped|did-not-run)")
+GATE_STOPPED_ON_RED = re.compile(r"^((?:Red module: \S+\n)+)(\d+) modules did not run$", re.MULTILINE)
+
+
+def read_module_outcomes(output: str) -> dict[str, ModuleOutcome]:
+    """Read the last block of module verdicts."""
+    outcomes: dict[str, ModuleOutcome] = {}
+    for line in reversed(output.splitlines()):
+        if match := MODULE_OUTCOME_LINE.fullmatch(line):
+            _ = outcomes.setdefault(match[1], ModuleOutcome(match[2]))
+        elif outcomes:
+            break
+    return outcomes
+
+
+def read_red_report(output: str) -> tuple[frozenset[str], int]:
+    """Read the confirmed red names and the skipped count."""
+    names: frozenset[str] = frozenset()
+    count = 0
+    for report in GATE_STOPPED_ON_RED.finditer(output):
+        names = frozenset(line.removeprefix("Red module: ") for line in report[1].splitlines())
+        count = int(report[2])
+    return names, count
+
+
+def report_module_outcomes(outcomes: dict[str, ModuleOutcome]) -> str:
+    return "\n".join(f"Module outcome: {name} {outcome}" for name, outcome in outcomes.items())
+
+
 @dataclass(frozen=True)
 class GateJobResult:
     suite: str
@@ -115,10 +152,14 @@ class GateJobResult:
         return f"{self.suite}/{self.module}"
 
     @property
+    def outcome(self) -> ModuleOutcome:
+        if self.killed_for or self.tripwire_tripped or self.memory_stopped or self.restart:
+            return ModuleOutcome.STOPPED
+        return ModuleOutcome.RED if self.returncode else ModuleOutcome.PASSED
+
+    @property
     def ordinary_failure(self) -> bool:
-        return (self.kind is GateJobKind.TEST_MODULE and self.returncode != 0
-                and not self.killed_for and not self.tripwire_tripped
-                and not self.memory_stopped and not self.restart)
+        return self.kind is GateJobKind.TEST_MODULE and self.outcome is ModuleOutcome.RED
 
 
 class GateStop(Enum):
@@ -155,18 +196,29 @@ class GateRun:
     time_limit_report: str = ""
     coverage: ModuleCoverage = field(default=ModuleCoverage.COMPLETE, kw_only=True)
     red_stop: GateStoppedOnRed | GateStop = field(default=GateStop.NO_CONFIRMED_RED, kw_only=True)
+    deadline_waiting: tuple[ModuleDidNotRun, ...] = field(default=(), kw_only=True)
+
+    @property
+    def unstarted_modules(self) -> tuple[ModuleDidNotRun, ...]:
+        if isinstance(self.red_stop, GateStoppedOnRed):
+            return self.deadline_waiting + self.red_stop.did_not_run
+        return self.deadline_waiting
 
     def test_module_paths(self) -> tuple[str, ...]:
         names = tuple(job.name for job in self.jobs if job.kind is GateJobKind.TEST_MODULE)
-        if isinstance(self.red_stop, GateStoppedOnRed):
-            names += tuple(module.name for module in self.red_stop.did_not_run)
+        names += tuple(module.name for module in self.unstarted_modules)
         return tuple(f"scripts/{name}" for name in names)
+
+    def module_outcomes(self) -> dict[str, ModuleOutcome]:
+        return ({job.name: job.outcome for job in self.jobs if job.kind is GateJobKind.TEST_MODULE}
+                | {module.name: ModuleOutcome.DID_NOT_RUN for module in self.unstarted_modules})
 
     @property
     def passed(self) -> bool:
         return ((bool(self.jobs) or self.tests_reused or self.selection_certified)
                 and self.red_stop is GateStop.NO_CONFIRMED_RED
-                and not self.time_limit_report and all(job.returncode == 0 for job in self.jobs))
+                and not self.time_limit_report and not self.deadline_waiting
+                and all(job.outcome is ModuleOutcome.PASSED for job in self.jobs))
 
 
 @dataclass(frozen=True)

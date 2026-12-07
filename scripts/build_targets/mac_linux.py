@@ -3430,6 +3430,7 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
              if isinstance(job.times, dict)}
     return MacLinuxGateRun(run.jobs, run.seconds, run.peak_memory_mib, run.tests_reused, run.selection_certified,
                            run.executions, run.time_limit_report, coverage=source.coverage, red_stop=run.red_stop,
+                           deadline_waiting=run.deadline_waiting,
                            bundle_bytes=reply.bundle_bytes, bundle_form=reply.bundle_form,
                            bundle_reason=reply.bundle_reason, module_skips=skips)
 

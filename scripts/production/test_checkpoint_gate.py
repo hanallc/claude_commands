@@ -702,6 +702,22 @@ class GatePlacementFixture:
 
 @final
 class CheckpointGatePlacementTests(unittest.TestCase):
+    def test_gate_flake_blocks_single_and_batch_checkpoints(self) -> None:
+        flake = "Rerun alone: lib/test_infrastructure.py passed (first run exit 1, 0.10 s)\n"
+        recovered = subprocess.CompletedProcess(COMMAND, 0, flake, "")
+        for retry in (True, False):
+            with self.subTest(retry=retry):
+                fixture = GatePlacementFixture(self)
+                run = mock.Mock(return_value=recovered)
+                with self.assertRaises(checkpoint_gate.RedCheckpointTests) as stopped:
+                    _ = fixture.run_step(run, retry_failed_steps=retry)
+                self.assertEqual(stopped.exception.red[0].names, frozenset({"lib/test_infrastructure.py"}))
+                run.assert_called_once()
+        fixture = GatePlacementFixture(self)
+        failed = subprocess.CompletedProcess(COMMAND, 1, RED_OUTPUT, "")
+        with self.assertRaises(checkpoint_gate.RedCheckpointTests) as stopped:
+            _ = fixture.run_step(mock.Mock(side_effect=[failed, recovered]), retry_failed_steps=True)
+        self.assertEqual(stopped.exception.red[0].names, frozenset({"lib/test_infrastructure.py"}))
     def check_exit_status(self, status: int, *, retry_failed_steps: bool, output: str = RED_OUTPUT) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         production = ProductionDocument(root / "production.md", "fixture", "merge", root,

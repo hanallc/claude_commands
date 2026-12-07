@@ -5156,6 +5156,27 @@ wait_for_watchdog()
 
 
 class GateDispatchJournalTests(unittest.TestCase):
+    def test_deadline_fallback_keeps_red_attempts_and_omits_skipped_modules(self) -> None:
+        request: dict[str, object] = {
+            'attempt': 'deadline', 'commit': 'commit', 'tree': 'tree', 'mode': 'gate',
+            'modules': ['scripts/lib/test_red.py', 'scripts/lib/test_waiting.py', 'scripts/lib/test_busy.py'],
+        }
+        log = ('Starting module: lib/test_red.py\nlib/test_red.py exit=1 seconds=0.50\n'
+               'Starting module: lib/test_red.py\nlib/test_red.py exit=1 seconds=0.25\n'
+               'Starting module: lib/test_busy.py\nlib/test_busy.py exit=124 seconds=5.00 stopped\n'
+               'Red module: lib/test_red.py\n1 modules did not run\n'
+               'Module outcome: lib/test_red.py red\nModule outcome: lib/test_waiting.py did-not-run\n'
+               'Module outcome: lib/test_busy.py stopped\n')
+        row = cloud_gate.time_limit_result(request, log, 10, 9, 2)
+        cloud_gate.validate_result(row, request)
+        run = gate_box.decode_run(row['gate'])
+        self.assertFalse(run.passed)
+        self.assertEqual([job.name for job in run.jobs], ['lib/test_red.py', 'lib/test_busy.py'])
+        self.assertEqual(run.module_outcomes()['lib/test_busy.py'], 'stopped')
+        self.assertEqual([job.name for job in run.executions], ['lib/test_red.py'] * 2)
+        record = ledger.mapping(row['record'])
+        self.assertEqual([module['module'] for module in ledger.rows(record, 'modules')], ['test_red.py'] * 2)
+        self.assertIn('Module outcome: lib/test_waiting.py did-not-run', run.time_limit_report)
     def test_worker_logs_the_run_word_refusal_before_a_controller_stop_error(self) -> None:
         with TemporaryDirectory() as directory, redirect_stderr(StringIO()) as errors:
             folder = Path(directory)

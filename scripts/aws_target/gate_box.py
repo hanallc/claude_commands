@@ -19,7 +19,7 @@ import subprocess
 from scripts.lib.process_group import process_group_signal_source
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.production.gate_routes import (
-    GateJobKind, GateJobResult, GateRun, GateStop, GateStoppedOnRed, ModuleDidNotRun, SuiteMode,
+    GateJobKind, GateJobResult, GateRun, GateStop, GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome, SuiteMode,
 )
 
 if TYPE_CHECKING:
@@ -1164,7 +1164,8 @@ def encode_run(run: object) -> dict[str, object]:
     # A missing executions list means the executions are the jobs: no module ran twice.
     executions = {} if run.executions == run.jobs else {'executions': [encode_job(job) for job in run.executions]}
     red_stop = {'stopped_on_red': run.red_stop.record()} if isinstance(run.red_stop, GateStoppedOnRed) else {}
-    return {'jobs': jobs, **executions, **red_stop,
+    waiting = {'deadline_waiting': [item.name for item in run.deadline_waiting]} if run.deadline_waiting else {}
+    return {'jobs': jobs, **executions, **red_stop, **waiting,
             'seconds': run.seconds, 'peak_memory_mib': run.peak_memory_mib,
             'tests_reused': run.tests_reused, 'selection_certified': run.selection_certified,
             'time_limit_report': run.time_limit_report}
@@ -1233,6 +1234,10 @@ def decode_run(value: object) -> GateRun:
             raise ValueError(f'{key}: expected a boolean')
     jobs = tuple(job(item) for item in rows(row, 'jobs'))
     executions = tuple(job(item) for item in rows(row, 'executions')) if 'executions' in row else jobs
+    waiting = module_names(row, 'deadline_waiting') if 'deadline_waiting' in row else ()
+    attempted = {result.name for result in (*jobs, *executions)}
+    if waiting and (not row.get('time_limit_report') or attempted.intersection(waiting)):
+        raise ValueError('The result has an invalid list of modules at the deadline')
     red_stop: GateStop | GateStoppedOnRed = GateStop.NO_CONFIRMED_RED
     if 'stopped_on_red' in row:
         stopped = mapping(row['stopped_on_red'])
@@ -1244,13 +1249,14 @@ def decode_run(value: object) -> GateRun:
             if result.ordinary_failure:
                 attempts[result.name] = attempts.get(result.name, 0) + 1
         if (not red or not set(red) <= failures or any(attempts.get(name, 0) < 2 for name in red)
-                or set(skipped).intersection(result.name for result in (*jobs, *executions))):
+                or attempted.intersection(skipped) or set(waiting).intersection(skipped)):
             raise ValueError('The result has an invalid stop on red')
         red_stop = GateStoppedOnRed(red, tuple(ModuleDidNotRun(name) for name in skipped))
     return GateRun(jobs, number(row, 'seconds'),
                    number(row, 'peak_memory_mib'), row['tests_reused'] is True,
                    row['selection_certified'] is True, executions,
-                   str(row.get('time_limit_report', '')), red_stop=red_stop)
+                   str(row.get('time_limit_report', '')), red_stop=red_stop,
+                   deadline_waiting=tuple(ModuleDidNotRun(name) for name in waiting))
 
 
 def execution_records(value: GateRun) -> list[gate_record.Execution]:
@@ -1259,7 +1265,7 @@ def execution_records(value: GateRun) -> list[gate_record.Execution]:
     return [gate_record.Execution(job.suite, job.module, job.seconds, job.cpu_seconds, job.peak_mib,
                                   job.returncode, job.restart, job.times, job.output,
                                   wall_clock=job.wall_clock)
-            for job in value.executions or value.jobs]
+            for job in value.executions or value.jobs if job.outcome is not ModuleOutcome.STOPPED]
 
 
 def completion_selection(mode: str, *, split: bool) -> Literal["full", "affected", "subset"]:

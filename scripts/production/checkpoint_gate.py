@@ -30,6 +30,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.step_report import report as report
 from scripts.message import session_send
 from scripts.production import production_log, showrunners, staff
+from scripts.production.gate_routes import ModuleOutcome, read_module_outcomes, read_red_report
 from scripts.production.production_doc import ProductionDocument
 
 TREE_CHANGED_STATUS = 77
@@ -108,6 +109,7 @@ class RedStep(NamedTuple):
     step: CheckpointTestStep
     names: frozenset[str]
     mac_only: bool = False
+    modules_did_not_run: int = 0
 
 
 class RedCheckpointTests(Stop):
@@ -346,29 +348,30 @@ GATE_GREEN_ALONE = re.compile(
     r"^(?:--- (\S+) passed on rerun alone; first run exit=|Rerun alone: (\S+) passed \(first run exit )",
     re.MULTILINE,
 )
-GATE_STOPPED_ON_RED = re.compile(r"^((?:Red module: \S+\n)+)\d+ modules did not run$", re.MULTILINE)
 
 
 def runs_gate(command: Sequence[str]) -> bool:
     return any(Path(word).name in GATE_SCRIPTS for word in command)
 
 
-def reported_red_modules(output: str) -> frozenset[str]:
-    """Read the last stop report, after the module output."""
-    names: frozenset[str] = frozenset()
-    for report in GATE_STOPPED_ON_RED.finditer(output):
-        names = frozenset(line.removeprefix("Red module: ") for line in report[1].splitlines())
-    return names
+def modules_did_not_run(output: str) -> int:
+    outcomes = read_module_outcomes(output)
+    if outcomes:
+        return sum(value is ModuleOutcome.DID_NOT_RUN for value in outcomes.values())
+    return read_red_report(output)[1]
 
 
 def red_names(command: Sequence[str], output: str) -> frozenset[str]:
     """Return the failed modules for a gate command or the failed nextest tests for another command."""
     if not runs_gate(command):
         return failed_tests(output)
-    if confirmed := reported_red_modules(output):
+    if outcomes := read_module_outcomes(output):
+        return frozenset(name for name, outcome in outcomes.items() if outcome is ModuleOutcome.RED)
+    confirmed, _ = read_red_report(output)
+    if confirmed:
         return confirmed
     green = gate_rerun_red(command, output)
-    return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] != "0") - green
+    return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] not in ("0", "124")) - green
 
 
 def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[str],
@@ -381,8 +384,13 @@ def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[s
     if "Mac Linux guest gate failed" not in lines or any(line.startswith("REFUSED: ") for line in lines):
         return False
     guest_jobs = "\n".join(lines[lines.index("Mac Linux guest gate failed") + 1:])
-    confirmed = reported_red_modules(guest_jobs)
+    outcomes = read_module_outcomes(guest_jobs)
+    if ModuleOutcome.STOPPED in outcomes.values():
+        return False
+    confirmed = red_names(step.command, guest_jobs)
     failures = [(match[1], match[2]) for match in GATE_RED.finditer(guest_jobs) if match[2] != "0"]
+    if any(status == "124" for _, status in failures):
+        return False
     if confirmed:
         failures = [(name, status) for name, status in failures if name in confirmed]
     return (names == frozenset(name for name, _ in failures)
@@ -616,13 +624,14 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
     count = 0
     for count, (step, result) in enumerate(initial_test_results(steps, log, merge_head=merge_head), 1):
         output_text = result.stdout + result.stderr
-        rerun_red: frozenset[str] = frozenset() if retry_failed_steps else gate_rerun_red(step.command, output_text)
+        rerun_red = gate_rerun_red(step.command, output_text)
         if not test_passed(result) or rerun_red:
             names = red_names(step.command, output_text)
-            if not retry_failed_steps:
+            skipped = modules_did_not_run(output_text) if runs_gate(step.command) else 0
+            if rerun_red or not retry_failed_steps:
                 report("test", "ok", f"{count} commands ran; 1 red; log {log}")
-                raise unit_red((RedStep(step, names | rerun_red),), log)
-            failed.append((RedStep(step, names, mac_gate_red(step, result, names)), failed_tests(output_text)))
+                raise unit_red((RedStep(step, names | rerun_red, modules_did_not_run=skipped),), log)
+            failed.append((RedStep(step, names, mac_gate_red(step, result, names), skipped), failed_tests(output_text)))
     red_steps: list[RedStep] = []
     for first, tests in failed:
         step = first.step
@@ -635,15 +644,18 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
             _ = output.write(f"{name.replace(' ', '_')}_RERUN_EXIT={result.returncode}\n")
         stop_test_without_result(step, result, log, merge_head=merge_head)
         package = name.removeprefix("package ")
-        if test_passed(result) and (alone or package in flakes):
+        output_text = result.stdout + result.stderr
+        rerun_red = gate_rerun_red(command, output_text)
+        if test_passed(result) and not rerun_red and (alone or package in flakes):
             note = (f"known flaky tests {', '.join(sorted(tests))}: red in {name}, green alone" if alone
                     else f"known flake {package}: red in batch, green alone")
             _ = production_log.append_lines(production.log, (f"- {datetime.now(production.zone):%H:%M %Z}: {note}",))
         else:
             # The rerun decides which names stay red; the first run names them when the rerun names none.
-            names = red_names(command, result.stdout + result.stderr)
-            mac_only = first.mac_only and names <= first.names and mac_gate_red(step, result, names)
-            red_steps.append(RedStep(step, names or first.names, mac_only))
+            names = red_names(command, output_text) | rerun_red
+            mac_only = first.mac_only and not rerun_red and names <= first.names and mac_gate_red(step, result, names)
+            skipped = max(first.modules_did_not_run, modules_did_not_run(output_text)) if runs_gate(command) else 0
+            red_steps.append(RedStep(step, names or first.names, mac_only, skipped))
     report("test", "ok", f"{count} commands ran; {len(failed)} red; log {log}")
     if red_steps:
         raise unit_red(tuple(red_steps), log)

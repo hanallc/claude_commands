@@ -1401,7 +1401,8 @@ def base_red_check(production: ProductionDocument, red: checkpoint_gate.RedCheck
     if not split.base:
         return red
     base_labels = checkpoint_gate.red_labels(split.base)
-    if not split.unit and all(item.mac_only for item in split.base):
+    if (not split.unit and all(item.mac_only for item in split.base)
+            and not any(item.modules_did_not_run for item in red.red)):
         _ = require_tested_tip(production, base_tip)
         _ = good(git(checkout, "reset", "--keep", tested_tip), "red")
         file_mac_base_bugs(production, checkpoint, base, log, split.base)

@@ -102,8 +102,9 @@ from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
     GateJobKind as GateJobKind, GateJobResult as GateJobResult, GateRun as GateRun,
     GateStop, GateStoppedOnRed, GuestGateBlocked,
-    ModuleCoverage, ModuleDidNotRun, NoGateRecord, RecordSelection, SelectedModules as SelectedModules,
+    ModuleCoverage, ModuleDidNotRun, ModuleOutcome, NoGateRecord, RecordSelection, SelectedModules as SelectedModules,
     SuiteMode as SuiteMode, TreeSelection as TreeSelection,
+    report_module_outcomes,
 )
 from scripts.production.affected_modules import (  # noqa: E402
     AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, RecordsFresh, RecordsTooOld, SelectionRun,
@@ -2068,6 +2069,7 @@ def record_gate_run(ledger: PassedTreeLedger, executions: Sequence[GateJobResult
                                   job.peak_mib, job.returncode, job.restart, job.times, job.output,
                                   wall_clock=job.wall_clock)
             for job in executions
+            if job.outcome is not ModuleOutcome.STOPPED
         ]
         modules = gate_record.module_runs(recorded_executions, slow_test_s)
         suites: list[gate_record.SuiteRun] = [
@@ -2421,8 +2423,10 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     failed: list[GateJobResult] = []
     confirmed_red: list[str] = []
     did_not_run: list[ModuleDidNotRun] = []
+    deadline_waiting: list[ModuleDidNotRun] = []
     started_modules: set[tuple[str, str]] = set()
     stop_on_red = rerun_failed_modules and not named
+    ordinary_failures = 0
     job_started = False
     first_runs: dict[tuple[str, str], GateJobResult] = {}
     memory_reruns: dict[tuple[str, str], int] = {}
@@ -2482,7 +2486,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         coverage = ModuleCoverage.COMPLETE if len(modules) == module_count else ModuleCoverage.SUBSET
         return GateRun(tuple(results), elapsed, admission.peak_mib if admission is not None else 0.0, reused,
                        isinstance(selection, (AffectedSelection, SelectedModules)), tuple(executions),
-                       time_limit_report, coverage=coverage, red_stop=red_stop())
+                       time_limit_report, coverage=coverage, red_stop=red_stop(),
+                       deadline_waiting=tuple(deadline_waiting))
 
     @contextmanager
     def record_suite() -> Generator[None, None, None]:
@@ -2585,7 +2590,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         if not shared:
                             print_module_record(f"{result.suite}/{result.module} exit={result.returncode}"
                                                 + f" seconds={result.seconds:.2f}"
-                                                + (" stopped" if result.killed_for else ""))
+                                                + (" stopped" if result.outcome is ModuleOutcome.STOPPED else ""))
                         cpu_key = f"{job.suite}/{result.module}"
                         run_cpu[cpu_key] = run_cpu.get(cpu_key, 0.0) + result.cpu_seconds
                         if status < 0 and not job.killed_for and not result.tripwire_tripped and hold is not None and not hold.admits():
@@ -2598,14 +2603,15 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             publish_progress()
                         # A rerun of the failed tests only does not measure the whole module.
                         whole = isinstance(requests[(job.kind, job.suite, job.module)].tests, WholeModule)
-                        if not job.killed_for and whole:
+                        if result.outcome is not ModuleOutcome.STOPPED and whole:
                             cpu_measures[cpu_key] = result.cpu_seconds
-                        if not job.killed_for and whole and job.peak_memory_mib:
+                        if result.outcome is not ModuleOutcome.STOPPED and whole and job.peak_memory_mib:
                             if job.kind is GateJobKind.TYPE_CHECK:
                                 types_peaks[types_key] = job.peak_memory_mib
                             else:
                                 module_peaks[f"{job.suite}/{result.module}"] = job.peak_memory_mib
-                        if job.kind is GateJobKind.TEST_MODULE and not rerunning:
+                        if (job.kind is GateJobKind.TEST_MODULE and not rerunning
+                                and result.outcome is not ModuleOutcome.STOPPED):
                             key, seconds = f"{job.suite}/{result.module}", result.seconds
                             past = history.get(key) or ([timings[key]] if key in timings else [])
                             if past and slower_than_recorded(seconds, statistics.median(past)):
@@ -2636,6 +2642,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                         else:
                             results.append(result)
                             if rerun_failed_modules and result.ordinary_failure:
+                                ordinary_failures += 1
                                 failed.append(result)
                         if job.kind is GateJobKind.TEST_MODULE:
                             suite_finished[job.suite] = job.started + result.seconds
@@ -2649,18 +2656,19 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 and not isinstance(suite_location, GateBoxParent)):
                             _record_gate_time_stop(time_limit.history_factor, f"{mode.value} {sha[:12]}".rstrip())
                         reason = "time limit"
+                        positions = {(job.kind, job.suite, job.module): i for i, job in enumerate(results)}
                         for request in (*pending, *retries):
-                            result = GateJobResult(request.suite, request.module, 124, 0,
-                                                   "did not start before the time limit", time_limit_report, kind=request.kind)
-                            position = next((i for i, previous in enumerate(results)
-                                             if (previous.kind, previous.suite, previous.module)
-                                             == (result.kind, result.suite, result.module)), len(results))
+                            name = (request.suite, request.module)
+                            if request.kind is GateJobKind.TEST_MODULE and name not in started_modules:
+                                deadline_waiting.append(ModuleDidNotRun(f"{request.suite}/{request.module}"))
+                                continue
+                            position = positions.get((request.kind, *name), len(results))
                             if position == len(results):
-                                results.append(result)
-                            elif report_pending_jobs:
-                                print(f"--- {result.suite}/{result.module} rerun alone exit=124 ---\n{result.output}",
-                                      flush=True)
-                            executions.append(result)
+                                results.append(GateJobResult(*name, 124, 0, time_limit_report,
+                                                             time_limit_report, kind=request.kind))
+                            else:
+                                previous = results[position]
+                                results[position] = replace(previous, killed_for=time_limit_report)
                         pending.clear()
                         retries.clear()
                         failed.clear()
@@ -2697,10 +2705,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
                                 stop_gate_jobs([job])
                     if not running and not time_limit_report:
-                        if failed and (not pending or (stop_on_red and rerun_limit > 0)):
-                            if len(failed) > rerun_limit:
-                                print(f"{len(failed)} modules failed; this is a real breakage, not load; no ordinary reruns", flush=True)
-                            else:
+                        if failed and (not pending or (stop_on_red and ordinary_failures <= rerun_limit)):
+                            if ordinary_failures <= rerun_limit:
                                 for result in failed:
                                     key = (result.kind, result.suite, result.module)
                                     requests[key] = replace(requests[key], tests=rerun_scope(result))
@@ -2719,7 +2725,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             progress_profile.clear_counter(reservation.sidecar)
                         rerunning = bool(retries)
                     ready = retries if rerunning else pending
-                    pause_new = bool(failed) and stop_on_red and rerun_limit > 0
+                    pause_new = bool(failed) and stop_on_red and ordinary_failures <= rerun_limit
                     while (ready and (rerunning or not pause_new) and len(running) < max_running_jobs
                            and (admission is None or admission.admits(recorded_peaks.reservation_mib(ready[0])))
                            and (not rerunning or not running)):
@@ -2744,6 +2750,10 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                     break
                         else:
                             slot = cpu_pool
+                        if time.monotonic() >= deadline + hold_seconds_now:
+                            if isinstance(slot, SharedCPUSlot):
+                                slot.release()
+                            break
                         request = ready.popleft()
                         suite, path = request.suite, request.path
                         folder_cleanup = ExitStack()
@@ -2764,6 +2774,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 [*scope_prefix, python, str(runner), str(path.parent), path.name,
                                  *(request.tests.names if isinstance(request.tests, FailedTests) else ())])
                         with cancellation.defer_cleanup_signals():
+                            if time.monotonic() >= deadline + hold_seconds_now:
+                                ready.appendleft(request)
+                                folder_cleanup.close()
+                                if isinstance(slot, SharedCPUSlot):
+                                    slot.release()
+                                break
                             if request.kind is GateJobKind.TYPE_CHECK:
                                 job = start_gate_job(suite, path, argv, repo, job_environment, log, kind=request.kind)
                             else:
@@ -2775,8 +2791,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 print(f"Starting module: {job.suite}/{job.module}", flush=True)
                             job_started = True
                         if job.kind is GateJobKind.TEST_MODULE:
-                            if stop_on_red:
-                                started_modules.add((job.suite, job.module))
+                            started_modules.add((job.suite, job.module))
                             _ = suite_started.setdefault(suite, job.started)
                         if admission is not None:
                             admission.reserve(job.process.pid, recorded_peaks.reservation_mib(request))
@@ -2802,10 +2817,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
             reservation.status = int(any(result.returncode for result in results))
     hold_seconds = hold.seconds if hold is not None else 0.0
     run = suite_result()
+    if ordinary_failures > rerun_limit:
+        print(f"{ordinary_failures} modules failed; this is a real breakage, not load; no more ordinary reruns", flush=True)
     peak_mib = run.peak_memory_mib
     ending_load = one_minute_load()
     maximum_load = max(maximum_load, ending_load)
-    waiting_suites = {module.name.split("/", 1)[0] for module in did_not_run}
+    waiting_suites = {module.name.split("/", 1)[0] for module in run.unstarted_modules}
     for suite in suites:
         if reused:
             print(f"{suite}: OK reused", flush=True)
@@ -2838,6 +2855,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
             print(f"basedpyright: {'RED' if result.returncode else 'OK'}\n{result.output}", flush=True)
     if isinstance(run.red_stop, GateStoppedOnRed) and not isinstance(suite_location, MacLinuxGuestGateParent):
         print(run.red_stop.report(), flush=True)
+    if not run.passed and not isinstance(suite_location, MacLinuxGuestGateParent):
+        if outcomes := run.module_outcomes():
+            print(report_module_outcomes(outcomes), flush=True)
     for slow in slow_modules:
         print(f"Slow module: {slow} ({SLOW_MODULE_FACTOR:g}x or more)", flush=True)
     if hold_seconds > 0:
@@ -4569,7 +4589,8 @@ def combine_gate_runs(first: GateRun, second: GateRun, *, seconds: float) -> Gat
                    selection_certified=True,
                    executions=(first.executions or first.jobs) + (second.executions or second.jobs),
                    time_limit_report=reports,
-                   red_stop=first.red_stop if isinstance(first.red_stop, GateStoppedOnRed) else second.red_stop)
+                   red_stop=first.red_stop if isinstance(first.red_stop, GateStoppedOnRed) else second.red_stop,
+                   deadline_waiting=first.deadline_waiting + second.deadline_waiting)
 
 
 @dataclass(frozen=True)
@@ -4977,6 +4998,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                           file=sys.stderr, flush=True)
             if isinstance(outcome.red_stop, GateStoppedOnRed):
                 print(outcome.red_stop.report(), file=sys.stderr, flush=True)
+            if outcomes := outcome.module_outcomes():
+                print(report_module_outcomes(outcomes), file=sys.stderr, flush=True)
         else:
             modules = sum(job.kind is GateJobKind.TEST_MODULE for job in outcome.jobs)
             minutes, seconds = divmod(round(outcome.seconds), 60)
@@ -5087,18 +5110,19 @@ def gate_output_path() -> str:
 def time_limit_notice(run: GateRun, output: str) -> str:
     """Give the owner the limit, a count and the first names of each group, and where the full report is."""
     header = run.time_limit_report.split("\n", 1)[0].split("; running modules:", 1)[0]
-    groups = (("Stopped at the limit", [job for job in run.jobs if job.killed_for and job.seconds]),
-              ("Did not start", [job for job in run.jobs if job.killed_for and not job.seconds]),
-              ("Failed", [job for job in run.jobs if job.returncode and not job.killed_for]))
+    groups = (("Stopped at the limit", [job.name for job in run.jobs if job.killed_for and job.seconds]),
+              ("Did not start", [job.name for job in run.jobs if job.killed_for and not job.seconds]
+               + [module.name for module in run.unstarted_modules]),
+              ("Failed", [job.name for job in run.jobs if job.ordinary_failure]))
     # The notice names this many modules in each group; the gate output keeps the full report.
     shown = conf.read("gate").whole("time_limit_notice.names")
     lines = [header]
-    for label, jobs in groups:
-        if not jobs:
+    for label, modules in groups:
+        if not modules:
             continue
-        names = ", ".join(f"{job.suite}/{job.module}" for job in jobs[:shown])
-        more = len(jobs) - shown
-        lines.append(f"{label}: {len(jobs)} modules: {names}" + (f" and {more} more" if more > 0 else ""))
+        names = ", ".join(modules[:shown])
+        more = len(modules) - shown
+        lines.append(f"{label}: {len(modules)} modules: {names}" + (f" and {more} more" if more > 0 else ""))
     lines.append(f"Full report: {output}")
     return "\n".join(lines)
 

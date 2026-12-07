@@ -59,7 +59,10 @@ from scripts.lib.file_lock import LockResult, exclusive
 from scripts.build_queue import admission_records
 from scripts.production import affected_modules
 from scripts.production.gate_modules import GateRefused, is_test_module
-from scripts.production.gate_routes import GateStoppedOnRed
+from scripts.production.gate_routes import (
+    GateStop, GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome, read_module_outcomes, read_red_report,
+    report_module_outcomes,
+)
 from scripts.production import gate
 from scripts.style.git_process import parse_tree_listing
 from scripts.test_times import gate_record
@@ -1911,25 +1914,60 @@ class GateWorker:
 def time_limit_result(request: dict[str, object], text: str, elapsed: float,
                       limit: float, vcpus: int) -> dict[str, object]:
     """Keep a red result when the box does not return its own result."""
-    completed = {match[1]: (int(match[2]), float(match[3])) for match in re.finditer(
-        r"(?m)^(\S+) exit=(-?\d+) seconds=(\d+\.\d+)(?: stopped)?$", text)}
-    started = set(re.findall(r"(?m)^Starting module: (\S+)$", text))
-    running = sorted(started - completed.keys())
-    report = (f"time limit: limit {limit:g} s; elapsed {elapsed:.3f} s; "
-              f"running modules: {', '.join(running) or '(none)'}")
-    jobs: list[gate.GateJobResult] = []
-    for path in cast(list[str], request['modules']):
-        name = path.removeprefix('scripts/')
+    requested = tuple(path.removeprefix('scripts/') for path in cast(list[str], request['modules']))
+    selected = set(requested)
+    log_outcomes = read_module_outcomes(text)
+    failure_logs = {match[1]: match[2] for match in re.finditer(
+        r"(?ms)^--- (\S+) exit=-?\d+ ---\n(.*?)\n--- end module failure ---", text)}
+    completed: dict[str, gate.GateJobResult] = {}
+    running: set[str] = set()
+    executions: list[gate.GateJobResult] = []
+    failures: dict[str, int] = {}
+    for line in re.finditer(r"(?m)^(?:Starting module: (\S+)|(\S+) exit=(-?\d+) seconds=(\d+\.\d+)( stopped)?)$", text):
+        name = line[1] or line[2]
+        if name not in selected:
+            continue
+        if line[1]:
+            running.add(name)
+            continue
+        running.discard(name)
         suite, module = name.split('/', 1)
-        status, seconds = completed.get(name, (124, elapsed if name in started else 0.0))
-        failure = re.search(r'(?ms)^--- ' + re.escape(name) + r' exit=-?\d+ ---\n(.*?)\n--- end module failure ---', text)
-        output = gate.failure_log_tail(failure[1]) if failure else report if status else ''
-        jobs.append(gate.GateJobResult(suite, module, status, seconds, output,
-                                      killed_for=report if name not in completed else ''))
+        status = int(line[3])
+        killed_for = 'The module stopped on the box.' if line[5] or status == 124 else ''
+        output = gate.failure_log_tail(failure_logs[name]) if status and name in failure_logs else ''
+        result = gate.GateJobResult(suite, module, status, float(line[4]), output, killed_for=killed_for)
+        completed[name] = result
+        if result.outcome is not ModuleOutcome.STOPPED:
+            executions.append(result)
+        if result.ordinary_failure:
+            failures[name] = failures.get(name, 0) + 1
+    report = (f"time limit: limit {limit:g} s; elapsed {elapsed:.3f} s; "
+              f"running modules: {', '.join(sorted(running)) or '(none)'}")
+    jobs: list[gate.GateJobResult] = []
+    waiting: list[ModuleDidNotRun] = []
+    for name in requested:
+        suite, module = name.split('/', 1)
+        if name in running or log_outcomes.get(name) is ModuleOutcome.STOPPED:
+            jobs.append(gate.GateJobResult(suite, module, 124, elapsed, report, killed_for=report))
+        elif name in completed:
+            jobs.append(completed[name])
+        else:
+            waiting.append(ModuleDidNotRun(name))
+    confirmed, skipped_count = read_red_report(text)
+    red = tuple(job.name for job in jobs if job.ordinary_failure and job.name in confirmed
+                and failures.get(job.name, 0) >= 2)
+    red_stop: GateStop | GateStoppedOnRed = GateStop.NO_CONFIRMED_RED
+    if red:
+        skipped = tuple(waiting) if len(waiting) == skipped_count else ()
+        red_stop = GateStoppedOnRed(red, skipped)
+        if skipped:
+            waiting.clear()
     details = [f"--- {job.suite}/{job.module} exit={job.returncode} ---\n{job.output}"
-               for job in jobs if job.returncode and not job.killed_for]
-    report = '\n'.join([report, *details])
-    run = gate.GateRun(tuple(jobs), elapsed, 0, executions=tuple(jobs), time_limit_report=report)
+               for job in jobs if job.ordinary_failure]
+    run = gate.GateRun(tuple(jobs), elapsed, 0, executions=tuple(executions), time_limit_report=report,
+                       red_stop=red_stop, deadline_waiting=tuple(waiting))
+    outcomes = report_module_outcomes(run.module_outcomes())
+    run = replace(run, time_limit_report='\n'.join(line for line in (report, *details, outcomes) if line))
     now = time.time()
     record = gate_box.completion_record(run, ledger.text(request, 'attempt'), ledger.text(request, 'commit'),
                                         ledger.text(request, 'tree'), store.host_name(), now - elapsed, now,
@@ -1990,8 +2028,8 @@ def validate_result(row: dict[str, object], request: dict[str, object], *, insta
             or record.get('sha') != request['commit'] or record.get('host') != row.get('host')
             or record.get('kind') != 'gate_run' or record.get('status') != int(not run.passed)):
         raise ValueError('The buildlog record differs from the result')
-    if isinstance(run.red_stop, GateStoppedOnRed):
-        waiting = {module.name for module in run.red_stop.did_not_run}
+    if run.unstarted_modules:
+        waiting = {module.name for module in run.unstarted_modules}
         if any(f"{module.get('suite')}/{module.get('module')}" in waiting for module in ledger.rows(record, 'modules')):
             raise ValueError('The buildlog record includes a module that did not run')
 

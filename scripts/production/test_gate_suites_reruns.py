@@ -105,6 +105,20 @@ class MergeGateRerunsTests(GateSuitesFixture):
         self.assertEqual(starts, ["hooks/test_first.py", "hooks/test_first.py", "lib/test_first.py", "lib/test_second.py"])
 
     @gate_suites("hooks", "lib")
+    def test_rerun_limit_counts_failures_from_each_group(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "rerun.max_failed_modules=1\n")
+        for suite in ("hooks", "lib"):
+            self.write(self.state / f"fail-first-{suite}", "once")
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(output):
+            run = gate.run_suites(self.checkout, full=True, max_running_jobs=1)
+        log = output.getvalue()
+        self.assertFalse(run.passed, log)
+        self.assertEqual(log.count("Rerun alone:"), 1, log)
+        self.assertIn("3 modules failed; this is a real breakage", log)
+        self.assertEqual([job.returncode for job in run.jobs], [0, 1, 1])
+
+    @gate_suites("hooks", "lib")
     def test_memory_stop_does_not_count_as_a_red_module(self) -> None:
         self.configure_gate("gate_memory_limit_gib=4")
         self.write(self.state / "red-lib", "red")
