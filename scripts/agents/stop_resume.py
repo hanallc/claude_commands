@@ -5276,20 +5276,23 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                     test_pin = development_roles.is_test_role(row.name)
                     locked = locks[session]
                     if test_pin and not role_map.is_role_map_host():
-                        request = moves.read_latest_request(plan.identity)
-                        locked.lock.close()
-                        with accounts.worker_moves_remote_checks():
-                            _ = moves.pin_member(row.id, moves.member_group(row), label.label, test_pin=True)
-                        if locked.took_group_claim:
-                            _ = locked.lock.enter_context(staff.slot_operation(
-                                moves.native_row_key("hand:" + plan.identity), locked.member.name, join=False))
-                        else:
-                            _ = locked.lock.enter_context(staff.session_operation(plan.identity, native_key=moves.native_row_key(plan.identity)))
-                            _ = locked.lock.enter_context(staff.mark_row_move(locked.member.row_key, target))
-                        latest = moves.read_latest_request(plan.identity)
-                        if latest != request or (isinstance(latest, moves.LatestMoveRequest)
-                                and isinstance(request, moves.LatestMoveRequest) and latest.generation != request.generation):
-                            raise moves.GroupAdmissionClosed("The hand move no longer owns this request.")
+                        try:
+                            request = moves.read_latest_request(plan.identity)
+                            locked.lock.close()
+                            with accounts.worker_moves_remote_checks():
+                                _ = moves.pin_member(row.id, moves.member_group(row), label.label, test_pin=True)
+                            if locked.took_group_claim:
+                                _ = locked.lock.enter_context(staff.slot_operation(
+                                    moves.native_row_key("hand:" + plan.identity), locked.member.name, join=False))
+                            else:
+                                _ = locked.lock.enter_context(staff.session_operation(plan.identity, native_key=moves.native_row_key(plan.identity)))
+                                _ = locked.lock.enter_context(staff.mark_row_move(locked.member.row_key, target))
+                            latest = moves.read_latest_request(plan.identity)
+                            if latest != request or (isinstance(latest, moves.LatestMoveRequest)
+                                    and isinstance(request, moves.LatestMoveRequest) and latest.generation != request.generation):
+                                raise moves.GroupAdmissionClosed("The hand move no longer owns this request.")
+                        except staff.StaffRefused as error:
+                            failures[session] = StopFailed(plan.identity, f"could not record the account pin: {error}")
                     else:
                         _ = moves.pin_member(row.id, moves.member_group(row), label.label, test_pin=test_pin)
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
