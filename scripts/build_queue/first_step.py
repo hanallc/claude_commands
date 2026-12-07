@@ -386,8 +386,9 @@ def gate_module_mode_error(*, has_modules: bool, tests_only: bool, affected: boo
     return ""
 
 
-def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> placement.GateTargets:
-    """Read the caller's gate targets or the source repository's default."""
+def gate_targets(command: Sequence[str], source: Path, requested: str = "", *,
+                 aws_first: bool = True) -> placement.GateTargets:
+    """Read the caller's gate targets or the source repository's default; see eligible_gate_targets for aws_first."""
     if command_program(command) not in GATE_SCRIPTS:
         return placement.GateTargets((), ())
     from scripts.build_targets.gate_targets import (
@@ -403,7 +404,7 @@ def gate_targets(command: Sequence[str], source: Path, requested: str = "") -> p
         selected = caller_gate_targets(tuple(dict.fromkeys(name for value in names.split(',') if (name := value.strip()))))
     else:
         try:
-            eligible = eligible_gate_targets(source, arguments, keep_closed=not pin.pinned)
+            eligible = eligible_gate_targets(source, arguments, aws_first=aws_first, keep_closed=not pin.pinned)
         except conf.Unusable as error:
             raise FirstStepRefused(str(error)) from error
         if isinstance(eligible, NoEnabledTarget):
