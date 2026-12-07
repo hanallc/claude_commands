@@ -202,7 +202,10 @@ It passes when every region passes.
 
 `aws_target.py serve` supervises bounded `tick` child processes for the existing `aws-target.service`.
 Each child refreshes the account charges while an AWS target is on.
-`refresh_interval_s` sets the pause between ticks. `refresh_timeout_s` bounds each child.
+The service starts a tick at once.
+`account_refresh_interval_seconds` sets the pause between ticks.
+The service checks the AWS switches each second and ends the pause when AWS turns on.
+`account_refresh_timeout_seconds` limits each child process.
 When AWS refuses the key itself (`KEY_REFUSED_CODES` in `aws_cli.py`, such as `AuthFailure`), the child writes `key_refused.json` in the account directory and stops.
 While that record exists, each child makes no AWS call.
 The hourly job also makes no AWS call while the record exists.

@@ -28,8 +28,6 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.fixture_conf_keys import python_key_reads
 
-
-
 class ConfigNumberReaderTests(unittest.TestCase):
     def test_literal_numeric_readers_match_the_config_notes(self) -> None:
         root = Path(__file__).resolve().parents[2]
@@ -102,13 +100,14 @@ class AwsServeTests(unittest.TestCase):
         pause = mock.Mock()
         keep_running = iter((True, False))
 
-        self.assertEqual(aws_target.serve(settings, directory, run=run, pause=pause,
-            keep_running=keep_running.__next__, code_version=lambda: 'fixture-version'), 0)
+        with mock.patch.object(aws_target, 'refresh_switch_on', return_value=False):
+            self.assertEqual(aws_target.serve(settings, directory, run=run, pause=pause,
+                keep_running=keep_running.__next__, code_version=lambda: 'fixture-version'), 0)
 
         run.assert_called_once_with([sys.executable, str(settings.parents[1] / 'scripts/aws_target/aws_target.py'),
             'tick', '--settings', str(settings), '--directory', str(directory)],
-            timeout=int(values['refresh_timeout_s'].value), check=False, text=True)
-        pause.assert_called_once_with(int(values['refresh_interval_s'].value))
+            timeout=int(values['account_refresh_timeout_seconds'].value), check=False, text=True)
+        self.assertEqual(pause.call_args_list, [mock.call(1)] * int(values['account_refresh_interval_seconds'].value))
 
 
 class AwsErrorCodeTests(unittest.TestCase):
@@ -594,6 +593,87 @@ class QuotaHistoryFailureTests(unittest.TestCase):
                 expected = {'state': 'read_failed', 'reason': reason}
                 self.assertEqual(quota_requests.request_record(row.standard), expected)
                 self.assertEqual(quota_requests.request_record(row.gpu), expected)
+
+
+class AccountRefreshServiceTests(AwsSettingsFixture):
+    def tick_times(self, *, enabled: bool, enable_after: int | None = None,
+                   disable_in_first_tick: bool = False) -> list[float]:
+        self.configure_targets(f'enabled.claude-aws={"on" if enabled else "off"}\nenabled.hana-gpu=off')
+        elapsed = 0.0
+        ticks: list[float] = []
+
+        def pause(seconds: float) -> None:
+            nonlocal elapsed
+            before = elapsed
+            elapsed += seconds
+            if enable_after is not None and before < enable_after <= elapsed:
+                self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=on')
+
+        def run(arguments: list[str], *, timeout: float, check: bool, text: bool) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(arguments[2], 'tick')
+            self.assertEqual(timeout, 45)
+            self.assertFalse(check)
+            self.assertTrue(text)
+            if disable_in_first_tick and not ticks:
+                self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=off')
+            ticks.append(elapsed)
+            return subprocess.CompletedProcess(arguments, 0, '', '')
+
+        status = aws_target.serve(self.settings, self.state, run=run, pause=pause,
+                                  keep_running=lambda: len(ticks) < 2, code_version=lambda: 'fixture')
+        self.assertEqual(status, 0)
+        return ticks
+
+    def test_service_starts_the_first_tick_at_once(self) -> None:
+        self.assertEqual(self.tick_times(enabled=True)[0], 0)
+
+    def test_service_uses_saved_values_from_legacy_refresh_keys(self) -> None:
+        self.configure('account_refresh_interval_seconds=17\naccount_refresh_timeout_seconds=29')
+        settings = self.settings.read_text().replace('account_refresh_interval_seconds=', 'refresh_interval_s=')
+        settings = settings.replace('account_refresh_timeout_seconds=', 'refresh_timeout_s=')
+        current_keys = ('\n# whole: 1..\naccount_refresh_interval_seconds=31\n'
+                        + '# whole: 1..\naccount_refresh_timeout_seconds=43\n')
+        self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=off')
+        for current, interval, timeout in (('', 17, 29), (current_keys, 31, 43)):
+            with self.subTest(current_keys=bool(current)):
+                _ = self.settings.write_text(settings + current)
+                run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+                pause = mock.Mock()
+                keep_running = iter((True, False))
+                with conf.diagnostics(report=False) as warnings:
+                    self.assertEqual(aws_target.serve(self.settings, self.state, run=run, pause=pause,
+                        keep_running=keep_running.__next__, code_version=lambda: 'fixture'), 0)
+                self.assertEqual(warnings, [])
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.kwargs['timeout'], timeout)
+                self.assertEqual(pause.call_args_list, [mock.call(1)] * interval)
+                self.assertEqual(self.settings.read_text(), settings + current)
+
+    def test_service_ends_the_pause_when_aws_turns_on(self) -> None:
+        for second in (1, 4):
+            with self.subTest(second=second):
+                self.assertEqual(self.tick_times(enabled=False, enable_after=second), [0, second])
+
+    def test_service_waits_the_full_interval_when_the_switch_stays_the_same(self) -> None:
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.assertEqual(self.tick_times(enabled=enabled), [0, 60])
+
+    def test_service_detects_activation_after_the_first_tick_turns_aws_off(self) -> None:
+        self.assertEqual(self.tick_times(enabled=True, enable_after=1, disable_in_first_tick=True), [0, 1])
+
+    def test_service_checks_a_missing_switch_file_without_recovery_or_warnings(self) -> None:
+        (self.root / 'build_targets.conf').unlink()
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        pause = mock.Mock()
+        keep_running = iter((True, False))
+        with (mock.patch.object(conf, '_committed_settings', return_value=()) as recovery,
+              redirect_stderr(StringIO()) as errors):
+            self.assertEqual(aws_target.serve(self.settings, self.state, run=run, pause=pause,
+                keep_running=keep_running.__next__, code_version=lambda: 'fixture'), 0)
+        self.assertEqual(recovery.call_count, 0)
+        self.assertEqual(errors.getvalue(), '')
+        self.assertEqual(pause.call_args_list, [mock.call(1)] * 60)
 
 
 class TurnOnPriceReadTests(CostFixture):

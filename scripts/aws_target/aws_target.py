@@ -36,7 +36,7 @@ from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
 from scripts.aws_target.config import AwsOff, AwsOn, aws_switch, default_gate_types, read_settings
 from scripts.aws_target.controller_lock import control_lock as control_lock
-from scripts.build_targets.target_config import ssh_target_state_directory
+from scripts.build_targets.target_config import ssh_target_state_directory, target_enabled
 from scripts.for_you.action import ActionStore, ActionStoreError, PRICE_READ_REQUESTER, action_id
 from scripts.lib import conf
 from scripts.message import send_budget, send_result
@@ -849,6 +849,20 @@ def controller_tick(settings_path: Path, directory: Path, *, refresh: Callable[[
     return 0
 
 
+def refresh_switch_on() -> bool:
+    """Check the live switches without recovery during the pause between ticks."""
+    registry = conf.read('build_targets')
+    if not isinstance(registry.settings, dict):
+        return False
+    for target in ('claude-aws', 'hana-gpu'):
+        try:
+            if target_enabled(registry, target):
+                return True
+        except conf.Unusable:
+            continue
+    return False
+
+
 def serve(settings_path: Path, directory: Path, *,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
           pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True,
@@ -870,10 +884,17 @@ def serve(settings_path: Path, directory: Path, *,
         settings = conf.read(settings_path)
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),
-                '--directory', str(directory)], timeout=settings.whole('refresh_timeout_s'), check=False, text=True)
+                '--directory', str(directory)], timeout=settings.whole('account_refresh_timeout_seconds'),
+                check=False, text=True)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'aws_target: bounded tick failed: {type(error).__name__}', file=sys.stderr)
-        pause(settings.whole('refresh_interval_s'))
+        was_on = refresh_switch_on()
+        for _second in range(settings.whole('account_refresh_interval_seconds')):
+            pause(1)
+            is_on = refresh_switch_on()
+            if is_on and not was_on:
+                break
+            was_on = is_on
     return 0
 
 
