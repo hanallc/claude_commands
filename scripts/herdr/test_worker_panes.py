@@ -4021,6 +4021,7 @@ class WorkerPaneTests(StaffTestCase):
 
     def test_group_account_move_keeps_saved_document_job_settings(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
+        from scripts.accounts import pane_moves
 
         for role in ("designer", "reviewer"):
             with self.subTest(role=role), ExitStack() as scope:
@@ -4038,7 +4039,9 @@ class WorkerPaneTests(StaffTestCase):
                 }, update=True)
                 source = {"CLAUDE_CONFIG_DIR": str(fixture.root / ".claude1")}
                 saved = ["--model", "sonnet", "--effort", "medium"]
-                with patch.object(restart, "session_launch", return_value=("claude", source, saved)):
+                # The i1716- name takes the test-role continuation check; this test covers launch settings only.
+                with (patch.object(restart, "session_launch", return_value=("claude", source, saved)),
+                      patch.object(pane_moves, "_continue_pass", return_value=True)):
                     result = fixture.move("claude2")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 (family, arguments, environment), = fixture.world.requests
