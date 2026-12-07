@@ -58,13 +58,14 @@ import sys
 home = os.environ["CODEX_HOME"]
 state_files = json.loads(os.environ.get("STUB_ACCOUNT_STATES", "{}"))
 state_file = state_files.get(home, os.environ["STUB_STATE"])
+call_journal = state_file + ".calls"
 hooks_file = os.path.join(home, "hooks.json")
 
 def load_state():
     if os.path.exists(state_file):
         with open(state_file) as source:
             return json.load(source)
-    return {"trust": {}, "calls": []}
+    return {"trust": {}}
 
 def save_state(state):
     with open(state_file, "w") as target:
@@ -134,7 +135,6 @@ def hooks_list(state):
 
 state = load_state()
 state.setdefault("trust", {})
-state.setdefault("calls", [])
 state["argv"] = sys.argv[1:]
 state["cwd"] = os.getcwd()
 state["codex_home"] = os.environ["CODEX_HOME"]
@@ -146,8 +146,8 @@ for line in sys.stdin:
     method = request.get("method")
     params = request.get("params", {})
     state = load_state()
-    state["calls"].append({"method": method, "params": params})
-    save_state(state)
+    with open(call_journal, "a", encoding="utf-8") as journal:
+        journal.write(json.dumps({"method": method, "params": params}) + "\n")
     if method == "initialize":
         result = {"userAgent": "stub"}
     elif method == "hooks/list":
@@ -174,6 +174,15 @@ for line in sys.stdin:
         continue
     print(json.dumps({"id": request["id"], "result": result}), flush=True)
 '''
+
+
+def stub_call_journal(state_file: Path) -> Path:
+    return state_file.with_name(state_file.name + ".calls")
+
+
+def reset_stub_state(state_file: Path, state: Mapping[str, object]) -> None:
+    _ = state_file.write_text(json.dumps(state))
+    stub_call_journal(state_file).unlink(missing_ok=True)
 
 
 # The payload goes to the real front on stdin. The arguments supply only fixture dependencies.
@@ -1123,7 +1132,7 @@ class GuardReadinessFixture(GuardFixture):
             response = json_object(cast(object, json.loads(result.stdout)))
             workspaces = cast(list[dict[str, list[dict[str, str]]]], json_object(response["result"])["data"])
             trusted.update((hook["key"], hook["currentHash"]) for hook in workspaces[0]["hooks"])
-        _ = Path(self.environment["STUB_STATE"]).write_text(json.dumps({"trust": trusted}))
+        reset_stub_state(Path(self.environment["STUB_STATE"]), {"trust": trusted})
 
     def record_ready(self, settings: tuple[Path, Path], codex_homes: tuple[Path, Path],
                      destination: Path) -> subprocess.CompletedProcess[str]:

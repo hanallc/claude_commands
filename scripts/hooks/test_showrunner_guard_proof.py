@@ -219,10 +219,10 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         staff_config = configuration / "staff.conf"
         _ = staff_config.write_bytes((ROOT / "config/staff.conf").read_bytes())
         _ = write_config_fixture(self.main / "config/user_zone.conf")
+        self.use_fixture_python(self.environment)
         self.environment.update({
             "CLAUDE_CONFIG_DIR": str(self.account),
             "SHOWRUNNER_STATE_DIR": str(self.state),
-            "PYTHONPATH": str(self.main),
             "STAFF_CONFIG": str(staff_config),
         })
         self.owner_doc = self.main / "owner-production-live.md"
@@ -262,6 +262,10 @@ class LinkedGuardProofTests(GuardReadinessFixture):
         self.prepare_app_server(STUB)
         self.trust_registrations((self.codex_home,))
         self.enroll_other_executor()
+
+    def use_fixture_python(self, environment: dict[str, str]) -> None:
+        _ = environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        environment.update(PYTHONPATH=str(self.main), PYTHONPYCACHEPREFIX=str(self.root / "pycache"))
 
     def link_script_dependencies(self) -> None:
         # Python loads all scripts from one checkout.
@@ -794,7 +798,8 @@ class LinkedGuardProofTests(GuardReadinessFixture):
                 _ = staff.ensure("unit", name="natemerge", parent=staff.ReportsTo(owner.id),
                                  worktree=staff.PresentWorktree(remote.local_machine(), staging), unit_type="merge",
                                  runtime_id=fixture_runtime_id("standby-writer-natemerge"))
-            fixture.env.update(CLAUDE_CODE_SESSION_ID=owner.current_session, PYTHONPATH=str(self.main),
+            self.use_fixture_python(fixture.env)
+            fixture.env.update(CLAUDE_CODE_SESSION_ID=owner.current_session,
                                GUARD_PROOF_MACHINE=remote.local_machine())
             unit = "fixture-standby"
             fixture.prepare_herdr_launch(unit, "--standby")
@@ -873,7 +878,8 @@ class LinkedGuardProofTests(GuardReadinessFixture):
                 "alpha", "2", checkpoint, "--started", STARTED, "--review-trial", TRIAL, "--delivers", DELIVERS,
             ]) + "\n")
             arguments = ["--production", owner.name, "--batch", str(batch)]
-            fixture.env.update(CLAUDE_CODE_SESSION_ID=merge_unit.current_session, PYTHONPATH=str(self.main))
+            self.use_fixture_python(fixture.env)
+            fixture.env["CLAUDE_CODE_SESSION_ID"] = merge_unit.current_session
             command = [str(ROOT / "scripts/lib/py"), str(ROOT / "scripts/production/merge_checkpoint.py")]
             self.check_writer_guard([*command, *arguments], fixture.env, fixture.checkout)
             result = fixture.invoke(arguments)

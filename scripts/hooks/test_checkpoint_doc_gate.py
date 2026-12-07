@@ -92,13 +92,14 @@ class CheckpointDocGateTests(unittest.TestCase):
     def decision(self, command: str, *, cwd: Path | None = None, subprocess_cli: bool = False) -> dict[str, str]:
         payload = {"tool_name": "Bash", "cwd": str(cwd or self.repo),
                    "tool_input": {"command": command}}
+        environment = {**self.environment, "TMPDIR": tempfile.mkdtemp(dir=self.root)}
         if not subprocess_cli:
-            with mock.patch.dict(os.environ, self.environment, clear=True):
+            with mock.patch.dict(os.environ, environment, clear=True):
                 reason = DECIDE(json.dumps(payload))
             return ({"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}
                     if reason else {})
         result = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload),
-                                env=self.environment, capture_output=True, text=True, check=False,
+                                env=environment, capture_output=True, text=True, check=False,
                                 timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         if not result.stdout.strip():

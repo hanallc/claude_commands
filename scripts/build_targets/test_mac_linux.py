@@ -444,7 +444,6 @@ import signal
 import socket
 import subprocess
 import sys
-from time import sleep
 from unittest.mock import patch
 
 from scripts.copies import copies
@@ -581,7 +580,6 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
     if scenario in ('lost-run-reply', 'lost-confirmed-reply'):
         Path(os.environ['FIXTURE_RUN_GROUP']).write_text(str(os.getpgrp()))
     if scenario == 'time-limit':
-        sleep(time_limit.seconds)
         report = f'time limit: limit {time_limit.seconds:g} s'
         print(report)
         jobs = tuple(GateJobResult(suite, path.name, 124, time_limit.seconds, report)
@@ -653,16 +651,21 @@ import signal
 import socket
 import sys
 
-import scripts
-from scripts.aws_target import gate_box, ledger
+# Resolve AWS modules from the fixture checkout when the runner first imports them.
+import scripts.aws_target
 
 os.chdir(sys.argv[1])
 socket.gethostname = lambda: 'nixos'
-if ('--check-placement' not in sys.argv
-        and os.environ['FIXTURE_GUEST_RESULT'] in ('disconnect-before-copy', 'interrupted-before-copy')):
-    print('fixture pause before take_copy', file=sys.stderr, flush=True)
-    signal.pause()
 sys.argv = sys.argv[2:]
+if os.environ['FIXTURE_GUEST_RESULT'] in ('disconnect-before-copy', 'interrupted-before-copy'):
+    def pause_before_copy(frame, event, _arg):
+        if (event == 'call' and frame.f_code.co_filename == sys.argv[0]
+                and frame.f_code.co_name == 'run_guest'):
+            sys.setprofile(None)
+            print('fixture pause before take_copy', file=sys.stderr, flush=True)
+            signal.pause()
+
+    sys.setprofile(pause_before_copy)
 runner_root = Path(sys.argv[0]).parents[2]
 if '--run-copy' in sys.argv and os.environ['FIXTURE_GUEST_RESULT'] == 'candidate-rerun-limit':
     from scripts.production import gate as real_gate
@@ -4247,7 +4250,8 @@ with (patch.object(conf, 'read', read_config),
             _ = held.write('-1 invalid-group-fixture\n')
             held.flush()
             for expired_backoff in (False, True):
-                with self.subTest(expired_backoff=expired_backoff):
+                with (self.subTest(expired_backoff=expired_backoff),
+                      patch.object(mac_linux, 'GUEST_KILL_GRACE_SECONDS', 0)):
                     expired = time.time() - 1
                     if expired_backoff:
                         offload.write_backoff(expired, mac_linux.TARGET, strict=True)
@@ -5338,23 +5342,41 @@ with (patch.object(conf, 'read', read_config),
             self.assertIn(f'--- {job.suite}/{job.module} exit=124 ---\n{job.output}', errors.getvalue())
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
+    @contextmanager
+    def retry_clock(self) -> Generator[list[float]]:
+        delays: list[float] = []
+        elapsed = 0.0
+
+        def advance(seconds: float) -> None:
+            nonlocal elapsed
+            delays.append(seconds)
+            elapsed += seconds
+
+        with (patch.object(mac_linux, 'sleep', advance),
+              patch.object(mac_linux, 'monotonic', lambda: time.monotonic() + elapsed)):
+            yield delays
+
     def test_guest_retries_one_inner_connect_failure_for_each_ssh_call(self) -> None:
-        with patch.dict(os.environ, {'FIXTURE_SSH_PROBE': 'reset', 'FIXTURE_SSH_ARM': 'refused',
-                                     'FIXTURE_SSH_RUN': 'reset', 'FIXTURE_SSH_CLEANUP': 'reset'}):
+        with (self.retry_clock() as delays,
+              patch.dict(os.environ, {'FIXTURE_SSH_PROBE': 'reset', 'FIXTURE_SSH_ARM': 'refused',
+                                      'FIXTURE_SSH_RUN': 'reset', 'FIXTURE_SSH_CLEANUP': 'reset'})):
             result = self.route()
         assert isinstance(result, mac_linux.MacLinuxGateRun), result
         self.assertTrue(result.passed)
         self.assert_bundle(result, mac_linux.BundleForm.FIRST, mac_linux.BundleReason.FIRST_RUN, 'first')
         self.assertEqual(len(self.consumed), 1)
         self.assert_guest_clean('probe', 'probe', 'arm', 'arm', 'run', 'run', 'cleanup', 'cleanup')
+        self.assertEqual(delays, [1, 1, 1, 1])
 
     def test_three_inner_connect_resets_refuse_the_run_with_the_attempt_count(self) -> None:
-        with patch.dict(os.environ, {'FIXTURE_SSH_RUN': 'reset,reset,reset'}):
+        with (self.retry_clock() as delays,
+              patch.dict(os.environ, {'FIXTURE_SSH_RUN': 'reset,reset,reset'})):
             reason = self.unconfirmed(self.route())
         self.assertIn('Connection reset by peer after 3 connect attempts', reason)
         self.assertIn('Guest cleanup: ended', reason)
         self.assert_guest_clean('probe', 'arm', 'run', 'run', 'run', 'cleanup')
         self.assertFalse((self.guest_home / 'build').exists())
+        self.assertEqual(delays, [1, 1])
 
     def test_probe_arm_and_stream_use_the_configured_connect_attempt_limit(self) -> None:
         _ = write_config_fixture(self.registry.with_name('mac_linux.conf'), 'ssh.connect_attempts=1\n')
@@ -5388,19 +5410,23 @@ with (patch.object(conf, 'read', read_config),
                 self.assertEqual(delay.call_count, int(retries))
 
     def test_inner_reset_after_the_guest_started_does_not_retry(self) -> None:
-        with (patch.dict(os.environ, {'FIXTURE_SSH_RUN': 'reset,reset-after-start'}),
+        with (self.retry_clock() as delays,
+              patch.dict(os.environ, {'FIXTURE_SSH_RUN': 'reset,reset-after-start'}),
               self.assertRaises(GateResultUnknown) as result):
             _ = self.route()
         self.assertIn(mac_linux.RUN_START, str(result.exception))
         self.assertIn('Connection reset by peer', str(result.exception))
         self.assert_guest_clean('probe', 'arm', 'run', 'run', 'cleanup')
+        self.assertEqual(delays, [1])
 
     def test_a_different_ssh_error_does_not_retry(self) -> None:
-        with patch.dict(os.environ, {'FIXTURE_SSH_RUN': 'reset,denied'}):
+        with (self.retry_clock() as delays,
+              patch.dict(os.environ, {'FIXTURE_SSH_RUN': 'reset,denied'})):
             reason = self.unconfirmed(self.route())
         self.assertIn('Permission denied (publickey)', reason)
         self.assert_guest_clean('probe', 'arm', 'run', 'run', 'cleanup')
         self.assertFalse((self.guest_home / 'build').exists())
+        self.assertEqual(delays, [1])
 
     def test_the_guest_connect_deadline_can_stop_retries_before_three_attempts(self) -> None:
         settings = replace(mac_linux.read_settings(conf.read(self.registry)), unreachable_wait_seconds=1)
@@ -6578,10 +6604,10 @@ with (patch.object(conf, 'read', read_config),
                 module = self.runner_repo / 'scripts/fixture/runner_only.py'
                 _ = module.write_text(f'REVISION = {form.value!r}\n', encoding='utf-8')
                 _ = runner.write_text(runner_code.replace(
-                    'from scripts.aws_target import gate_box, ledger',
+                    'from scripts.build_queue import admission_records, execution_identity',
                     'from scripts.fixture.runner_only import REVISION\n'
                     + f'assert REVISION == {form.value!r}\n'
-                    + 'from scripts.aws_target import gate_box, ledger', 1), encoding='utf-8')
+                    + 'from scripts.build_queue import admission_records, execution_identity', 1), encoding='utf-8')
                 _ = self.git_at(self.runner_repo, 'add', 'scripts')
                 _ = self.git_at(self.runner_repo, 'commit', '-qm', 'Advance the guest runner')
                 commit = self.git_at(self.runner_repo, 'rev-parse', 'HEAD')

@@ -24,7 +24,9 @@ from unittest import mock
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
 
 from scripts.hooks import codex_hooks
-from scripts.hooks.test_showrunner_guard import GuardFixture, STUB as BASE_STUB, guard_group
+from scripts.hooks.test_showrunner_guard import (
+    GuardFixture, STUB as BASE_STUB, guard_group, reset_stub_state, stub_call_journal,
+)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
@@ -196,10 +198,12 @@ STUB = BASE_STUB.replace(
     '"enabled": key not in state.get("disabled", []) and os.environ.get("STUB_DISABLED") != "1" and',
 ).replace(
     '        if installer_pid == str(os.getppid()):',
-    '''        write_count = sum(call["method"] == "config/batchWrite" for call in state["calls"])
-        target = os.environ.get("STUB_INTERRUPT_WRITE")
-        if (installer_pid == str(os.getppid()) and os.environ.get("STUB_INTERRUPT_HOME", home) == home
-                and (target is None or write_count == int(target))):''',
+    '''        interrupt = installer_pid == str(os.getppid()) and os.environ.get("STUB_INTERRUPT_HOME", home) == home
+        if interrupt and (target := os.environ.get("STUB_INTERRUPT_WRITE")) is not None:
+            with open(call_journal, encoding="utf-8") as journal:
+                write_count = sum(json.loads(line)["method"] == "config/batchWrite" for line in journal)
+            interrupt = write_count == int(target)
+        if interrupt:''',
 )
 
 RECOVERY_STUB = STUB.replace(
@@ -343,7 +347,8 @@ class CodexHookInstallerTests(unittest.TestCase):
         return cast(dict[str, object], json.loads(self.state_file.read_text()))
 
     def calls(self) -> list[dict[str, object]]:
-        return cast(list[dict[str, object]], self.state()["calls"])
+        return [cast(dict[str, object], json.loads(line))
+                for line in stub_call_journal(self.state_file).read_text(encoding="utf-8").splitlines()]
 
     def groups(self, event: str = "PostToolUse") -> list[dict[str, object]]:
         config = cast(dict[str, object], json.loads(self.hooks_file.read_text()))
@@ -354,9 +359,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         return cast(dict[str, str], self.state()["trust"])
 
     def clear_calls(self) -> None:
-        state = self.state()
-        state["calls"] = []
-        _ = self.state_file.write_text(json.dumps(state))
+        _ = stub_call_journal(self.state_file).write_text("", encoding="utf-8")
 
     def save_trust(self, trust: dict[str, str]) -> None:
         state = self.state()
@@ -608,9 +611,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         before = self.hooks_file.read_bytes()
         modified = self.hooks_file.stat().st_mtime_ns
         trust = self.trust()
-        state = self.state()
-        state["calls"] = []
-        _ = self.state_file.write_text(json.dumps(state))
+        self.clear_calls()
         second = self.run_installer("install")
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertEqual(self.hooks_file.read_bytes(), before)
@@ -747,7 +748,7 @@ class CodexHookInstallerTests(unittest.TestCase):
                         starting_trust = fractional_trust if normalize else initial_trust
                         expected_trust = expected_fractional if normalize else expected_active
                         for _, state_file, _ in cases:
-                            _ = state_file.write_text(json.dumps({"trust": starting_trust[state_file]}))
+                            reset_stub_state(state_file, {"trust": starting_trust[state_file]})
                         stopped = subprocess.run(
                             [sys.executable, "-c", INTERRUPTED_REMOVAL, stop_point,
                              str(journal), str(self.hooks_file), str(INSTALLER), "install"],
@@ -780,7 +781,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         with self.subTest(retry="refuse an RPC acknowledgment without saved trust"):
             _ = self.hooks_file.write_text(original_registry)
             for state_file, trust in initial_trust.items():
-                _ = state_file.write_text(json.dumps({"trust": trust}))
+                reset_stub_state(state_file, {"trust": trust})
             executable = self.root / "bin/codex"
             original_stub = executable.read_text()
             silent_stub = original_stub.replace('        write_trust(state, params["edits"])', "        pass")
@@ -825,7 +826,7 @@ class CodexHookInstallerTests(unittest.TestCase):
                 with self.subTest(complete_disabled_move=stop_point, retry=retry):
                     journal.unlink(missing_ok=True)
                     _ = self.hooks_file.write_text(original)
-                    _ = self.state_file.write_text(json.dumps(initial))
+                    reset_stub_state(self.state_file, initial)
                     stopped = subprocess.run(
                         [sys.executable, "-c", INTERRUPTED_REMOVAL, stop_point,
                          str(journal), str(self.hooks_file), str(INSTALLER), "install"],
@@ -853,7 +854,7 @@ class CodexHookInstallerTests(unittest.TestCase):
                                 else:
                                     alias_config.unlink()
                                     alias_config.symlink_to(self.root / "other-config.toml")
-                                _ = self.state_file.write_text(json.dumps({**initial, "trust": trust}))
+                                reset_stub_state(self.state_file, {**initial, "trust": trust})
                                 try:
                                     refused = self.run_installer(retry)
                                     self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
@@ -865,7 +866,7 @@ class CodexHookInstallerTests(unittest.TestCase):
                                     if problem == "config changes":
                                         alias_config.unlink()
                                         alias_config.symlink_to(self.codex_home / "config.toml")
-                                    _ = self.state_file.write_text(json.dumps(initial))
+                                    reset_stub_state(self.state_file, initial)
                                     _ = self.hooks_file.write_text(original)
                                     _ = journal.write_bytes(saved_journal)
                     result = self.run_installer(retry)
@@ -918,7 +919,7 @@ class CodexHookInstallerTests(unittest.TestCase):
                         _ = self.hooks_file.write_text(original)
                         for index, (home, config_state) in enumerate(homes):
                             slot = f"{home / 'hooks.json'}:post_tool_use:0:{index + 1}"
-                            _ = config_state.write_text(json.dumps({"trust": {slot: handler_hash}, "disabled": [slot]}))
+                            reset_stub_state(config_state, {"trust": {slot: handler_hash}, "disabled": [slot]})
                         upgrade = boundary == "version 6 before replacement"
                         stop_point = "after journal write" if upgrade else boundary
                         stopped = subprocess.run(
@@ -1018,7 +1019,7 @@ class CodexHookInstallerTests(unittest.TestCase):
                         ]}})
                     current = replacement if published else previous
                     _ = self.hooks_file.write_text(current)
-                    _ = self.state_file.write_text(json.dumps({"trust": {}}))
+                    reset_stub_state(self.state_file, {"trust": {}})
                     marker = self.hooks_file.with_name(".codex-hooks-install.json" if change == "install"
                                                        else ".showrunner-guard-removal.json")
                     record: dict[str, object] = {
@@ -1058,9 +1059,9 @@ class CodexHookInstallerTests(unittest.TestCase):
                         _ = marker.write_text(json.dumps(record))
                     if extra == "canonical without new homes":
                         state["trust"][canonical_stale] = "old canonical hash"
-                    _ = second_file.write_text(json.dumps({
+                    reset_stub_state(second_file, {
                         **state, "disabled": [old_key, canonical_old] if disabled else [],
-                    }))
+                    })
                     if version == 3:
                         with mock.patch.dict(self.environment, {"STUB_FAILED_READ": str(alias)}):
                             failed = self.run_installer(retry)
@@ -1279,8 +1280,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         first_key = next(key for key in trust if key.endswith(":post_tool_use:0:0"))
         second_key = first_key.replace(":0:0", ":1:0")
         trust[second_key] = trust.pop(first_key)
-        state["calls"] = []
-        _ = self.state_file.write_text(json.dumps(state))
+        reset_stub_state(self.state_file, state)
         checked = self.run_installer("check")
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
         installed = self.run_installer("install")
@@ -1323,6 +1323,7 @@ class CodexHookInstallerTests(unittest.TestCase):
                     "PostToolUse": [{"matcher": "Edit|Write", "hooks": [*retired, user_handler]}],
                 }}))
                 self.state_file.unlink(missing_ok=True)
+                stub_call_journal(self.state_file).unlink(missing_ok=True)
                 before = self.run_installer("check")
                 self.assertEqual(before.returncode, 1)
                 self.assertIn("hooks/list warnings: failed to parse hooks config", before.stderr)
@@ -1443,8 +1444,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         trust = cast(dict[str, str], state["trust"])
         key = next(iter(trust))
         trust[key] = "stale hash"
-        state["calls"] = []
-        _ = self.state_file.write_text(json.dumps(state))
+        reset_stub_state(self.state_file, state)
         second = self.run_installer("install")
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertIn("config/batchWrite", [call["method"] for call in self.calls()])
@@ -1856,14 +1856,14 @@ class CodexHookInstallerTests(unittest.TestCase):
                         scope.update({stale[index]: "outdated trust" for index in indexes})
                         preserved = {key: value for key, value in retained.items()
                                      if any(key.startswith(f"{registries[index]}:") for index in indexes)}
-                        _ = state_file.write_text(json.dumps({
+                        reset_stub_state(state_file, {
                             "trust": {**preserved, **scope},
                             "disabled": [key for index in indexes for key in (active[index], stop_keys[index])],
                             "extra_settings": {
                                 key: {"fixture": "keep this field"}
                                 for index in indexes for key in (active[index], stop_keys[index])
                             },
-                        }))
+                        })
                     if scenario == "partial revocation":
                         stopped = subprocess.run(
                             [sys.executable, "-c", INTERRUPTED_REMOVAL, f"after trust write:{self.codex_home}:1",
@@ -1948,9 +1948,9 @@ class CodexHookInstallerTests(unittest.TestCase):
                                 "trust": stop_trust if index != affected else {},
                                 "disabled": stop_spellings, "extra_settings": dict.fromkeys(stop_spellings, extra),
                             }
-                            _ = state_file.write_text(json.dumps({
+                            reset_stub_state(state_file, {
                                 **final_states[state_file], "trust": initial_trust[state_file],
-                            }))
+                            })
                         journal = {
                             "version": 5, "original_hash": hashlib.sha256(original.encode()).hexdigest(),
                             "registry": replacement, "configs": plans,
@@ -2133,11 +2133,13 @@ class CodexHookInstallerTests(unittest.TestCase):
                             second.update(canonical_only)
                     if second_file == self.state_file:
                         first.update(second)
-                    _ = self.state_file.write_text(json.dumps({"trust": first,
-                                                               "disabled": [disabled] if second_file == self.state_file else []}))
+                    reset_stub_state(self.state_file, {
+                        "trust": first, "disabled": [disabled] if second_file == self.state_file else [],
+                    })
                     if second_file != self.state_file:
-                        _ = second_file.write_text(json.dumps({"trust": second,
-                                                               "disabled": [] if scenario == "original" else [disabled]}))
+                        reset_stub_state(second_file, {
+                            "trust": second, "disabled": [] if scenario == "original" else [disabled],
+                        })
                     if stop_point:
                         stopped = subprocess.run(
                             [sys.executable, "-c", INTERRUPTED_REMOVAL, stop_point,
@@ -2237,7 +2239,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         for home, state_file in ((self.codex_home, self.state_file), (linked_home, linked_state)):
             with mock.patch.object(self, "codex_home", home):
                 entries = self.listed_handlers()
-            _ = state_file.write_text(json.dumps({"trust": {entry["key"]: entry["currentHash"] for entry in entries}}))
+            reset_stub_state(state_file, {"trust": {entry["key"]: entry["currentHash"] for entry in entries}})
 
         result = self.run_installer("remove-showrunner-guard")
 
