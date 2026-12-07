@@ -15,7 +15,6 @@ import hashlib
 import io
 import json
 import shlex
-import shutil
 import os
 import re
 from pathlib import Path
@@ -1916,34 +1915,6 @@ def _private_design_generation(claim: staff.DesignWorkerClaim) -> str:
     return str(design.placement.generation)
 
 
-def check_private_codex_workspace(binary: str) -> None:
-    """Read native hook trust for the checkout from the launch environment."""
-    from scripts.hooks.codex_hooks import AppServer, PRIVATE_ROLE_HOOKS
-
-    account = Path(os.environ["CODEX_HOME"])
-    hook = next(hook for hook in PRIVATE_ROLE_HOOKS if hook.name == "role-tool")
-    command = member_launch.codex_command(program=binary, trust_folder=Path.cwd())
-    server = AppServer(command.program, str(account), arguments=command.arguments)
-    try:
-        _ = server.call("initialize", {"clientInfo": {"name": "worker_panes", "version": "1.0"},
-                                       "capabilities": {"experimentalApi": True}})
-        result = server.call("hooks/list", {"cwds": [str(Path.cwd())]})
-    finally:
-        server.close()
-    workspaces = result.get("data")
-    if isinstance(workspaces, list) and len(cast(list[object], workspaces)) == 1:
-        workspace = herdr.json_object(cast(list[object], workspaces)[0], "Codex hook workspace")
-        entries = workspace.get("hooks")
-        if not workspace.get("errors") and isinstance(entries, list):
-            for entry in cast(list[object], entries):
-                fields = herdr.json_object(entry, "Codex hook entry")
-                if (fields.get("sourcePath") == str(account / "hooks.json") and fields.get("eventName") == hook.listed_event()
-                        and fields.get("matcher") == hook.matcher and fields.get("command") == hook.command
-                        and fields.get("enabled") is True and fields.get("trustStatus") == "trusted"):
-                    return
-    raise ValueError("the checkout has no trusted native role hook")
-
-
 def _design_launch_capabilities(policy: LaunchPolicy, environment: dict[str, str], cwd: Path,
                                 role_environment: dict[str, str], arguments: Sequence[str]) -> DesignLaunchCapabilities:
     from scripts.astra.design_roles import PRIVATE_DESIGN_ROOT_ENV
@@ -1969,22 +1940,11 @@ def _design_launch_capabilities(policy: LaunchPolicy, environment: dict[str, str
     else:
         if reviewer and not _codex_read_only(arguments, directory=cwd):
             raise ValueError("the launch does not give the reviewer a read-only sandbox")
-        binary = shutil.which("codex", path=environment["PATH"])
-        if binary is None:
-            raise ValueError("the launch PATH does not contain Codex")
         result = subprocess.run([installed / "lib/py", installed / "hooks/codex_hooks.py", "check",
-                                 "--private-role-home", str(account)],
-                                cwd=cwd, env={**environment, "CODEX_BIN": binary}, capture_output=True,
-                                text=True, check=False, timeout=35)
+                                 "--private-role-home", str(account), "--check-workspace"],
+                                cwd=cwd, env=environment, capture_output=True, text=True, check=False, timeout=70)
         if result.returncode or "role-tool codex hook: trusted" not in result.stdout.splitlines():
             raise ValueError(f"{account}: the native role hook is untrusted. {result.stderr.strip()}")
-        workspace = subprocess.run([installed / "lib/py", "-c",
-            "import sys; from scripts.herdr.worker_panes import check_private_codex_workspace; " +
-            "check_private_codex_workspace(sys.argv[1])", binary],
-            cwd=cwd, env=environment, capture_output=True, text=True, check=False, timeout=35)
-        if workspace.returncode:
-            reason = workspace.stderr.strip().splitlines()
-            raise ValueError(reason[-1] if reason else "the checkout hook report is unavailable")
     return DesignLaunchCapabilities(environment, tuple(arguments))
 
 

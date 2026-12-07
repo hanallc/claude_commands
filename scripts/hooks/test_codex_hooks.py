@@ -223,7 +223,7 @@ def write_trust(state, edits):
         else:
             raise RuntimeError("unexpected trust edit")
 
-def hooks_list(state):
+def hooks_list(state, params):
     if not os.path.exists(hooks_file):
         return {"data": [{"hooks": []}]}
     with open(hooks_file) as source:
@@ -232,6 +232,10 @@ def hooks_list(state):
         message = os.environ.get("STUB_LIST_" + kind.upper())
         if message:
             return {"data": [{"hooks": [], kind: [message]}]}
+    disabled_command = os.environ.get("STUB_DISABLED_COMMAND")
+    disabled_workspace = os.environ.get("STUB_DISABLED_WORKSPACE")
+    if disabled_workspace and disabled_workspace not in params.get("cwds", []):
+        disabled_command = None
     entries = []
     for event, groups in config.get("hooks", {}).items():
         for group_index, group in enumerate(groups):
@@ -257,7 +261,7 @@ def hooks_list(state):
                     "sourcePath": hooks_file,
                     "currentHash": current_hash, "trustStatus": status,
                     "enabled": key not in state.get("disabled", []) and os.environ.get("STUB_DISABLED") != "1" and
-                               os.environ.get("STUB_DISABLED_COMMAND") != handler.get("command"),
+                               disabled_command != handler.get("command"),
                 })
                 if os.environ.get("STUB_CHANGED_COMMAND") == handler.get("command"):
                     entries[-1][os.environ["STUB_LIST_FIELD"]] = json.loads(os.environ["STUB_LIST_VALUE"])
@@ -282,7 +286,7 @@ for line in sys.stdin:
     if method == "initialize":
         result = {"userAgent": "stub"}
     elif method == "hooks/list":
-        result = hooks_list(state)
+        result = hooks_list(state, params)
     elif method == "config/read":
         result = read_config(state, params)
     elif method == "config/batchWrite":
@@ -362,13 +366,16 @@ class CodexHookInstallerTests(unittest.TestCase):
         _ = self.environment.pop("CODEX_BIN", None)
         _ = self.environment.pop("STUB_DISABLED", None)
         _ = self.environment.pop("STUB_DISABLED_COMMAND", None)
+        _ = self.environment.pop("STUB_DISABLED_WORKSPACE", None)
         _ = self.environment.pop("STUB_REFUSE", None)
 
     def run_installer(self, action: str, cwd: Path | None = None, *,
-                      private_home: Path | None = None) -> subprocess.CompletedProcess[str]:
+                      private_home: Path | None = None, check_workspace: bool = False) -> subprocess.CompletedProcess[str]:
         args = [action]
         if private_home is not None:
             args.extend(("--private-role-home", str(private_home)))
+        if check_workspace:
+            args.append("--check-workspace")
         if process_boundary_for_case(self):
             return subprocess.run(
                 [sys.executable, str(INSTALLER), *args],
@@ -580,6 +587,16 @@ raise SystemExit(codex_hooks.main())
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
         for role_hook in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop"):
             self.assertIn(f"{role_hook} codex hook: trusted", checked.stdout)
+        self.environment["STUB_DISABLED_WORKSPACE"] = str(self.root)
+        role_tool = self.private_registration("PreToolUse", "role-tool codex")
+        for disabled in (False, True):
+            with self.subTest(workspace_hook_disabled=disabled):
+                self.environment["STUB_DISABLED_COMMAND"] = role_tool if disabled else ""
+                workspace = self.run_installer("check", self.root, private_home=self.codex_home, check_workspace=True)
+                self.assertIn("role-tool codex hook: trusted", workspace.stdout.splitlines())
+                self.assertEqual(workspace.returncode, int(disabled), workspace.stdout + workspace.stderr)
+                if disabled:
+                    self.assertIn("the checkout has no trusted native role hook", workspace.stderr)
         checkout = INSTALLER.parents[2]
         live_settings = cast(dict[str, object], json.loads((checkout / "settings.json").read_text(encoding="utf-8")))
         live_hooks = cast(dict[str, list[dict[str, object]]], live_settings["hooks"])
@@ -930,16 +947,10 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.environment["CODEX_BIN"] = binary
         self.environment["PATH"] = os.environ["PATH"]
         self.prepare_private_hooks()
-        checked = self.run_installer("check", cwd=self.root, private_home=self.codex_home)
+        checked = self.run_installer("check", cwd=self.root, private_home=self.codex_home, check_workspace=True)
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
         for name in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop"):
             self.assertIn(f"{name} codex hook: trusted", checked.stdout.splitlines())
-        report = subprocess.run([str(INSTALLER.parents[1] / "lib/py"), "-c",
-            "import sys; from scripts.herdr.worker_panes import check_private_codex_workspace; " +
-            "check_private_codex_workspace(sys.argv[1])", binary],
-            env={**self.environment, "CODEX_HOME": str(self.codex_home)}, cwd=self.root,
-            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
 
     def test_private_shell_check_denies_git_stash(self) -> None:
         self.prepare_private_hooks()

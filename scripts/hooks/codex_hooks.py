@@ -211,9 +211,10 @@ def known_codex_homes() -> list[Path]:
     return list(dict.fromkeys((home / ".codex", *numbered, Path(_codex_home()))))
 
 
-def _command_binary() -> str:
-    configured = os.environ.get("CODEX_BIN")
-    return resolve_program("codex", override=os.path.abspath(configured) if configured else "")
+def _command_binary(*, prepared_path: bool = False) -> str:
+    configured = "" if prepared_path else os.environ.get("CODEX_BIN", "")
+    return resolve_program(tool="codex", override=os.path.abspath(configured) if configured else "",
+                           include_home_installation=not prepared_path)
 
 
 def _managed_handlers(group: object, hook: CodexHook) -> list[dict[str, object]]:
@@ -677,8 +678,8 @@ def _trust_slot(key: str) -> tuple[str, str]:
 
 
 @contextlib.contextmanager
-def _hook_server(binary: str, home: str) -> Generator[AppServer]:
-    server = AppServer(binary, home)
+def _hook_server(binary: str, home: str, *, arguments: Sequence[str] = ()) -> Generator[AppServer]:
+    server = AppServer(binary, home, arguments=arguments)
     try:
         _initialize(server)
         yield server
@@ -1293,6 +1294,27 @@ def _run_hooks(action: str, codex_home: str, binary: str, path: str, selected: S
     return 0 if success else 1
 
 
+def _check_private_workspace(binary: str, codex_home: str, path: str, cwd: Path) -> None:
+    from scripts.agents import member_launch
+
+    hook = next(hook for hook in PRIVATE_ROLE_HOOKS if hook.name == "role-tool")
+    command = member_launch.codex_command(program=binary, trust_folder=cwd)
+    with _hook_server(command.program, codex_home, arguments=command.arguments) as server:
+        result = server.call("hooks/list", {"cwds": [str(cwd)]})
+    workspaces = result.get("data")
+    if isinstance(workspaces, list) and len(cast(list[object], workspaces)) == 1:
+        workspace = _object(cast(list[object], workspaces)[0], "Codex hook workspace")
+        entries = workspace.get("hooks")
+        if not workspace.get("errors") and isinstance(entries, list):
+            for entry in cast(list[object], entries):
+                fields = _object(entry, "Codex hook entry")
+                if (fields.get("sourcePath") == path and fields.get("eventName") == hook.listed_event()
+                        and fields.get("matcher") == hook.matcher and fields.get("command") == hook.command
+                        and fields.get("enabled") is True and fields.get("trustStatus") == "trusted"):
+                    return
+    raise HookError(f"{cwd}: the checkout has no trusted native role hook")
+
+
 def _install_claude_private(home: Path) -> None:
     from scripts.lib.atomic_file import write_text_atomic
 
@@ -1366,7 +1388,7 @@ def _refuse_live_role_home(destination: Path) -> None:
         raise HookError(f"{destination}: private role settings cannot use a live account home")
 
 
-def _run(action: str, private_home: Path | None = None) -> int:
+def _run(action: str, private_home: Path | None = None, *, check_workspace: bool = False) -> int:
     if private_home is not None:
         _refuse_live_role_home(private_home)
         paths = ("settings.json",) if action == "install-claude" else ("hooks.json", "config.toml", "AGENTS.md")
@@ -1379,10 +1401,13 @@ def _run(action: str, private_home: Path | None = None) -> int:
             return 0
     codex_home = str(private_home) if private_home is not None else _codex_home()
     selected = HOOKS if private_home is None else HOOKS + PRIVATE_ROLE_HOOKS
-    binary = _command_binary()
+    binary = _command_binary(prepared_path=check_workspace)
     path = Path(codex_home) / "hooks.json"
     if action == "check":
-        return _run_hooks(action, codex_home, binary, str(path), selected)
+        result = _run_hooks(action, codex_home, binary, str(path), selected)
+        if result == 0 and check_workspace:
+            _check_private_workspace(binary, codex_home, str(path), Path.cwd())
+        return result
     destination = path.resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with _registry_lock(destination):
@@ -1415,15 +1440,17 @@ def main() -> int:
         return 0
     args = sys.argv[1:]
     private_home = None
-    if (len(args) == 3 and args[0] in {"install", "check", "install-claude"}
+    check_workspace = len(args) == 4 and args[0] == "check" and args[3] == "--check-workspace"
+    if ((len(args) == 3 or check_workspace) and args[0] in {"install", "check", "install-claude"}
             and args[1] == "--private-role-home"):
         private_home = Path(args[2]).absolute()
     elif len(args) != 1 or args[0] not in {"install", "check"}:
         print("usage: codex_hooks.py <install|check>", file=sys.stderr)
         print("       codex_hooks.py <install|check|install-claude> --private-role-home PATH", file=sys.stderr)
+        print("       codex_hooks.py check --private-role-home PATH --check-workspace", file=sys.stderr)
         return 1
     try:
-        return _run(args[0], private_home)
+        return _run(args[0], private_home, check_workspace=check_workspace)
     except (HookError, OSError, RuntimeError, ValueError) as error:
         reason = " ".join(str(error).splitlines())
         print(f"codex hooks: {sys.argv[1]}: {reason}", file=sys.stderr)
