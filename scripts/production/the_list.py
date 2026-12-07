@@ -58,6 +58,7 @@ from scripts.review_links.review_items import LegacyValidationLog, ValidationLog
 
 
 if TYPE_CHECKING:
+    from scripts.notify import review
     from scripts.production import change_routing
     from scripts.review_links import change_page, review_items, review_submissions
 
@@ -2273,6 +2274,19 @@ def _validate_item_text(item: ListItem) -> None:
     for name, value in (("next_step", item.next_step), ("latest_status", item.latest_status),
                         ("evidence", item.evidence), ("done_when", item.done_when)):
         _ = _field_text(value, name)
+
+
+def require_title_limit(title: str) -> None:
+    """Check a title supplied for a new or changed item."""
+    settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
+    try:
+        limit = settings.value("max_chars.title", conf.positive_whole, recover_invalid=False)
+    except conf.Unusable as error:
+        raise ListError(f"A title needs a valid max_chars.title in {settings.source}.") from error
+    if len(title) > limit:
+        raise ListError(f"A title has {len(title)} characters. The limit is {limit}. "
+                        + "A title states the work to do. A Bug title states the fix. "
+                        + "An Enhancement title states the new ability. Put results and details in the status.")
 
 
 def _validate(item: ListItem) -> None:
@@ -5164,7 +5178,7 @@ def file_cli_investigation(owner: staff.StaffId, title: str, words: str, reason:
                            members: staff.StaffSnapshot) -> Generator[str]:
     """File the List report and retain its native ID until the CLI prints it."""
     _ = report_route(owner, members)
-    with investigation.cli_filing(owner, title, words, reason) as (path, report):
+    with investigation.cli_filing(owner, title, words, reason, check_title=require_title_limit) as (path, report):
         finish_cli_investigation(path, members)
         yield report.id
 
@@ -7757,6 +7771,8 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
         elif "description" in changes and any(
                 isinstance(entry.what, PageRequest) and entry.what.action == "edit-description" for entry in item.log):
             raise ListError("Nate saved this description in Studio. Only Nate can change it there.")
+        if "title" in changes and changes["title"] != item.title:
+            require_title_limit(changes["title"])
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED and not type_only:
             raise ListError("use close to record closing words and a time")
@@ -10212,7 +10228,8 @@ class _ListQuestionStore:
 
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
         _ = self.require_answerer(load(self.keeper, item), question_id)
-        console_text.require(answer.text, "reply", identity=f"list/{self.keeper}/{item}/{question_id}",
+        key = console_text.key_for_identity("reply", f"list/{self.keeper}/{item}/{question_id}")
+        console_text.require(answer.text, "reply", identity=key,
                              refusal=question_record.AnswerRefused)
         store = _store(self.keeper)
         with store.locked():
@@ -10235,6 +10252,7 @@ class _ListQuestionStore:
             except AtomicDurabilityUnconfirmed:
                 if load(self.keeper, item) != changed:
                     raise
+        console_text.clear_refusal(key)
         file_exchange = cast(Callable[[staff.StaffId, ListItem], None],
                              import_module("scripts.review_links.answer_sources").file_saved_list)
         file_exchange(self.keeper, changed)
@@ -11065,14 +11083,40 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
     if isinstance(related_to, list):
         changes["related_to"] = tuple(int(text.removeprefix("L").removeprefix("#")) for text in cast(list[str], related_to))
     _check_cli_text_limits(changes, add_evidence)
-    descriptions = (value.text for value in (changes.get("eta"), changes.get("next_check"))
-                    if isinstance(value, (EtaDescription, CheckCondition)))
-    console_text.require((changes.get("title", ""), changes.get("next_step", ""), changes.get("latest_status", ""),
-                          changes.get("evidence", ""), changes.get("done_when", ""), add_evidence or "",
-                          changes.get("needs_me_sentence", ""), changes.get("description", ""),
-                          *descriptions, *(dependency.condition for dependency in changes.get("blocked_by", ()))),
-                         "list field", refusal=ListError)
     return changes
+
+
+def _review_cli_fields(identity: tuple[str, ...], changes: ItemChanges, add_evidence: str = "", *,
+                       draft_id: str = "") -> list[review.QuestionKey]:
+    """Check the fields before filing and retain the refused fields for retry."""
+    fields = [
+        ("title", changes.get("title", "")), ("next_step", changes.get("next_step", "")),
+        ("latest_status", changes.get("latest_status", "")), ("evidence", changes.get("evidence", "")),
+        ("done_when", changes.get("done_when", "")), ("add_evidence", add_evidence),
+        ("needs_me_sentence", changes.get("needs_me_sentence", "")), ("description", changes.get("description", "")),
+    ]
+    eta, next_check = changes.get("eta"), changes.get("next_check")
+    if isinstance(eta, EtaDescription):
+        fields.append(("eta", eta.text))
+    if isinstance(next_check, CheckCondition):
+        fields.append(("next_check", next_check.text))
+    fields.extend((f"blocked_by/{dependency.number}", dependency.condition) for dependency in changes.get("blocked_by", ()))
+    console_text.require(tuple(words for _, words in fields), "list field", refusal=ListError)
+    keys: list[review.QuestionKey] = []
+    reasons: list[str] = []
+    for name, words in fields:
+        if not words.strip():
+            continue
+        key = console_text.draft_key("list-field", *identity, name)
+        keys.append(key)
+        outcome = console_text.check(words, "list field", key=key)
+        if reason := console_text.refusal_reason(outcome, "list field"):
+            reasons.append(f"{name}: {reason}")
+    if reasons:
+        if draft_id:
+            reasons.append(f"Repeat the add with --draft-id {draft_id}.")
+        raise ListError("\n".join(reasons))
+    return keys
 
 
 def _cli_schedule_edits(args: argparse.Namespace) -> ScheduleChanges:
@@ -11490,7 +11534,9 @@ def _parser(prog: str) -> argparse.ArgumentParser:
         if name == "update":
             _ = command.add_argument("--description", help="the description shown in Studio")
         if name == "add":
-            _ = command.add_argument("--number", type=int)
+            draft = command.add_mutually_exclusive_group()
+            _ = draft.add_argument("--number", type=int)
+            _ = draft.add_argument("--draft-id", default="", help="Reuse the draft ID from the text review feedback.")
         elif name == "park":
             _ = command.add_argument("--until", required=True, help="a date, a time with a UTC offset, or delivered")
         elif name == "close":
@@ -11556,8 +11602,12 @@ def _cli_owner_update(args: argparse.Namespace, record: staff.StaffSnapshot, cal
         keepers = {list_folder_identity(candidate): candidate for candidate in _list_folder_keepers(identity)}
         keeper = _single_list_folder_keeper(identity, keepers.values())
     keeper = _index_keeper(keeper)
-    _ = _update(keeper, identity, _cli_changes(args, record, None), source=caller.member.name, assigned_to=caller,
+    changes = _cli_changes(args, record, None)
+    review_keys = _review_cli_fields((keeper, identity), changes)
+    _ = _update(keeper, identity, changes, source=caller.member.name, assigned_to=caller,
                 schedule_edits={}, delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, members=record)
+    for key in review_keys:
+        console_text.clear_refusal(key)
 
 
 def _print_top_priority(item: ListItem, record: staff.StaffSnapshot) -> None:
@@ -11801,13 +11851,18 @@ def main(argv: list[str] | None = None) -> int:
             if ItemMark.PAUSED in mark_edit.clear_marks:
                 source = caller.name
             changes = _cli_changes(args, record, add_evidence)
+            if (title := changes.get("title")) is not None and title != load(keeper, identity).title:
+                require_title_limit(title)
             if "description" in changes:
                 _check_cli_description_size(keeper, identity, changes["description"])
+            review_keys = _review_cli_fields((keeper, identity), changes, add_evidence or "")
             scope = AllItems.INCLUDED if assigned_to is AllItems.INCLUDED else caller
             changed = _update(keeper, identity, changes, source=source or "",
                               add_evidence=add_evidence or "", assigned_to=scope, schedule_edits=_cli_schedule_edits(args),
                               schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED,
                               state_rules=StateRules.MODEL, mark_edit=mark_edit, members=record)
+            for key in review_keys:
+                console_text.clear_refusal(key)
             _send_unpause_notice(keeper, changed)
             if isinstance(changed, UnchangedEdit):
                 return 0
@@ -11894,6 +11949,8 @@ def main(argv: list[str] | None = None) -> int:
                 _ = _unlink_reviews(keeper, identity, resolved, source=source, open_only=uses_shown_id)
         elif name == "add":
             changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
+            title = cast(str, args.title)
+            require_title_limit(title)
             if changes.get("state") is ItemState.DELIVERED:
                 raise ListError(DELIVER_COMMAND)
             number = cast(dict[str, object], vars(args)).get("number")
@@ -11904,11 +11961,20 @@ def main(argv: list[str] | None = None) -> int:
                     raise ListError("only morty can choose an item number")
                 changes["producer"] = caller.id
                 source = caller.name
-            if add_evidence is not None:
-                changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
             owner = changes.get("owner")
             if owner is None:
                 raise ListError(OWNER_REFUSAL)
+            draft_id = ""
+            if isinstance(number, int):
+                draft_identity = (keeper, f"L{number}")
+            else:
+                draft_id = cast(str, args.draft_id) or secrets.token_hex(16)
+                if not re.fullmatch(r"[0-9a-f]{32}", draft_id):
+                    raise ListError("--draft-id must contain 32 lowercase hexadecimal digits")
+                draft_identity = (keeper, "new", caller.id, draft_id)
+            review_keys = _review_cli_fields(draft_identity, changes, add_evidence or "", draft_id=draft_id)
+            if add_evidence is not None:
+                changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
             schedule_edits = _cli_schedule_edits(args)
             if schedule_edits or changes.get("state") is ItemState.SCHEDULED:
                 if changes.get("state") is not ItemState.SCHEDULED:
@@ -11919,9 +11985,11 @@ def main(argv: list[str] | None = None) -> int:
                 _check_series_limit(schedule)
                 changes["schedule"] = schedule
                 _say_schedule(schedule)
-            item = add(keeper, cast(str, args.title), owner=owner, source=source,
+            item = add(keeper, title, owner=owner, source=source,
                        number=number if isinstance(number, int) else NextNumber.AVAILABLE, changes=changes,
                        assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args))
+            for key in review_keys:
+                console_text.clear_refusal(key)
             print(item.id)
             return notify_producer_assignment(item, keeper, keeper, caller=caller.id)
         elif name == "park":

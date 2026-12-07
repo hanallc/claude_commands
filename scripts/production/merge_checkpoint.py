@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -35,6 +35,94 @@ from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
 from types import FrameType
 from typing import IO, NamedTuple, Never, cast, override
+
+from scripts.lib import step_report
+
+
+def _publication_list(sources: Iterable[Path], record: staff.StaffSnapshot | None,
+                      report_unchanged: bool) -> Iterator[change_review.ResolvedPublicationList]:
+    """Yield the first list that resolves. Report when no list resolves."""
+    from scripts.production.production_doc import FieldAbsent, optional_field
+
+    for source in sources:
+        lines = source.read_text(encoding="utf-8").splitlines()
+        if isinstance(optional_field(lines, "Change review"), FieldAbsent):
+            continue
+
+        from scripts.production import change_review
+
+        result = change_review.list_path_from_lines(source, lines, record=record)
+        if isinstance(result, change_review.ResolvedPublicationList):
+            yield result
+            return
+    if report_unchanged:
+        step_report.report("change review", "ok", "the production doc has no Change review line; no rows written")
+
+
+def _write_publication_changes(repo: Path, production: Path, branch: str, doc: Path, report_unchanged: bool,
+                               record: staff.StaffSnapshot | None,
+                               known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer) -> None:
+    from scripts.production import change_review
+
+    failure = ""
+    warning = ""
+    try:
+        rows = change_review.list_ready_rows(repo, production, branch, record=record, known_producer=known_producer)
+    except change_review.ReviewListDurabilityUnconfirmed as error:
+        rows = list(error.written_rows)
+        warning = f"{error.list_path}: durability unconfirmed after replacement ({error})"
+    except change_review.ReviewListWriteFailed as error:
+        rows = list(error.written_rows)
+        failure = f"{error.list_path} not written: {error}; retry after the repair"
+    except (change_review.ChangeReviewError, OSError) as error:
+        step_report.report("change review", "failed", f"{doc} not written: {error}; retry after the repair")
+        return
+    rows_by_list: dict[Path, list[str]] = {}
+    for row in rows:
+        rows_by_list.setdefault(row.list_path, []).append(row.markdown)
+    if not rows and not failure and not warning and report_unchanged:
+        rows_by_list[doc] = []
+    for path, written in rows_by_list.items():
+        step_report.report("change review", "ok",
+                           f"{len(written)} row(s) added to {path}" + "".join(f"; {row}" for row in written))
+    if warning:
+        step_report.report("change review", "warning", warning)
+    if failure:
+        step_report.report("change review", "failed", failure)
+
+
+def _publish_review_command(arguments: list[str]) -> int:
+    _ = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    _ = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    parser = argparse.ArgumentParser(prog="merge_checkpoint.py --publish-review")
+    _ = parser.add_argument("repo", type=Path)
+    _ = parser.add_argument("production", type=Path)
+    _ = parser.add_argument("branch")
+    _ = parser.add_argument("--quiet", action="store_true")
+    _ = parser.add_argument("--producer", nargs=2)
+    _ = parser.add_argument("--production-staff", action="store_true")
+    _ = parser.add_argument("--review-doc", action="append", type=Path, default=[])
+    args = parser.parse_args(arguments)
+    from scripts.production import staff
+
+    payload = sys.stdin.read()
+    record = replace(staff.StaffSnapshot.decode(payload), production=cast(bool, args.production_staff)) if payload else None
+    production = cast(Path, args.production)
+    report_unchanged = not cast(bool, args.quiet)
+    for review_list in _publication_list(cast(list[Path], args.review_doc) or [production], record, report_unchanged):
+        from scripts.production import change_review
+
+        producer = cast(list[str] | None, args.producer)
+        known = (change_review.KnownMergeProducer(producer[0], staff.StaffId(producer[1])) if producer
+                 else change_review.UNKNOWN_PRODUCER)
+        _write_publication_changes(cast(Path, args.repo), production, cast(str, args.branch), review_list.path,
+                                   report_unchanged, record, known)
+    return 0
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--publish-review"]:
+    raise SystemExit(_publish_review_command(sys.argv[2:]))
+
 
 from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInDailyLimit, DailyLimitScope,
                                            daily_limit_scope)
@@ -903,8 +991,9 @@ def record_publication_changes(production: ProductionDocument, *, report_unchang
                                review_docs: tuple[Path, ...] = (),
                                known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer = change_review.UNKNOWN_PRODUCER) -> None:
     """Scan the destination branch after promotion and route rows by producer."""
-    _write_publication_changes(production.checkout, production.doc, production.merge_branch,
-                               report_unchanged, record, review_docs, known_producer)
+    for review_list in _publication_list(review_docs or (production.doc,), record, report_unchanged):
+        _write_publication_changes(production.checkout, production.doc, production.merge_branch, review_list.path,
+                                   report_unchanged, record, known_producer)
 
 
 def _publication_failure(production: ProductionDocument, review_docs: tuple[Path, ...],
@@ -991,64 +1080,6 @@ def publish_review_after_promotion(production: ProductionDocument, *, report_unc
         raise
     except (OSError, conf.Unusable) as error:
         raise _publication_failure(production, review_docs, record, f"could not run publication: {error}") from error
-
-
-def _write_publication_changes(repo: Path, production: Path, branch: str, report_unchanged: bool,
-                               record: staff.StaffSnapshot | None, review_docs: tuple[Path, ...],
-                               known_producer: change_review.KnownMergeProducer | change_review.UnknownProducer) -> None:
-    doc = next((path for source in review_docs or (production,)
-                if (path := change_review.list_path(source, record=record)) is not None), None)
-    if doc is None:
-        if report_unchanged:
-            checkpoint_gate.report("change review", "ok", "the production doc has no Change review line; no rows written")
-        return
-    failure = ""
-    warning = ""
-    try:
-        rows = change_review.list_ready_rows(repo, production, branch, record=record, known_producer=known_producer)
-    except change_review.ReviewListDurabilityUnconfirmed as error:
-        rows = list(error.written_rows)
-        warning = f"{error.list_path}: durability unconfirmed after replacement ({error})"
-    except change_review.ReviewListWriteFailed as error:
-        rows = list(error.written_rows)
-        failure = f"{error.list_path} not written: {error}; retry after the repair"
-    except (change_review.ChangeReviewError, OSError) as error:
-        checkpoint_gate.report("change review", "failed", f"{doc} not written: {error}; retry after the repair")
-        return
-    rows_by_list: dict[Path, list[str]] = {}
-    for row in rows:
-        rows_by_list.setdefault(row.list_path, []).append(row.markdown)
-    if not rows and not failure and not warning and report_unchanged:
-        rows_by_list[doc] = []
-    for path, written in rows_by_list.items():
-        checkpoint_gate.report("change review", "ok",
-                               f"{len(written)} row(s) added to {path}" + "".join(f"; {row}" for row in written))
-    if warning:
-        checkpoint_gate.report("change review", "warning", warning)
-    if failure:
-        checkpoint_gate.report("change review", "failed", failure)
-
-
-def _publish_review_command(arguments: list[str]) -> int:
-    _ = signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    _ = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-    parser = argparse.ArgumentParser(prog="merge_checkpoint.py --publish-review")
-    _ = parser.add_argument("repo", type=Path)
-    _ = parser.add_argument("production", type=Path)
-    _ = parser.add_argument("branch")
-    _ = parser.add_argument("--quiet", action="store_true")
-    _ = parser.add_argument("--producer", nargs=2)
-    _ = parser.add_argument("--production-staff", action="store_true")
-    _ = parser.add_argument("--review-doc", action="append", type=Path, default=[])
-    args = parser.parse_args(arguments)
-    payload = sys.stdin.read()
-    record = replace(staff.StaffSnapshot.decode(payload), production=cast(bool, args.production_staff)) if payload else None
-    producer = cast(list[str] | None, args.producer)
-    known = (change_review.KnownMergeProducer(producer[0], staff.StaffId(producer[1])) if producer
-             else change_review.UNKNOWN_PRODUCER)
-    _write_publication_changes(cast(Path, args.repo), cast(Path, args.production), cast(str, args.branch),
-                               not cast(bool, args.quiet), record, tuple(cast(list[Path], args.review_doc)), known)
-    return 0
 
 
 def merge_paths(checkout: Path, base: str, tip: str) -> tuple[str, ...]:
@@ -4263,4 +4294,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(_publish_review_command(sys.argv[2:]) if sys.argv[1:2] == ["--publish-review"] else main())
+    raise SystemExit(main())

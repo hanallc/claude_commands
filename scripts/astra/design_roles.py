@@ -45,6 +45,9 @@ from scripts.production import staff
 ROOT = Path(__file__).resolve().parents[2]
 Role = Literal['designer', 'reviewer']
 DESIGNER_SANDBOX = 'danger-full-access'
+PRIVATE_DESIGN_ROOT_ENV = 'HELD_DESIGN_TEST_ROOT'
+PRIVATE_START_CLAIM = 'private-pane-start'
+DESIGN_GENERATION_ENV = 'DESIGN_BINDING_GENERATION'
 
 
 class AstraCensusProjection(Protocol):
@@ -782,6 +785,24 @@ class HeldRoleStart:
     binding: Binding
 
 
+@dataclass(frozen=True)
+class PrivateRoleStart:
+    claim: staff.DesignWorkerClaim
+    needs_recovery_pane: bool
+
+
+_private_start_lock: ContextVar[PrivateRoleStart | staff.NoDesignWorkerClaim] = ContextVar(
+    '_private_start_lock', default=staff.NO_DESIGN_WORKER_CLAIM)
+
+
+def _private_start(directory: Path) -> bool:
+    if root := os.environ.get(PRIVATE_DESIGN_ROOT_ENV):
+        if not directory.resolve().is_relative_to(Path(root).resolve()):
+            raise RoleRefused('the held role is outside the private test root')
+        return True
+    return False
+
+
 @contextmanager
 def start_claim(claim: staff.DesignWorkerClaim) -> Generator[HeldRoleStart]:
     directory = design_directory(claim.design_id)
@@ -790,10 +811,38 @@ def start_claim(claim: staff.DesignWorkerClaim) -> Generator[HeldRoleStart]:
         _check_host(design)
         instance = _instance(design, claim.role)
         _require_no_transition(directory)
-        if instance.lifecycle != RoleNotOpened('pane-start', 'outcome_unknown'):
+        private = _private_start(directory)
+        lifecycle = instance.lifecycle
+        if not isinstance(lifecycle, RoleNotOpened):
+            raise RoleRefused('thread creation claim changed')
+        if private:
+            if lifecycle.claim != PRIVATE_START_CLAIM:
+                raise RoleRefused('thread creation claim changed')
+        elif lifecycle != RoleNotOpened('pane-start', 'outcome_unknown'):
             raise RoleRefused('thread creation claim changed')
         run = (Path(design.binding.run_directory) if isinstance(design.binding, DesignBoundToPhase) else directory)
-        yield HeldRoleStart(instance, run.resolve(), design.binding)
+        token = (_private_start_lock.set(PrivateRoleStart(claim, lifecycle.creation == 'outcome_unknown'))
+                 if private else None)
+        try:
+            yield HeldRoleStart(instance, run.resolve(), design.binding)
+        finally:
+            if token is not None:
+                _private_start_lock.reset(token)
+
+
+def mark_private_role_start(claim: staff.DesignWorkerClaim) -> None:
+    """Record an uncertain outcome under the claim lock before native launch."""
+    startup = _private_start_lock.get()
+    if not isinstance(startup, PrivateRoleStart) or startup.claim != claim:
+        raise RoleRefused('the private launch requires a locked design claim')
+    if not startup.needs_recovery_pane:
+        design = read_design(claim.design_id)
+        _save(_set_lifecycle(design, claim.role, RoleNotOpened(PRIVATE_START_CLAIM, 'outcome_unknown')))
+
+
+def private_start_needs_recovery_pane(claim: staff.DesignWorkerClaim) -> bool:
+    startup = _private_start_lock.get()
+    return isinstance(startup, PrivateRoleStart) and startup.claim == claim and startup.needs_recovery_pane
 
 
 def _read_transition(directory: Path) -> dict[str, object]:
@@ -932,12 +981,16 @@ def dispatch_turn(design: HeldDesign, role: Role, prompt: Path, reply: Path) -> 
         if phase not in recorder_state.open_phase_ids(state):
             _recorder_command(['start-phase', '--session-dir', str(run), '--phase-id', phase,
                                '--phase-title', 'Held Astra review', '--require-open-run'])
-    result = _assign_command(['--role', 'review' if role == 'reviewer' else 'implement',
+    arguments = ['--role', 'review' if role == 'reviewer' else 'implement',
         '--target', 'durable-design-role', '--policy', 'astra-' + role,
         '--session-dir', str(run), '--parent', str(parent.id), '--to', name,
         '--phase', phase, '--prompt', str(prompt), '--reply-file', str(reply.resolve()),
         '--completion-actions', json.dumps(asdict(pass_recorder.CompletionActions(
-            finish_phase=phase if isinstance(design.binding, DesignUnbound) else '')))])
+            finish_phase=phase if isinstance(design.binding, DesignUnbound) else '')))]
+    if _private_start(design_directory(design.placement.design_id)):
+        result = _assign_command(arguments, env={**os.environ, DESIGN_GENERATION_ENV: str(design.placement.generation)})
+    else:
+        result = _assign_command(arguments)
     refusal = result.stderr.strip() or f'held dispatch exited {result.returncode}; pending input is retained'
     if result.returncode:
         if isinstance(design.binding, DesignUnbound):
@@ -1042,6 +1095,14 @@ def open_role(repository: str, document: str, role: Role, area: str, *,
               host: str = '', binding: Binding = UNBOUND, request_id: str = '') -> HeldDesign:
     """Reserve identity before creation; retries never make a replacement thread."""
     _allow_new_roles()
+    if _private_start(state_root()):
+        from scripts.astra import astra_roles
+
+        _ = _private_start(Path.home())
+        _ = _private_start(ownership_root())
+        _ = _private_start(astra_roles.state_root())
+        if staff_file := os.environ.get('STAFF_FILE'):
+            _ = _private_start(Path(staff_file))
     host = host or local_host()
     if host != local_host():
         raise RoleRefused('pair host differs from local host')
@@ -1050,6 +1111,7 @@ def open_role(repository: str, document: str, role: Role, area: str, *,
     design_id = _text(placement, 'design_id')
     binding = _resolved_binding(binding, _placement_checkout(placement))
     directory = design_directory(design_id)
+    creation_claim = PRIVATE_START_CLAIM if _private_start(directory) else 'pane-start'
     with _lock(directory):
         if (directory / 'design.json').exists():
             design = read_design(design_id)
@@ -1085,14 +1147,14 @@ def open_role(repository: str, document: str, role: Role, area: str, *,
         if isinstance(parent, RoleParentUnrecorded):
             caller = staff.snapshot().by_current_session(staff.runtime_id())
             if caller is None or caller.kind not in ('unit', 'showrunner'):
-                _save(_set_lifecycle(design, role, RoleNotOpened('pane-start', 'not_started')))
+                _save(_set_lifecycle(design, role, RoleNotOpened(creation_claim, 'not_started')))
                 raise RoleRefused('staff: caller: not opened: caller is not a unit or showrunner')
             parent = caller.id
         name = instance_name(instance)
         design = _set_instance(design, replace(instance, parent=parent,
-                                               lifecycle=RoleNotOpened('pane-start', 'not_started')))
+                                               lifecycle=RoleNotOpened(creation_claim, 'not_started')))
         _save(design)
-    design = _begin_creation(design, role, 'pane-start')
+    design = _begin_creation(design, role, creation_claim)
     run, phase = ((Path(design.binding.run_directory), design.binding.phase) if isinstance(design.binding, DesignBoundToPhase)
                   else (directory, 'astra-review'))
     result = _assign_command(['--role', 'review' if role == 'reviewer' else 'implement',
@@ -1132,6 +1194,8 @@ def _begin_creation(design: HeldDesign, role: Role, claim: str) -> HeldDesign:
             if parent is None or parent.kind not in ('unit', 'showrunner'):
                 raise RoleRefused('the design role has no recorded parent')
             _ensure_review_recorder(current, directory, parent)
+        if _private_start(directory):
+            return current
         updated = _set_lifecycle(current, role, RoleNotOpened(claim, 'outcome_unknown'))
         _save(updated)
         return updated

@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import base64
+from contextlib import ExitStack
+from datetime import UTC, datetime
+import gzip
 import inspect
 import json
 import os
@@ -13,17 +16,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 from types import SimpleNamespace
 from typing import Self, cast, override
 import unittest
 from unittest import mock
 
-from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_source, ledger
+from scripts.aws_target import aws_trial, cloud_gate, gate_box, gate_source, ledger, s3_presign
 from scripts.aws_target import test_aws_trial as trial_tests
 from scripts.aws_target.ledger_test_support import write_gate_config
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.process_group import open_descendant_pidfd
+from scripts.lib.process_stat import process_fields
 from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import gate
@@ -32,6 +37,14 @@ from scripts.test_times import gate_record, module_run
 
 ROOT = Path(__file__).resolve().parents[2]
 TRANSFER_MARKER = 'fixture-transfer-query-marker'
+PACKED_BOOT_MARKER = "<<'GATE_BOOT'\n"
+
+
+def unpack_boot_script(script: str) -> tuple[str, str]:
+    if PACKED_BOOT_MARKER not in script:
+        return '', script
+    packed = script.split(PACKED_BOOT_MARKER, 1)[1].splitlines()[0]
+    return packed, gzip.decompress(base64.b64decode(packed)).decode()
 
 
 class GateBoxTests(unittest.TestCase):
@@ -233,6 +246,31 @@ subprocess.run = fail_log_put
         self.assertIn('github:NixOS/nixpkgs/fixture-revision#bubblewrap', script)
         self.assertIn('stage=bwrap unavailable: bwrap or unprivileged user namespaces do not work for gate-trial', script)
         self.assertLessEqual(len(script.encode()), 16384)
+        objects = {
+            'source': 'source/' + 'a' * 64 + '.bundle',
+            'guest': 'requests/attempt.guest.py',
+            'request': 'requests/attempt.json',
+            'log': 'artifacts/attempt/gate.log',
+            'result': 'artifacts/attempt/result.json',
+            'boot_error': 'artifacts/attempt/boot-error.json',
+            'module_seconds': 'requests/attempt.module_seconds.json',
+        }
+        for token in ('', 'a' * 900):
+            with self.subTest(session_token=bool(token)):
+                credentials = s3_presign.SigningKey('a' * 20, 'b' * 40, token)
+                signed = {key: s3_presign.presign('PUT' if key in ('log', 'result', 'boot_error') else 'GET',
+                          'fixture.s3.us-west-2.amazonaws.com', path, 'us-west-2', credentials,
+                          datetime.fromtimestamp(1800000000, UTC), 3600) for key, path in objects.items()}
+                full = {**links, **signed, 'attempt': 'a' * 32, 'region': 'us-west-2', 'mode': 'gate',
+                        'commit': 'a' * 40, 'tree': 'b' * 40, 'instance_type': 'c7a.4xlarge',
+                        'origin': 'https://example.invalid/team/project.git'}
+                parallel = gate_box.user_data(full, 'f' * 40, 20, 5, 1800)
+                self.assertLessEqual(len(parallel.encode()), 16384)
+                _, parallel = unpack_boot_script(parallel)
+                self.assertIn('gate_profile() {', trial_tests.boot_session(parallel))
+                self.assertIn('sys.exit(boot_with_source(bootstrap, image_tools=False))', parallel)
+                for url in signed.values():
+                    self.assertIn(url, parallel)
         result = subprocess.run(['sh', '-n'], input=script, text=True, capture_output=True,
                                 timeout=TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -314,7 +352,7 @@ subprocess.run = fail_log_put
         self.assertNotIn('"modules"', script)
         self.assertNotIn(base64.b64encode(gate_box.GUEST.encode()).decode(), script)
         session = trial_tests.boot_session(script)
-        downloads = session[:session.index('ln -sf')]
+        downloads = session[:session.index('chown -R')]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             _ = (root / 'source.py').write_text(gate_box.GUEST)
@@ -403,7 +441,10 @@ subprocess.run = fail_log_put
 
     def test_production_boot_stages_and_errors_with_local_stubs(self) -> None:
         self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable',
-                                    'source ready', 'tests start', 'result upload'))
+                                    'source ready', 'tests start', 'result upload', 'overlap', 'overlap bwrap unavailable',
+                                    'overlap version start', 'overlap copy exited', 'overlap signal',
+                                    'overlap timing 503', 'saved guest', 'old summary',
+                                    'image tools', 'image bwrap unavailable', 'image overlap'))
 
     def test_transfer_failures_remove_signed_urls_from_boot_and_result(self) -> None:
         self.production_boot_stubs(('source download', 'timings download', 'final log upload',
@@ -484,16 +525,24 @@ with mock.patch.object(gate, 'process_memory_mib'):
             'tools shell': 'Tool preparation failed (exit 7)',
             'tools ready': 'The box failed at stage tools ready (exit 7)',
             'bwrap unavailable': 'stage=bwrap unavailable: bwrap or unprivileged user namespaces do not work for gate-trial (exit 1)',
+            'overlap bwrap unavailable': 'stage=bwrap unavailable: bwrap or unprivileged user namespaces do not work for gate-trial (exit 1)',
             'result upload': 'The box failed at stage result upload (exit 1)',
             'paired request download': 'The box failed at stage tools ready (exit 7)',
             'source rejection upload': 'GuestSourceRejected: source checksum differs',
         }
-        for failure in failures:
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+        for boot_case in failures:
+            image_tools = boot_case.startswith('image ')
+            failure = '' if boot_case == 'image tools' else boot_case.removeprefix('image ')
+            with self.subTest(boot_case=boot_case), tempfile.TemporaryDirectory() as temporary, ExitStack() as pipes:
                 root = Path(temporary)
                 tools, box, repo = root / 'bin', root / 'box', root / 'repo'
                 tools.mkdir()
                 (root / 'home').mkdir()
+                if failure.startswith('overlap'):
+                    for name in ('clone-started', 'clone-release'):
+                        pipe = root / name
+                        os.mkfifo(pipe)
+                        _ = pipes.callback(os.close, os.open(pipe, os.O_RDWR))
                 if failure == 'boot error write':
                     (box / 'boot-error.json').mkdir(parents=True)
                 if failure == 'boot error record':
@@ -520,7 +569,7 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     'from __future__ import annotations\nfrom types import SimpleNamespace\nfrom enum import Enum\nfrom typing import override\nimport os\n'
                     + inspect.getsource(gate.SuiteMode)
                     + 'BoxModuleMemoryStop = lambda gib: SimpleNamespace(gib=gib)\n'
-                    + 'WholeMachine = lambda times, *, module_memory_stop: SimpleNamespace(module_memory_stop=module_memory_stop)\n'
+                    + 'WholeMachine = lambda times, *, module_memory_stop: SimpleNamespace(module_memory_stop=module_memory_stop, timings=times)\n'
                     + 'SelectedModules = tuple\nGateBoxParent = lambda path: f"box {path}"\n'
                     + 'gate_record = SimpleNamespace(GateTimeLimit=lambda seconds: seconds, NoGateTimeLimit=lambda reason: reason)\n'
                     + 'def box_type_dirs(requested, checker): return (*requested, checker)\n'
@@ -530,16 +579,23 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     + '    with open(os.environ["FIXTURE"] + "/received-limit", "w") as output: output.write(str(kwargs["time_limit"]))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-mode", "w") as output: output.write(kwargs["mode"].value)\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-location", "w") as output: output.write(kwargs["suite_location"])\n'
+                    + '    with open(os.environ["FIXTURE"] + "/received-timings", "w") as output:\n'
+                    + '        output.write(str(kwargs["machine"].timings))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-memory-stop", "w") as output:\n'
                     + '        output.write(str(kwargs["machine"].module_memory_stop.gib))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-record", "w") as output: output.write(os.environ.get("RECORD_USED_READS", ""))\n'
                     + ('    report = "time limit: fixture deadline"\n' if deadline_stop else '    report = ""\n')
                     + '    return SimpleNamespace(passed=not report, jobs=(), seconds=1, peak_memory_mib=0, time_limit_report=report)\n')
+                candidate_guest = gate_box.CANDIDATE_GUEST
+                if failure == 'old summary':
+                    line = "    with timed(result, 'result_summary'):\n"
+                    summary = candidate_guest.split(line, 1)[1].split('except BaseException:', 1)[0]
+                    candidate_guest = candidate_guest.replace(line + summary, textwrap.indent(textwrap.dedent(summary), '    '))
                 _ = (repo / 'scripts/aws_target/gate_box.py').write_text(
                     'import json\nfrom pathlib import Path\nfrom typing import cast\n'
                     + f'GUEST_TRANSFERS = {gate_box.GUEST_TRANSFERS!r}\n'
                     + f'PAIRED_GUEST = {gate_box.PAIRED_GUEST!r}\n'
-                    + f'CANDIDATE_GUEST = {gate_box.CANDIDATE_GUEST!r}\n'
+                    + f'CANDIDATE_GUEST = {candidate_guest!r}\n'
                     + inspect.getsource(gate_box.run_guest)
                     + '\ndef encode_run(run): return {"passed": run.passed}\n'
                     + 'def completion_record(*args, **kwargs): return {"kind": "gate_run"}\n')
@@ -562,7 +618,14 @@ def run_guest(root, links, result):
     (root / 'gate.log').write_text('Older transfer log: ' + url + '\\n')
     raise subprocess.CalledProcessError(22, ['curl', url])
 ''')
-                _ = (root / 'source.py').write_text(gate_box.GUEST)
+                guest = gate_box.GUEST
+                if failure == 'overlap version start':
+                    # An absolute path prevents Python from trying the host cargo after the stub fails to start.
+                    cargo = str(tools / 'cargo')
+                    guest = guest.replace("subprocess.run([name, '--version']",
+                                          f"subprocess.run([{cargo!r} if name == 'cargo' else name, '--version']")
+                saved_guest = '\n# Saved guest program\n' if failure == 'saved guest' else ''
+                _ = (root / 'source.py').write_text(guest + saved_guest)
                 source_fields = ({'source_form': 'current-files', 'origin_main_tree': 'e' * 40}
                                  if failure == 'source rejection upload' else {})
                 _ = (root / 'request.json').write_text(json.dumps({
@@ -579,7 +642,7 @@ def event(value):
     with (root / 'trace').open('a') as output: output.write(value + '\n')
 def fail(stage, url=''):
     marker = root / 'failed'
-    if os.environ['FAIL_STAGE'] == stage and not marker.exists():
+    if os.environ['FAIL_STAGE'] == stage and (stage == 'timings download' or not marker.exists()):
         marker.touch()
         if url:
             from urllib.parse import urlsplit
@@ -623,9 +686,30 @@ if name == 'curl':
             fail('paired request download', url)
         if destination.endswith('/snapshot.bundle'):
             fail('source download', url)
+        output = args[args.index('-o') + 1]
         if destination.endswith('/module_seconds.json'):
             fail('timings download', url)
-        shutil.copyfile(root / ('source.py' if destination.endswith('.guest.py') else 'request.json'), args[args.index('-o') + 1])
+            marker = root / 'failed'
+            timing_outage = os.environ['FAIL_STAGE'] == 'overlap timing 503' and not marker.exists()
+            if timing_outage:
+                marker.touch()
+                event('module seconds HTTP 503')
+            else:
+                event('download module seconds')
+                pathlib.Path(output).write_text('{"fixture/test_one.py": 17.0}')
+            if os.environ['FAIL_STAGE'] == 'overlap' or timing_outage:
+                # Release the source fetch after the early transfer has an outcome.
+                with (root / 'clone-release').open('w') as release:
+                    release.write('go\n')
+            if timing_outage:
+                print('503', end='')
+                sys.exit(22)
+        elif destination.startswith('file://'):
+            from urllib.parse import unquote, urlsplit
+            event('read local module seconds')
+            shutil.copyfile(unquote(urlsplit(destination).path), output)
+        else:
+            shutil.copyfile(root / ('source.py' if destination.endswith('.guest.py') else 'request.json'), output)
     else:
         source = args[args.index('--data-binary') + 1]
         body = sys.stdin.read() if source == '@-' else pathlib.Path(source[1:]).read_text()
@@ -635,17 +719,23 @@ if name == 'curl':
             if not (root / 'failed').exists():
                 event('source rejection upload failed')
                 fail('source rejection upload', url)
+        if destination.endswith(('/boot-error.json', '/result.json')) or 'Cloud gate: uploading' in body:
+            if os.environ['FAIL_STAGE'] in ('overlap bwrap unavailable', 'overlap version start', 'overlap signal'):
+                pid = (root / 'clone-pid').read_text().strip()
+                assert not pathlib.Path('/proc', pid).exists(), 'The copy is still present during a failure upload'
         if destination.endswith('/gate.log') and 'Cloud gate: uploading' in body:
             fail('final log upload', url)
+        if destination.endswith('/result.json') and 'result_put_started_at' in json.loads(body):
+            import time
+            assert json.loads(body)['result_put_started_at'] <= time.time()
         event('upload result' if destination.endswith(('result.json', 'boot-error.json')) else 'upload log')
         with (root / 'uploads').open('a') as output:
             output.write(json.dumps({'destination': destination, 'body': body, 'retries': retries}) + '\n')
     print('200', end='')
 elif name == 'runuser':
-    import subprocess
     command = args[args.index('--') + 1:]
     command = ['HOME=' + str(root / 'home') if word.startswith('HOME=') else word for word in command]
-    sys.exit(subprocess.call(command))
+    os.execvp(command[0], command)
 '''
                 for name in ('runuser', 'curl'):
                     command = tools / name
@@ -659,6 +749,16 @@ elif name == 'runuser':
                 def expect(*words: str) -> str:
                     return (f'if [ "$*" != {shlex.quote(" ".join(words))} ] || [ "$#" != {len(words)} ]; then\n'
                             + '    printf "unexpected arguments: %s\\n" "$*" >&2\n    exit 1\nfi\n')
+                clone_rendezvous = f'''case "$FAIL_STAGE" in
+    overlap*)
+        printf '%s\\n' "$$" > "$FIXTURE/clone-started"
+        if [ "$FAIL_STAGE" = 'overlap copy exited' ]; then kill -KILL "$PPID"; exit 1; fi
+        case "$FAIL_STAGE" in
+            overlap|"overlap timing 503") ;;
+            *) bash -c 'read -r -t {TEST_HANG_GUARD_SECS} reply' < "$FIXTURE/clone-release" || exit 1 ;;
+        esac ;;
+esac
+'''
                 shell_stubs = {
                     'nix': ('path_info=0\nafter=0\nfor word in "$@"; do\n'
                             + '    if [ "$path_info" = 1 ]; then after=1; fi\n'
@@ -677,16 +777,36 @@ elif name == 'runuser':
                     'git': ('for last in "$@"; do :; done\n'
                             + 'if [ "$1" = clone ]; then\n'
                             + ''.join('    ' + line + '\n' for line in fail_at('source ready').splitlines())
+                            + clone_rendezvous
+                            + '    echo "clone $2" >> "$FIXTURE/trace"\n'
                             + '    echo "Cloning the fixture repository."\n'
                             # The cp on the fixture PATH is a stub, so the clone names the host cp.
                             + f'    {shlex.quote(shutil.which("cp") or "cp")} -RL "$FIXTURE/repo" "$last"\n    exit\nfi\n'
                             + 'for word in "$@"; do\n'
                             + '    if [ "$word" = fetch ]; then\n'
+                            + f'''        case "$FAIL_STAGE" in
+            overlap|"overlap timing 503")
+                bash -c 'read -r -t {TEST_HANG_GUARD_SECS} reply' < "$FIXTURE/clone-release" || exit 1 ;;
+        esac
+'''
                             + '        echo "fetch $last" >> "$FIXTURE/trace"\n        exit\n    fi\ndone\n'
                             + 'for word in "$@"; do\n'
                             + '    if [ "$word" = rev-parse ]; then\n'
-                            + '        echo cccccccccccccccccccccccccccccccccccccccc\n        exit\n    fi\ndone\n'),
-                    'bwrap': expect('--ro-bind', '/', '/', 'true') + fail_at('bwrap unavailable'),
+                            + '        echo "tree $last" >> "$FIXTURE/trace"\n'
+                            + '        echo cccccccccccccccccccccccccccccccccccccccc\n        exit\n    fi\ndone\n'
+                            + 'case "$1" in\n'
+                            + '    -C) shift 2; echo "$*" >> "$FIXTURE/trace";\n'
+                            + '        if [ "$1" = remote ] && [ "$FAIL_STAGE" = overlap ]; then\n'
+                            + '            ! grep -q "stage=source ready" "$FIXTURE/box/boot.log" || exit 1\n'
+                            + '        fi ;;\nesac\n'),
+                    'mount': ('case "$FAIL_STAGE" in\n    overlap*) '
+                              + f'''bash -c 'read -r -t {TEST_HANG_GUARD_SECS} pid && echo "$pid"' '''
+                              + '< "$FIXTURE/clone-started" > "$FIXTURE/clone-pid" || exit 1 ;;\nesac\n'
+                              + 'if [ "$FAIL_STAGE" = "overlap signal" ]; then\n'
+                              + '    read -r pid command state parent rest < "/proc/$PPID/stat"\n'
+                              + '    kill -TERM "$parent"\nfi\n'),
+                    'bwrap': (expect('--ro-bind', '/', '/', 'true') + fail_at('bwrap unavailable')
+                              + fail_at('overlap bwrap unavailable')),
                     'ps': ('for word in "$@"; do\n    if [ "$word" = etimes,pcpu,rss,args ]; then\n'
                            + "        printf '1 0.0 0 fixture-process\\n1 0.0 0 transfer-wrapper %s\\n' \"$FIXTURE_SIGNED_LINK\"\n"
                            + '        break\n    fi\ndone\n'),
@@ -695,7 +815,9 @@ elif name == 'runuser':
                     'loginctl': fail_at('boot') + fail_at('boot error record') + fail_at('boot error write'),
                     'shutdown': expect('-h', 'now') + 'echo "shutdown -h now" >> "$FIXTURE/trace"\n',
                     # The boot links each tool of each Nix store folder on PATH.
-                    **dict.fromkeys(('systemd-run', 'mount', 'chown', 'ln', 'cp', 'install'), ''),
+                    **dict.fromkeys(('systemd-run', 'chown', 'ln', 'install'), ''),
+                    'cp': 'case "$1" in */image-profile/fonts.conf) exec '
+                          + shlex.quote(shutil.which('cp') or 'cp') + ' "$@" ;; esac\n',
                     **dict.fromkeys(('cargo', 'rustc', 'rustdoc', 'rustup', 'cargo-nextest', 'uv', 'sqlite3'),
                                     'echo fixture-version\n'),
                 }
@@ -707,6 +829,8 @@ elif name == 'runuser':
                         name, f'echo {name} >> "$FIXTURE/trace"\n')
                     _ = command.write_text('#!/bin/sh\n' + note + body)
                     command.chmod(0o700)
+                if failure == 'overlap version start':
+                    _ = (tools / 'cargo').write_text('#!/no-such-fixture-interpreter\n')
                 (tools / 'python3').symlink_to(sys.executable)
                 links = {'production': 'true', 'gate_time_limit_s': '2.5', 'expires': '1800000000', 'step': 'size', 'region': 'us-west-2',
                          'attempt': 'attempt', 'commit': 'a' * 40, 'tree': 'c' * 40, 'mode': mode.value,
@@ -722,24 +846,44 @@ elif name == 'runuser':
                     # With no history limit and a near box expiry, the box life less the result margin sets the limit.
                     del links['gate_time_limit_s']
                     links['expires'] = str(int(time.time()) + 90)
-                if failure == 'timings download':
+                if failure in ('overlap', 'overlap timing 503', 'timings download'):
                     links['module_seconds'] = 'https://fixture.invalid/artifacts/attempt/module_seconds.json'
                 if failure == 'source rejection upload':
                     links['source_sha256'] = '0' * 64
-                signed = {key: value + '?key=' + key + '&signature=' + TRANSFER_MARKER
+                image_profile = root / 'image-profile'
+                if image_tools:
+                    links['image_tools'] = 'true'
+                    (image_profile / 'bin').mkdir(parents=True)
+                    font = root / 'image-font-package' / 'share/fonts'
+                    _ = (image_profile / 'fonts.conf').write_text(f'<fontconfig><dir>{font}</dir></fontconfig>')
+                    cargo = image_profile / 'bin/cargo'
+                    _ = cargo.write_text('#!/bin/sh\nprintf "image cargo version\\n"\n')
+                    cargo.chmod(0o700)
+                    git = image_profile / 'bin/git'
+                    _ = git.write_text('#!/bin/sh\necho "image git $1" >> "$FIXTURE/trace"\nexec "$FIXTURE/bin/git" "$@"\n')
+                    git.chmod(0o700)
+                session_token = '&token=' + 'a' * 900 if failure == 'overlap' else ''
+                signed = {key: value + '?key=' + key + '&signature=' + TRANSFER_MARKER + session_token
                           if key != 'origin' and value.startswith('https://') else value for key, value in links.items()}
-                script = gate_box.user_data(signed, 'f' * 40, 20, 5, 1800)
+                with mock.patch.object(gate_box, 'GUEST', guest):
+                    script = gate_box.user_data(signed, 'f' * 40, 20, 5, 1800)
+                packed, boot = unpack_boot_script(script)
                 # The stub mount binds no profile, so the stub folder takes the place of the linked system profile.
                 profile_path = 'export PATH="/run/current-system/sw/bin:$tool_path:$PATH"'
-                self.assertIn(profile_path, script)
-                script = script.replace(profile_path, f'export PATH="{tools}:$tool_path:$PATH"')
+                self.assertIn(profile_path, boot)
+                fixture_profile = f'{image_profile}/bin:{tools}' if image_tools else str(tools)
+                boot = boot.replace(profile_path, f'export PATH="{fixture_profile}:$tool_path:$PATH"')
+                if image_tools:
+                    boot = boot.replace('/etc/gate-tools/profile', str(image_profile))
                 if failure == 'boot error record':
-                    script = script.replace('"error":"%s (exit %s)"', '"error":"%s (exit %s)","detail":"%s"')
-                    script = script.replace('"$message" "$status" > "$file"',
+                    boot = boot.replace('"error":"%s (exit %s)"', '"error":"%s (exit %s)","detail":"%s"')
+                    boot = boot.replace('"$message" "$status" > "$file"',
                                             '"$message" "$status" "$FIXTURE_SIGNED_LINK" > "$file"')
-                self.assertLess(script.index('push_logs &'), script.rindex('nix --extra-experimental-features'))
-                self.assertNotIn('#awscli2', script)
-                self.assertNotIn('instance-id', script)
+                if not image_tools:
+                    self.assertLess(boot.index('push_logs &'), boot.rindex('nix --extra-experimental-features'))
+                self.assertNotIn('#awscli2', boot)
+                self.assertNotIn('instance-id', boot)
+                script = script.replace(packed, base64.b64encode(gzip.compress(boot.encode(), mtime=0)).decode()) if packed else boot
                 boot_script = root / 'boot.sh'
                 _ = boot_script.write_text(script)
                 environment = dict(os.environ)
@@ -776,7 +920,12 @@ elif name == 'runuser':
                 results = [ledger.mapping(cast(object, json.loads(ledger.text(row, 'body'))))
                            for row in uploads if ledger.text(row, 'destination').endswith(('/result.json', '/boot-error.json'))]
                 trace = (root / 'trace').read_text().splitlines()
-                if failure == '' and not candidate_change:
+                if image_tools:
+                    self.assertNotIn('nix', trace)
+                    self.assertNotIn('tools shell', trace)
+                    self.assertLess(trace.index('upload log'), trace.index('bwrap'))
+                    self.assertEqual((box / 'fonts.conf').read_text(), (image_profile / 'fonts.conf').read_text())
+                elif failure == '' and not candidate_change:
                     linked = [path for folder in store_tools for path in folder.iterdir() if os.access(path, os.X_OK)]
                     made = {line.split()[2] for line in trace if line.startswith('ln -sf ')}
                     self.assertLessEqual({str(path) for path in linked}, made)
@@ -791,7 +940,8 @@ elif name == 'runuser':
                     self.assertEqual(results, [])
                     continue
                 self.assertTrue(results, log + reply.stderr)
-                passed = failure in ('', 'final log upload', 'shell log signal', 'transient result upload')
+                passed = failure in ('', 'final log upload', 'shell log signal', 'transient result upload',
+                                     'overlap', 'overlap timing 503', 'saved guest', 'old summary')
                 expected_error = not passed or candidate_change in ('missing', 'old transfer')
                 verdict = 'error' if expected_error else 'fail' if deadline_stop else 'pass'
                 self.assertEqual(results[-1]['verdict'], verdict,
@@ -834,12 +984,13 @@ elif name == 'runuser':
                     detail = ledger.text(results[-1], field)
                     self.assertIn(f'{stage} failed (curl exit 7, HTTP 403)', detail)
                     self.assertNotIn('CalledProcessError', detail)
-                if failure in ('bwrap unavailable', 'result upload'):
+                if failure in ('bwrap unavailable', 'overlap bwrap unavailable', 'result upload'):
                     self.assertEqual(reply.returncode, 1, log + reply.stderr)
                     self.assertIn('shutdown -h now', trace)
                     self.assertLess(trace.index('upload result'), trace.index('shutdown -h now'))
-                if failure in boot_errors:
-                    self.assertEqual(results[-1]['error'], boot_errors[failure], log)
+                if failure in boot_errors or failure == 'overlap signal':
+                    if failure in boot_errors:
+                        self.assertEqual(results[-1]['error'], boot_errors[failure], log)
                     if failure == 'boot error record':
                         self.assertTrue(TRANSFER_MARKER in (box / 'boot-error.json').read_text())
                         self.assertEqual(results[-1]['detail'], '[URL removed]')
@@ -851,14 +1002,31 @@ elif name == 'runuser':
                         self.assertIn('Traceback', ledger.text(uploads[-2], 'body'))
                     if failure == 'paired request download':
                         self.assertIn('GET request failed (curl exit 7, HTTP 403)', log)
-                    if failure == 'bwrap unavailable':
+                    if failure in ('bwrap unavailable', 'overlap bwrap unavailable'):
                         self.assertIn('stage=bwrap unavailable: bwrap or unprivileged user namespaces do not work for gate-trial',
                                       ledger.text(uploads[-2], 'body'))
                         self.assertNotIn('stage=tools checked', log)
                         self.assertNotIn('stage=tests start', log)
                 else:
                     self.assertTrue(all(row['retries'] == 2 for row in uploads))
-                if failure in ('', 'transient result upload') and candidate_change not in ('missing', 'old transfer'):
+                if failure == 'overlap signal':
+                    self.assertEqual(reply.returncode, 143, log + reply.stderr)
+                    self.assertIn('exit 143', ledger.text(results[-1], 'error'))
+                if failure == 'overlap version start':
+                    self.assertIn('FileNotFoundError', ledger.text(results[-1], 'error'))
+                    self.assertNotIn('stage=tools checked', log)
+                if failure == 'overlap copy exited':
+                    self.assertEqual(results[-1]['error'], 'The source copy exited with status -9')
+                if failure in ('overlap bwrap unavailable', 'overlap version start', 'overlap signal'):
+                    pid = int((root / 'clone-pid').read_text())
+                    try:
+                        stopped = process_fields(pid)[0] in ('Z', 'X')
+                    except FileNotFoundError:
+                        stopped = True
+                    self.assertTrue(stopped, f'The source clone {pid} still runs after bwrap failed')
+                    self.assertNotIn('stage=source ready', log)
+                if (failure in ('', 'overlap', 'overlap timing 503', 'saved guest', 'old summary', 'transient result upload')
+                        and candidate_change not in ('missing', 'old transfer')):
                     limit = float((root / 'received-limit').read_text())
                     if failure == 'transient result upload':
                         self.assertGreater(limit, 0)
@@ -878,6 +1046,35 @@ elif name == 'runuser':
                     self.assertGreaterEqual(float(str(result['nix_ready_at'])), int(str(result['user_data_started_at'])))
                     self.assertGreater(int(str(result['user_data_started_at'])), int(str(result['kernel_boot_at'])))
                     self.assertNotIn('source_ready_at', result)
+                    steps = ('source_clone', 'source_bundle_get', 'source_bundle_fetch', 'source_checkout', 'source_tree_check')
+                    if failure == 'old summary':
+                        self.assertNotIn('result_summary_started_at', result)
+                        self.assertNotIn('result_summary_finished_at', result)
+                    else:
+                        steps += ('result_summary',)
+                    steps += ('log_collection', 'log_put')
+                    times = [float(str(result[f'{step}_{bound}_at'])) for step in steps for bound in ('started', 'finished')]
+                    times.append(float(str(result['result_put_started_at'])))
+                    self.assertEqual(times, sorted(times))
+                    if failure == 'saved guest':
+                        self.assertGreaterEqual(float(str(result['source_clone_started_at'])), float(str(result['nix_ready_at'])))
+                    if failure == 'overlap':
+                        self.assertLess(float(str(result['source_clone_started_at'])), float(str(result['nix_ready_at'])))
+                        checks = ['clone ' + links['origin'], 'fetch ' + links['commit'],
+                                  'update-ref refs/remotes/origin/main ' + 'b' * 40,
+                                  'checkout --detach ' + links['commit'], 'tree HEAD^{tree}',
+                                  'remote set-url origin ' + links['origin']]
+                        self.assertEqual([entry for entry in trace if entry in checks], checks)
+                        self.assertLess(trace.index('download module seconds'), trace.index('fetch ' + links['commit']))
+                        self.assertLess(trace.index('fetch ' + links['commit']), trace.index('read local module seconds'))
+                        self.assertEqual(trace.count('download module seconds'), 1)
+                        self.assertEqual((root / 'received-timings').read_text(), "{'fixture/test_one.py': 17.0}")
+                    if failure == 'overlap timing 503':
+                        self.assertEqual([event for event in trace if 'module seconds' in event
+                                          or event in ('fetch ' + links['commit'], 'remote set-url origin ' + links['origin'])],
+                                         ['module seconds HTTP 503', 'fetch ' + links['commit'],
+                                          'remote set-url origin ' + links['origin'], 'download module seconds'])
+                        self.assertEqual((root / 'received-timings').read_text(), "{'fixture/test_one.py': 17.0}")
                     self.assertEqual(list(ledger.mapping(results[-1]['tools'])),
                                      ['git', 'python3', 'cargo', 'rustc', 'rustdoc', 'rustup',
                                       'cargo-nextest', 'uv', 'sqlite3', 'python_sqlite'])
@@ -900,7 +1097,11 @@ elif name == 'runuser':
                     self.assertEqual(record['dirty_path_count'], 1)
                     if deadline_stop:
                         self.assertIs(result.get('history_limit_stopped'), True)
-                    self.assertLess(trace.index('upload log'), trace.index('tools shell'))
+                    if image_tools:
+                        self.assertEqual(ledger.mapping(result['tools'])['cargo'], 'image cargo version')
+                        self.assertIn('image git clone', trace)
+                    else:
+                        self.assertLess(trace.index('upload log'), trace.index('tools shell'))
                     print('Production boot stages: ' + ' -> '.join(stages))
 
     def test_result_sends_one_job_list_and_leaves_test_times_and_reads_to_the_record(self) -> None:
@@ -954,18 +1155,20 @@ elif name == 'runuser':
                 **keys, "host": "remote-host", "verdict": "pass", "gate": gate_box.encode_run(run),
                 "record": guest_record,
             }
-            cloud_gate.save(folder / "outcome.json", {"status": "complete", "result": row})
             _ = (folder / "gate.log").write_text("")
-            for mode, split, selection in (("gate", True, "subset"), ("test-affected", False, "affected")):
-                with self.subTest(mode=mode, split=split):
-                    request: dict[str, object] = {
-                        **keys, "head": "head", "mode": mode, "modules": ["scripts/fixture/test_one.py"], "split": split,
-                    }
-                    with (mock.patch.object(gate, "checked_git", return_value="head"),
-                          mock.patch.object(cloud_gate, "import_record") as import_record):
-                        result = cloud_gate.run_service(folder, folder, request, (), lambda _: 0, ledger.CostLedger(folder))
-                    self.assertIsInstance(result, cloud_gate.CloudCompleted)
-                    import_record.assert_called_once_with(folder, {**row, "record": {**guest_record, "selection": selection}})
+            for timings in ({}, {"result_put_started_at": 15.1, "result_received_at": 16.2}):
+                saved = {**row, **timings}
+                cloud_gate.save(folder / "outcome.json", {"status": "complete", "result": saved})
+                for mode, split, selection in (("gate", True, "subset"), ("test-affected", False, "affected")):
+                    with self.subTest(mode=mode, split=split, timings=bool(timings)):
+                        request: dict[str, object] = {
+                            **keys, "head": "head", "mode": mode, "modules": ["scripts/fixture/test_one.py"], "split": split,
+                        }
+                        with (mock.patch.object(gate, "checked_git", return_value="head"),
+                              mock.patch.object(cloud_gate, "import_record") as import_record):
+                            result = cloud_gate.run_service(folder, folder, request, (), lambda _: 0, ledger.CostLedger(folder))
+                        self.assertIsInstance(result, cloud_gate.CloudCompleted)
+                        import_record.assert_called_once_with(folder, {**saved, "record": {**guest_record, "selection": selection}})
 
     def test_result_round_trip_preserves_reruns_and_test_failures(self) -> None:
         first = gate.GateJobResult('fixture', 'test_one.py', 1, 2, 'failed', cpu_seconds=1, peak_mib=3,
@@ -1187,7 +1390,8 @@ class GateResourcesTests(unittest.TestCase):
         self.assertEqual(rules[0]['ExpirationInDays'], {'Ref': 'GateArtifactDays'})
 
     def test_scaler_grants_have_workload_and_resource_scopes(self) -> None:
-        properties = ledger.mapping(ledger.mapping(self.resources()['GateScalerPolicy'])['Properties'])
+        resources = self.resources()
+        properties = ledger.mapping(ledger.mapping(resources['GateScalerPolicy'])['Properties'])
         everything = ledger.rows(ledger.mapping(properties['PolicyDocument']), 'Statement')
         # The regional image grant exists only when another gate region has an image.
         regional_images = [row for row in everything if 'Fn::If' in row]
@@ -1221,6 +1425,16 @@ class GateResourcesTests(unittest.TestCase):
         self.assertEqual(ledger.rows(by_action[str(['s3:GetObject'])], 'Resource'), (
             {'Fn::Sub': '${GateBucket.Arn}/artifacts/*'}, {'Fn::Sub': '${GateBucket.Arn}/source/*'},
             {'Fn::Sub': '${GateBucket.Arn}/requests/*'}))
+
+        image_policy = ledger.mapping(resources['GateImageReadScalerPolicy'])
+        self.assertEqual(image_policy['Type'], 'AWS::IAM::ManagedPolicy')
+        self.assertEqual(image_policy['Condition'], 'Gates')
+        image_properties = ledger.mapping(image_policy['Properties'])
+        self.assertEqual(image_properties['Users'], [{'Ref': 'ScalerUser'}])
+        self.assertEqual(ledger.rows(ledger.mapping(image_properties['PolicyDocument']), 'Statement'), ({
+            'Effect': 'Allow', 'Action': ['ec2:DescribeImages', 'ec2:DescribeSnapshots'], 'Resource': '*',
+            'Condition': {'StringEquals': {'aws:RequestedRegion': {'Ref': 'GateImageReadRegions'}}},
+        },))
 
     def test_guest_role_has_no_object_permissions(self) -> None:
         role = ledger.mapping(ledger.mapping(self.resources()['GateRole'])['Properties'])
