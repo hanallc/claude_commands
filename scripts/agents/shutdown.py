@@ -34,7 +34,7 @@ def _usage() -> str:
   agents remove-stray NAME SESSION
   agents transfer NAME
   agents add-producer NAME [--job TEXT]
-  agents {set_model.COMMAND} {set_model.ARGUMENTS} [OPTIONS] | ROLE --member MEMBER --remove-override   (example: {example})
+  agents {set_model.COMMAND} {set_model.ARGUMENTS} [OPTIONS]   (example: {example})
 """
 
 if __name__ == "__main__" and sys.argv[1:2] == ["status"]:
@@ -150,10 +150,8 @@ class CommandLine(argparse.Namespace):
     producer: str = ""
     model: str = ""
     effort: str = ""
-    member: str = ""
     request_id: str = ""
     preview_id: str = ""
-    remove_override: bool = False
     job: str = ""
 
 
@@ -841,17 +839,14 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--job", default="")
     example = SET_MODEL_EXAMPLE.format(command=set_model.COMMAND)
     command = commands.add_parser(
-        set_model.COMMAND, usage="%(prog)s [-h] ROLE MODEL [EFFORT]", description=f"Example: {example}",
-        epilog="Remove a member override with ROLE --member MEMBER --remove-override.")
+        set_model.COMMAND, usage="%(prog)s [-h] ROLE MODEL [EFFORT]", description=f"Example: {example}")
     _ = command.add_argument("role", metavar="ROLE")
-    _ = command.add_argument("model", metavar="MODEL", nargs="?", default="")
+    _ = command.add_argument("model", metavar="MODEL")
     _ = command.add_argument("effort", metavar="EFFORT", nargs="?", default="")
-    _ = command.add_argument("--member", default="", help="Select a member by name, qualified path or staff ID.")
-    _ = command.add_argument("--account", help="Select a numbered account for a member move.")
+    _ = command.add_argument("--account", help="Check the selected numbered account in a group preview.")
     _ = command.add_argument("--request-id", default="", help="Identify the request.")
     _ = command.add_argument("--preview-id", default="", help="Submit or retry with the same preview ID and request ID.")
     _ = command.add_argument("--dry-run", action="store_true", help="Print the preview.")
-    _ = command.add_argument("--remove-override", action="store_true", help="Remove the member's saved override.")
     for verb in ("pause", "exit", "resume"):
         command = commands.add_parser(verb)
         selection = command.add_mutually_exclusive_group(required=True)
@@ -1074,10 +1069,8 @@ def main(argv: list[str] | None = None) -> int:
     options = _parse_command(arguments)
     if options.command == set_model.COMMAND:
         try:
-            return set_model.run(options.role, options.model, options.effort, member=options.member,
-                                 account=options.account or "", request_id=options.request_id,
-                                 preview_id=options.preview_id, dry_run=options.dry_run,
-                                 remove_override=options.remove_override)
+            return set_model.run(options.role, options.model, options.effort, account=options.account or "",
+                                 request_id=options.request_id, preview_id=options.preview_id, dry_run=options.dry_run)
         except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
             return set_model.report_error(error)
     locks = ExitStack()

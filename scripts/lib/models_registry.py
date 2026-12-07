@@ -654,6 +654,17 @@ def apply_group_profile_edit(edit: ConditionalGroupProfileEdit) -> SavedRegistry
     return _apply_profile_rows(edit.rows, "group defaults")
 
 
+def _store_role_profile(key: registry_rows.RoleKey, profile: ProducerProfile, base: RegistryEditBase) -> SavedRegistry:
+    """Save the exact role key from the shell command."""
+    encoded = key.encoded()
+    if encoded in ROLE_DEFAULT_KEYS:
+        task = key.components[0] if key.role == "worker" else ""
+        owner = RoleDefaultOwner(encoded, task)
+        return apply_profile_edit(prepare_profile_edit(key.role, owner, task, base, profile), owner)
+    change = registry_rows.RowChange("roles", encoded, f"{encoded}={profile.value()}")
+    return _apply_profile_rows(ConditionalProfileRows(base, ProfileEditScope((encoded,), (), ()), (change,)), encoded)
+
+
 def _apply_profile_rows(edit: ConditionalProfileRows, label: str,
                         verify_owner: Callable[[], None] | None = None) -> SavedRegistry:
     base = edit.snapshot
@@ -1252,10 +1263,8 @@ def save_registry(registry: Path, before: str, after: str, description: str, *,
     lock_path = _publish_lock_path(target, path)
     publish = os.environ.get("MODELS_CONFIG_PUBLISH")
     shared = isinstance(target, SharedRegistry) and path == DEFAULT_PATH.resolve()
-    if publish_conditionally and edit_latest is not None and shared and isinstance(target, SharedRegistry):
-        if publish in ("0", "later"):
-            return SavedRegistry(conf_reads.read_text(path), False, RegistryPublication.UNCONFIRMED,
-                                 "a conditional edit requires immediate publication")
+    if (publish_conditionally and edit_latest is not None and shared and isinstance(target, SharedRegistry)
+            and publish not in ("0", "later")):
         return _save_conditional_registry(target, path, description, edit_latest)
     with ExitStack() as locks:
         lock = locks.enter_context(lock_path.open("a"))
@@ -1388,14 +1397,9 @@ def main() -> int:
                 _cli_launch_catalog.reset(catalog)
         if arguments.command == "role-store":
             key = registry_rows.parse_role_key(arguments.task)
-            if arguments.task not in ROLE_DEFAULT_KEYS:
-                raise ValueError("role-store requires a role default")
-            task = key.components[0] if key.role == "worker" else ""
-            owner = RoleDefaultOwner(arguments.task, task)
             base = RegistryEditBase(*_snapshot(os.environ, OPERATION_ENVIRONMENT[0], arguments.registry,
                                                synchronize=True))
-            edit = prepare_profile_edit(key.role, owner, task, base, parse_role_profile(arguments.value))
-            receipt = apply_profile_edit(edit, owner)
+            receipt = _store_role_profile(key, parse_role_profile(arguments.value), base)
             if receipt.publication == RegistryPublication.UNCONFIRMED:
                 raise OSError(f"role profile publication unconfirmed: {receipt.detail}")
             updated = RegistryEditBase(base.path, receipt.text, registry_rows.configuration_rows(receipt.text), base.cli,

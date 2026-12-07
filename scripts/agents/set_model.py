@@ -508,13 +508,14 @@ def _report_default_save(saved: models_registry.SavedRegistry) -> bool:
 
 
 def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings,
-                  configuration: models_registry.RegistryEditBase, record: staff.StaffSnapshot,
+                  configuration: models_registry.RegistryEditBase,
                   ) -> tuple[tuple[models_registry.RoleDefaultOwner, ...], tuple[registry_rows.RowChange, ...]]:
     names: tuple[str, ...] = (role.kind,)
     if role.kind == "worker":
         passes = ORDINARY_WORKER_ROLES if configuration.approved_roles or target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
     owners: list[models_registry.RoleDefaultOwner] = []
+    record = staff.StaffSnapshot(())
     for name in names:
         owner = models_registry.resolve_profile_owner(name, "", record)
         assert isinstance(owner, models_registry.RoleDefaultOwner)
@@ -533,11 +534,7 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
     if configuration.approved_roles and role.kind == "worker":
         names = role.worker_roles or ORDINARY_WORKER_ROLES
         rows = [row for row in rows if isinstance(row.role, staff.KnownWorkerRole) and row.role.value in names]
-    named_keys = {row.key for row in configuration.rows if row.section == "roles"
-                  and models_registry.is_named_profile_key(row.key, role.kind)}
-    if named_keys:
-        rows = [row for row in rows if _member_profile_key(row, record, configuration) not in named_keys]
-    owners, changes = _default_edit(role, model, target, configuration, record)
+    owners, changes = _default_edit(role, model, target, configuration)
     if revalidate:
         edit = models_registry.prepare_group_profile_edit(owners, configuration, changes, role=role.kind)
         registry_ok = _report_default_save(models_registry.apply_group_profile_edit(edit))
@@ -558,23 +555,6 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
     return 0
 
 
-def _member_profile_key(row: staff.StaffRow, record: staff.StaffSnapshot,
-                        configuration: models_registry.RegistryEditBase) -> str:
-    if row.kind == "worker" and (not isinstance(row.role, staff.KnownWorkerRole) or row.role.value in DESIGN_TASKS):
-        return ""
-    owner = models_registry.resolve_profile_owner(row.kind, row.id, record)
-    return models_registry.resolve_owned_profile(owner, configuration).key
-
-
-def _profile_role(role: Role, member: str) -> str:
-    if role.worker_roles:
-        task = role.worker_roles[0]
-        return DESIGN_TASKS.get(task, task)
-    if role.kind == "worker" and not member:
-        return "impl"
-    return role.kind
-
-
 @dataclass(frozen=True)
 class ModelRequest:
     role: str
@@ -582,7 +562,6 @@ class ModelRequest:
     effort: str
     account: str
     request_id: str
-    remove_override: bool
 
 
 class PreviewProfile(TypedDict):
@@ -593,8 +572,6 @@ class PreviewProfile(TypedDict):
 
 class ModelPreview(TypedDict):
     role: str
-    member: str
-    owner: str
     key: str
     source: str
     account: str
@@ -607,50 +584,38 @@ class ModelPreview(TypedDict):
     revision: str
     request_id: str
     preview_id: str
-    remove_override: bool
 
 
 def _profile_values(settings: models_registry.LaunchSettings) -> PreviewProfile:
     return PreviewProfile(family=settings.kind, model=settings.model, effort=settings.effort)
 
 
-def preview_move(request: ModelRequest, role: Role, owner: models_registry.ProfileOwner,
+def preview_move(request: ModelRequest, role: Role, owner: models_registry.RoleDefaultOwner,
                  actual: models_registry.ResolvedProfile, desired: models_registry.LaunchSettings,
-                 key: str, source: str, configuration: models_registry.RegistryEditBase) -> ModelPreview:
+                 configuration: models_registry.RegistryEditBase) -> ModelPreview:
     """Resolve the requested profile and account against frozen inputs."""
+    ad_hoc = request.role in DESIGN_TASKS.values()
     account, reason, account_revision = "", "", ""
-    group: role_map.ClaudeGroup = (
-        "units" if role.kind == "unit" else "producers" if role.kind == "producer" else "showrunners")
-    try:
-        routes = accounts.read_authoritative_role_map()
-        account_revision = role_map.encode_role_map(replace(routes, upcoming_moves=()))
-        account = accounts.profile_preview_account(routes, desired.kind, group, requested=request.account,
-                                                    claude_worker=role.kind == "worker").label
-    except accounts.AccountsError as error:
-        reason = str(error)
-    enrolled = owner if isinstance(owner, models_registry.EnrolledProfileOwner) else None
-    member_name = owner.name if isinstance(owner, (models_registry.AdHocProfileOwner,
-                                                   models_registry.EnrolledProfileOwner)) else ""
+    if not ad_hoc:
+        group: role_map.ClaudeGroup = (
+            "units" if role.kind == "unit" else "producers" if role.kind == "producer" else "showrunners")
+        try:
+            routes = accounts.read_authoritative_role_map()
+            account_revision = role_map.encode_role_map(replace(routes, upcoming_moves=()))
+            account = accounts.profile_preview_account(routes, desired.kind, group, requested=request.account,
+                                                        claude_worker=role.kind == "worker").label
+        except accounts.AccountsError as error:
+            reason = str(error)
+    source = actual.key if ad_hoc and not configuration.approved_roles else owner.key
     preview = ModelPreview(
-        role=request.role, member=member_name, owner=enrolled.staff_id if enrolled else "", key=key, source=source,
-        account=account, requested_account=request.account, account_verified=bool(account), eligible=bool(account),
+        role=request.role, key=owner.key, source=source,
+        account=account, requested_account=request.account, account_verified=bool(account), eligible=ad_hoc or bool(account),
         reason=reason, actual_profile=_profile_values(actual.settings), profile=_profile_values(desired),
-        revision=configuration.revision, request_id=request.request_id, preview_id="",
-        remove_override=request.remove_override)
+        revision=configuration.revision, request_id=request.request_id, preview_id="")
     token = json.dumps(
-        [preview, request.model, request.effort, enrolled.parent if enrolled else "",
-         enrolled.enrollment_revision if enrolled else "", account_revision], sort_keys=True, separators=(",", ":"))
+        [preview, request.model, request.effort, account_revision], sort_keys=True, separators=(",", ":"))
     preview["preview_id"] = sha256(token.encode()).hexdigest()
     return preview
-
-
-def _apply_profile(edit: models_registry.ConditionalProfileEdit, role: str,
-                   owner: models_registry.AdHocProfileOwner | models_registry.EnrolledProfileOwner,
-                   preview: ModelPreview) -> int:
-    selector = owner.staff_id if isinstance(owner, models_registry.EnrolledProfileOwner) else owner.name
-    saved = models_registry.apply_profile_edit(
-        edit, lambda: models_registry.resolve_profile_owner(role, selector, staff.initial_snapshot()))
-    return _report_profile_save(saved, preview)
 
 
 def _report_profile_save(saved: models_registry.SavedRegistry, preview: ModelPreview) -> int:
@@ -660,107 +625,55 @@ def _report_profile_save(saved: models_registry.SavedRegistry, preview: ModelPre
     return 0
 
 
-def _removal_binding(request: ModelRequest, owner: models_registry.ProfileOwner,
-                     configuration: models_registry.RegistryEditBase, key: str) -> str:
-    """Bind a removal retry to its request, registry, owner and key."""
-    if isinstance(owner, models_registry.EnrolledProfileOwner):
-        member = owner.staff_id
-    elif isinstance(owner, models_registry.AdHocProfileOwner):
-        member = owner.name
-    else:
-        raise ValueError("removing an override requires a named profile")
-    identity = json.dumps((request.role, request.request_id, str(configuration.path.resolve()), key, member))
-    return f"{key}:{sha256(identity.encode()).hexdigest()}:"
-
-
-def _removal_target(request: ModelRequest, owner: models_registry.ProfileOwner,
-                    configuration: models_registry.RegistryEditBase, preview_id: str,
-                    ) -> models_registry.SelectProfileOverride | models_registry.RemoveProfileOverride:
-    if not preview_id:
-        return models_registry.REMOVE_PROFILE_OVERRIDE
-    key = preview_id.partition(":")[0]
-    binding = _removal_binding(request, owner, configuration, key)
-    if not preview_id.startswith(binding) or not re.fullmatch("[a-f0-9]{64}", preview_id.removeprefix(binding)):
-        raise ValueError("the preview is stale or belongs to a different request")
-    return models_registry.RemoveProfileOverride(key)
-
-
-def run(role_name: str, model: str, effort: str, *, member: str = "", account: str = "", request_id: str = "",
-        preview_id: str = "", dry_run: bool = False, remove_override: bool = False) -> int:
-    if remove_override:
-        if not member or model or effort or account:
-            raise ValueError("--remove-override needs --member and accepts no model, effort or account")
-    else:
-        effort = effort or conf.read("set_model").text("default_effort")
-        if not TOKEN.fullmatch(model) or not TOKEN.fullmatch(effort):
-            raise ValueError("model and effort must be single names")
+def run(role_name: str, model: str, effort: str, *, account: str = "", request_id: str = "",
+        preview_id: str = "", dry_run: bool = False) -> int:
+    effort = effort or conf.read("set_model").text("default_effort")
+    if not TOKEN.fullmatch(model) or not TOKEN.fullmatch(effort):
+        raise ValueError("model and effort must be single names")
     profile_role_name = role_name.removesuffix("s")
-    ad_hoc_task = next((task for task, name in DESIGN_TASKS.items() if profile_role_name in (task, name)), None)
-    role = select_role(ad_hoc_task or role_name)
-    if account and (not member or ad_hoc_task):
-        raise ValueError("--account needs a continuing staff member")
-    profile_role = _profile_role(role, member)
+    ad_hoc_role, selected_role = next(
+        ((name, task) for task, name in DESIGN_TASKS.items() if profile_role_name in (task, name)),
+        ("", role_name))
+    role = select_role(selected_role)
     environment = {**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""}
-    scoped = bool(member or request_id or preview_id or dry_run or ad_hoc_task)
-    if not scoped:
+    if not (request_id or preview_id or dry_run):
         configuration = models_registry.edit_base(environment)
         target = models_registry.requested_model(model, effort, configuration)
+        if ad_hoc_role:
+            _, changes = _default_edit(role, model, target, configuration)
+            if not _save(configuration, changes, f"Set {role_name} to {model} {target.effort}"):
+                return 1
+            print("100 percent")
+            return 0
         return _apply_default(role_name, role, model, target, configuration, staff.initial_snapshot())
 
     configuration = models_registry.preview_snapshot(environment)
-    record = staff.initial_snapshot()
-    owner = models_registry.resolve_profile_owner(profile_role, member, record)
+    scope = ad_hoc_role or next(iter(role.worker_roles), role.kind)
+    owner = models_registry.resolve_profile_owner("impl" if scope == "worker" else scope, "", staff.StaffSnapshot(()))
+    assert isinstance(owner, models_registry.RoleDefaultOwner)
     actual = models_registry.resolve_owned_profile(owner, configuration)
-    scope = "worker" if profile_role == "impl" and not member and not role.worker_roles else profile_role
-    request = ModelRequest(scope, model, effort, account, request_id, remove_override)
-    task = (
-        owner.task if isinstance(owner, (models_registry.RoleDefaultOwner, models_registry.EnrolledProfileOwner)) else ""
-    )
-    edit = None
-    removal_already_applied = False
-    if remove_override:
-        removal = _removal_target(request, owner, configuration, preview_id)
-        edit = models_registry.prepare_profile_edit(profile_role, owner, task, configuration, removal)
-        target, source = edit.result.settings, edit.result.key
-        removal_already_applied = isinstance(removal, models_registry.RemoveProfileOverride) and not any(
-            row.section == "roles" and row.key == removal.key for row in configuration.rows)
-    else:
-        target = models_registry.requested_model(model, effort, configuration)
-        source = owner.key
-        if member:
-            replacement = models_registry.ProducerProfile(target.kind, model, effort)
-            edit = models_registry.prepare_profile_edit(profile_role, owner, task, configuration, replacement)
-            target, source = edit.result.settings, edit.result.key
-        elif ad_hoc_task and not configuration.approved_roles:
-            source = actual.key
-    preview = preview_move(request, role, owner, actual, target, edit.key if edit else owner.key, source, configuration)
-    if remove_override:
-        preview["preview_id"] = (
-            preview_id if removal_already_applied else
-            _removal_binding(request, owner, configuration, preview["key"]) + preview["preview_id"]
-        )
+    target = models_registry.requested_model(model, effort, configuration)
+    request = ModelRequest(scope, model, effort, account, request_id)
+    preview = preview_move(request, role, owner, actual, target, configuration)
     if preview_id and preview_id != preview["preview_id"]:
         raise ValueError("the preview is stale or belongs to a different request")
     if dry_run:
         print(json.dumps(preview, sort_keys=True))
         return 0
-    if not ad_hoc_task and not removal_already_applied and not preview["eligible"]:
+    if not preview["eligible"]:
         raise ValueError(preview["reason"])
     if account:
         raise ValueError("combined model and account submission is unavailable")
-    if edit is not None:
-        assert isinstance(owner, (models_registry.AdHocProfileOwner, models_registry.EnrolledProfileOwner))
-        return _apply_profile(edit, profile_role, owner, preview)
-    if ad_hoc_task:
-        owners, changes = _default_edit(role, model, target, configuration, record)
+    if ad_hoc_role:
+        owners, changes = _default_edit(role, model, target, configuration)
         if not configuration.approved_roles:
             if not _save(configuration, changes, f"Set {role_name} to {model} {target.effort}", report_receipt=False):
                 return 1
             print(json.dumps(preview, sort_keys=True))
             return 0
-        group_edit = models_registry.prepare_group_profile_edit(owners, configuration, changes, role=profile_role)
+        group_edit = models_registry.prepare_group_profile_edit(owners, configuration, changes, role=scope)
         return _report_profile_save(models_registry.apply_group_profile_edit(group_edit), preview)
-    return _apply_default(role_name, role, model, target, configuration, record, revalidate=True)
+    return _apply_default(role_name, role, model, target, configuration, staff.initial_snapshot(), revalidate=True)
 
 
 def report_error(error: Exception) -> int:

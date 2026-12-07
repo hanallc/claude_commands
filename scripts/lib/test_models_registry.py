@@ -29,6 +29,7 @@ from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES, APPROVED_MODEL_PROFIL
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
+from scripts.production.cli_fixture import invoke_cli
 
 FIXTURE = Path(__file__).with_name("test_models_registry.conf")
 
@@ -171,6 +172,24 @@ def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> d
 
 
 class RegistryPublicationTests(ScriptRepositoryTestCase):
+    def test_role_store_saves_the_selected_key_with_local_or_deferred_publication(self) -> None:
+        named = "designer.i1716-00e4a339-3-layout"
+        path = write_registry(self.repo / "config/models.conf", {"roles": {"designer": "codex:gpt-test:medium"}})
+        self.seed()
+        initial_tip = self.git("rev-parse", "origin/main").stdout
+        expected = {"designer": "codex:gpt-test:medium"}
+        for publish, key, value in (("0", "designer", "codex:gpt-test:high"), ("later", named, "claude:opus:high")):
+            with self.subTest(publish=publish, key=key), patch.object(models_registry, "DEFAULT_PATH", path):
+                environment = {**self.environment, "CONF_DIR": str(path.parent),
+                               "XDG_STATE_HOME": str(self.root / "state"),
+                               "MODELS_CONFIG_PUBLISH": publish, "MODELS_CONFIG_TIER_ONLY": "1"}
+                result = invoke_cli(models_registry, models_registry.main,
+                                    ["role-store", "--task", key, "--value", value], environment, self.repo)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                expected[key] = value
+                self.assertEqual(models_registry.parse_registry(path.read_text())["roles"], expected)
+                self.assertEqual(self.git("rev-parse", "origin/main").stdout, initial_tip)
+
     def test_profile_edit_preserves_a_changed_remote_fallback(self) -> None:
         path = write_registry(self.repo / "config/models.conf", {
             "roles": {"designer": "codex:gpt-test:high"},

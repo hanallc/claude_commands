@@ -99,18 +99,15 @@ A repeated command prints `unchanged` when no cleanup record or selected resourc
 
 `agents set-model units sol high` sets the group default. Add `--dry-run` to preview the change.
 
-Use `--member` with a unique name, a qualified path such as `east/duplicate`, or a staff ID.
-Use the exact profile name for a `designer` or `reviewer` job.
+`astra-designer` and `astra-reviewer` set the default for the next job.
+`--account` checks the selected numbered account in a group preview.
+`--request-id` identifies the request.
+Use the same request ID with `--preview-id` to submit or retry a model change.
+Use `agents move` for an account change.
 
 ```sh
-agents set-model units sol high --member STAFF_ID --account codex2 --request-id R --dry-run
-agents set-model units --member STAFF_ID --remove-override
+agents set-model units sol high --account codex2 --request-id R --dry-run
 ```
-
-The combined preview reports the numbered account, selected profile, request ID, and preview ID.
-Combined submission is unavailable in Phase 1. It uses the same request ID and adds `--preview-id P`.
-The removal command reports the profile that the member inherits.
-To retry a removal, use the same `--request-id` and `--preview-id`.
 
 ## Rename or retire a producer
 

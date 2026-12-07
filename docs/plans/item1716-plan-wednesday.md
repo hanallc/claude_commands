@@ -20,7 +20,7 @@
 
 **Test isolation for every phase.** Give each test member a fresh name and staff ID. Use a distinct `i1716-<run>-<phase>-<name>` prefix. Create its own staff row, private registry, configuration, account state, checkout and work queue. Use test parents and fixture transports on both hosts. Use a private console, List store, timers and message destinations. Refuse a group action, send, stop or write if any target falls outside the test IDs or private paths. Generate histories and pending work from test tasks. Real staff never serve as targets or controls.
 
-**Live access.** These phases use installed services or files: Phases 4 and 5; pugsley phase 4; morticia phases 6, 7 and 8. pugsley phase 4 closes old admissions, retires drained roles and verifies the owner’s live guide. morticia phase 6 verifies both installed decoders before either host publishes new role keys. Other phases use private copies, including their native clients. Limit new role switches and pilot jobs to test IDs.
+**Live access.** These phases use installed services or files: Phases 5 and 6; pugsley phase 4; morticia phases 6, 7 and 8. pugsley phase 4 closes old admissions, retires drained roles and verifies the owner’s live guide. morticia phase 6 verifies both installed decoders before either host publishes new role keys. Other phases use private copies, including their native clients. Limit new role switches and pilot jobs to test IDs.
 
 **Configuration.** List 2399 approves one section for role assignments. The following named members illustrate the syntax. Migration preserves the operator’s actual values.
 
@@ -58,16 +58,16 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 
 | Phase | Source location and behavior |
 |---|---|
-| 1, 4, morticia 2 | Registry and publication. `scripts/lib/models_registry.py:199,264,587–645,700–749`, `scripts/lib/registry_rows.py:35–46,68,132`, `scripts/lib/conf_fixture.py:629`, `config/models.conf:10–116`, `config/cli.conf:1–23`. |
+| 1, 5, morticia 2 | Registry and publication. `scripts/lib/models_registry.py:199,264,587–645,700–749`, `scripts/lib/registry_rows.py:35–46,68,132`, `scripts/lib/conf_fixture.py:629`, `config/models.conf:10–116`, `config/cli.conf:1–23`. |
 | 1, morticia 2, gomez 2 | CLI, aliases, quota and rename. `scripts/agents/set_model.py:76,236,358,493`, `scripts/agents/models_config.sh:287,564,606,844`, `scripts/agents/default_models.sh:190`, `scripts/cli_agent/cli_agent.sh:18–36`, `scripts/whoami/quota_alert.py:1109`, `commands/set_model.md:6–11`, `commands/default_models.md:19–50`. Rename uses `scripts/agents/shutdown.py:3986,4343,4398,4593` and `scripts/agents/test_shutdown_cli.py:5673,5830`. |
 | 1, morticia 2 | Key encoding and parent changes. `scripts/production/staff.py:1318,1747–1752,2989–3032,3140–3150`, `scripts/agents/shutdown.py:4018–4024`, `scripts/production/transfer_unit.py:27–55`, `scripts/production/test_transfer_unit.py:92–139`. Demotion and restoration use `scripts/production/demote_showrunner.py:57–74,220–223,285–287,357–364`. |
-| 1, 4 | Migration of both configuration files. `scripts/lib/models_registry.py:271–286,530–567`, `scripts/lib/waiting_rows.py:549–577,723–731,862–934`, `scripts/agents/test_models_conf_publish.py:243–273`, `scripts/cli_agent/cli_agent.sh:18–46`. |
-| 3, 4, 5 | New unit selection. `scripts/production/add_unit.py:513–523,1129–1130,1390–1416` checks the account before resolving the profile. `scripts/accounts/accounts.py:2506–2516,2656–2659` requires the configured Claude account. `scripts/agents/member_launch.py:187–200` selects the routine Codex account. |
-| 3, pugsley 1, gomez 2 | Owner and result routing. In `scripts/production/`, inspect `staff.py:2007–2030,2737,2778`, `session_staff.py:139`, `live_units.py:36,154`, `session_pane.py:78`, `stall_watch.py:1420,1469`, and `worker_admission.py:132,215,290,331,432,481`. See `scripts/message/roster.py:1548–1592`, `scripts/message/send.py:3754,5513`, and `scripts/herdr/turn_end.py:435,502,698`. |
-| 3 | First launch, clone and restart. In `scripts/agents/`, inspect `member_launch.py:89–201`, `producer_lifecycle.py:105`, `producer_transfer.py:21,73`, and `pane_record.py:259,307`. See `scripts/production/add_unit.py:522,785,883,903,1048`, `add_showrunner.py:189,229,237`, `session_labels.py:30`, and `commands/agents.md:44–79,166–178`. |
+| 1, 5 | Migration of both configuration files. `scripts/lib/models_registry.py:271–286,530–567`, `scripts/lib/waiting_rows.py:549–577,723–731,862–934`, `scripts/agents/test_models_conf_publish.py:243–273`, `scripts/cli_agent/cli_agent.sh:18–46`. |
+| 4, 5, 6 | New unit selection. `scripts/production/add_unit.py:513–523,1129–1130,1390–1416` checks the account before resolving the profile. `scripts/accounts/accounts.py:2506–2516,2656–2659` requires the configured Claude account. `scripts/agents/member_launch.py:187–200` selects the routine Codex account. |
+| 4, pugsley 1, gomez 2 | Owner and result routing. In `scripts/production/`, inspect `staff.py:2007–2030,2737,2778`, `session_staff.py:139`, `live_units.py:36,154`, `session_pane.py:78`, `stall_watch.py:1420,1469`, and `worker_admission.py:132,215,290,331,432,481`. See `scripts/message/roster.py:1548–1592`, `scripts/message/send.py:3754,5513`, and `scripts/herdr/turn_end.py:435,502,698`. |
+| 4 | First launch, clone and restart. In `scripts/agents/`, inspect `member_launch.py:89–201`, `producer_lifecycle.py:105`, `producer_transfer.py:21,73`, and `pane_record.py:259,307`. See `scripts/production/add_unit.py:522,785,883,903,1048`, `add_showrunner.py:189,229,237`, `session_labels.py:30`, and `commands/agents.md:44–79,166–178`. |
 | 1, morticia 2 | Normal CLI and ownership. `scripts/agents/shutdown.py:839–842,1062–1065,3899–3918`, `scripts/agents/set_model.py:493`, `scripts/agents/test_shutdown_cli.py:287,6185–6195`. |
-| 3, 5 | Producer fork and publication. `scripts/agents/clone_session.py:226–231`, `scripts/herdr/pane_launch.py:880–899`, `scripts/agents/restart.py:964–1002`, `scripts/agents/stop_resume.py:674,2470,3942`. Unit reach uses `scripts/production/add_unit.py:435,879–884,1060–1096,1365–1367,1480–1483`. |
-| 6, gomez 1 | Pins, placement and stops. `scripts/agents/member_account.py:24,31`, `scripts/accounts/role_map.py:30,72`, `scripts/accounts/moves.py:56–70,101–165`, `scripts/accounts/accounts.py:3081,3165,3209,3244,4006`, `scripts/accounts/next_moves.py:262,290`, `scripts/accounts/unit_watchdog.py:329,453`, `scripts/production/codex_hard_stop.py:640,812`, `scripts/production/worker_capacity.py:215,647`. |
+| 4, 6 | Producer fork and publication. `scripts/agents/clone_session.py:226–231`, `scripts/herdr/pane_launch.py:880–899`, `scripts/agents/restart.py:964–1002`, `scripts/agents/stop_resume.py:674,2470,3942`. Unit reach uses `scripts/production/add_unit.py:435,879–884,1060–1096,1365–1367,1480–1483`. |
+| 7, gomez 1 | Pins, placement and stops. `scripts/agents/member_account.py:24,31`, `scripts/accounts/role_map.py:30,72`, `scripts/accounts/moves.py:56–70,101–165`, `scripts/accounts/accounts.py:3081,3165,3209,3244,4006`, `scripts/accounts/next_moves.py:262,290`, `scripts/accounts/unit_watchdog.py:329,453`, `scripts/production/codex_hard_stop.py:640,812`, `scripts/production/worker_capacity.py:215,647`. |
 
 **Pilot acceptance.** morticia phase 6 owns steps 1–9. Apply the timed switch trials in steps 1–8 to the four continuing roles. Test fresh document jobs separately in step 9. morticia phase 7 owns step 10.
 
@@ -91,10 +91,10 @@ The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, 
 #### As-built
 
 - `scripts/lib/registry_rows.py` holds the one component encoder (`encode_component`, `decode_component`) and `parse_role_key` → `RoleKey`. Every canonical role row is validated. Malformed or noncanonical keys are refused.
-- `scripts/lib/models_registry.py` reads the installed format and the approved `[roles]` format. One launch snapshot binds `config/models.conf` and `config/cli.conf` and passes to child processes through `MODELS_LAUNCH_CONFIGURATION` (`_encoded`/`_decoded`). A normal snapshot reads `cli.conf` once and starts no Git process. `preview_snapshot` freezes the catalog and does not synchronize.
+- `scripts/lib/models_registry.py` reads the installed format and the approved `[roles]` format. One launch snapshot binds `config/models.conf` and `config/cli.conf` and passes to child processes through `MODELS_LAUNCH_CONFIGURATION` (`_encoded`, read by `operation_environment.decode_model_configuration`). A normal snapshot reads `cli.conf` once and starts no Git process. `preview_snapshot` freezes the catalog and does not synchronize.
 - The owner is `ProfileOwner = RoleDefaultOwner | AdHocProfileOwner | EnrolledProfileOwner | ProspectiveUnitOwner`. `resolve_profile_owner(role, selector, record)` resolves a selector. `prospective_unit_owner(name, parent_id, launch_intent, record)` binds an unclaimed unit address. `resolve_owned_profile(owner, snapshot)` resolves with the owner’s verified addresses. `resolve_profile(role, name, parent, staff_id, task, snapshot)` takes no owner and ignores bare unit overrides.
 - Conditional edits: `prepare_profile_edit(role, owner, task, snapshot, replacement)` and `apply_profile_edit(edit, current_owner)`; `prepare_group_profile_edit(targets, snapshot, changes, *, role)` and `apply_group_profile_edit(edit)`. They check row values, fallbacks and owner under the registry lock. Group edits also check named override rows (`is_named_profile_key(key, role)`). A retry confirms an already published edit. A running merge returns an unconfirmed result and writes nothing.
-- `agents set-model ROLE MODEL [EFFORT]` accepts `--member`, `--account`, `--request-id`, `--preview-id`, `--dry-run` and `--remove-override`. A dry run makes zero writes, publications, native actions or sends. The preview ID binds scope, request ID, the selected key, the stable owner identity (staff ID or ad hoc name) and the frozen revisions; a retry reuses the same request and preview IDs. Installed-format defaults save through the ordinary save; only the approved format uses the conditional save.
+- `agents set-model ROLE MODEL [EFFORT]` accepts `--member`, `--account`, `--request-id`, `--preview-id`, `--dry-run` and `--remove-override`. A dry run makes zero writes, publications, native actions or sends. The preview ID binds scope, request ID, the selected key, the stable owner identity (staff ID or ad hoc name) and the frozen revisions; a retry reuses the same request and preview IDs. In both formats, `--request-id`, `--preview-id` or `--dry-run` selects the preview path and the conditional save; a plain group edit uses the ordinary save.
 - Preview reads the workers pool authority in memory with `read_authoritative_role_map()`, without the cache write or cached fallback. An unreachable authority reports an unverified account and refuses submission. `profile_preview_account` checks an explicit label against the authority’s selection.
 - `quota_alert.codex_work(assignments, *, switchable_only=False)` counts canonical `[roles]` workers as Codex work; the automatic switch passes `switchable_only=True`.
 
@@ -132,9 +132,44 @@ The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, 
 
 **Gotchas:** A test that builds `LaunchModelConfiguration` positionally or compares a raw `[path, text]` value breaks at each encoding change; build expected values through the public snapshot API.
 
-### Phase 3 — Resolve native starts, clones and pane publication  · status: todo
+### Phase 3 — Repair the producer review of Phases 1 and 2  · status: done
 
-**Depends on:** Phase 1
+**Depends on:** Phase 2
+
+brain's producer review of checkpoint `e0ce86179d` (List 1716) is not go. This phase repairs its four findings.
+
+#### Work Order
+
+**Goal:** `agents set-model` changes only what a start reads, reports as before for current jobs, and adds no refusal nate did not ask for.
+
+**Spec:**
+
+1. `agents set-model astra-designer astra xhigh` and `agents set-model astra-reviewer ...`, in the installed format with no new flag, must not take the preview path (`scripts/agents/set_model.py:704,710,757`). Keep current jobs on their profile. Print the usual result lines, not preview JSON. Save through `edit_base`, so the Codex catalog refresh runs on normal edits (Phase 1 Work Order spec 7). Only `--request-id`, `--preview-id` or `--dry-run` selects the preview path.
+2. Remove the role map read in `preview_move` (`scripts/agents/set_model.py:625`) for an ad hoc role. An ad hoc job selects its account at start, so the preview does not use that read. Keep the read for a group default.
+3. Remove three refusals nobody asked for: `--account needs a continuing staff member` (`scripts/agents/set_model.py:701`), `a conditional edit requires immediate publication` (`scripts/lib/models_registry.py:1258`), and `role-store requires a role default` (`scripts/lib/models_registry.py:1392`). Each path then does what it did before Phase 1 or the plain operation it names. No plan line or nate statement asks for them.
+4. Remove `--member` and `--remove-override` from `agents set-model`, its parser in `scripts/agents/shutdown.py`, its help and `commands/set_model.md`/`commands/agents.md`. No start reads the `producer.NAME`, `unit.NAME` or `showrunner.NAME` rows it writes, and `set-model producers fable high` then skips the live session (List 2279: a saved value that no start reads is a fault). Remove the named-row skip in `_apply_default` (`scripts/agents/set_model.py:536–539`) and the member write path that exists only for these options. Keep `prepare_profile_edit`, the owner types and the shell resolver: Phase 4 uses them. They return with their start reader in Phase 4.
+5. Correct `docs/as-built/agent-registry.md:381`. A designer or reviewer change saves the default for the next job and checks no live session. Describe the `[roles]` format and the options `--account`, `--request-id`, `--preview-id` and `--dry-run`.
+
+**Files:**
+
+- `scripts/agents/set_model.py` — fix owns the ad hoc save path, the preview read and the option removal.
+- `scripts/agents/shutdown.py` — fix owns the `set-model` parser and usage.
+- `scripts/lib/models_registry.py` — fix owns the two refusals and the member-only write code.
+- `scripts/agents/test_set_model.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/lib/test_models_registry.py` — fix owns the tests of the changed behavior.
+- `commands/set_model.md`, `commands/agents.md` — fix owns the usage text.
+- `docs/as-built/agent-registry.md` — fix owns the `set-model` description.
+
+**Workers:** 1 writer
+
+- `fix` — hub: `scripts/agents/set_model.py`. Own every file above.
+
+**Constraints from prior phases:** Keep the encoding and `decode_model_configuration`. Keep the group conditional edit and its named-row check. Keep the dry-run zero-effect rule. Change no file outside the list.
+
+**Acceptance gate:** In the installed format, `agents set-model astra-designer astra xhigh` prints the usual result lines and refreshes the catalog through the normal edit. `set-model producers fable high` updates every live producer session in a fixture with a `producer.NAME` row. `--member` and `--remove-override` are unknown options. Run `./scripts/lib/py -m unittest scripts.agents.test_set_model scripts.agents.test_shutdown_cli scripts.lib.test_models_registry`. Then run the affected gate on the joined commit.
+
+### Phase 4 — Resolve native starts, clones and pane publication  · status: todo
+
+**Depends on:** Phase 3
 **Waits for:** pugsley phase 1 and morticia phase 1 on `familyplan-worktree`.
 
 Phase 1 supplies the named profile. morticia phase 1 supplies permissions. pugsley phase 1 supplies durable owner and result routing.
@@ -154,10 +189,13 @@ Phase 1 supplies the named profile. morticia phase 1 supplies permissions. pugsl
 5. Before enrolling a second unit with the same bare name, preserve the existing owner’s bare override under its qualified key. Add a rekey-only row transaction to `scripts/lib/models_registry.py` for this move. It writes no row for the newcomer, so the newcomer inherits. Use the enrollment revision as a precondition. Recheck both under the claim. On conflict, keep the new enrollment pending. Never give the newcomer another member’s profile. Start both namesakes through the normal unit launcher and compare their actual profiles.
 6. Test child showrunners, ordinary units, standby, style and merge units with fixture configurations. Preserve the existing Claude bridge and Code Mode behavior. Verify a failed bridge check prevents staff owner publication. Exercise the Codex pilot path without requesting Remote Control or waiting for a bridge.
 7. Count a running unit or showrunner under its observed numbered account and native model in Accounts. Resolve the staff ID and generation across both native scans before using the stopped fallback at `scripts/accounts/accounts.py:8329–8345`. Deduplicate staff and pane evidence. Preserve verified paused and stopped states. Report incomplete reach as unknown.
+8. Add `--member` and `--remove-override` to `agents set-model` with this phase's named start readers. A saved `producer.NAME`, `unit.NAME` or `showrunner.NAME` row must reach the next start and the live session check. `set-model producers MODEL EFFORT` must still update every live producer that has no named row.
 
 **Files:**
 
 - `scripts/lib/models_registry.py` — impl owns the rekey-only transaction and the role profile type.
+- `scripts/agents/set_model.py`, `scripts/agents/shutdown.py`, `commands/set_model.md`, `commands/agents.md` — impl owns `--member` and `--remove-override`.
+- `scripts/agents/test_set_model.py` — test owns the member options against the named start readers.
 - `scripts/lib/test_models_registry.py` — impl owns rekey, conflict and native-default effort regressions.
 - `scripts/agents/member_launch.py` — impl owns native launch intent and adapter.
 - `scripts/agents/producer_lifecycle.py` — impl owns producer start and recovery.
@@ -197,12 +235,12 @@ Phase 1 supplies the named profile. morticia phase 1 supplies permissions. pugsl
 
 **Acceptance gate:** Set the default producer to Claude and a named producer to Codex. Launch, publish, clone and resume through their normal entries. Observe one Codex fork and its own staff ID. Verify the expected native owner and an unrelated producer’s default. Check a preconfigured clone and a clone that inherits its default. Repeat with the families reversed. In a launch fixture, keep the Claude units account configured. Launch a named Codex unit on the numbered Codex workers account. Verify its native home. Refuse a wrong-family account before any write or native start. Open the normal Accounts status and Models readers in a private fixture. Keep the configured Claude accounts and their live controls. Place the two Codex directors on observed numbered accounts with distinct native profiles. Require each director once under `units` or `showrunners`, with its live status, model and effort. Require zero stopped Claude entries for the two Codex owners. Use ordinary workers for the per-session worker controls at `scripts/accounts/test_status_board.py:221–233`. Through the normal launcher, test a unique bare override, an ambiguous bare selector and both qualified namesake keys. Launch a second namesake without `--profile` and require it to inherit; force a rekey conflict and require a pending enrollment. After intent creation, cut the authority and, separately, change the selection; retry the same intent and require zero native starts until the bound selection returns. Capture native Codex arguments for an empty effort on configured and sandboxed starts and require no `model_reasoning_effort` argument. Run `./scripts/lib/py -m unittest scripts.lib.test_models_registry scripts.accounts.test_status_board scripts.agents.test_clone_session scripts.herdr.test_pane_launch scripts.production.test_add_unit scripts.production.test_add_unit_accounts scripts.agents.test_member_launch scripts.production.test_add_showrunner` and the affected gate.
 
-### Phase 4 — Publish the approved role configuration  · status: todo
+### Phase 5 — Publish the approved role configuration  · status: todo
 
-**Depends on:** Phase 3
+**Depends on:** Phase 4
 **Waits for:** morticia phase 2 on `familyplan-worktree`.
 
-Phase 3 supplies named launch and clone readers. morticia phase 2 protects named rows during rename and normal parent transfer. Both consume the compatibility reader from Phase 1.
+Phase 4 supplies named launch and clone readers. morticia phase 2 protects named rows during rename and normal parent transfer. Both consume the compatibility reader from Phase 1.
 
 #### Work Order
 
@@ -213,7 +251,7 @@ Phase 3 supplies named launch and clone readers. morticia phase 2 protects named
 **Spec:**
 
 1. Exercise the quota refusal call and both registry writes at `scripts/whoami/quota_alert.py:3685,1240,1381`. Disable automatic family edits on refusal, credits-off exhaustion, scheduled fallback and recovery. Close pending legacy switches and restorations once. Record their original IDs or state identity and disposition. Suppress replay of their family edits. Preserve the currently saved family, including an operator edit since the fallback.
-2. Before publication, deploy the compatible quota handler, notice catalog, Codex pacer, catalog sync, both dispatch entries and Phase 3 Accounts reader on both hosts. Verify each active entry uses that revision. Drain earlier quota and catalog writers before taking the base snapshot. Keep manual family selection active through recovery. Preserve same-family account recovery. Only an operator request can change the saved family.
+2. Before publication, deploy the compatible quota handler, notice catalog, Codex pacer, catalog sync, both dispatch entries and Phase 4 Accounts reader on both hosts. Verify each active entry uses that revision. Drain earlier quota and catalog writers before taking the base snapshot. Keep manual family selection active through recovery. Preserve same-family account recovery. Only an operator request can change the saved family.
 3. Build `[roles]` with the four continuing role types and two ad hoc role defaults. Use the final keys `designer` and `reviewer` and retain `role.name` overrides. The config comment above the two rows says: A call for a designer or a reviewer asks for a high end design or a high end review. Preserve each effective family, model and effort during conversion. Keep catalogs, compact windows and unrelated settings. Move CLI-only choices into `config/cli.conf`. Use example overrides only in fixtures.
 4. Map role Codex tiers into `[role_service_tiers]` in `config/models.conf`. Map each old function default to its corresponding role defaults. Map each task override to its canonical role key. For example, `[direct.options] codex_service_tier=flex` becomes `worker=flex`. Its `codex_service_tier.impl=fast` becomes `worker.implement=fast`. Try the worker pass tier, then the worker default, then the native setting. Preserve explicit `default`, `pace` and dormant Codex tiers on Claude roles. The old reader uses `scripts/agents/models_config.sh:610–641`.
 5. Compare current and candidate settings offline for every installed profile, worker pass, exception and CLI task. Verify named launch, rename and transfer on both hosts. Preserve the ordinary unit default, unrelated drafts and staged files. Build both files against the same base. Move CLI family overrides and CLI tiers to `config/cli.conf`. Show both diffs and effective settings in the preview.
@@ -229,6 +267,9 @@ Phase 3 supplies named launch and clone readers. morticia phase 2 protects named
 14. Resolve the selected worker before the family and account hold checks in `scripts/direct/assign.py:1240` and `scripts/production/worker.py:4262`. Use the parent’s actual selection for named, automatic and retried dispatches. Keep a new worker’s pass default until it has a named override. Bind the selected staff ID, effective profile, account and revision through admission and native launch. Recheck live holds at admission. Preserve the global no-worker check and the `workers`, `codex` and account scopes at `scripts/production/hold_registry.py:90–95`.
 15. Derive `quota.codex_workers_stay` from observed work on first delivery and retry. Replace the configured units account lookup at `scripts/whoami/quota_alert.py:2895–2908,2981`. Name a destination only when a receipt proves which work that unit accepted on that native account. Without proof, report the observed wait or no-worker state. Preserve queued-move advice.
 16. Migrate the operator writers with the readers. `/default_models` still writes family choices to `[assignments]` and tiers to `[FUNCTION.options] codex_service_tier` (`scripts/agents/default_models.sh:8–19,132–154`). After migration, write family choices to `[roles]` and tiers to `[role_service_tiers]` through `scripts/agents/models_config.sh`. Keep the installed-format writes while the compatible reader runs. Drain stale operator editors with the quota and catalog writers before the base snapshot.
+17. Make `/default_models` give one answer in both formats. In the approved format, a write to `[assignments]` has no effect while a `[roles]` row decides (`scripts/agents/default_models.sh:227,236`). Write the deciding row, or refuse with the row that decides.
+18. Test `scripts/agents/default_models.sh` and `accounts.group_model_families` against a private `[roles]` configuration.
+19. Each CLI family read starts one Python process (`scripts/agents/models_config.sh:190`). Measure that cost on the `merge` and `code` aliases, and state it in the phase report.
 
 **Files:**
 
@@ -277,12 +318,12 @@ Phase 3 supplies named launch and clone readers. morticia phase 2 protects named
 - `impl` — hub: `scripts/lib/models_registry.py`. Own migration, quota policy, dispatch and launch implementation.
 - `test` — opens as impl. Own migration, operator commands, quota and worker launch tests.
 
-**Constraints from prior phases:** Phases 1 and 3 and morticia phase 2 already consume the approved structure. Use Phase 1’s compare-and-swap API and morticia phase 2’s rename and transfer protection. These are on `familyplan-worktree` before this phase starts: morticia phase 2.
+**Constraints from prior phases:** Phases 1 and 4 and morticia phase 2 already consume the approved structure. Use Phase 1’s compare-and-swap API and morticia phase 2’s rename and transfer protection. These are on `familyplan-worktree` before this phase starts: morticia phase 2.
 
 - **Quota switch.** `codex_work(assignments, *, switchable_only=False)` at `scripts/whoami/quota_alert.py:1117` counts canonical `[roles]` workers as Codex work. The automatic switch at line 1239 passes `switchable_only=True`, so canonical-only work never starts a switch. Spec 1 replaces that switch with manual family selection.
 - **Readers.** Phase 1 readers already accept `[roles]` rows. Live `config/models.conf` has no `[roles]` section before this phase publishes.
-- **Group edits.** `prepare_group_profile_edit(targets, snapshot, changes, *, role)` checks named override rows under the registry lock (`is_named_profile_key`). Installed-format defaults save through the ordinary save; only the approved format uses the conditional save.
-- **Native effort.** Phase 3 adds the role profile type with an explicit native-default effort. Worker launches use it.
+- **Group edits.** `prepare_group_profile_edit(targets, snapshot, changes, *, role)` checks named override rows under the registry lock (`is_named_profile_key`). In both formats, `--request-id`, `--preview-id` or `--dry-run` selects the preview path and the conditional save; a plain group edit uses the ordinary save.
+- **Native effort.** Phase 4 adds the role profile type with an explicit native-default effort. Worker launches use it.
 
 **Decision (Nate, Dec 5 14:20 EST):** the two ad hoc role keys are `designer` and `reviewer`.
 
@@ -292,11 +333,11 @@ Exercise `assign.sh --role implement --to NAME` and the direct worker entry on b
 
 Render fresh and saved `quota.codex_workers_stay` notices with credits off. Keep `units=claude3` configured while a named test unit runs on Codex. Test a saved `work moves to Claude` outcome and a saved outcome naming `claude3`. Require the actual wait when no unit accepted work. With a verified acceptance, require its observed account. Repeat after restart and check the log and phone text before publication. Require zero automatic family changes in all cases.
 
-### Phase 5 — Prove the first live Codex unit  · status: todo
+### Phase 6 — Prove the first live Codex unit  · status: todo
 
-**Depends on:** Phase 4
+**Depends on:** Phase 5
 
-Phase 4 supplies the deployed role defaults and compatible reader. Its migration preserves the existing unit default. This phase publishes the pilot exception.
+Phase 5 supplies the deployed role defaults and compatible reader. Its migration preserves the existing unit default. This phase publishes the pilot exception.
 
 #### Work Order
 
@@ -308,7 +349,7 @@ Phase 4 supplies the deployed role defaults and compatible reader. Its migration
 
 1. Create a new test production for this pilot. Reserve fresh names for its parent, pilot, worker and Claude control. Record each test ID before targeting it. Give the control its own row under the inherited Claude profile.
 2. Add `--profile FAMILY:MODEL:EFFORT` to `add_unit.py` for a new unit. Keep `--model` scoped to resume. With no `--profile`, use ordinary configured selection. Reject a conflicting member or override before writing.
-3. Run `add_unit.py --production PARENT UNIT --standby --profile codex:astra:xhigh --account ACCOUNT`. Resolve the prospective named profile from the candidate row in memory. Read ACCOUNT from the current workers-pool authority on natedev. Check its label, family, login and launch host before saving the intent. Use Phase 3’s read-only account checks. Require the account to support the selected model and effort.
+3. Run `add_unit.py --production PARENT UNIT --standby --profile codex:astra:xhigh --account ACCOUNT`. Resolve the prospective named profile from the candidate row in memory. Read ACCOUNT from the current workers-pool authority on natedev. Check its label, family, login and launch host before saving the intent. Use Phase 4’s read-only account checks. Require the account to support the selected model and effort.
 4. Reserve the parent and name in the validated launch intent. Save the encoded key, target triple and expected absence. Publish only that row with Phase 1’s conditional writer. `_publish` in `scripts/lib/models_registry.py:1127` commits the whole working registry, which can carry unrelated draft rows. Under the publication lock, verify that only the pilot key differs from the shared base before the commit. Freeze existing defaults and production rows as write preconditions.
 5. `SavedRegistry` returns publication status without a commit ID. Return the commit ID and persist it with the exact key in the launch intent. Show a pending reason when publication or host proof is unavailable. Require the host’s receipt for the published revision. Resolve the published row in `director_agent` before enrollment. Match parent, name, key, expanded profile and account to the intent. At enrollment and on retry, fetch the authoritative selection again. Require the bound label even if another numbered home still passes its login check. Reuse the intent and its publication on retry. A stale host or competing enrollment prevents the staff write.
 6. Match the pilot identity to its test parent and reserved name. Start this Codex test unit without requesting Remote Control or waiting for a bridge. Verify its console entry, roster address and two-way parent delivery. Record the observed native owner, numbered account, model and effort. Record the checkout. Keep the existing Claude and Code Mode launch rules.
@@ -332,7 +373,7 @@ Phase 4 supplies the deployed role defaults and compatible reader. Its migration
 - `impl` — hub: `scripts/production/add_unit.py`. Own the normal launcher and the conditional pilot configuration write.
 - `test` — opens as impl. Own the launch, account and retry tests.
 
-**Constraints from prior phases:** Use Phase 4’s installed baseline, Phase 1’s conditional writer and Phase 3’s validated launch intent. Build the pilot owner with `prospective_unit_owner(name, parent_id, launch_intent, record)`. Publish its row with `prepare_profile_edit(role, owner, task, snapshot, replacement)` and `apply_profile_edit(edit, current_owner)`. Retire it with `RemoveProfileOverride` against the same key.
+**Constraints from prior phases:** Use Phase 5’s installed baseline, Phase 1’s conditional writer and Phase 4’s validated launch intent. Build the pilot owner with `prospective_unit_owner(name, parent_id, launch_intent, record)`. Publish its row with `prepare_profile_edit(role, owner, task, snapshot, replacement)` and `apply_profile_edit(edit, current_owner)`. Retire it with `RemoveProfileOverride` against the same key.
 
 **Decisions from Nate, December 5.** Pilot units can run without Remote Control. Codex unit directors use the workers accounts pool. Use the same pool lookup for pilot and routine units. See `scripts/agents/member_launch.py:187–200`.
 
@@ -340,7 +381,7 @@ Phase 4 supplies the deployed role defaults and compatible reader. Its migration
 
 From a Mac fixture, keep a previously selected account logged in and cached. Change the authoritative selection or disconnect the authority before enrollment. Repeat after publication at retry. Require zero additional writes, enrollments or launches in either case. Restore the original selection and retry the same intent. Require one owner and one result.
 
-### Phase 6 — Recover from quota and account stops  · status: todo
+### Phase 7 — Recover from quota and account stops  · status: todo
 
 **Depends on:** none
 **Waits for:** gomez phase 2 on `familyplan-worktree`.
@@ -380,6 +421,6 @@ gomez phase 2 supplies the controller shared with the watchdog. Its ancestors pu
 - `impl` — hub: `scripts/accounts/accounts.py`. Own the files marked impl for account policy, projections and moves.
 - `test` — opens as impl. Own the files marked test for watchdog and stop recovery.
 
-**Constraints from prior phases:** Fixture work can run beside Phases 3–5. Integrated acceptance needs Phase 4’s manual-family policy revision, because Phase 1 still permits automatic switching for installed assignments (`scripts/whoami/quota_alert.py:1239`). Run the saved-family checks against that revision. The registry-reader deployment proof (Phase 4) and the peer-count decoder rollout record (this phase) are separate gates. `accounts.py` already keeps displayed counts, models and names local; keep that as a regression check. Use gomez phase 1’s family-scoped pins and gomez phase 2’s admitted claim. A watchdog observes pugsley phase 1’s generation before acting. These are on `familyplan-worktree` before this phase starts: pugsley phase 1; gomez phases 1 and 2.
+**Constraints from prior phases:** Fixture work can run beside Phases 4–6. Integrated acceptance needs Phase 5’s manual-family policy revision, because Phase 1 still permits automatic switching for installed assignments (`scripts/whoami/quota_alert.py:1239`). Run the saved-family checks against that revision. The registry-reader deployment proof (Phase 5) and the peer-count decoder rollout record (this phase) are separate gates. `accounts.py` already keeps displayed counts, models and names local; keep that as a regression check. Use gomez phase 1’s family-scoped pins and gomez phase 2’s admitted claim. A watchdog observes pugsley phase 1’s generation before acting. These are on `familyplan-worktree` before this phase starts: pugsley phase 1; gomez phases 1 and 2.
 
-**Acceptance gate:** Compare preview with actual recipients. Test zero weekly allowance, credits off, no capacity, a hand move, a stop race, quota refusal and unknown peer reach. Verify the saved family through exhaustion, recovery and the next authorized launch under the Phase 4 policy. Keep both live producers in the expected counts and models at `scripts/accounts/test_status_board.py:288–292`. Change the default from Claude to Codex with both producers active. Require each producer once under its observed account before and after the change. Read the status and Models tables on each fixture job’s launch host. Swap hosts and families. Check local counts, models and names with a fresh, stale, unreadable or absent peer. A peer-only job adds zero displayed roles, counts or names. Test peer payloads through the decoder separately. Restart after either decoder revision changes and require the legacy format until both revisions are verified again. Read twice and require stable totals. End one job and require only its count to fall. Run `./scripts/lib/py -m unittest scripts.accounts.test_next_moves scripts.accounts.test_unit_watchdog scripts.accounts.test_accounts scripts.accounts.test_status_board` and the affected gate.
+**Acceptance gate:** Compare preview with actual recipients. Test zero weekly allowance, credits off, no capacity, a hand move, a stop race, quota refusal and unknown peer reach. Verify the saved family through exhaustion, recovery and the next authorized launch under the Phase 5 policy. Keep both live producers in the expected counts and models at `scripts/accounts/test_status_board.py:288–292`. Change the default from Claude to Codex with both producers active. Require each producer once under its observed account before and after the change. Read the status and Models tables on each fixture job’s launch host. Swap hosts and families. Check local counts, models and names with a fresh, stale, unreadable or absent peer. A peer-only job adds zero displayed roles, counts or names. Test peer payloads through the decoder separately. Restart after either decoder revision changes and require the legacy format until both revisions are verified again. Read twice and require stable totals. End one job and require only its count to fall. Run `./scripts/lib/py -m unittest scripts.accounts.test_next_moves scripts.accounts.test_unit_watchdog scripts.accounts.test_accounts scripts.accounts.test_status_board` and the affected gate.
