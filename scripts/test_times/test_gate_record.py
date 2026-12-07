@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from contextlib import closing, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime
 import fcntl
 import gzip
@@ -48,6 +49,30 @@ class GateRecordTests(unittest.TestCase):
             "HOME": str(self.root / "home"),
         }))
         _ = write_config_fixture(self.config / "test_times.conf", "slow_test_s=0.5")
+
+    def test_pass_evidence_requires_one_complete_first_attempt(self) -> None:
+        times = module_times()
+        times.update(tests_run=1, failures=0, tests=times["tests"][:1],
+                     config_reads=[], used_reads=["scripts/demo/read.py"], input_key="4:" + "a" * 64)
+        first = gate_record.Execution("demo", "test_example.py", 3, 2, 0, 0, "", times, "",
+                                      wall_clock=gate_record.WallClockSpan(1, 4))
+        row = gate_record.module_runs([first], 2)[0]
+        self.assertEqual(row.get("reuse_evidence"), "clean")
+        self.assertEqual(row.get("used_reads"), ["scripts/demo/read.py"])
+        keyless = times.copy()
+        _ = keyless.pop("input_key")
+        self.assertNotIn("reuse_evidence", gate_record.module_runs([replace(first, times=keyless)], 2)[0])
+
+        partial = replace(first, times={**times, "tests": []})
+        red = replace(first, status=1)
+        for attempts in ([red], [red, first], [red, partial], [first, red], [partial],
+                         [replace(first, times=gate_record.NoModuleTimes("missing"))],
+                         [replace(first, times={**times, "read_audit_incomplete": True})],
+                         [replace(first, restart="hold")], [replace(first, stop_reason="tripwire")],
+                         [replace(first, stop_reason="memory stop")], [replace(first, stop_reason="time limit")]):
+            with self.subTest(attempts=attempts):
+                rows = gate_record.module_runs(attempts, 2)
+                self.assertEqual([row.get("reuse_evidence") for row in rows], ["unstable"] * len(attempts))
 
     def test_time_limits_use_passing_history_on_the_same_vcpu_count(self) -> None:
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=2")

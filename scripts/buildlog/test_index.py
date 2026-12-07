@@ -543,11 +543,13 @@ class IndexTests(unittest.TestCase):
         self.write(self.host_file, run, {**run, "id": "other",
                                         "modules": [{**template, "used_reads": ["other.py"]}]})
         columns, key, description = index.TABLES["gate_modules"]
-        legacy_columns = [column for column in columns if column[0] != "used_reads_set"]
+        legacy_columns = [column for column in columns if column[0] not in {"used_reads_set", "input_key", "reuse_evidence"}]
+        legacy_indexes = tuple(statement for statement in index.COST_INDEXES if "gate_module_reuse" not in statement)
         with (mock.patch.dict(index.TABLES, {"gate_modules": (legacy_columns, key, description)}),
               mock.patch.object(index, "GATE_MODULE_COLUMNS", legacy_columns),
+              mock.patch.object(index, "COST_INDEXES", legacy_indexes),
               mock.patch.object(index, "VIEWS", {name: view for name, view in index.VIEWS.items()
-                                                  if name != "gate_module_reads"})):
+                                                  if name not in {"gate_module_reads", "gate_clean_passes"}})):
             self.assertEqual(index.update(), 2)
             legacy = index.index_path()
         self.assertEqual(index.complete_gate_index_in(self.root), legacy)
@@ -558,6 +560,38 @@ class IndexTests(unittest.TestCase):
                          [("other", "test_example.py", 1, '["other.py"]'),
                           ("rerun", "test_example.py", 1, '["initial.py"]'),
                           ("rerun", "test_example.py", 2, '["retry.py"]')])
+
+    def test_later_red_removes_the_older_clean_pass(self) -> None:
+        input_key = "4:" + "b" * 64
+        clean: Record = {**gate_run()["modules"][0], "status": 0, "restart": "", "failures": 0, "tests": [],
+                         "config_reads": [], "used_reads": ["scripts/demo/read.py"],
+                         "input_key": input_key, "reuse_evidence": "clean"}
+        run: Record = {**gate_run(), "kind": "gate_run", "v": 1, "id": "first", "host": "test-host",
+                       "modules": [clean]}
+        second: Record = {**run, "id": "second", "started_at": "2026-11-04T12:00:00.000Z"}
+        self.write(self.host_file, run, second)
+        self.assertEqual(index.update(), 2)
+        passes = "SELECT run_id, input_key FROM gate_clean_passes"
+        self.assertEqual(self.rows(passes), [("second", input_key)])
+
+        red = {**clean, "status": 1, "reuse_evidence": "unstable"}
+        store.append_line(self.host_file, {**run, "id": "red", "started_at": "2026-11-05T12:00:00.000Z",
+                                          "modules": [red]})
+        store.append_line(self.host_file, {**run, "id": "retry", "started_at": "2026-11-06T12:00:00.000Z",
+                                          "modules": [clean]})
+        self.assertEqual(index.update(), 2)
+        self.assertEqual(self.rows(passes), [])
+        self.assertEqual(self.rows("SELECT input_key FROM gate_modules WHERE reuse_evidence = 'unstable'"), [(input_key,)])
+
+    def test_clean_pass_requires_verified_used_reads(self) -> None:
+        clean: Record = {**gate_run()["modules"][0], "status": 0, "restart": "", "failures": 0, "tests": [],
+                         "config_reads": [], "used_reads_set": "a" * 64,
+                         "input_key": "4:" + "b" * 64, "reuse_evidence": "clean"}
+        self.write(self.host_file, {**gate_run(), "kind": "gate_run", "v": 1, "id": "broken",
+                                    "host": "test-host", "modules": [clean]})
+        self.assertEqual(index.update(), 1)
+        self.assertEqual(self.rows("SELECT run_id FROM gate_clean_passes"), [])
+        self.assertEqual(self.rows("SELECT reuse_evidence FROM gate_modules"), [("unstable",)])
 
     def test_update_enables_the_configured_spill_threshold(self) -> None:
         spill_pages = conf.read("buildlog").whole("index_spill_pages")

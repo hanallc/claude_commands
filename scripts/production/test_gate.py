@@ -55,7 +55,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_start import Gone, Started, Zombie, process_start
 from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import change_review, gate, promotion, staff
+from scripts.production import affected_modules, change_review, gate, promotion, staff
 from scripts.production.gate_modules import GateRefused, discover_test_modules
 from scripts.production.gate_routes import ModuleOutcome
 from scripts.production.test_change_review import ProducerFixture
@@ -67,6 +67,7 @@ from scripts.production.gate_test_support import (
     FIXTURE_FOLDERS, MergeGateFixture, SUITE_MODULE, gate_suites, write_nightly_child_program,
 )
 from scripts.production.test_gate_default_placement import placed
+from scripts.test_times import gate_record, module_run
 from scripts.test_times.gate_record import GateTimeLimit
 
 
@@ -920,6 +921,40 @@ class GateBytecodeTests(unittest.TestCase):
             _ = (repo / "scripts/lib/helper.py").write_text("VALUE = 1\n")
             gate.compile_bytecode(repo)
             self.assertEqual(list(repo.rglob("__pycache__")), [])
+
+
+class GateModuleKeyTests(unittest.TestCase):
+    def test_gate_keys_use_fresh_reads_and_require_an_unchanged_tree(self) -> None:
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = "scripts/demo/test_example.py"
+        for path in (*affected_modules.MODULE_RUNNER_FILES, source, "first.txt", "second.txt"):
+            file = repo / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            _ = file.write_text(path + "\n")
+        commands = [("init", "-q"), ("add", "."), ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                                   "commit", "-qm", "Fixture files")]
+        for argv in commands:
+            _ = subprocess.run(["git", "-C", str(repo), *argv], capture_output=True, check=True)
+        checked = gate.head_test_tree(repo)
+        profile = module_run.ModuleToolProfile(
+            module_run.ModuleHostKind.LOCAL, module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141"),
+            python_launcher=module_run.LauncherIdentity("scripts/lib/py", "a" * 64),
+            python_interpreter=module_run.LauncherIdentity("/bin/python", "b" * 64),
+        )
+        first: gate_record.ModuleTimes = {"wall_s": 1, "cpu_s": 1, "tests_s": 0, "tests_run": 0,
+                                         "failures": 0, "errors": 0, "skipped": 0, "tests": [],
+                                         "config_reads": [], "used_reads": ["first.txt"]}
+        second: gate_record.ModuleTimes = {**first, "used_reads": ["second.txt"]}
+        jobs = [gate.GateJobResult("demo", "test_example.py", 0, 1, "", times=times) for times in (first, second)]
+        gate.keep_gate_module_keys(repo, checked, profile, jobs)
+        self.assertTrue(gate_record.valid_module_key(first.get("input_key")))
+        self.assertTrue(gate_record.valid_module_key(second.get("input_key")))
+        self.assertNotEqual(first.get("input_key"), second.get("input_key"))
+
+        _ = first.pop("input_key")
+        _ = (repo / "first.txt").write_text("changed\n")
+        gate.keep_gate_module_keys(repo, checked, profile, jobs[:1])
+        self.assertNotIn("input_key", first)
 
 
 class DirectGatePlacementTests(unittest.TestCase):

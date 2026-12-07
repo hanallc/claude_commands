@@ -1360,6 +1360,7 @@ def module_input_key(candidate: ModuleInputTree | UnknownModuleInput, module: st
                 return unknown
             sources.append(source)
         elif row.startswith("@"):
+            # Recovery and implicit fixture reads do not describe the effective configuration.
             return unknown
         else:
             stems.add(row)

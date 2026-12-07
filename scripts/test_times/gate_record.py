@@ -1,6 +1,7 @@
 """Read module times and append gate runs to the build log."""
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -39,12 +40,20 @@ class TestTime(TypedDict):
     status: TestStatus
 
 
+class ModuleReadAudit(TypedDict):
+    config_reads: list[str]
+    used_reads: list[str]
+
+
 class ModuleTimes(TypedDict):
     config_reads: NotRequired[list[str]]
     folder_scans: NotRequired[list[str]]
     content_reads: NotRequired[list[str]]
     # The files and folders (a folder ends with "/") that the module and its children used; List 780 measures it.
     used_reads: NotRequired[list[str]]
+    input_key: NotRequired[str]
+    read_audit: NotRequired[ModuleReadAudit]
+    read_audit_incomplete: NotRequired[bool]
     wall_s: float
     cpu_s: float
     tests_s: float
@@ -67,6 +76,8 @@ class ModuleRun(TypedDict):
     folder_scans: NotRequired[list[str]]
     content_reads: NotRequired[list[str]]
     used_reads: NotRequired[list[str]]
+    input_key: NotRequired[str]
+    reuse_evidence: NotRequired[Literal["clean", "unstable"]]
     stop_reason: NotRequired[str]
     suite: str
     module: str
@@ -478,10 +489,46 @@ def slow_test_s() -> float:
     return conf.read("test_times").number("slow_test_s")
 
 
+def valid_module_key(key: object) -> bool:
+    return isinstance(key, str) and re.fullmatch(r"[1-9][0-9]*:[0-9a-f]{64}", key) is not None
+
+
+def keep_module_read_audit(times: ModuleTimes, *, transport: bool) -> None:
+    if ("used_reads" not in times or "config_reads" not in times or len(times["tests"]) < times["tests_run"]
+            or any(test["status"] in FAILED_STATUSES for test in times["tests"])):
+        times["read_audit_incomplete"] = True
+    if transport and "used_reads" in times and "config_reads" in times:
+        # The Mac guest sends its audit before the controller builds the record.
+        times["read_audit"] = {"used_reads": times["used_reads"], "config_reads": times["config_reads"]}
+
+
+def module_reuse_evidence(job: Execution, attempts: int) -> Literal["clean", "unstable"] | None:
+    if (job.suite, job.module) == TYPE_CHECK_JOB or isinstance(job.times, TimingNotApplicable):
+        return None
+    if attempts > 1 or job.status or job.restart or job.stop_reason:
+        return "unstable"
+    times = job.times
+    if not isinstance(job.wall_clock, WallClockSpan):
+        # AWS can report a pass from a lost box without a record of the attempt.
+        return "unstable" if isinstance(times, dict) and "input_key" in times else None
+    if (job.wall_clock.ended_at < job.wall_clock.started_at or isinstance(times, NoModuleTimes)
+            or times.get("read_audit_incomplete") or times["failures"] or times["errors"]
+            or any(test["status"] in FAILED_STATUSES for test in times["tests"])):
+        return "unstable"
+    if "used_reads" in times and len(times["tests"]) < times["tests_run"]:
+        return "unstable"
+    if valid_module_key(times.get("input_key")):
+        if "read_audit" in times or ("used_reads" in times and "config_reads" in times):
+            return "clean"
+        return "unstable"
+    return None
+
+
 def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[ModuleRun]:
     """Keep each attempt and select its test times with one threshold."""
     from scripts.buildlog import store
 
+    totals = Counter((job.suite, job.module) for job in executions)
     attempts: dict[tuple[str, str], int] = {}
     modules: list[ModuleRun] = []
     for job in executions:
@@ -500,17 +547,25 @@ def module_runs(executions: Sequence[Execution], slow_test_s: float) -> list[Mod
             module["ended_at"] = store.utc_iso(job.wall_clock.ended_at)
         if job.stop_reason:
             module["stop_reason"] = job.stop_reason
+        if evidence := module_reuse_evidence(job, totals[key]):
+            module["reuse_evidence"] = evidence
         if not isinstance(job.times, (NoModuleTimes, TimingNotApplicable)):
             times = job.times
-            reads = module_read_record(times.get("config_reads"), times.get("folder_scans"), times.get("content_reads"))
+            audit = times.get("read_audit")
+            configs = audit["config_reads"] if audit is not None else times.get("config_reads")
+            reads = module_read_record(configs, times.get("folder_scans"), times.get("content_reads"))
             if isinstance(reads.config_reads, RecordedConfigReads):
                 module["config_reads"] = sorted(reads.config_reads.stems)
             if isinstance(reads.folder_scans, RecordedFolderScans):
                 module["folder_scans"] = folder_scan_strings(reads.folder_scans)
             if isinstance(reads.content_reads, RecordedContentReads):
                 module["content_reads"] = sorted(reads.content_reads.paths)
-            if "used_reads" in times:
+            if audit is not None:
+                module["used_reads"] = audit["used_reads"]
+            elif "used_reads" in times:
                 module["used_reads"] = times["used_reads"]
+            if "input_key" in times and valid_module_key(times["input_key"]):
+                module["input_key"] = times["input_key"]
             module.update(tests_run=times["tests_run"], failures=times["failures"],
                           errors=times["errors"], skipped=times["skipped"], tests_s=times["tests_s"],
                           tests=kept_tests(times, slow_test_s))

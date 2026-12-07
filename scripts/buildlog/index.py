@@ -49,6 +49,8 @@ COST_INDEXES = (
     "CREATE INDEX IF NOT EXISTS calls_copy ON calls (copy, id)",
     "CREATE INDEX IF NOT EXISTS steps_build_group_history ON steps"
     + " (host, build_history_group, build_base, started_at_us) WHERE finished_s IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS gate_module_reuse ON gate_modules"
+    + " (suite, module, reuse_evidence, input_key, started_at, run_id) WHERE reuse_evidence IS NOT NULL",
 )
 # Install these indexes on the current file without changing its schema hash.
 GATE_HISTORY_INDEXES = (
@@ -274,6 +276,8 @@ GATE_MODULE_COLUMNS: list[Column] = [
     ("folder_scans_set", "INTEGER", "gate_read_sets.id of the sorted JSON repository folders; NULL means no record"),
     ("content_reads_set", "INTEGER", "gate_read_sets.id of the sorted JSON repository file reads; NULL means no record"),
     ("used_reads_set", "INTEGER", "gate_read_sets.id of the sorted JSON used reads for this attempt; NULL means no record"),
+    ("input_key", "TEXT", "version and digest of the inputs to the attempt"),
+    ("reuse_evidence", "TEXT", "clean or unstable; NULL means no evidence for reuse"),
 ]
 
 GATE_TEST_COLUMNS: list[Column] = [
@@ -572,6 +576,19 @@ TABLES: dict[str, tuple[list[Column], str, str]] = {
 GATE_TABLES = tuple(table for table in TABLES if table.startswith("gate_"))
 
 VIEWS: dict[str, tuple[str, str]] = {
+    "gate_clean_passes": (
+        "latest clean pass per input key for modules with no unstable attempt",
+        """SELECT m.run_id, m.suite, m.module, m.input_key, m.started_at, m.config_reads, m.used_reads_set
+FROM gate_modules AS m
+WHERE m.reuse_evidence = 'clean'
+AND NOT EXISTS (
+    SELECT 1 FROM gate_modules AS bad
+    WHERE bad.suite = m.suite AND bad.module = m.module AND bad.reuse_evidence = 'unstable')
+AND NOT EXISTS (
+    SELECT 1 FROM gate_modules AS newer
+    WHERE newer.suite = m.suite AND newer.module = m.module AND newer.input_key = m.input_key
+    AND newer.reuse_evidence = 'clean' AND (newer.started_at, newer.run_id) > (m.started_at, m.run_id))""",
+    ),
     "gate_module_reads": (
         "read lists per gate module attempt: config_reads, folder_scans, content_reads and used_reads; NULL means no record",
         """SELECT m.run_id, m.suite, m.module, m.attempt, m.config_reads,
@@ -692,7 +709,8 @@ def complete_gate_index_in(root: Path) -> Path | NoCompleteGateIndex:
                 if statement.startswith("CREATE TABLE ") and statement.split()[2] in GATE_TABLES}
     # Timing reports can use the previous schema during the rebuild.
     modules_sql, = expected["gate_modules"]
-    expected["gate_modules"].add(modules_sql.replace(", used_reads_set INTEGER", ""))
+    previous = modules_sql.replace(", input_key TEXT, reuse_evidence TEXT", "")
+    expected["gate_modules"].update((previous, previous.replace(", used_reads_set INTEGER", "")))
     current = index_path_in(root)
     candidates: list[tuple[float, Path]] = []
     read_wait = conf.read("buildlog").number("index_read_wait_seconds")
@@ -1132,7 +1150,7 @@ def nextest_gpu_class(connection: sqlite3.Connection, step_id: str,
 def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src: str, host_folder: Path,
                  verified_read_sets: VerifiedReadSets) -> None:
     """Replace a gate run and all its suite, module, and test rows."""
-    from scripts.test_times.gate_record import TYPE_CHECK_JOB, RecordedConfigReads, config_read_record
+    from scripts.test_times.gate_record import TYPE_CHECK_JOB, RecordedConfigReads, config_read_record, valid_module_key
 
     run_id = record.get("id")
     for table in GATE_TABLES[1:]:
@@ -1163,6 +1181,15 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
     for module in module_rows:
         configs = config_read_record(module.get("config_reads"))
         config_reads = json.dumps(sorted(configs.stems)) if isinstance(configs, RecordedConfigReads) else None
+        used_reads_set = module_read_set_id(connection, module, host_folder, "used_reads", verified_read_sets)
+        input_key = module.get("input_key")
+        if not valid_module_key(input_key):
+            input_key = None
+        evidence = module.get("reuse_evidence")
+        if evidence == "clean" and (input_key is None or used_reads_set is None or config_reads is None
+                                    or module.get("attempt") != 1 or module.get("status") != 0
+                                    or module.get("restart") or module.get("times_missing") or module.get("stop_reason")):
+            evidence = "unstable"
         insert(connection, "gate_modules", pick({**module, **parent,
                                                 "module_started_at": module.get("started_at"),
                                                 "module_ended_at": module.get("ended_at"),
@@ -1171,8 +1198,8 @@ def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src:
                                                     connection, module, host_folder, "folder_scans", verified_read_sets),
                                                 "content_reads_set": module_read_set_id(
                                                     connection, module, host_folder, "content_reads", verified_read_sets),
-                                                "used_reads_set": module_read_set_id(
-                                                    connection, module, host_folder, "used_reads", verified_read_sets)},
+                                                "used_reads_set": used_reads_set, "input_key": input_key,
+                                                "reuse_evidence": evidence if evidence in ("clean", "unstable") else None},
                                                 GATE_MODULE_COLUMNS))
         owner: GateTestOwner = {
             **parent,

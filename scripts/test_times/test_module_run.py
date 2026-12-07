@@ -67,8 +67,11 @@ class ModuleToolProfileTests(unittest.TestCase):
         interpreter = repo / "python3"
         _ = interpreter.write_text("first implementation\n")
         interpreter.chmod(0o700)
+        _ = (repo / "python3-3.12").write_text(str(interpreter) + "\n")
 
         def version(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            if args[1:] == ["--cache-folder"]:
+                return subprocess.CompletedProcess(args, 0, f"{repo}\n", "")
             output = f"{interpreter}\nPython 3.13.1\n" if args[0] == str(launcher) else "same version"
             return subprocess.CompletedProcess(args, 0, output, "")
 
@@ -87,6 +90,19 @@ class ModuleToolProfileTests(unittest.TestCase):
             interpreter.unlink()
             self.assertIs(module_run.read_module_tool_profile(repo, host), module_run.UnknownModuleInput.UNKNOWN)
 
+    def test_profile_refuses_an_unmeasured_default_python_wrapper(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        wrapper = folder / "python3"
+        _ = wrapper.write_text("#!/bin/sh\nexec /fixture/python \"$@\"\n")
+        wrapper.chmod(0o700)
+        _ = (folder / "python3-3.12").write_text(str(wrapper) + "\n")
+        replies = [subprocess.CompletedProcess([], 0, f"{folder}\n", ""),
+                   subprocess.CompletedProcess([], 0, f"{sys.executable}\nPython 3.13.2\n", "")]
+        with (patch.dict(os.environ, {}, clear=True), patch.object(subprocess, "run", side_effect=replies) as probe):
+            self.assertIs(module_run.read_module_tool_profile(RUNNER.parents[2], module_run.ModuleHostKind.LOCAL),
+                          module_run.UnknownModuleInput.UNKNOWN)
+            self.assertEqual(probe.call_count, 2)
+
     def test_profile_uses_the_gate_launchers_and_refuses_a_failed_version(self) -> None:
         repo = RUNNER.parents[2]
         tools = {
@@ -97,9 +113,13 @@ class ModuleToolProfileTests(unittest.TestCase):
         }
         bootstrap = str(repo / "scripts/lib/py")
         interpreter_version = "Python 3.13.2"
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (folder / "python3-3.12").write_text(sys.executable + "\n")
 
         def version(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
             if args[0] == bootstrap:
+                if args[1:] == ["--cache-folder"]:
+                    return subprocess.CompletedProcess(args, 0, f"{folder}\n", "")
                 self.assertEqual(args[1:3], ["-I", "-c"])
                 return subprocess.CompletedProcess(args, 0, f"{sys.executable}\n{interpreter_version}\n", "")
             self.assertEqual(args[1:], ["--version"])
@@ -115,7 +135,7 @@ class ModuleToolProfileTests(unittest.TestCase):
             assert isinstance(profile, module_run.ModuleToolProfile)
             self.assertEqual(profile.versions, module_run.ModuleToolVersions(interpreter_version, *tools.values()))
             self.assertTrue(profile.complete())
-            self.assertEqual(probe.call_count, len(tools) + 1)
+            self.assertEqual(probe.call_count, len(tools) + 2)
             tools["node"] = ""
             with redirect_stderr(StringIO()) as errors:
                 self.assertIs(module_run.read_module_tool_profile(repo, host), module_run.UnknownModuleInput.UNKNOWN)

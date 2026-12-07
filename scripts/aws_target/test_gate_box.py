@@ -78,14 +78,17 @@ class GateBoxTests(unittest.TestCase):
         identity = module_run.LauncherIdentity(str(interpreter), sha256(interpreter.read_bytes()).hexdigest())
         expected = module_run.ModuleToolProfile(host, module_run.ModuleToolVersions("3.13", "2.51", "1.31", "22", "141"),
                                                profile, launcher, identity, controller)
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (folder / "python3-3.12").write_text(str(interpreter) + "\n")
         environment = {"GATE_CONTROLLER_INPUTS": " ".join(controller), "PATH": os.defpath}
         with (mock.patch.dict(os.environ, {**environment, "GATE_NIX_TOOL_PROFILE": "  ".join(profile)}, clear=True),
               mock.patch.object(subprocess, "run", side_effect=[
+                  subprocess.CompletedProcess([], 0, f"{folder}\n", ""),
                   subprocess.CompletedProcess([], 0, f"{interpreter}\n3.13\n", ""),
                   *(subprocess.CompletedProcess([], 0, version, "") for version in expected.versions[1:]),
               ]) as probe):
             self.assertEqual(gate_box.aws_module_tool_profile(repo), expected)
-            self.assertEqual(probe.call_count, 5)
+            self.assertEqual(probe.call_count, 6)
         with (mock.patch.dict(os.environ, {**environment, "GATE_NIX_TOOL_PROFILE": "/nix/store/a-system /usr/bin"}),
               mock.patch.object(subprocess, "run") as probe):
             self.assertIs(gate_box.aws_module_tool_profile(repo), module_run.UnknownModuleInput.UNKNOWN)
@@ -1234,6 +1237,27 @@ esac
         self.assertEqual(module["content_reads"], ["scripts/fixture/data.json"])
         self.assertEqual(module["folder_scans"], ["scripts/fixture"])
         self.assertEqual([row["test"] for row in ledger.rows(module, "tests")], ["Fixture.test_slow"])
+
+    def test_mac_guest_read_audit_survives_result_transfer(self) -> None:
+        key = "4:" + "a" * 64
+        reads = ["scripts/fixture/data.json"]
+        times: gate_record.ModuleTimes = {
+            "wall_s": 2, "cpu_s": 1, "tests_s": 1, "tests_run": 1, "failures": 0, "errors": 0, "skipped": 0,
+            "tests": [{"test": "Fixture.test_ok", "s": 1, "status": "pass"}],
+            "config_reads": [], "used_reads": reads, "input_key": key,
+        }
+        partial: gate_record.ModuleTimes = {**times, "tests": []}
+        gate_record.keep_module_read_audit(times, transport=True)
+        gate_record.keep_module_read_audit(partial, transport=True)
+        jobs = tuple(gate.GateJobResult("fixture", module, 0, 2, "", times=proof,
+                                       wall_clock=gate_record.WallClockSpan(10, 12))
+                     for module, proof in (("test_complete.py", times), ("test_partial.py", partial)))
+        run = gate.GateRun(jobs, 2, 3, executions=jobs)
+        decoded = gate_box.decode_run(cast(object, json.loads(json.dumps(gate_box.encode_run(run)))))
+        record = gate_box.completion_record(decoded, "attempt", "commit", "tree", "fixture-host", 9, 15, "gate")
+        complete, incomplete = ledger.rows(record, "modules")
+        self.assertEqual((complete["reuse_evidence"], complete["input_key"], complete["used_reads"]), ("clean", key, reads))
+        self.assertEqual(incomplete["reuse_evidence"], "unstable")
 
     def test_aws_selection_records_the_assignment(self) -> None:
         from scripts.production.gate_routes import ModuleCoverage

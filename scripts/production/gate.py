@@ -118,7 +118,7 @@ from scripts.lib.testing_folders import PreparedTestRunsParent, private_roots, t
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib import scratch  # noqa: E402
-from scripts.test_times import gate_record
+from scripts.test_times import gate_record, module_run
 from scripts.build_queue import admission_client, admission_records, admission_wire, placement  # noqa: E402
 from scripts.build_queue.placement import MAC_LINUX_NO_ANSWER, MAC_LINUX_START_UNCONFIRMED
 from scripts.build_queue import progress_profile
@@ -1788,6 +1788,39 @@ def head_test_tree(repo: Path) -> CleanTestTree:
     return CleanTestTree(tree, commit, ref.removeprefix("refs/heads/"))
 
 
+def gate_module_tool_profile(repo: Path, location: GateSuiteLocation
+                             ) -> module_run.ModuleToolProfile | module_run.UnknownModuleInput:
+    if isinstance(location, GateBoxParent):
+        from scripts.aws_target.gate_box import aws_module_tool_profile
+
+        return aws_module_tool_profile(repo)
+    host = (module_run.ModuleHostKind.MAC_LINUX if isinstance(location, MacLinuxGuestGateParent)
+            else module_run.ModuleHostKind.LOCAL)
+    return module_run.read_module_tool_profile(repo, host)
+
+
+def keep_gate_module_keys(repo: Path, tested: CleanTestTree | UnrecordableTestTree,
+                          profile: module_run.ModuleToolProfile | module_run.UnknownModuleInput,
+                          executions: Sequence[GateJobResult]) -> None:
+    if not isinstance(tested, CleanTestTree) or isinstance(profile, module_run.UnknownModuleInput):
+        return
+    try:
+        if clean_test_tree(repo) != tested:
+            return
+        candidate = affected_modules.ModuleInputTree.read(repo, tested.tree, conf.directory())
+        with cancellation.deferred_stops():
+            for job in executions:
+                cancellation.check()
+                if job.kind is not GateJobKind.TEST_MODULE or not isinstance(job.times, dict):
+                    continue
+                key = affected_modules.module_input_key(candidate, f"scripts/{job.name}", job.times.get("used_reads"),
+                                                         job.times.get("config_reads"), profile)
+                if isinstance(key, affected_modules.ModuleInputKey):
+                    job.times["input_key"] = f"{key.version}:{key.digest}"
+    except (GateRefused, OSError, ValueError) as error:
+        print(f"Module keys unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
+
+
 @dataclass(frozen=True)
 class NoFullRunRequired:
     pass
@@ -2329,7 +2362,10 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     tested_tree: CleanTestTree | UnrecordableTestTree = UnrecordableTestTree("whole machine")
     if hold is not None:
         hold.wait_until_free()
-    if shared and not named:
+    box_gate = isinstance(suite_location, GateBoxParent)
+    record_box = box_gate and isinstance(selected, SelectedModules) and bool(os.environ.get("GATE_CONTROLLER_INPUTS"))
+    record_guest = isinstance(suite_location, MacLinuxGuestGateParent)
+    if not named and (shared or record_box or record_guest):
         try:
             tested_tree = clean_test_tree(repo)
         except (GateRefused, OSError) as error:
@@ -2372,6 +2408,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 if isinstance(selection, AffectedSelection):
                     selected_paths = set(selection.modules)
                     modules = [(suite, path) for suite, path in modules if path in selected_paths]
+    record_inputs = sys.platform == "linux" and not named and not reused and bool(modules) and (
+        shared or record_box or record_guest)
+    tool_profile: module_run.ModuleToolProfile | module_run.UnknownModuleInput = module_run.UnknownModuleInput.UNKNOWN
     module_progress = machine.module_progress if isinstance(machine, WholeMachine) else None
 
     def print_module_record(line: str) -> None:
@@ -2506,6 +2545,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
             yield
             waited = hold.seconds if hold is not None else 0.0
             elapsed = time.monotonic() - began - (waited - initial_hold_seconds)
+            keep_gate_module_keys(repo, tested_tree, tool_profile, executions)
             status = int(not suite_result().passed)
             record(status, aborted=False)
         except BaseException:
@@ -2522,7 +2562,6 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     plan = admission_client.caller_step_plan()
     if isinstance(plan, admission_records.NoStepPlan):
         plan = admission_records.StepPlan(1, 1)
-    box_gate = isinstance(suite_location, GateBoxParent)
     # A custom box root can differ from its memory mount. Pass its checked boundary to the modules.
     gate_info = gate_parent.stat() if box_gate and build_folders.gate_module_mount(gate_parent) != gate_parent else None
     with ((build_folders.use_gate_publication_root(gate_parent) if box_gate else nullcontext()),
@@ -2540,12 +2579,16 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
            gate_reservation(repo, temporary, hold_check, type_dirs=type_dirs, mode=mode) if needs_shared_slots
            else nullcontext(None)) as reservation,
           (cpu_pool_scope() if needs_shared_slots else nullcontext(NoSharedCPU())) as cpu_pool):
+        if record_inputs and isinstance(tested_tree, CleanTestTree):
+            tool_profile = gate_module_tool_profile(repo, suite_location)
         # The wall time and the time limit start here, after the queue admits the gate.
         began = time.monotonic()
         started_at = datetime.now(UTC).timestamp()
         deadline = began + time_limit.seconds if isinstance(time_limit, gate_record.GateTimeLimit) else float("inf")
         initial_hold_seconds = hold.seconds if hold is not None else 0.0
         environment = {**os.environ, "TMPDIR": str(temporary), "BUILDLOG_CALLER": mode.value}
+        if record_inputs:
+            environment.update({module_run.RECORD_USED_READS: "1", module_run.RECORD_MODULE_INPUTS: "1"})
         if placed:
             local_grant.mark_children(environment)
         elif reservation is not None:
@@ -2594,6 +2637,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                 break
                         try:
                             result = finish_gate_job(job, status)
+                            if record_inputs and isinstance(result.times, dict):
+                                gate_record.keep_module_read_audit(result.times, transport=record_guest)
                             executions.append(result)
                         finally:
                             if isinstance(job.cpu_slot, SharedCPUSlot):
@@ -2819,6 +2864,12 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 with cancellation.deferred_stops():
                     for job in running:
                         cancellation.check()
+                        if record_inputs and job.kind is GateJobKind.TEST_MODULE:
+                            executions.append(GateJobResult(
+                                job.suite, job.module, job.process.returncode or 124, time.monotonic() - job.started, "",
+                                killed_for=job.killed_for or "gate stopped before the module finished",
+                                wall_clock=gate_record.WallClockSpan(job.started_at, time.time()),
+                            ))
                         job.output.close()
                         if isinstance(job.cpu_slot, SharedCPUSlot):
                             job.cpu_slot.release()

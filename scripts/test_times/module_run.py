@@ -193,7 +193,7 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
     from scripts.lib.process_failure import failure_detail
 
     overrides = {"CLAUDE_PYTHON", "GATE_PYTHON", "PYTHONHOME", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__",
-                 "VIRTUAL_ENV", "CONDA_PREFIX"}
+                 "VIRTUAL_ENV", "CONDA_PREFIX", "BASH_ENV"}
     if (overrides.intersection(os.environ) or not _known_nix_profile(host, nix_profile)
             or (host is ModuleHostKind.AWS and (controller is None or not controller.complete()))):
         return UnknownModuleInput.UNKNOWN
@@ -204,6 +204,12 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
         launcher = _observe_launcher(python, repository=root)
         if launcher is None:
             return UnknownModuleInput.UNKNOWN
+        cache = subprocess.run([str(python), "--cache-folder"], cwd=repo, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=5, check=True)
+        folder = Path(cache.stdout.rstrip("\n"))
+        if not folder.is_absolute():
+            return UnknownModuleInput.UNKNOWN
+        cache_file = folder / "python3-3.12"
         program = "import sys; print(sys.executable); print('Python', sys.version.split()[0])"
         probe = subprocess.run([str(python), "-I", "-c", program],
                                cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)
@@ -213,8 +219,11 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
         parts = probe.stdout.splitlines()
         if len(parts) != 2 or not Path(parts[0]).is_absolute() or not parts[1].strip():
             return UnknownModuleInput.UNKNOWN
-        interpreter = _observe_launcher(Path(parts[0]))
-        if interpreter is None:
+        selected = Path(cache_file.read_text().partition("\n")[0])
+        if not selected.is_absolute():
+            return UnknownModuleInput.UNKNOWN
+        interpreter = _observe_launcher(selected)
+        if interpreter is None or interpreter.resolved != Path(parts[0]).resolve(strict=True):
             return UnknownModuleInput.UNKNOWN
         versions = [parts[1]]
         for command in commands:
@@ -229,7 +238,8 @@ def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: t
             if not version:
                 return UnknownModuleInput.UNKNOWN
             versions.append(version)
-        if not launcher.unchanged() or not interpreter.unchanged():
+        if (Path(cache_file.read_text().partition("\n")[0]) != selected
+                or not launcher.unchanged() or not interpreter.unchanged()):
             return UnknownModuleInput.UNKNOWN
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return UnknownModuleInput.UNKNOWN
@@ -423,8 +433,7 @@ class RepositoryReadAudit:
 # A record that can be incomplete (a full event queue or a watch that cannot be added) is not written,
 # so the module has no record and a selection keeps it.
 #
-# The record costs about 14% of the test CPU, so only a module run with RECORD_USED_READS=1 records.
-# The AWS merge gate sets it until the first green merge gate of the day (bob, List 643, Dec 1).
+# The record costs about 14% of the test CPU. The gate sets RECORD_USED_READS=1 when it needs the record.
 
 USED_READS_LOG: Final = "USED_READS_LOG"
 RECORD_USED_READS: Final = "RECORD_USED_READS"
@@ -518,16 +527,21 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
             del frame
         return copy, imports
 
-    def in_config_reader() -> bool:
+    def config_reader() -> str:
         frame = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # documented CPython API
+        kind = ""
         try:
             while frame is not None:
                 code = frame.f_code
-                if ((code.co_name == "_read_config_input" and code.co_filename.endswith("/lib/conf.py"))
-                        or (code.co_name == "read_text" and code.co_filename.endswith("/lib/conf_reads.py"))):
-                    return True
+                if code.co_filename.endswith("/lib/conf.py"):
+                    if code.co_name == "_read_repository":
+                        return "fixture"
+                    if code.co_name == "_read_config_input":
+                        kind = "config"
+                elif code.co_name == "read_text" and code.co_filename.endswith("/lib/conf_reads.py"):
+                    kind = "config"
                 frame = frame.f_back
-            return False
+            return kind
         finally:
             del frame
 
@@ -544,9 +558,12 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
                 path = absolute(arguments[0], cwd)
                 if not under_roots(path) or not is_file(path):
                     return
-                if (config_inputs and path.endswith(".conf") and "\r" not in path and "\n" not in path
-                        and in_config_reader()):
-                    return
+                if config_inputs and path.endswith(".conf") and "\r" not in path and "\n" not in path:
+                    reader = config_reader()
+                    if reader == "fixture":
+                        emit("i", path)
+                    if reader:
+                        return
                 copy, _ = frames()
                 if not copy:
                     emit("f", path)
@@ -701,6 +718,8 @@ def used_paths(entries: Iterable[str], watched: Iterable[str], repository: str, 
     used: set[str] = set()
     for line in entries:
         kind, _, path = line.partition("\t")
+        if kind == "i":
+            continue
         mapped = repository_path(path, repository, temporary, folder=kind in {"d", "r"})
         if mapped is not None:
             used.add(mapped + "**" if kind == "r" else mapped)
@@ -722,14 +741,17 @@ def add_used_reads(times: Path, log: Path, watch: ChildReadWatch, repository: Pa
         if not isinstance(decoded, dict):
             return
         entries = log.read_bytes().decode("utf-8", "surrogateescape").split("\n") if log.is_file() else []
-        if (any(line and ("\r" in line or line.partition("\t")[0] not in {"f", "d", "r"}) for line in entries)
+        if (any(line and ("\r" in line or line.partition("\t")[0] not in {"f", "d", "r", "i"}) for line in entries)
                 or any("\r" in path or "\n" in path for path in watch.reads)):
             return
         record = cast_record(cast(dict[object, object], decoded))
         if config_log is not None:
             if not config_log.is_file():
                 return
-            record["config_reads"] = sorted(set(config_log.read_text(encoding="utf-8").splitlines()))
+            config_reads = set(config_log.read_text(encoding="utf-8").splitlines())
+            if any(line.startswith("i\t") for line in entries):
+                config_reads.add("@implicit_fixture")
+            record["config_reads"] = sorted(config_reads)
         record[TIMES_KEY] = used_paths(entries, watch.reads, os.path.realpath(repository),
                                        os.path.realpath(watch.root))
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=times.parent,

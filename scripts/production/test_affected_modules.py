@@ -18,6 +18,7 @@ import posixpath
 import signal
 import subprocess
 import sqlite3
+import sys
 import tempfile
 import unittest
 from typing import ClassVar, cast, override
@@ -130,6 +131,51 @@ class ModuleInputKeyTests(unittest.TestCase):
             self.assertIs(self.key(configs=repository), module_run.UnknownModuleInput.UNKNOWN)
             _ = live.write_text("value=local\nvalue.another-host=override\n")
             self.assertIs(self.key(configs=self.config_evidence(live)), module_run.UnknownModuleInput.UNKNOWN)
+
+    def test_key_refuses_an_implicit_fixture_config_with_host_settings(self) -> None:
+        self.write("config/disks.conf", "drives=/\n")
+        self.commit()
+        root = self.config_dir.parent
+        code = f"""\
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0, {str(Path(affected.__file__).resolve().parents[2])!r})
+from scripts.lib import conf, conf_reads
+from scripts.test_times import module_run
+repo, live, reads, log, times = map(Path, sys.argv[1:6])
+conf_reads.set_shift_read_log(str(log.with_suffix('.shift')))
+with conf_reads.record_reads(log, conf_reads.ConfigInputScope(repo, live)):
+    module_run.install_used_read_log((str(repo), str(live)), str(reads))
+    with patch.object(conf, 'repository_root', return_value=repo):
+        if sys.argv[6] == 'implicit':
+            config = conf.read_or_repository('disks')
+            assert 'drives.natedev' in config.settings
+        else:
+            config = conf.read(repo / 'config/disks.conf')
+            assert 'drives.natedev' not in config.settings
+watch = SimpleNamespace(drain=lambda: None, complete=True, reads=set(), root=live)
+module_run.add_used_reads(times, reads, watch, repo, log)
+"""
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.config_dir)}):
+            _ = os.environ.pop(conf.RECOVERY_REPOSITORY_FALLBACK_ENV, None)
+            for mode in ("explicit", "implicit"):
+                with self.subTest(mode=mode):
+                    reads, log, times = (root / f"{mode}-{name}" for name in ("used", "config", "times"))
+                    _ = times.write_text("{}")
+                    result = subprocess.run([sys.executable, "-I", "-c", code, str(self.repo), str(self.config_dir),
+                                             str(reads), str(log), str(times), mode], cwd=root,
+                                            capture_output=True, text=True, check=False, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    evidence = cast(dict[str, object], json.loads(times.read_text()))
+                    configs = evidence["config_reads"]
+                    key = self.key(reads=evidence["used_reads"], configs=configs)
+                    if mode == "implicit":
+                        self.assertIn("@implicit_fixture", cast(list[object], configs))
+                        self.assertIs(key, module_run.UnknownModuleInput.UNKNOWN)
+                    else:
+                        self.assertIsInstance(key, affected.ModuleInputKey)
 
     def test_config_lookup_policy_changes_the_key_with_the_same_bytes(self) -> None:
         self.commit()
