@@ -25,9 +25,12 @@ import fcntl
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
+from enum import Enum, EnumType, StrEnum
 from functools import wraps
+from hashlib import file_digest, sha256
 from inspect import currentframe, getsource, signature
 from pathlib import Path
+import re
 import resource
 import select
 import signal
@@ -37,13 +40,14 @@ import subprocess
 import sys
 import tempfile
 from types import FrameType, MethodType, TracebackType
-from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypedDict, cast, final, override
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, NamedTuple, Protocol, TypedDict, cast, final, override
 import unittest
 import unittest.case as unittest_case
 
 from scripts.lib.python_startup.sitecustomize import UnverifiedGateParent, checkout_root, gate_parent
 
 if TYPE_CHECKING:
+    from scripts.lib import conf
     from scripts.lib.testing_folders import PreparedTestRunsParent
     from scripts.test_times.gate_record import TestStatus, TestTime
 
@@ -69,6 +73,197 @@ class NoOpenTest:
 @dataclass(frozen=True)
 class NoConfigReadLog:
     """The isolated project has no config reader to record its reads."""
+
+
+class UnknownModuleInput(Enum):
+    UNKNOWN = "unknown module input"
+
+
+class NoLiveConfig(Enum):
+    MISSING = "no live config file"
+
+
+class _ModuleHostKindType(EnumType):
+    def __getattr__(cls, name: str) -> ModuleHostKind:
+        """Resolve the configured Linux workstation alias to the local host kind."""
+        member = cls.__members__.get(name)
+        if isinstance(member, ModuleHostKind):
+            return member
+        if name.isupper() and not name.startswith("_"):
+            from scripts.lib import conf
+
+            try:
+                settings = conf.read_or_repository("machines")
+                for alias in settings.words("aliases"):
+                    if name == alias.upper() and settings.text(f"{alias}.platform") == "linux":
+                        return ModuleHostKind.LOCAL
+            except conf.Unusable:
+                pass
+        raise AttributeError(name)
+
+
+class ModuleHostKind(StrEnum, metaclass=_ModuleHostKindType):
+    LOCAL = "linux-workstation"
+    MAC_LINUX = "mac-linux"
+    AWS = "aws"
+
+
+class ModuleToolVersions(NamedTuple):
+    python: str
+    git: str
+    basedpyright: str
+    node: str
+    chromium: str
+
+
+class LauncherIdentity(NamedTuple):
+    path: str
+    digest: str
+    invocation: str = ""
+
+    def complete(self) -> bool:
+        return bool(self.path) and re.fullmatch(r"[0-9a-f]{64}", self.digest) is not None
+
+
+class ControllerInputs(NamedTuple):
+    source_digest: str
+    guest_digest: str
+
+    def complete(self) -> bool:
+        return all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in self)
+
+
+@dataclass(frozen=True)
+class ModuleToolProfile:
+    host: ModuleHostKind
+    versions: ModuleToolVersions
+    nix_profile: tuple[str, ...] = ()
+    python_launcher: LauncherIdentity | None = None
+    python_interpreter: LauncherIdentity | None = None
+    controller: ControllerInputs | None = None
+
+    def complete(self) -> bool:
+        return (all(version.strip() for version in self.versions)
+                and self.python_launcher is not None and self.python_launcher.complete()
+                and self.python_interpreter is not None and self.python_interpreter.complete()
+                and (self.controller is None if self.host is not ModuleHostKind.AWS
+                     else self.controller is not None and self.controller.complete())
+                and _known_nix_profile(self.host, self.nix_profile))
+
+
+def _known_nix_profile(host: ModuleHostKind, paths: tuple[str, ...]) -> bool:
+    if host is not ModuleHostKind.AWS:
+        return not paths
+    return (len(paths) >= 2 and re.fullmatch(r"/nix/store/[^/\s]+", paths[0]) is not None
+            and all(re.fullmatch(r"/nix/store/[^/\s]+(?:/bin)?", path) for path in paths[1:]))
+
+
+class ObservedLauncher(NamedTuple):
+    invoked: Path
+    resolved: Path
+    stamp: conf.ConfigurationStamp
+    identity: LauncherIdentity
+
+    def unchanged(self) -> bool:
+        from scripts.lib import conf
+
+        return self.invoked.resolve(strict=True) == self.resolved and conf.file_stamp(self.resolved) == self.stamp
+
+
+def _observe_launcher(invoked: Path, *, repository: Path | None = None) -> ObservedLauncher | None:
+    from scripts.lib import conf
+
+    if not invoked.is_file() or not os.access(invoked, os.X_OK):
+        return None
+    resolved = invoked.resolve(strict=True)
+    with resolved.open("rb") as stream:
+        stamp = conf.ConfigurationStamp.from_stat(os.fstat(stream.fileno()))
+        digest = file_digest(stream, "sha256").hexdigest()
+    path, invocation = str(resolved), str(invoked)
+    if repository is not None:
+        prefix = str(repository) + "/"
+        path, invocation = path.removeprefix(prefix), invocation.removeprefix(prefix)
+    return ObservedLauncher(invoked, resolved, stamp, LauncherIdentity(path, digest, "" if invocation == path else invocation))
+
+
+def read_module_tool_profile(repo: Path, host: ModuleHostKind, *, nix_profile: tuple[str, ...] = (),
+                             controller: ControllerInputs | None = None
+                             ) -> ModuleToolProfile | UnknownModuleInput:
+    """Read the versions once on the machine that runs the modules."""
+    from scripts.lib.process_failure import failure_detail
+
+    overrides = {"CLAUDE_PYTHON", "GATE_PYTHON", "PYTHONHOME", "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__",
+                 "VIRTUAL_ENV", "CONDA_PREFIX"}
+    if (overrides.intersection(os.environ) or not _known_nix_profile(host, nix_profile)
+            or (host is ModuleHostKind.AWS and (controller is None or not controller.complete()))):
+        return UnknownModuleInput.UNKNOWN
+    commands = ("git", os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "node", "google-chrome")
+    try:
+        root = repo.resolve()
+        python = root / "scripts/lib/py"
+        launcher = _observe_launcher(python, repository=root)
+        if launcher is None:
+            return UnknownModuleInput.UNKNOWN
+        program = "import sys; print(sys.executable); print('Python', sys.version.split()[0])"
+        probe = subprocess.run([str(python), "-I", "-c", program],
+                               cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)
+        if probe.returncode:
+            print(f"{python}: {failure_detail(probe)}", file=sys.stderr)
+            return UnknownModuleInput.UNKNOWN
+        parts = probe.stdout.splitlines()
+        if len(parts) != 2 or not Path(parts[0]).is_absolute() or not parts[1].strip():
+            return UnknownModuleInput.UNKNOWN
+        interpreter = _observe_launcher(Path(parts[0]))
+        if interpreter is None:
+            return UnknownModuleInput.UNKNOWN
+        versions = [parts[1]]
+        for command in commands:
+            probe = subprocess.run([command, "--version"], cwd=repo, stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=5, check=False)
+            if probe.returncode:
+                print(f"{command} --version: {failure_detail(probe)}", file=sys.stderr)
+                return UnknownModuleInput.UNKNOWN
+            version = probe.stdout.strip()
+            if not version:
+                version = probe.stderr.strip()
+            if not version:
+                return UnknownModuleInput.UNKNOWN
+            versions.append(version)
+        if not launcher.unchanged() or not interpreter.unchanged():
+            return UnknownModuleInput.UNKNOWN
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return UnknownModuleInput.UNKNOWN
+    return ModuleToolProfile(host, ModuleToolVersions(*versions), nix_profile, launcher.identity,
+                             interpreter.identity, controller)
+
+
+def live_config_hash(source: Path, digests: dict[Path, tuple[conf.ConfigurationStamp, str | UnknownModuleInput]]
+                     ) -> str | NoLiveConfig | UnknownModuleInput:
+    """Hash the same live file bytes that conf reads."""
+    from scripts.lib import conf
+
+    try:
+        info = source.stat()
+    except FileNotFoundError:
+        return NoLiveConfig.MISSING
+    except OSError:
+        return UnknownModuleInput.UNKNOWN
+    if not stat.S_ISREG(info.st_mode):
+        return UnknownModuleInput.UNKNOWN
+    stamp = conf.ConfigurationStamp.from_stat(info)
+    previous = digests.get(source)
+    if previous is not None and previous[0] == stamp:
+        return previous[1]
+    try:
+        contents = conf.read_bytes(source)
+        if contents.stamp != stamp or conf.file_stamp(source) != stamp:
+            return UnknownModuleInput.UNKNOWN
+        has_override = conf.may_have_host_override(contents.data.decode("utf-8"))
+    except (OSError, ValueError):
+        return UnknownModuleInput.UNKNOWN
+    digest = UnknownModuleInput.UNKNOWN if has_override else sha256(contents.data).hexdigest()
+    digests[source] = (stamp, digest)
+    return digest
 
 
 @final
@@ -233,6 +428,8 @@ class RepositoryReadAudit:
 
 USED_READS_LOG: Final = "USED_READS_LOG"
 RECORD_USED_READS: Final = "RECORD_USED_READS"
+# A run that computes module keys also records config bytes.
+RECORD_MODULE_INPUTS: Final = "RECORD_MODULE_INPUTS"
 TIMES_KEY: Final = "used_reads"
 
 IN_MOVED_TO: Final = 0x00000080
@@ -261,6 +458,7 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
     file_status, is_regular, decode = os.stat, stat.S_ISREG, os.fsdecode
     normalize, join = os.path.normpath, os.path.join
     prefixes = tuple(root.rstrip("/") + "/" for root in roots)
+    config_inputs = bool(os.environ.get("CONF_INPUT_SCOPE") and os.environ.get("CONF_READ_LOG"))
     written: set[str] = set()
     state = {"descriptor": -1, "device": -1, "inode": -1}
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
@@ -270,6 +468,8 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
         return path.startswith(prefixes) or path in roots
 
     def emit(kind: str, path: str) -> None:
+        if "\n" in path or "\r" in path:
+            kind, path = "unknown", "unsupported pathname"
         entry = f"{kind}\t{path}"
         if entry in written:
             return
@@ -318,6 +518,19 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
             del frame
         return copy, imports
 
+    def in_config_reader() -> bool:
+        frame = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # documented CPython API
+        try:
+            while frame is not None:
+                code = frame.f_code
+                if ((code.co_name == "_read_config_input" and code.co_filename.endswith("/lib/conf.py"))
+                        or (code.co_name == "read_text" and code.co_filename.endswith("/lib/conf_reads.py"))):
+                    return True
+                frame = frame.f_back
+            return False
+        finally:
+            del frame
+
     def audit(event: str, arguments: tuple[object, ...]) -> None:
         if event not in {"open", "os.scandir", "os.listdir", "subprocess.Popen"}:
             return
@@ -330,6 +543,9 @@ def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
                     return
                 path = absolute(arguments[0], cwd)
                 if not under_roots(path) or not is_file(path):
+                    return
+                if (config_inputs and path.endswith(".conf") and "\r" not in path and "\n" not in path
+                        and in_config_reader()):
                     return
                 copy, _ = frames()
                 if not copy:
@@ -377,7 +593,7 @@ def log_imports(roots: tuple[str, ...], log: str) -> None:
     """Add the loaded modules to the log, also those that the runner loaded before the hook."""
     with open(log, "a", encoding="utf-8", errors="surrogateescape") as output:
         for file in imported_files(roots):
-            _ = output.write(f"f\t{file}\n")
+            _ = output.write("unknown\tunsupported pathname\n" if "\r" in file or "\n" in file else f"f\t{file}\n")
 
 
 @final
@@ -471,7 +687,8 @@ def repository_path(path: str, repository: str, temporary: str, *, folder: bool)
                          if exists(os.path.join(repository, *parts[start:]))), "")
         if not relative:
             return None
-    if relative.split("/", 1)[0] in {"config", ".git"} or not exists(os.path.join(repository, relative)):
+    first = relative.split("/", 1)[0]
+    if first == ".git" or (first == "config" and not in_repository) or not exists(os.path.join(repository, relative)):
         return None
     return relative.rstrip("/") + "/" if folder else relative
 
@@ -494,7 +711,7 @@ def used_paths(entries: Iterable[str], watched: Iterable[str], repository: str, 
     return sorted(used)
 
 
-def add_used_reads(times: Path, log: Path, watch: ChildReadWatch, repository: Path) -> None:
+def add_used_reads(times: Path, log: Path, watch: ChildReadWatch, repository: Path, config_log: Path | None = None) -> None:
     """Add the record to the module times; leave the times unchanged when the record can be incomplete."""
     temporary = ""
     try:
@@ -504,8 +721,15 @@ def add_used_reads(times: Path, log: Path, watch: ChildReadWatch, repository: Pa
         decoded = cast(object, json.loads(times.read_text(encoding="utf-8")))
         if not isinstance(decoded, dict):
             return
-        entries = log.read_text(encoding="utf-8", errors="surrogateescape").splitlines() if log.is_file() else []
+        entries = log.read_bytes().decode("utf-8", "surrogateescape").split("\n") if log.is_file() else []
+        if (any(line and ("\r" in line or line.partition("\t")[0] not in {"f", "d", "r"}) for line in entries)
+                or any("\r" in path or "\n" in path for path in watch.reads)):
+            return
         record = cast_record(cast(dict[object, object], decoded))
+        if config_log is not None:
+            if not config_log.is_file():
+                return
+            record["config_reads"] = sorted(set(config_log.read_text(encoding="utf-8").splitlines()))
         record[TIMES_KEY] = used_paths(entries, watch.reads, os.path.realpath(repository),
                                        os.path.realpath(watch.root))
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=times.parent,
@@ -626,7 +850,8 @@ def guard_live_config(folder: Path, startup_folder: Path, violation_log: Path) -
     violation_log = violation_log.absolute()
     hook = startup_folder.absolute() / "sitecustomize.py"
     used_log = os.environ.get(USED_READS_LOG, "")
-    roots = record_roots(Path(__file__).absolute().parents[2], Path(os.environ.get("TMPDIR", "/tmp")))
+    repository = Path(__file__).absolute().parents[2]
+    roots = record_roots(repository, Path(os.environ.get("TMPDIR", "/tmp")))
     used_hook = ("\n" + getsource(install_used_read_log)
                  + f"\ninstall_used_read_log({roots!r}, {used_log!r})\n") if used_log else ""
     _ = hook.write_text(
@@ -659,6 +884,8 @@ if spec is not None and spec.loader is not None:
                                 else os.pathsep.join((str(hook.parent), previous)))
     install_live_config_guard(str(folder), str(violation_log), str(hook))
     try:
+        if used_log:
+            install_used_read_log(roots, used_log)
         yield
     finally:
         if previous is None:
@@ -883,6 +1110,8 @@ def trace_fixture_shifts(name: str, index: int) -> Generator[None]:
 @contextmanager
 def preserve_child_shift_log(shift_environment: Callable[[], dict[str, str]]) -> Generator[None]:
     """Pass the active read log through subprocess environment replacements."""
+    from scripts.lib import conf_reads
+
     popen = subprocess.Popen
     initialize = cast(Callable[..., None], popen.__init__)
     parameters = tuple(signature(initialize).parameters)
@@ -896,6 +1125,14 @@ def preserve_child_shift_log(shift_environment: Callable[[], dict[str, str]]) ->
             if supplied is not None or any(os.environ.get(key) != value for key, value in additions.items()):
                 inherited = os.environ if supplied is None else supplied
                 environment = dict(cast(Mapping[str | bytes, str | bytes], inherited))
+                if module_log := additions.get(conf_reads.CONF_READ_LOG):
+                    log_name = conf_reads.CONF_READ_LOG
+                    private_logs = (environment.get(log_name), environment.get(os.fsencode(log_name)))
+                    if any(log is not None and os.fsdecode(log) != module_log for log in private_logs):
+                        conf_reads.unresolved_input()
+                        del additions[log_name], additions[conf_reads.CONF_INPUT_SCOPE]
+                        _ = environment.pop(conf_reads.CONF_INPUT_SCOPE, None)
+                        _ = environment.pop(os.fsencode(conf_reads.CONF_INPUT_SCOPE), None)
                 for key, value in additions.items():
                     _ = environment.pop(os.fsencode(key), None)
                     environment[key] = value
@@ -1161,6 +1398,7 @@ def main(owner: RunnerFolderOwner, run_root: Path) -> None:
     # The record switch is for this runner alone: start_watch read it before the test process started.
     # A test that starts gate code or a nested runner must not inherit the gate's recording state.
     _ = os.environ.pop(RECORD_USED_READS, None)
+    record_inputs = os.environ.pop(RECORD_MODULE_INPUTS, None) == "1"
     violation_log = (owner.root if isinstance(owner, GateModuleLease) else run_root) / "live-config-writes"
     try:
         from scripts.lib import conf_reads
@@ -1181,7 +1419,15 @@ def main(owner: RunnerFolderOwner, run_root: Path) -> None:
         TimedResult.select_shift_log = conf_reads.set_shift_read_log
         previous = conf_reads.set_shift_read_log(str(log.parent / "shift-module"))
         _ = cleanup.callback(conf_reads.set_shift_read_log, previous)
-        with conf_reads.record_reads(log), preserve_child_shift_log(conf_reads.shift_child_environment):
+        scope = None
+        if os.environ.get(conf_reads.CONF_INPUT_SCOPE):
+            conf_reads.unresolved_input()
+            _ = os.environ.pop(conf_reads.CONF_INPUT_SCOPE, None)
+        if record_inputs and os.environ.get(USED_READS_LOG):
+            from scripts.lib import conf
+
+            scope = conf_reads.ConfigInputScope(Path(__file__).absolute().parents[2], conf.directory().absolute())
+        with conf_reads.record_reads(log, scope), preserve_child_shift_log(conf_reads.shift_child_environment):
             run_module(log, run_root, violation_log)
 
 
@@ -1213,8 +1459,6 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
             used_log = os.environ.pop(USED_READS_LOG, "")
             roots = record_roots(Path(__file__).absolute().parents[2],
                                             Path(os.environ.get("TMPDIR", "/tmp")))
-            if used_log:
-                install_used_read_log(roots, used_log)
             suite = unittest.defaultTestLoader.loadTestsFromNames(names)
             result = TimedRunner(warnings=None if cast(list[str], sys.warnoptions) else "default").run(suite)
             if used_log:
@@ -1360,7 +1604,7 @@ def run_with_descendant_cleanup(
     exit_code = os.waitstatus_to_exitcode(status)
     if isinstance(watch, ChildReadWatch):
         add_used_reads(Path(os.environ["TEST_TIMES_OUT"]), run_root / "used-reads.log", watch,
-                                  Path(__file__).absolute().parents[2])
+                       Path(__file__).absolute().parents[2], watch.root / "config-reads" / "reads")
         watch.close()
     cleanup.close()
     if received or exit_code < 0:
