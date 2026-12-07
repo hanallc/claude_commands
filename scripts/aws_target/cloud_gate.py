@@ -1990,12 +1990,14 @@ def outcome_result(folder: Path, outcome: dict[str, object]) -> dict[str, object
 
 
 def retry_missing_verdict(folder: Path, book: ledger.CostLedger, reason: str) -> CloudDeclined:
-    """Record a lost verdict when the launch or the ledger identifies a box."""
-    launch = folder / 'launch.json'
-    if not booking_terminated(folder, book) and (not launch.exists() or not read(launch).get('instance')):
-        return CloudDeclined(reason)
-    save(folder / 'outcome.json', {'status': RetryableCloudFailure.LOST.value, 'reason': reason})
-    return CloudMachineFailure(reason)
+    """Record a lost verdict when the launch ID or the settled token identifies a box."""
+    path = folder / 'launch.json'
+    launch = read(path) if path.exists() else {}
+    arguments = ledger.mapping(launch.get('arguments', {}))
+    if launch.get('instance') or (arguments.get('ClientToken') and booking_terminated(folder, book)):
+        save(folder / 'outcome.json', {'status': RetryableCloudFailure.LOST.value, 'reason': reason})
+        return CloudMachineFailure(reason)
+    return CloudDeclined(reason)
 
 
 def _outcome_imported(folder: Path) -> bool:
