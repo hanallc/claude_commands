@@ -33,8 +33,7 @@ def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
         target = targets.get(row.item.number)
         if target is not None:
             href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
-            label = (f'<a class="list-number-reference" data-review-item-link="" aria-haspopup="dialog"'
-                     f' href="{html.escape(href)}">{label}</a>')
+            label = item_links.studio_dialog_link(href, label, style=' class="list-number-reference"', review_overlay=True)
         fields.append(('Item', label))
     return fields
 
@@ -42,7 +41,10 @@ def requester_fields(row: for_you.ForYouRow, names: staff_names.StaffNames,
 def _item_targets(rows: tuple[for_you.ForYouRow, ...],
                   members: staff.StaffSnapshot) -> Mapping[int, item_links.ItemLinkTarget]:
     """Read only the List items that the open actions name."""
-    identities = frozenset(f"L{row.item.number}" for row in rows if isinstance(row.item, ActionListItem))
+    numbers = {row.item.number for row in rows if isinstance(row.item, ActionListItem)}
+    numbers.update(number for row in rows if row.key.startswith("question/")
+                   for number in item_links.reference_numbers(_refusal_body(row.reason)))
+    identities = frozenset(f"L{number}" for number in numbers)
     if not identities:
         return item_links.NO_ITEM_TARGETS
     aliases: dict[Path, list[staff.StaffId]] = {}
@@ -97,7 +99,7 @@ def card(row: for_you.ForYouRow, *,
                         for label, sentence in sentences)
         details = f'<div class="for-you-facts">{lines}</div>'
     elif row.key.startswith("question/"):
-        details = _refusal_body(row.reason)
+        details = item_links.link_html(_refusal_body(row.reason), targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
     else:
         reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
         reason = "\n".join(reasons) or row.reason

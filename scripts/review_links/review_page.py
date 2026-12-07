@@ -389,7 +389,7 @@ class ReviewSnapshot:
                 item = found[0]
         if item is not None and isinstance(handoff := item.exchange_handoff, review_items.FiledReviewExchange):
             if handoff.hides_card:
-                return report_url(handoff.destination)
+                return filed_item_target(handoff.destination, self.item_targets).studio_url()
         return ""
 
     def linked_card(self, root: Path, key: str, *, view: ReviewBodyView = ReviewBodyView.CARD,
@@ -443,6 +443,15 @@ def list_destination(item: ReviewItem) -> investigation.ListDestination | invest
 
 def report_url(destination: investigation.ListDestination) -> str:
     return page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
+
+
+def filed_item_target(destination: investigation.ListDestination,
+                      targets: Mapping[int, item_links.ItemLinkTarget]) -> item_links.ItemLinkTarget:
+    """Keep the filed keeper even when another List has the same number."""
+    keeper, number = destination.keeper, destination.number
+    shown = targets.get(number)
+    closed = shown is None or shown.keeper != keeper or shown.closed
+    return item_links.ItemLinkTarget(keeper, number, '', closed)
 
 
 def list_report_details(report: the_list.ListReport, *, words: bool = True) -> str:
@@ -2317,7 +2326,8 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
                 + log + footer + exchange + actions + '</div>')
     if isinstance(filed, review_items.FiledReviewExchange):
         label = 'Open question' if studio_question else 'Open answer'
-        body += f'<p><a href="{report_url(filed.destination)}">{label} on List item {filed.destination.number}</a></p>'
+        target = filed_item_target(filed.destination, inputs.item_targets)
+        body += '<p>' + target.review_dialog(f'{label} on List item {target.number}', only_item=False) + '</p>'
     return ('<div class="list-panel review-panel '+item.type+'"><div>'+fallback+handoff+'<div data-review-body>'+body+'</div></div>'
             +'<div class="review-log-column">'+record_table.log_panel(log_id, log_html(item, inputs, owner))+exchange+'</div>'
             +actions+footer+'</div>')
@@ -2347,11 +2357,12 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                + '<div class="review-card-status" data-review-card-updates>'
                + '<span role="status" data-review-card-notice></span>'
                + '<button type="button" data-show-record-updates hidden>Show updates</button></div></div>'
-               + '<template data-card-body>' + body + '</template>'
+               + '<template data-card-body>' + body + '</template>' + page_frame.LIST_ITEM_DIALOG
                + '<div data-card-settings hidden>' + html.escape(settings) + '</div>'
                + '<script>' + page_frame.ACTION_STATUS_SCRIPT + record_table.DATE_TIME_SCRIPT + page_frame.MOTION_SCRIPT
                + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + page_frame.TYPING_QUIET_SCRIPT
-               + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT + '</script>')
+               + record_table.DETAIL_SCRIPT + REVIEW_CARD_SCRIPT + CARD_VIEW_SCRIPT
+               + page_frame.LIST_ITEM_DIALOG_SCRIPT + '</script>')
     return change_page.document(content, 'Review card')
 
 

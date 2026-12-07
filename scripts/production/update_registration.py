@@ -1634,6 +1634,39 @@ def refusal_studio_item(record: QuestionRecord, *, sources: list[Path] | None = 
     return destination, item
 
 
+def staff_question_exchange_id(item: OutstandingItem) -> str:
+    """Identify the current opening of the source question."""
+    return staff_question_episode_id(item.get("permission_refusal_reopened_by", ""))
+
+
+def staff_question_episode_id(identity: str) -> str:
+    """Identify the opening for a saved refusal ID."""
+    return "refusal:" + hashlib.sha256(identity.encode()).hexdigest() if identity else "initial"
+
+
+@contextmanager
+def save_studio_refusal_end(record: QuestionRecord, moment: datetime, source: str) -> Generator[None]:
+    """Save the exact source close with its Studio edit under the owner's lock."""
+    current = current_open_question(record, "withdraw")
+    if ("permission_refusals" not in current.item
+            or staff_question_exchange_id(current.item) != staff_question_exchange_id(record.item)):
+        raise RegistrationFailure("withdraw", "The refusal question changed. Open the item again.")
+    item = current.item.copy()
+    events = review_events.decode(item.get("review_log", ""))
+    event = review_events.ReviewLog(moment, "nate", "Closed in Studio.")
+    item["review_log"] = review_events.encode(review_events.append(events, event))
+    item["closed_by"] = source
+    closed = replace(current, item=item, status="closed")
+    with _committed_question_writes() as commits, record_store.keep_file_on_error(current.path):
+        _write_question_text(closed, _question_text(closed), closed=commits)
+        yield
+
+
+def file_studio_refusal_end(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
+    """File the saved close after the Studio edit releases the List lock."""
+    _file_list_exchange(record, members)
+
+
 def file_open_refusal_in_studio(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
     """Finish filing an open refusal in Studio."""
     if record.status == "open" and "permission_refusals" in record.item and refusal_studio_item(record) is None:
@@ -2946,7 +2979,7 @@ def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staf
 
 
 def is_refusal_question_file(filename: str) -> bool:
-    return re.fullmatch(r"question-[A-Za-z0-9][A-Za-z0-9_.-]*-refusal-[a-f0-9]{64}\.md", filename) is not None
+    return re.fullmatch(r"question-[A-Za-z0-9][A-Za-z0-9_.-]*-refusal-(?:[a-f0-9]{32}|[a-f0-9]{64})\.md", filename) is not None
 
 
 @contextmanager
