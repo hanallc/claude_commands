@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 import fcntl
@@ -4872,7 +4873,7 @@ sys.exit(7)
             return list(cast(list[object], ledger.mapping(row).get('Users', [])))
         attached = [name for name, row in home.items() if ledger.text(ledger.mapping(row), 'Type') == 'AWS::IAM::ManagedPolicy'
                     and {'Ref': 'ScalerUser'} in users(ledger.mapping(row)['Properties'])]
-        self.assertEqual(sorted(attached), ['GateGpuTrialScalerPolicy', 'GateScalerPolicy'])
+        self.assertEqual(sorted(attached), ['GateGpuTrialScalerPolicy', 'GateImageReadScalerPolicy', 'GateScalerPolicy'])
         def block_users(row: object) -> list[object]:
             definition = ledger.mapping(ledger.mapping(ledger.mapping(row)['Properties'])['Definition'])
             return users(definition.get('IamActionDefinition', {}))
@@ -4882,50 +4883,65 @@ sys.exit(7)
                     if ledger.text(ledger.mapping(row), 'Type') in ('AWS::IAM::ManagedPolicy', 'AWS::IAM::Policy')]
         return len(attached) + len(blocks) + len(regional) * (regions - 1)
 
-    def test_scaler_user_keeps_two_gate_policies_and_the_budget_block_in_every_region_count(self) -> None:
+    def test_scaler_user_keeps_three_gate_policies_and_the_budget_block_in_every_region_count(self) -> None:
         gates = conf.read(self.root / 'cloud_gate.conf')
         for key in ('regions', 'spot_candidate_regions'):
             with self.subTest(regions=len(gates.words(key))):
                 # AWS attaches at most 10 managed policies to one IAM user; the budget block needs a free slot.
-                self.assertEqual(self.scaler_policy_count(len(gates.words(key))), 3)
+                self.assertEqual(self.scaler_policy_count(len(gates.words(key))), 4)
 
     def test_gate_scaler_policy_for_every_candidate_region_fits_the_managed_policy_size(self) -> None:
         gates = conf.read(self.root / 'cloud_gate.conf')
         regions = gates.words('spot_candidate_regions')
-        partition, account = 'aws', '1' * 12
+        owner = QUOTA_PLAN_KEY.owner
+        deployment = 'd' * 32
+        settings = replace(aws_config.read_deployment_settings(self.settings), region=regions[0],
+                           ami_id='ami-' + 'f' * 17, vpc_id='vpc-' + 'f' * 17)
+        networks = [deploy.RegionalNetwork(region, settings.vpc_id, [], settings.ami_id) for region in regions[1:]]
+        gpu_types = list(machines.listed('gpu', gates, list_name='test_machines'))
+        parameters = deploy.gate_parameters(settings, gates, owner.partition, owner.account, deployment,
+                                            networks, gpu_types)
+        parameters['DeploymentId'] = deployment
+        deploy.allow_cpu_gate_images(parameters, owner.partition, dict.fromkeys(regions, 'ami-' + 'a' * 17))
+        transition = parameters.copy()
+        deploy.allow_cpu_gate_images(transition, owner.partition, dict.fromkeys(regions, 'ami-' + 'b' * 17))
+        template = ledger.mapping(cast(object, json.loads(deploy.TEMPLATE.read_text())))
+        unexpected_aws = mock.Mock(side_effect=AssertionError('Unexpected AWS call'))
+        plan = plan_run.PlanRun(lambda: QUOTA_PLAN_KEY, unexpected_aws, unexpected_aws)
+        for phase, values in (('current', parameters), ('transition', transition)):
+            documents, _ = plan.gate_policy_documents(settings.region, settings.scaler_user_name, template, values)
+            for name, document in zip(plan_run.GATE_SCALER_POLICY_IDS, documents, strict=True):
+                with self.subTest(phase=phase, policy=name):
+                    self.assertLessEqual(len(document), 6144)
+
+    def test_gate_scaler_image_reads_use_only_the_configured_candidate_regions(self) -> None:
+        gates = conf.read(self.root / 'cloud_gate.conf')
+        regions = list(dict.fromkeys(gates.words('spot_candidate_regions')))
         settings = aws_config.read_deployment_settings(self.settings)
-        networks = [deploy.RegionalNetwork(region, 'vpc-' + 'f' * 17, [], 'ami-' + 'f' * 17)
-                    for region in regions[1:]]
-        parameters = deploy.gate_parameters(settings, gates, partition, account, 'd' * 32, networks, [])
-        values: dict[str, object] = {
-            'GateVpcs': [f'arn:{partition}:ec2:{region}:{account}:vpc/vpc-{"f" * 17}' for region in regions],
-            'GateRegionImages': [f'arn:{partition}:ec2:{region}::image/ami-{"f" * 17}' for region in regions[1:]],
-            'GateInstanceTypes': machines.listed('cpu', gates), 'GateGpuInstanceTypes': machines.listed('gpu', gates),
-            'GateGpuBucketArns': parameters['GateGpuBucketArns'].split(','),
-            'GateGpuInputArns': parameters['GateGpuInputArns'].split(','),
-            'GateGpuCreationArn': parameters['GateGpuCreationArn']}
-        names = {'AWS::Partition': partition, 'AWS::AccountId': account, 'AWS::Region': regions[0]}
-        def render(value: object) -> object:
-            if isinstance(value, str):
-                return re.sub(r'\$\{([^}]+)\}', lambda found: names.get(found.group(1), 'x' * 64), value)
-            if isinstance(value, list):
-                return [render(item) for item in cast(list[object], value)]
-            if isinstance(value, dict):
-                row = cast(dict[str, object], value)
-                if 'Ref' in row:
-                    return values.get(ledger.text(row, 'Ref'), 'x' * 64)
-                if 'Fn::Sub' in row or 'Fn::GetAtt' in row:
-                    return render(row.get('Fn::Sub', 'x' * 128))
-                if 'Fn::If' in row:
-                    return render(cast(list[object], row['Fn::If'])[1])
-                return {key: render(item) for key, item in row.items()}
-            return value
-        home = ledger.mapping(ledger.mapping(cast(object, json.loads(deploy.TEMPLATE.read_text())))['Resources'])
-        for name in ('GateScalerPolicy', 'GateGpuTrialScalerPolicy'):
-            with self.subTest(policy=name):
-                document = render(ledger.mapping(ledger.mapping(home[name])['Properties'])['PolicyDocument'])
-                # AWS counts a managed policy document without white space, to at most 6144 characters.
-                self.assertLessEqual(len(json.dumps(document, separators=(',', ':'))), 6144)
+        parameters = deploy.gate_parameters(settings, gates, 'aws', '1' * 12, 'd' * 32, [], [])
+        refs = {'GateImageReadRegions': parameters['GateImageReadRegions'].split(',')}
+        template = ledger.mapping(cast(object, json.loads(deploy.TEMPLATE.read_text())))
+        resources = ledger.mapping(template['Resources'])
+        properties = ledger.mapping(ledger.mapping(resources['GateImageReadScalerPolicy'])['Properties'])
+        statements = ledger.rows(ledger.mapping(properties['PolicyDocument']), 'Statement')
+        actions = ['ec2:DescribeImages', 'ec2:DescribeSnapshots']
+        statement, = (row for row in statements if 'Fn::If' not in row and any(
+            fnmatchcase(action, pattern) for action in actions
+            for pattern in cast(list[str], row['Action'])))
+        grant = ledger.mapping(plan_run.resolve_template(statement, refs, {}))
+        self.assertEqual(grant, {'Effect': 'Allow', 'Action': actions, 'Resource': '*',
+                                 'Condition': {'StringEquals': {'aws:RequestedRegion': regions}}})
+        condition = ledger.mapping(ledger.mapping(grant['Condition'])['StringEquals'])
+        self.assertNotIn('ap-southeast-2', cast(list[str], condition['aws:RequestedRegion']))
+
+    def test_gate_scaler_image_reads_omit_a_candidate_word_with_a_comma(self) -> None:
+        settings = aws_config.read_deployment_settings(self.settings)
+        path = self.root / 'cloud_gate.conf'
+        for words, expected in (('us-east-2 eu-west-1,us-west-2', 'us-east-2'), ('eu-west-1,us-west-2', '')):
+            with self.subTest(words=words):
+                text_setting(path, 'spot_candidate_regions', words)
+                parameters = deploy.gate_parameters(settings, conf.read(path), 'aws', '1' * 12, 'd' * 32, [], [])
+                self.assertEqual(parameters['GateImageReadRegions'], expected)
 
     def test_regional_image_uses_matching_name_without_copy(self) -> None:
         subject = self.deployment()
@@ -5213,6 +5229,7 @@ sys.exit(7)
 
     def test_gate_deployment_preserves_rust_parameters_and_records_scoped_resources(self) -> None:
         subject, commands = self.gate_fixture()
+        text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-east-2 eu-west-1')
         before = ledger.CostLedger(self.state).read_snapshot().inventories[-1].resources
         self.assertTrue(subject.gate_up(approve_resources=True))
         arguments = next(args for args in commands if 'create-change-set' in args)
@@ -5221,6 +5238,7 @@ sys.exit(7)
         for key in ('VpcId', 'NotificationEmail'):
             self.assertEqual(by_name[key], {'ParameterKey': key, 'UsePreviousValue': True})
         self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,m7a.4xlarge')
+        self.assertEqual(by_name['GateImageReadRegions']['ParameterValue'], 'us-east-2,eu-west-1')
         self.assertEqual(by_name['GateRootGiB']['ParameterValue'], '40')
         self.assertEqual(by_name['GateSpotMaxPrice']['ParameterValue'], '0.80')
         saved = remote.read_record(self.state / 'gate-deployment.json')
@@ -5606,6 +5624,7 @@ sys.exit(7)
         regional = ledger.mapping(deploy.region_gate_template()['Resources'])
         self.assertNotIn('GateScalerPolicy', regional)
         self.assertNotIn('GateGpuTrialScalerPolicy', regional)
+        self.assertNotIn('GateImageReadScalerPolicy', regional)
         gpu_statements = ledger.rows(ledger.mapping(properties[1]['PolicyDocument']), 'Statement')
         vcpu_grants: list[tuple[object, object]] = []
         for row in gpu_statements:
@@ -5698,6 +5717,18 @@ sys.exit(7)
                     self.assertIn('deploy.py down --approve-destroy, then deploy.py up --approve-resources', str(failure.exception))
                     self.assertEqual(len(self.commands('execute-change-set')), before)
                     self.assertFalse((self.root / 'update-change-set.json').exists())
+
+    def test_account_update_supplies_the_new_image_read_parameter_for_deployed_gates(self) -> None:
+        subject = self.update_fixture()
+        (self.state / 'gate-deployment.json').touch()
+        text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-east-2 eu-west-1')
+        _ = subject.apply(approve_resources=True)
+        arguments = cast(list[str], self.commands('create-change-set')[-1]['args'])
+        values = cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))
+        parameters = {row['ParameterKey']: row for row in ledger.rows({'rows': values}, 'rows')}
+        self.assertEqual(parameters['EnableGates'], {'ParameterKey': 'EnableGates', 'UsePreviousValue': True})
+        self.assertEqual(parameters['GateImageReadRegions'], {
+            'ParameterKey': 'GateImageReadRegions', 'ParameterValue': 'us-east-2,eu-west-1'})
 
     def test_update_refuses_removal_for_each_protected_type(self) -> None:
         subject = self.update_fixture()
