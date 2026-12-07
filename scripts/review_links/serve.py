@@ -1944,13 +1944,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 snapshot = server.review_cache.get()
                 if 'body' in fields and fields.get('view') == [review_page.ReviewBodyView.STUDIO_INLINE.value]:
                     try:
-                        content = snapshot.body(fields['body'][0], view=review_page.ReviewBodyView.STUDIO_INLINE,
-                                                studio_item=fields.get('item', [''])[0])
+                        content, version = server.review_cache.studio_inline_body(
+                            snapshot, fields['body'][0], fields.get('item', [''])[0])
                     except LookupError as error:
                         self.review_response(html.escape(str(error)).encode(), 'text/html; charset=utf-8',
                                              version=snapshot.version, status=404)
                     else:
-                        self.review_response(content, 'text/html; charset=utf-8', version=snapshot.version)
+                        self.review_response(content, 'text/html; charset=utf-8', version=version)
                     return None
                 if 'filed' in fields:
                     url = snapshot.filed_item_url(root, fields['filed'][0], include_done=True,

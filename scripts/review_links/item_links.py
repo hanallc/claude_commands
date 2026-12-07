@@ -69,8 +69,8 @@ class ItemLinkTarget:
     title: str
     closed: bool
 
-    def fragment(self) -> str:
-        fragment = page_frame.list_item_fragment(self.keeper, self.number)
+    def fragment(self, *, only_item: bool = False) -> str:
+        fragment = page_frame.list_item_fragment(self.keeper, self.number, only_item=only_item)
         return fragment + "&reveal=1" if self.closed else fragment
 
 
@@ -221,6 +221,13 @@ def reference_numbers(markup: str) -> Iterator[int]:
         yield reference.number
 
 
+def studio_dialog_link(href: str, label: str, *, title: str = "", style: str = "", review_overlay: bool = False) -> str:
+    """Render a link that opens a Studio item in a dialog."""
+    hook = 'data-review-item-link=""' if review_overlay else 'data-list-linked-card'
+    return (f'<a{style} {hook} aria-haspopup="dialog" href="{html.escape(href, quote=True)}"'
+            + (f' title="{html.escape(title, quote=True)}"' if title else '') + f'>{label}</a>')
+
+
 def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation) -> str:
     """Link references in text nodes. Keep tags, links and code as they are."""
     parts: list[str] = []
@@ -231,15 +238,13 @@ def link_html(markup: str, lookup: ItemLinkLookup, location: ItemLinkLocation) -
             continue
         label = markup[reference.start:reference.end]
         href = target.fragment()
-        if location is ItemLinkLocation.STUDIO_DIALOG:
-            attrs = ' data-list-linked-card aria-haspopup="dialog"'
-        else:
-            attrs = ' target="_top"'
-            href = "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + href})
-        href = html.escape(href, quote=True)
         parts.append(markup[end:reference.start])
-        parts.append(f'<a class="list-number-reference"{attrs} href="{href}"'
-                     + f' title="{html.escape(target.title, quote=True)}">{label}</a>')
+        if location is ItemLinkLocation.STUDIO_DIALOG:
+            parts.append(studio_dialog_link(href, label, title=target.title, style=' class="list-number-reference"'))
+        else:
+            href = "/console/?" + urlencode({"page": "studio", "at.studio": page_frame.STUDIO_PAGE_PATH + href})
+            parts.append(f'<a class="list-number-reference" target="_top" href="{html.escape(href, quote=True)}"'
+                         + f' title="{html.escape(target.title, quote=True)}">{label}</a>')
         end = reference.end
     parts.append(markup[end:])
     return "".join(parts)

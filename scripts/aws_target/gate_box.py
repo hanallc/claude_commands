@@ -7,6 +7,7 @@ from datetime import datetime
 from gzip import compress
 import inspect
 import json
+import os
 import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -21,7 +22,19 @@ from scripts.lib.python_startup import sitecustomize as python_startup
 from scripts.production.gate_routes import GateJobKind, GateJobResult, GateRun, SuiteMode
 
 if TYPE_CHECKING:
-    from scripts.test_times import gate_record
+    from scripts.test_times import gate_record, module_run
+
+
+def aws_module_tool_profile(repo: Path) -> module_run.ModuleToolProfile | module_run.UnknownModuleInput:
+    """Read the AWS tool profile after the guest prepares the gate tools."""
+    from scripts.test_times import module_run
+
+    paths = tuple(os.environ.get("GATE_NIX_TOOL_PROFILE", "").split())
+    controller = os.environ.get("GATE_CONTROLLER_INPUTS", "").split()
+    if len(controller) != 2:
+        return module_run.UnknownModuleInput.UNKNOWN
+    return module_run.read_module_tool_profile(repo, module_run.ModuleHostKind.AWS, nix_profile=paths,
+                                               controller=module_run.ControllerInputs(*controller))
 
 
 
@@ -997,12 +1010,22 @@ fi
     production = bool(links.get('production'))
     overlap_source = (production and links['step'] == 'size' and 'request' in links
                       and 'source_sha256' not in links and 'paired' not in links)
+    controller = ''
+    if production:
+        try:
+            source_digest = sha256(Path(__file__).read_bytes()).hexdigest()
+        except OSError:
+            pass
+        else:
+            controller = f'{source_digest} {sha256(GUEST.encode()).hexdigest()}'
     # The boot script's 077 protects its files; tests expect the normal umask.
     session = '''set +x +v
 umask 022
 ''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 ''' + downloads
     profile_tools = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"
+tool_folders=
+tool_outputs=$(readlink -f /etc/gate-tools/profile) || tool_outputs=
 ''' if image_tools else '''# Link each pinned tool into the profile, so tools and sys.executable have the natedev paths.
 tool_folders=
 old_ifs=$IFS
@@ -1018,10 +1041,11 @@ for tool_folder in $tool_folders; do
 done
 '''
     fonts = '''cp /etc/gate-tools/profile/fonts.conf "$box_dir/fonts.conf"
-''' if image_tools else '''{
+''' if image_tools else '''tool_outputs=$(nix --extra-experimental-features "nix-command flakes" path-info "$@") || tool_outputs=
+{
     printf '<?xml version="1.0"?>\\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\\n<fontconfig>\\n'
     printf '  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>\\n'
-    for tool_output in $(nix --extra-experimental-features "nix-command flakes" path-info "$@"); do
+    for tool_output in $tool_outputs; do
         if [ -d "$tool_output/share/fonts" ]; then printf '  <dir>%s/share/fonts</dir>\\n' "$tool_output"; fi
     done
     printf '</fontconfig>\\n'
@@ -1038,7 +1062,12 @@ chown -R gate-trial:users "$box_dir"
 # The test fixtures expect the natedev folder layout: /build and /session exist.
 install -d -m 1775 -o root -g users /build
 install -d -m 755 -o gate-trial -g users /session
-{fonts}runuser -u gate-trial -- env HOME=/home/gate-trial XDG_RUNTIME_DIR=/run/user/$(id -u gate-trial) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u gate-trial)/bus bash -c '
+{fonts}unset GATE_NIX_TOOL_PROFILE
+export GATE_CONTROLLER_INPUTS={shlex.quote(controller)}
+if [ -n "$tool_outputs" ] && system_profile=$(readlink -f /run/current-system); then
+    export GATE_NIX_TOOL_PROFILE="$system_profile $tool_folders $tool_outputs"
+fi
+runuser -u gate-trial -- env HOME=/home/gate-trial XDG_RUNTIME_DIR=/run/user/$(id -u gate-trial) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u gate-trial)/bus bash -c '
 tool_path=$PATH
 unset __NIXOS_SET_ENVIRONMENT_DONE __ETC_PROFILE_SOURCED
 . /etc/profile
