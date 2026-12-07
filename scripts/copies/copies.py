@@ -4506,11 +4506,10 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
                 result = run()
             else:
                 try:
-                    result = run()
+                    result = admitted.run_gate(run, machine_failure_only=True)
                 except build_folders.CommandPublicationRefused:
                     admitted.preserve_exit_status = True
                     raise
-                admitted.preserve_exit_status = first_step.is_gate_placement_exit(result.returncode)
     if result.stderr:
         _ = sys.stderr.write(result.stderr)
     return result.returncode if result.returncode >= 0 else 128 - result.returncode

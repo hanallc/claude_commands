@@ -623,8 +623,8 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
         if start is None:
             raise GateRefused('The trial caller has no live process identity')
         modules = args.modules
-        if len(modules) > cloud_gate.settings().whole('slots'):
-            raise GateRefused('The trial needs more cloud slots than configured')
+        if len(modules) > cloud_gate.settings().whole('trial_module_limit'):
+            raise GateRefused('The trial has more modules than trial_module_limit allows')
         trial = trial_request(args.repo, args.base, args.changed, modules, args.rounds)
         home = conf.read(account_settings_path()).text('region')
         _ = gate_regions(home)

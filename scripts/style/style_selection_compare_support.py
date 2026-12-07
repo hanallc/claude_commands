@@ -22,8 +22,8 @@ from scripts.style.style_stage_times import StageReport
 LedgerRows = dict[str, list[tuple[object, ...]]]
 
 # Python stores refill memos in these tables. Rust stores its facts separately.
-PYTHON_REFILL_MEMO = frozenset({"refill_cells", "refill_findings", "refill_inputs", "refill_objects", "refill_results",
-                               "refill_tables"})
+PYTHON_REFILL_MEMO = frozenset({"refill_cells", "refill_finding_results", "refill_findings", "refill_inputs",
+                               "refill_objects", "refill_results", "refill_tables"})
 LEDGER_TIMESTAMPS = frozenset({"built_at", "corrected_at", "created_at", "processed_at", "recorded_at",
                                "since", "synced_at", "unfolded_at", "updated_at", "widened_at"})
 

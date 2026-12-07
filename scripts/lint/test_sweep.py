@@ -39,12 +39,14 @@ from zoneinfo import ZoneInfo
 
 
 from scripts.agents.remote import local_machine
+from scripts.alerts import switch
+from scripts.build_queue import admission_records
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import cargo_target_config
 from scripts.lib import file_lock
 from scripts.message import send_budget, session_send
 from scripts.message.session_send_test_support import forbid_real_sender
-from scripts.lib import atomic_file, build_folders, conf, copy_record, finished_output, removal_guard
+from scripts.lib import atomic_file, build_folders, conf, copy_record, finished_output, process_group, removal_guard, waits
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.process_start import Gone, ProcessStart, Started, proc_table_start
@@ -502,6 +504,194 @@ class DepInfoTests(SweepCase):
         self.assertIsNone(sweep.dep_info_output(str(target.tree / "examples" / "renamed.d"), examples))
         _ = (target.tree / "examples" / "empty.d").write_text("no target here\n")
         self.assertIsNone(sweep.dep_info_output(str(target.tree / "examples" / "empty.d"), examples))
+
+
+class AllMachineSweepTests(unittest.TestCase):
+    def process(self, status: int = 0, stdout: str = "", stderr: str = "") -> mock.MagicMock:
+        process = mock.MagicMock()
+        cast(mock.Mock, process.__enter__).return_value = process
+        cast(mock.Mock, process.communicate).return_value = (stdout, stderr)
+        cast(mock.Mock, process.poll).return_value = status
+        process.returncode = status
+        return process
+
+    def test_mac_queue_defaults_to_nightly_and_preserves_a_caller_owner(self) -> None:
+        for given, expected in (({}, "nightly"), ({"CLAUDE_SESSION_NAME": "fixture"}, "fixture")):
+            owners: list[str] = []
+            queue = self.process()
+
+            def start(argv: list[str], **options: object) -> mock.MagicMock:
+                del argv, options
+                owners.append(os.environ.get("CLAUDE_SESSION_NAME", ""))
+                return queue
+
+            with (self.subTest(owner=given), mock.patch.dict(os.environ, given, clear=True),
+                  mock.patch.object(sweep, "main", return_value=0),
+                  mock.patch.object(admission_records, "queue_staff", return_value=admission_records.NO_STAFF_LOOKUP),
+                  mock.patch.object(worktree_records, "main_checkout_path", return_value=Path("/fixture/installed")),
+                  mock.patch.object(subprocess, "Popen", side_effect=start)):
+                self.assertEqual(sweep.sweep_unused_folders_all_machines(), 0)
+                self.assertEqual(os.environ.get("CLAUDE_SESSION_NAME"), given.get("CLAUDE_SESSION_NAME"))
+                self.assertEqual(owners, [expected])
+
+    def test_mac_queue_timeout_stops_the_group_and_alerts_builds(self) -> None:
+        limit = waits.WaitLimit(waits.WaitSize.MAXIMUM, 900)
+        cleanup = waits.WaitLimit(waits.WaitSize.MEDIUM, 300)
+        queue = self.process()
+        cast(mock.Mock, queue.communicate).side_effect = [
+            subprocess.TimeoutExpired(
+                "mac_queue_run.py", limit.seconds, output=b"Waiting for a readable Mac block record\n"),
+            ("", ""),
+        ]
+        sender = self.process()
+        with (mock.patch.object(sweep, "main", return_value=0),
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=Path("/fixture/installed")),
+              mock.patch.object(waits, "read", side_effect=[limit, cleanup]) as read_limit,
+              mock.patch.object(process_group, "stop_process_group") as stop,
+              mock.patch.object(switch, "allowed", return_value=True),
+              mock.patch.object(send_budget, "seconds", return_value=5),
+              mock.patch.object(subprocess, "Popen", side_effect=[queue, sender]),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
+        self.assertEqual(read_limit.call_args_list, [mock.call(waits.WaitSize.MAXIMUM), mock.call(waits.WaitSize.MEDIUM)])
+        self.assertEqual(cast(mock.Mock, queue.communicate).call_args_list,
+                         [mock.call(timeout=limit.seconds), mock.call(timeout=cleanup.seconds)])
+        stop.assert_called_once_with(queue)
+        detail = output.getvalue().strip()
+        self.assertIn("timed out after 900", detail)
+        self.assertIn("Waiting for a readable Mac block record", detail)
+        cast(mock.Mock, sender.communicate).assert_called_once_with(detail, timeout=5)
+
+    def test_mac_queue_timeout_closes_caller_pipe_before_group_stop(self) -> None:
+        limit = waits.WaitLimit(waits.WaitSize.MAXIMUM, 900)
+        cleanup = waits.WaitLimit(waits.WaitSize.MEDIUM, 300)
+        queue = self.process()
+        cast(mock.Mock, queue.communicate).side_effect = [
+            subprocess.TimeoutExpired("mac_queue_run.py", limit.seconds),
+            subprocess.TimeoutExpired("mac_queue_run.py", cleanup.seconds),
+        ]
+        cast(mock.Mock, queue.wait).side_effect = subprocess.TimeoutExpired("mac_queue_run.py", cleanup.seconds)
+        caller_fds: list[int] = []
+        stopped_after_eof: list[bool] = []
+
+        def start(argv: list[str], **options: object) -> mock.MagicMock:
+            del options
+            caller_fds.append(int(argv[14]))
+            return queue
+
+        def stop(process: object) -> None:
+            self.assertIs(process, queue)
+            caller, = caller_fds
+            ready, _, _ = select.select([caller], [], [], 0)
+            stopped_after_eof.append(ready == [caller] and os.read(caller, 1) == b"")
+
+        with (mock.patch.object(sweep, "main", return_value=0),
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=Path("/fixture/installed")),
+              mock.patch.object(waits, "read", side_effect=[limit, cleanup]),
+              mock.patch.object(process_group, "stop_process_group", side_effect=stop),
+              mock.patch.object(switch, "allowed", return_value=True),
+              mock.patch.object(send_budget, "seconds", return_value=5),
+              mock.patch.object(subprocess, "Popen", side_effect=start),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
+        self.assertEqual(stopped_after_eof, [True])
+        cast(mock.Mock, queue.wait).assert_called_once_with(timeout=cleanup.seconds)
+        cast(mock.Mock, queue.__exit__).assert_not_called()
+        sender.assert_called_once()
+
+    def test_passes_the_mac_queue_command_and_returns_zero(self) -> None:
+        scripts = Path(sweep.__file__).resolve().parents[1]
+        installed = Path("/fixture/installed")
+        queue = self.process()
+
+        def start(argv: list[str], **options: object) -> mock.MagicMock:
+            caller = int(argv[14])
+            self.assertEqual(argv, [
+                sys.executable, str(scripts / "lib/nix_env.py"), "exec",
+                sys.executable, str(installed / "scripts/mac_test/mac_queue_run.py"),
+                "--kind", "run", "--what", "Sweep unused Mac build folders", "--package", "claude",
+                "--worktree", str(scripts.parent), "--caller-fd", str(caller), "--", "/bin/zsh", "-c",
+                '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/lint/sweep.py" --unused-folders',
+            ])
+            self.assertEqual(options, {
+                "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True,
+                "pass_fds": (caller,), "start_new_session": True,
+            })
+            self.assertEqual(select.select([caller], [], [], 0)[0], [])
+            return queue
+
+        with (mock.patch.object(sweep, "sweep_unused_folders", return_value=0) as local,
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=installed) as checkout,
+              mock.patch.object(subprocess, "Popen", side_effect=start) as command):
+            self.assertEqual(sweep.main(["--unused-folders", "--all-machines"]), 0)
+        local.assert_called_once()
+        checkout.assert_called_once_with("claude")
+        command.assert_called_once()
+
+    def test_natedev_failure_sends_one_alert_and_still_runs_the_mac(self) -> None:
+        detail = "Nightly build folder sweep on natedev failed: the build folder sweep failed"
+        with (mock.patch.object(sweep, "sweep_unused_folders", return_value=3) as local,
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=Path("/fixture/installed")),
+              mock.patch.object(switch, "allowed", return_value=True) as allowed,
+              mock.patch.object(send_budget, "seconds", return_value=5),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
+              mock.patch.object(subprocess, "Popen", return_value=self.process()) as command,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(sweep.main(["--unused-folders", "--all-machines"]), 1)
+        local.assert_called_once()
+        allowed.assert_called_once_with(sweep.NIGHTLY_SWEEP_ALERT)
+        self.assertEqual(output.getvalue().strip(), detail)
+        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly"),
+                                       input=detail, check=True, capture_output=True, text=True, timeout=5)
+        command.assert_called_once()
+        assert command.call_args is not None
+        mac_argv = cast(list[str], command.call_args.args[0])
+        self.assertEqual(mac_argv[4], "/fixture/installed/scripts/mac_test/mac_queue_run.py")
+
+    def test_mac_failure_sends_one_alert_with_queue_output_and_returns_one(self) -> None:
+        queue = self.process(2, "queue refused\n", "Mac queue\n")
+        with (mock.patch.object(sweep, "sweep_unused_folders", return_value=0) as local,
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=Path("/fixture/installed")),
+              mock.patch.object(switch, "allowed", return_value=True),
+              mock.patch.object(send_budget, "seconds", return_value=5),
+              mock.patch.object(subprocess, "Popen", return_value=queue) as command,
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(sweep.main(["--unused-folders", "--all-machines"]), 1)
+        local.assert_called_once()
+        command.assert_called_once()
+        detail = output.getvalue().strip()
+        self.assertTrue(detail.startswith("Nightly build folder sweep on Mac failed:"))
+        self.assertTrue(detail.endswith("Mac queue queue refused"))
+        sender.assert_called_once_with(session_send.send_argv("--to", "builds", "--from", "nightly"),
+                                       input=detail, check=True, capture_output=True, text=True, timeout=5)
+
+    def test_large_mac_failure_report_goes_to_the_sender_on_stdin(self) -> None:
+        queue_output = "folder assessment " * 10_000 + "last folder\n"
+        queue = self.process(2, queue_output, "Mac queue\n")
+        sender = self.process()
+        with (mock.patch.object(sweep, "main", return_value=0),
+              mock.patch.object(worktree_records, "main_checkout_path", return_value=Path("/fixture/installed")),
+              mock.patch.object(switch, "allowed", return_value=True),
+              mock.patch.object(send_budget, "seconds", return_value=5),
+              mock.patch.object(subprocess, "Popen", side_effect=[queue, sender]) as start,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual(start.call_args_list[1].args[0], session_send.send_argv("--to", "builds", "--from", "nightly"))
+        detail = output.getvalue().strip()
+        self.assertTrue(detail.endswith(queue_output.strip()))
+        cast(mock.Mock, sender.communicate).assert_called_once_with(detail, timeout=5)
+
+    def test_all_machines_refuses_local_only_options(self) -> None:
+        for args in (["--dry-run"], ["--repo", "/fixture/repo"]):
+            with (self.subTest(args=args), redirect_stderr(io.StringIO()),
+                  mock.patch.object(sweep, "sweep_unused_folders_all_machines") as both,
+                  self.assertRaises(SystemExit) as exit_result):
+                _ = sweep.main(["--unused-folders", "--all-machines", *args])
+            self.assertEqual(exit_result.exception.code, 2)
+            both.assert_not_called()
 
 
 class SweepTests(SweepCase):

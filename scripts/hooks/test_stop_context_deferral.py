@@ -6,6 +6,7 @@ from collections.abc import Callable
 from importlib import import_module
 import json
 import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -151,7 +152,8 @@ class ContextDeferralTests(unittest.TestCase):
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", REASON + "\n"))
 
     @process_boundary
-    def test_long_text_without_sentence_ends_finishes_within_two_seconds(self) -> None:
+    def test_long_text_without_sentence_ends_uses_under_two_cpu_seconds(self) -> None:
+        # CPU time catches a slow pattern. Clock time also grows when other work loads the machine.
         cases = {
             "8000_newlines": "\n" * 8000,
             "100000_newlines": "\n" * 100000,
@@ -164,6 +166,7 @@ class ContextDeferralTests(unittest.TestCase):
         for name, text in cases.items():
             with self.subTest(name=name):
                 started = time.perf_counter()
+                before = resource.getrusage(resource.RUSAGE_CHILDREN)
                 try:
                     result = subprocess.run(
                         [sys.executable, str(HOOK)],
@@ -173,10 +176,12 @@ class ContextDeferralTests(unittest.TestCase):
                     )
                 except subprocess.TimeoutExpired:
                     self.fail(f"The context deferral hook did not return a verdict for {name}.")
+                after = resource.getrusage(resource.RUSAGE_CHILDREN)
                 elapsed = time.perf_counter() - started
+                cpu_s = (after.ru_utime + after.ru_stime) - (before.ru_utime + before.ru_stime)
                 self.assert_allowed(result)
-                self.assertLess(elapsed, 2)
-                print(f"CONTEXT_DEFERRAL_SECONDS case={name} seconds={elapsed:.6f}")
+                self.assertLess(cpu_s, 2)
+                print(f"CONTEXT_DEFERRAL_SECONDS case={name} cpu_s={cpu_s:.6f} seconds={elapsed:.6f}")
 
     def test_a_previous_stop_hook_block_prevents_a_second_block(self) -> None:
         self.assert_allowed(self.call(last_assistant_message=TRUE_HITS[0], stop_hook_active=True))

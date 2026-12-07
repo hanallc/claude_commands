@@ -22,7 +22,7 @@ from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.copies import copies
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import (
-    GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS, OtherCommand,
+    GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS, OtherCommand,
     command_program, parse_command_program,
 )
 from scripts.lib.cargo_target_config import cargo_home_folder, cargo_workspace_manifest
@@ -562,10 +562,10 @@ def stop_test_without_result(step: CheckpointTestStep, result: subprocess.Comple
     if result.returncode == GATE_UNSETTLED_LAUNCH_STATUS:
         raise Stop("test", "blocked", f"{step.label} waits for launch settlement with gate status {result.returncode}. Log {log}",
                    f"Check the launch settlement in {log}.")
-    if result.returncode == GATE_PRELAUNCH_REFUSED_STATUS:
+    if result.returncode in (GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS):
         raise Stop("test", "blocked", f"{step.label} could not complete placement. Gate status {result.returncode}. Log {log}",
                    f"Check the gate placement in {log}.")
-    if merge_head and result.returncode in (copies.COPY_ERROR_STATUS, os.EX_TEMPFAIL, 127):
+    if merge_head and result.returncode in (copies.COPY_ERROR_STATUS, 127):
         raise Stop("test", "blocked", f"{step.label} could not start. Copy status {result.returncode}. Log {log}",
                    f"Check the gate copy and placement in {log}.")
 
