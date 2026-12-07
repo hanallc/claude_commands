@@ -160,7 +160,12 @@ A director can retire after queue acceptance and leave an unread group in the ma
 A transient systemd user timer runs `send.py release-producer-batch`.
 Producer batches use the staff ID. Director batches use the conversation ID and save the staff ID for delivery.
 An early timer schedules the current release time when necessary.
+An early director callback returns after it schedules the later release.
 If a director group timer cannot start, the new message uses normal delivery.
+The timer stops when the batch has no waiting group, reserved group, or pause transfer that needs recovery.
+A pending receipt keeps the timer active until the group settles or reaches its saved limit.
+After a failed try, the timer tries again after `director_batch_retry_seconds`.
+A busy lock prints one `director group timer:` line to stderr.
 Typed input and session start update batches by staff ID. Director groups use separate keys.
 A normal send checks for a due group before it saves the new message.
 

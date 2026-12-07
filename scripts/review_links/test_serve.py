@@ -12099,7 +12099,8 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(the_list.main(["answer", item.id, "--question", f"Q{index}",
                                                     "--text", "Use the wide layout."]), 0)
 
-    def test_studio_followup_keeps_two_replies_unread_under_answering(self) -> None:
+    def test_studio_followup_reads_two_replies_and_shows_only_under_answering(self) -> None:
+        # nate, List 2424/2425: a follow-up on an answer reads it, so the item leaves Answered.
         keeper = self.configure_list_keeper()
         owner = fixture_member("producer", name="layout-owner")
         item = self.working_studio_question(keeper.id, owner.id)
@@ -12117,20 +12118,19 @@ addEventListener('DOMContentLoaded', async () => {
             followup = the_list.PageRequest(uuid4().hex, "question", "What fits on a phone?")
             change_page.deliver(the_list.ask_question(keeper.id, item.id, followup, status), status)
         pending = the_list.load(keeper.id, item.id)
-        self.assertEqual(the_list.unread_answer_ids(pending), {"Q1", "Q2"})
+        self.assertEqual(the_list.unread_answer_ids(pending), frozenset())
+        self.assertNotIn(the_list.ItemMark.NEW_ANSWER, pending.marks)
+        self.assertIs(pending.unread_since, the_list.NoTimestamp.UNSET)
+        self.assertTrue(the_list.has_open_followup(pending))
         self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
-        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
+        self.assertEqual(self.list_filter_markup("?show=answered")[0], [])
         visible, chips = self.list_filter_markup("?show=answering")
         self.assertEqual(visible, [str(item.number)])
         self.assertEqual(chips["show", "answering"], ("true", "1"))
         detail = self.studio_detail(keeper.id, pending)
-        replies = detail.body.split(b"data-unread-replies>", 1)[1].split(b"</div>", 1)[0]
-        self.assertIn(b"Use 800 pixels.", replies)
-        self.assertIn(b"Use 16 pixels.", replies)
-        self.assertIn(b'value="read">Mark read</button>', detail.body)
-        read = the_list.mark_read(keeper.id, item.id, source=the_list.PAGE_SOURCE)
-        self.assertEqual(the_list.unread_answer_ids(read), frozenset())
-        self.assertTrue(the_list.has_open_followup(read))
+        self.assertIn(b"Use 800 pixels.", detail.body)
+        self.assertIn(b"Use 16 pixels.", detail.body)
+        self.assertNotIn(b'value="read">Mark read</button>', detail.body)
 
     def test_studio_asks_two_followups_on_the_same_answered_item(self) -> None:
         keeper = self.configure_list_keeper()
@@ -12184,7 +12184,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(saved_item.id, item.id)
         detail = list_page.action_state(keeper.id, saved_item, status=server_status, include_detail=True).get("detail_html", "")
         positions = [detail.index(words, detail.index('data-question="Q1"'))
-                     for exchange in zip(questions, answers, strict=True) for words in exchange]
+                     for exchange in zip(questions[:2], answers[:2], strict=True) for words in exchange]
+        self.assertLess(detail.index(answers[2]), detail.index('data-question="Q1"'))
         self.assertEqual(positions, sorted(positions))
         for words in (*questions, *answers):
             self.assertEqual(detail.count(words), 1)
@@ -15154,6 +15155,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                             source="nate", changes={})
         newer = the_list.add(morty.id, "New priority", owner=the_list.UnassignedOwner.NATE,
                              source="nate", changes={})
+        item = the_list.mark_read(morty.id, item.id, source="nate")
         named = staff.set_producer_top_item(morty.id, staff.TopItem(item.number))
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             fields = self.studio_clear_form(morty.id, item) | {"words": "Leave these words in the form."}
@@ -17324,7 +17326,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             self.assertTrue(saved.log[-1].source.startswith(the_list.PAGE_SOURCE + " tag removal "))
             remove.assert_called_once_with(morty.id, item.id, tag, source=saved.log[-1].source)
             self.assertEqual(saved.tags, ())
-            self.assertEqual([entry.what for entry in saved.log[-2:]],
+            self.assertEqual([entry.what for entry in saved.log if isinstance(entry.what, the_list.TagsChanged)][-2:],
                              [the_list.TagsChanged((tag,)), the_list.TagsChanged(())])
             code, response = self.post(studio_page.PAGE_PATH, removal)
             unchanged = cast(dict[str, object], json.loads(response))

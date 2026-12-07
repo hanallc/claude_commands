@@ -2920,6 +2920,30 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(batch.count("Report after the lost reply."), 1)
         self.assertNotIn("Report before the lost reply.", batch)
 
+    def test_producer_timer_rearms_for_the_next_group_while_a_receipt_is_pending(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Report with a pending receipt.").outcome, "kept")
+        key = review_hold.BatchRecipientKey(str(self.staff_rows["recipient"].id))
+        due = at + timedelta(seconds=60)
+        with mock.patch.object(send, "now", return_value=due):
+            batch = review_hold.reserve_producer_batch(key, due.timestamp())
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        later = at + timedelta(seconds=61)
+        with mock.patch.object(send, "now", return_value=later):
+            report = review_hold.ReviewMessage("fixture", later.timestamp(), "Report for the next group.")
+            _ = review_hold.keep_producer_message(key, report, urgent=False)
+        timers = FakeProducerTimers(self.root)
+        callback, = timers.active_callbacks()
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=120)),
+              mock.patch.object(send, "send", return_value=send.Result("pending", send.POSTMASTER_UNCONFIRMED))):
+            self.assertEqual(send.main(callback.callback), send.EXIT["pending"])
+
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        retry, = timers.active_callbacks()
+        self.assertNotEqual(retry.unit, callback.unit)
+        self.assertIn("--on-active=1.000000s", retry.arguments)
+
     def director_batch(self, *, showrunner: bool = False) -> datetime:
         self.session("recipient", "Recipient", listen=True)
         at = self.producer_batch()
@@ -2934,6 +2958,185 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def send_director(self, body: str, *flags: str, recipient: str = "recipient") -> send.Result:
         return send.send(local_options(["--to", f"session:{recipient}", "--text", body, *flags]))
+
+    def test_director_stop_ends_the_timer_after_the_last_group_settles(self) -> None:
+        _ = self.director_batch()
+        self.assertEqual(self.send_director("Report before the director stops.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        timers = FakeProducerTimers(self.root)
+        callback, = timers.active_callbacks()
+
+        send.release_director_batch_for_lifecycle("recipient", stopped=True)
+
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertEqual(timers.active_callbacks(), [])
+        self.assertEqual(send.main(callback.callback), send.EXIT["skipped"])
+
+    def test_new_director_report_moves_the_timer_to_an_earlier_release(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        timers = FakeProducerTimers(self.root)
+        original, = timers.active_callbacks()
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1")
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=10)):
+            self.assertEqual(self.send_director("Second report.").outcome, "kept")
+
+        earlier, = timers.active_callbacks()
+        self.assertNotEqual(earlier.unit, original.unit)
+        self.assertIn("--on-active=50.000000s", earlier.arguments)
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=1)):
+            self.assertEqual(send.main(earlier.callback), send.EXIT["sent"])
+        delivered, = self.relayed
+        self.assertIn("First report.", delivered.text)
+        self.assertIn("Second report.", delivered.text)
+
+    def test_forced_director_release_with_an_uncertain_reply_retries_after_the_setting(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report with a lost reply.").outcome, "kept")
+        timers = FakeProducerTimers(self.root)
+        original, = timers.active_callbacks()
+        self.outcome = send.UncertainRelayDelivery("failed", "fixture lost reply")
+        forced = at + timedelta(seconds=10)
+        with mock.patch.object(send, "now", return_value=forced):
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "failed")
+
+        retry, = timers.active_callbacks()
+        self.assertNotEqual(retry.unit, original.unit)
+        self.assertIn(f"--on-active={review_hold.batch_retry_seconds():.6f}s", retry.arguments)
+        with mock.patch.object(send, "now", return_value=forced + timedelta(seconds=review_hold.batch_retry_seconds())):
+            self.assertEqual(send.main(retry.callback), send.EXIT["pending"])
+        self.assertEqual(timers.active_callbacks(), [retry])
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_forced_director_release_replaces_a_timer_due_in_10_seconds(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report with a lost reply.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        timers = FakeProducerTimers(self.root)
+        original, = timers.active_callbacks()
+        forced = at + timedelta(minutes=14, seconds=50)
+        self.outcome = send.UncertainRelayDelivery("failed", "fixture lost reply")
+        with mock.patch.object(send, "now", return_value=forced):
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "failed")
+
+        retry, = timers.active_callbacks()
+        self.assertNotEqual(retry.unit, original.unit)
+        self.assertIn(f"--on-active={review_hold.batch_retry_seconds():.6f}s", retry.arguments)
+        with mock.patch.object(send, "now", return_value=forced + timedelta(seconds=10)):
+            self.assertEqual(send.main(original.callback), send.EXIT["skipped"])
+        batch = review_hold.reserved_batch(key)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        with send.key_states() as states:
+            states[batch.receipt]["once_accepted"] = True
+        with mock.patch.object(send, "now", return_value=forced + timedelta(seconds=30)):
+            self.assertEqual(send.main(retry.callback), send.EXIT["skipped"])
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertEqual(timers.active_callbacks(), [])
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_pending_director_group_keeps_its_timer_with_a_later_group_waiting(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report with uncertain delivery.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        with send.key_states() as states:
+            states[batch.receipt] = {"last": {}, "once_delivery_interrupted": True}
+        timers = FakeProducerTimers(self.root)
+        callback, = timers.active_callbacks()
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)):
+            self.assertEqual(self.send_director("Report for a later group.").outcome, "kept")
+            self.assertEqual(send.main(callback.callback), send.EXIT["pending"])
+
+        self.assertEqual(timers.active_callbacks(), [callback])
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        self.assertEqual(self.relayed, [])
+
+    def test_director_timer_retries_after_lock_contention_at_the_setting(self) -> None:
+        at = self.director_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "director_batch_retry_seconds=43")
+        self.assertEqual(self.send_director("Report that needs the message lock.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        timers = FakeProducerTimers(self.root)
+        pause_lock = key.state_path.parents[1] / ".pause-holds" / (hashlib.sha256(key.value.encode()).hexdigest() + ".lock")
+        due = at + timedelta(minutes=15)
+        with mock.patch.object(send, "now", return_value=due):
+            batch = review_hold.reserve_producer_batch(key, due.timestamp())
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        callback, = timers.active_callbacks()
+        delivery = hashlib.sha256(json.dumps([batch.receipt]).encode()).hexdigest()
+        (send.STATE / "delivery-locks").mkdir(exist_ok=True)
+        paths = {
+            "message": send.STATE / ".lock",
+            "conversation": pause_lock,
+            "batch": key.state_path.with_suffix(".lock"),
+            "delivery": send.STATE / "delivery-locks" / f"{delivery}.lock",
+        }
+        with mock.patch.object(send, "now", return_value=due):
+            for lock, path in paths.items():
+                with file_lock.exclusive(path), redirect_stderr(io.StringIO()) as error:
+                    expected = send.EXIT["retry"] if lock == "delivery" else send.EXIT["failed"]
+                    self.assertEqual(send.main(callback.callback), expected, lock)
+                    self.assertIn("Retry after 43 seconds.", error.getvalue(), lock)
+                    self.assertEqual(timers.active_callbacks(), [callback])
+                    self.assertEqual(self.relayed, [])
+
+            with send.key_states() as states:
+                states[batch.receipt] = {"last": {}, "once_delivery_interrupted": True}
+            self.assertEqual(send.main(callback.callback), send.EXIT["pending"])
+            self.assertEqual(timers.active_callbacks(), [callback])
+            self.assertIn("--on-unit-inactive=43s", callback.arguments)
+            with send.key_states() as states:
+                del states[batch.receipt]
+            self.assertEqual(send.main(callback.callback), send.EXIT["sent"])
+        self.assertEqual(timers.active_callbacks(), [])
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_early_director_timer_rearms_without_starting_a_release(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report for the next second.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        timers = FakeProducerTimers(self.root)
+        callback, = timers.active_callbacks()
+        lock = key.state_path.parents[1] / ".pause-holds" / (hashlib.sha256(key.value.encode()).hexdigest() + ".lock")
+        due = at + timedelta(minutes=15)
+        with file_lock.exclusive(lock), mock.patch.object(send, "now", return_value=due - timedelta(seconds=1)):
+            self.assertEqual(send.main(callback.callback), send.EXIT["skipped"])
+        retry, = timers.active_callbacks()
+        self.assertNotEqual(retry.unit, callback.unit)
+        self.assertIn("--on-active=1.000000s", retry.arguments)
+        self.assertEqual(self.relayed, [])
+        with mock.patch.object(send, "now", return_value=due):
+            self.assertEqual(send.main(retry.callback), send.EXIT["sent"])
+        self.assertEqual(timers.active_callbacks(), [])
+        self.assertEqual(len(self.relayed), 1)
+
+    def test_director_timer_retries_when_the_relay_cannot_take_the_message_lock(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Report for a director relay.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        timers = FakeProducerTimers(self.root)
+        callback, = timers.active_callbacks()
+
+        def forward(*args: object, **_kwargs: object) -> None:
+            claim = args[7]
+            assert isinstance(claim, send.DirectRelayClaim)
+            with file_lock.exclusive(send.STATE / ".lock"):
+                _ = send.mark_direct_relay_write(claim)
+            self.fail("The relay took a busy message lock.")
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=15)),
+              mock.patch.object(send, "relay", new=REAL_RELAY),
+              mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+              mock.patch.object(send, "_relay_account", return_value=accounts.LegacyHomeLaunch()),
+              mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+              mock.patch.object(send, "run", return_value=(1, "", "")),
+              mock.patch.object(send, "_forward_relay_socket", side_effect=forward) as relay):
+            self.assertEqual(send.main(callback.callback), send.EXIT["failed"])
+        relay.assert_called_once()
+        self.assertIsInstance(review_hold.reserved_batch(key), review_hold.ReservedMessageBatch)
+        self.assertEqual(timers.active_callbacks(), [callback])
 
     def pending_director_group(self, at: datetime, *, owner_alive: bool = False, ready: bool = False,
                                body: str = "Original report."
@@ -6501,7 +6704,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(self.send_producer(report).outcome, "kept")
                 timers = FakeProducerTimers(self.root)
                 callback, = timers.active_callbacks()
-                self.assertIn("--on-unit-inactive=30s", callback.arguments)
+                self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
                 stop_in_child(
                     lambda: self.run_producer_callback(at + timedelta(minutes=1), callback),
                     review_hold, checkpoint, when=when,
