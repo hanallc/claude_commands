@@ -1855,12 +1855,21 @@ def _handle_locked(event: WorkerEvent,
                 path = Path(delivery.reply_file)
                 worker.save_reply(path.with_name(f"{path.stem}_stage1_{instance}{path.suffix}"), reply)
             if delivery.early_ready and Path(delivery.early_ready).exists():
+                from scripts.production.development_roles import is_test_role
+
                 completion_id = worker_panes.stage_two_completion_id(instance)
                 diff = delivery.early_ready.removesuffix(".ready") + ".diff"
                 line = (f"Stage 2: the final diff is at {json.dumps(diff)}. "
                         + delivery.line.replace(f"DONE {instance}", f"DONE {completion_id}"))
                 delivery = replace(delivery, line=line, completion_id=completion_id)
-                progress_history.save_dispatch_delivery(run, instance, delivery)
+                if is_test_role(row.name):
+                    try:
+                        progress_history.prepare_assignment_delivery(run, row.id, instance, delivery)
+                    except (OSError, ValueError) as error:
+                        _log_hook_event(event, f"Stage two remains pending. {error}", row.name)
+                        return TurnOutcome.WAITING_ON_STAGE_TWO
+                else:
+                    progress_history.save_dispatch_delivery(run, instance, delivery)
                 if needs_verification:
                     pending_path.unlink(missing_ok=True)
                 notice_handled_here = True
