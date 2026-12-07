@@ -279,6 +279,7 @@ class QuestionReviewFailed:
     question: str
     details: tuple[str, ...]
     failures: tuple[RuleFailure, ...] = ()
+    model_refusal: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1633,13 +1634,15 @@ def review_question(key: QuestionKey, question: str, revision: bool = False, *,
         result = QuestionAwaitingFacts(question, tuple(outcome.questions), outcome.failures)
     elif isinstance(outcome, Unreviewed):
         if console_kind and outcome.failures:
-            result = QuestionReviewFailed(question, (outcome.why,), outcome.failures)
+            result = QuestionReviewFailed(question, (outcome.why,), outcome.failures, model_refusal=False)
         else:
             result = QuestionReviewUnavailable(question, outcome.why)
     else:
         quoted_rules: set[str] = {failure.rule for failure in outcome.failures} if console_kind else set()
         details = tuple(rule for rule in outcome.failed_rules if rule not in quoted_rules)
-        result = QuestionReviewFailed(question, details, outcome.failures)
+        # A Console rewrite contains validated feedback on the draft.
+        result = QuestionReviewFailed(question, details, outcome.failures,
+                                      model_refusal=isinstance(outcome, Rewritten))
     save_question_review(key, result)
     return result
 

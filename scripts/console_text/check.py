@@ -181,7 +181,7 @@ def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None, title
     if separate_title:
         failures += fast_check(title, "list field")
     if failures:
-        outcome = review.QuestionReviewFailed(text, (), failures)
+        outcome = review.QuestionReviewFailed(text, (), failures, model_refusal=False)
         if key is not None:
             review.save_question_review(key, outcome)
         return outcome
@@ -201,7 +201,9 @@ def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None, title
     if runner is not None:
         options["runner"] = runner
     result = review.review_question(model_key, draft, **options)
-    if marker is not None and isinstance(result, (review.QuestionAwaitingFacts, review.QuestionReviewFailed)):
+    model_refused = (isinstance(result, review.QuestionAwaitingFacts)
+                     or isinstance(result, review.QuestionReviewFailed) and result.model_refusal)
+    if marker is not None and model_refused:
         marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             with marker.open("x", encoding="utf-8"):

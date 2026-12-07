@@ -53,6 +53,17 @@ class ConsoleTextCheckTests(unittest.TestCase):
             check.require("The display check passed.", "reply", identity=key)
             reader.assert_called_once()
 
+    def test_reviewer_outage_leaves_the_one_refusal_available(self) -> None:
+        key = check.draft_key("test-reply", "8")
+        draft = "The check passed."
+        unavailable = review.QuestionReviewUnavailable(draft, "timeout")
+        refused = review.QuestionAwaitingFacts(draft, ("Name the check.",))
+        with patch.object(review, "review_question", side_effect=[unavailable, refused]) as reader:
+            self.assertEqual(check.check(draft, "reply", key=key), unavailable)
+            self.assertEqual(check.check(draft, "reply", key=key), refused)
+            self.assertEqual(check.check(draft, "reply", key=key), review.QuestionAccepted(draft))
+            self.assertEqual(reader.call_count, 2)
+
     def test_no_key_keeps_each_model_verdict(self) -> None:
         draft = "The first check passed."
         refused = review.QuestionReviewFailed(draft, ("Name the check.",))

@@ -1061,17 +1061,11 @@ class QuestionIdentityTests(RegistrationFixture):
         })
 
     def test_question_review_and_defer_keep_the_fixed_asker(self) -> None:
-        held = review.QuestionAwaitingFacts("Keep the layout?", ("Which layout?",))
-        with mock.patch.object(review, "review_question", return_value=held):
-            result = self.run_command("ask", "--text", "Choose the layout", "--ask", "Keep the layout?",
-                                      "--unit", "alpha")
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("Which layout?", result.stdout + result.stderr)
-        self.assertEqual(list(self.issues.glob("*.md")), [])
-        with mock.patch.object(review, "review_question",
-                               return_value=review.QuestionReviewUnavailable("Keep the layout?", "fixture timeout")):
+        unavailable = review.QuestionReviewUnavailable("Keep the layout?", "fixture timeout")
+        with mock.patch.object(review, "review_question", return_value=unavailable) as reviewer:
             filed = self.run_command("ask", "--text", "Choose the layout", "--ask", "Keep the layout?",
                                      "--unit", "alpha")
+        reviewer.assert_called_once()
         self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
         state = self.question_state([{"text": "Choose the layout", "after": "2099-01-02T08:00"}])
         deferred = self.run_command("questions", "--state", str(state))
