@@ -2233,6 +2233,13 @@ def _check_group_admission(group: ClaudeGroup, batch_id: str, selection_id: str)
             raise moves.GroupAdmissionClosed("The group selection changed before the stop.")
 
 
+def check_remote_group_admission(intent: moves.SelectedGroupMove, batch_id: str) -> None:
+    """Read the group decision from the authority without holding a filesystem lock."""
+    response = role_map.ssh_role_map(("group-move-check", intent.group, batch_id, intent.selection_id)).strip()
+    if response:
+        raise moves.GroupAdmissionClosed(response)
+
+
 @contextmanager
 def group_member_admission(intent: moves.SelectedGroupMove, batch_id: str) -> Generator[None]:
     """Check admission with the member's row locked."""
@@ -2243,9 +2250,7 @@ def group_member_admission(intent: moves.SelectedGroupMove, batch_id: str) -> Ge
             yield
         return
     with moves.remote_member_check_lock(intent.group):
-        response = role_map.ssh_role_map(("group-move-check", intent.group, batch_id, selection)).strip()
-        if response:
-            raise moves.GroupAdmissionClosed(response)
+        check_remote_group_admission(intent, batch_id)
         yield
 
 
@@ -3196,6 +3201,7 @@ class GroupMoveMembers:
     claude_registry_unreadable: bool
     running_sessions: frozenset[str]
     busy: frozenset[staff.StaffId] = frozenset()
+    inactive: tuple[staff.StaffRow, ...] = ()
 
 
 @settings_report_scope()
@@ -3219,6 +3225,7 @@ def group_move_members(group: ClaudeGroup) -> GroupMoveMembers:
     running = observed.running_claude_sessions.union(member.session_id for member in observed.members[group])
     verified = {member.session.session_id for member in live}
     unresolved: list[staff.StaffRow] = []
+    inactive: list[staff.StaffRow] = []
     for identity, row in candidates.items():
         if identity in verified:
             continue
@@ -3226,7 +3233,9 @@ def group_move_members(group: ClaudeGroup) -> GroupMoveMembers:
             unresolved.append(row)
         elif row.id in busy or not isinstance(staff.row_activity(row.id), staff.RowAvailable):
             unresolved.append(row)
-    return GroupMoveMembers(live, tuple(unresolved), observed.claude_registry_unreadable, running, busy)
+        else:
+            inactive.append(row)
+    return GroupMoveMembers(live, tuple(unresolved), observed.claude_registry_unreadable, running, busy, tuple(inactive))
 
 
 def session_account_label(session: ListedSession | LiveGroupMember) -> str:
@@ -3889,7 +3898,8 @@ class SessionBatchMove(Protocol):
                  staff_members: Collection[staff.StaffId] = (),
                  user_command: bool = False,
                  refused_members: Mapping[str, str] = ...,
-                 initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> list[stop_results.MoveResult]: ...
+                 initiator: moves.MoveInitiator = moves.MoveInitiator.HAND,
+                 ) -> list[stop_results.MoveResult]: ...
 
 
 def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.MoveCause = "by hand", live: Sequence[ListedSession] | None = None, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
@@ -4180,7 +4190,7 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
     results: dict[staff.StaffId, SessionMoveOutcome] = {}
     attempted: dict[staff.StaffId, str] = {}
     family = "codex" if isinstance(destination, FollowWorkersRole) else "claude"
-    with _workers_move_lock("run"):
+    with _worker_moves_run():
         if isinstance(destination, FollowWorkersRole):
             with _workers_move_lock("schedule"):
                 if isinstance(_read_pending_worker_moves(), NoPendingWorkerMoves):
@@ -4427,7 +4437,7 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
                initiator: moves.MoveInitiator = moves.MoveInitiator.HAND
                ) -> GroupMoveStarted | GroupMoveStartFailed | GroupMoveDryRun | MoveRefused:
     """Select the group after target checks, then stop and resume each owner."""
-    from scripts.production import staff
+    from scripts.production import development_roles, staff
 
     account_config = read_account_settings(account_config)
     del alerts
@@ -4500,7 +4510,16 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
         results = tuple(result for _, result in reported)
         stdout, stderr, code = _move_output(results, (*target_notices, *notices), names=names)
         outcome = GroupMoveStartFailed if code else GroupMoveStarted
-        return outcome(ids, target, stdout, stderr, code, outcomes=results)
+        result = outcome(ids, target, stdout, stderr, code, outcomes=results)
+    if isinstance(intent, moves.SelectedGroupMove):
+        test_members = tuple(row for row in (*rows, *members.inactive) if development_roles.is_test_role(row.name))
+        if test_members:
+            try:
+                moves.expire_test_group_pins(group, intent.selection_id, tuple(row.id for row in test_members))
+            except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+                test_names = ", ".join(row.name for row in test_members)
+                account_anomaly(f"{test_names}: could not expire the test account pins: {error}")
+    return result
 
 
 def session_on_account(session: ListedSession | LiveGroupMember, label: str) -> bool:
@@ -4557,7 +4576,9 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
                     if len(matches) == 1 and session_account_label(matches[0]) == target:
                         member = staff.initial_snapshot().by_current_session(session)
                         if member is not None and member.kind != "session":
-                            moves.pin_member(member.id, moves.member_group(member), target)
+                            if moves.test_move_member(member.id):
+                                moves.supersede_group_member_move(member.id, session)
+                            _ = moves.pin_member(member.id, moves.member_group(member), target)
                         with moves.claim_lock():
                             moves.latest_request_path(session).unlink(missing_ok=True)
                         return MoveStarted(session, target, f"{matches[0].name}: already on {target}\n", "", 0)
@@ -4664,6 +4685,36 @@ def _workers_move_file() -> Path:
 
 def _workers_move_lock_path(purpose: Literal["run", "schedule"]) -> Path:
     return _workers_move_file().with_suffix(f".{purpose}.lock")
+
+
+_worker_moves_run_lock: ContextVar[ExitStack | None] = ContextVar("worker_moves_run_lock", default=None)
+
+
+@contextmanager
+def _worker_moves_run() -> Generator[None]:
+    with ExitStack() as stack:
+        _ = stack.enter_context(_workers_move_lock("run"))
+        token = _worker_moves_run_lock.set(stack)
+        try:
+            yield
+        finally:
+            _worker_moves_run_lock.reset(token)
+
+
+@contextmanager
+def worker_moves_remote_checks() -> Generator[None]:
+    """Release the group run lock during a remote account check."""
+    stack = _worker_moves_run_lock.get()
+    if stack is None or role_map.is_role_map_host():
+        yield
+        return
+    stack.close()
+    token = _worker_moves_run_lock.set(None)
+    try:
+        yield
+    finally:
+        _ = stack.enter_context(_workers_move_lock("run"))
+        _worker_moves_run_lock.reset(token)
 
 
 @contextmanager
@@ -9217,14 +9268,27 @@ def _member_pin_command(arguments: list[str]) -> int:
     if not role_map.is_role_map_host():
         raise AccountsError(f"member pins belong on {role_map.ROLE_MAP_HOST}")
     match arguments:
-        case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group]:
-            pin = moves.member_pin(staff.StaffId(identity), group)
+        case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group, *mode] if mode in ([], ["test-role"]):
+            if mode and not moves.test_move_member(identity):
+                raise AccountsError("invalid member pin request")
+            pin = moves.member_pin(staff.StaffId(identity), group, test_pin=bool(mode))
             if isinstance(pin, note_file.NumberedAccountLabel):
                 print(pin.label)
-        case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label]:
-            moves.pin_member(staff.StaffId(identity), group, label)
-        case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label, "rollback"]:
-            moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction.ROLLBACK)
+        case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label, *mode] if mode in ([], ["rollback"]):
+            action = moves.MemberPinAction.ROLLBACK if mode else moves.MemberPinAction.MOVE
+            _ = moves.pin_member(staff.StaffId(identity), group, label, action=action, test_pin=False)
+        case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
+              "test-role", "move" | "rollback" as action, revision] if moves.test_move_member(identity):
+            if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
+                                    expected_revision=revision, test_pin=True):
+                print("changed")
+        case ["member-pin-write", "test-role", "units" | "showrunners" | "producers" as group, "expire",
+              selection_id, *members]:
+            moves.expire_test_group_pins(group, selection_id,
+                                         tuple(staff.StaffId(member) for member in members if moves.test_move_member(member)))
+        case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group,
+              "test-role", "revision", *target] if len(target) <= 1 and moves.test_move_member(identity):
+            print(moves.member_move_revision(group, target=target[0] if target else ""))
         case ["member-pins-current", "units" | "showrunners" | "producers" as group]:
             if moves.group_has_member_pins(group):
                 print("yes")

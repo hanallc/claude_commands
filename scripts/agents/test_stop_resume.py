@@ -5223,19 +5223,21 @@ class StopResumeTests(unittest.TestCase):
         _ = legacy.write_text(report)
         self.launched.add(beta)
         advice = f"alpha: start a new move with {moves.batch_move_command(identity, 'claude4')}\n"
-        with redirect_stdout(io.StringIO()) as shown:
-            self.assertEqual(stop_resume.main(["result"]), 0)
-        self.assertEqual(shown.getvalue(), advice)
-        with (patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
-              redirect_stdout(io.StringIO()) as retry):
-            self.assertEqual(stop_resume.main(["retry"]), 0)
-        self.assertEqual(retry.getvalue(), advice)
-        stopped.assert_not_called()
-        with redirect_stdout(io.StringIO()) as shown:
-            self.assertEqual(stop_resume.main(["result"]), 0)
-        self.assertEqual(shown.getvalue(), advice)
-        self.assertEqual(legacy.read_text(), report)
-        self.assertEqual(moves.pending_move_requests(), ())
+        for corrupt_claim in (False, True):
+            with self.subTest(corrupt_claim=corrupt_claim):
+                if corrupt_claim:
+                    owner = fixture_member("producer", name="i1716-gomez-4-corrupt-legacy-producer")
+                    claim = moves.store_file().parent / "member-move-claims" / moves.native_row_key(owner.id)
+                    atomic_file.write_text_atomic(claim, '{"generation": "invalid"}')
+                for command in ("result", "retry", "result"):
+                    with (self.subTest(command=command), redirect_stdout(io.StringIO()) as shown,
+                          redirect_stderr(io.StringIO()) as errors,
+                          patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped):
+                        self.assertEqual(stop_resume.main([command]), 0, errors.getvalue())
+                        self.assertEqual(shown.getvalue(), advice)
+                        stopped.assert_not_called()
+                self.assertEqual(legacy.read_text(), report)
+                self.assertEqual(moves.pending_move_requests(), ())
 
     def test_legacy_group_result_and_retry_preserve_the_group(self) -> None:
         identity = self.entry["session_id"]
@@ -7119,7 +7121,7 @@ class StopResumeTests(unittest.TestCase):
                         original = replace(original, target=saved_target)
                         moves.write_latest_request(row.current_session, original, name=row.name)
                     if admitted_group_retry:
-                        self.assertTrue(moves.record_group_admission(original.request_id, row.id, row.current_session, target))
+                        self.assertTrue(moves.save_group_member_admission(original.request_id, row.id, row.current_session, target))
                     self.assertEqual(retry_busy_row(times_out=True), 1)
                     saved = moves.read_latest_request(row.current_session)
                     assert isinstance(saved, moves.LatestMoveRequest), saved
