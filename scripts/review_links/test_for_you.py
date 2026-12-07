@@ -119,6 +119,7 @@ class ForYouTests(unittest.TestCase):
         markup = for_you_page._render(waiting, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
         self.assertIn('data-count="1" data-count-confirmed', markup)
         self.assertIn('The Studio question is not ready.', markup)
+        self.assertIn('<time datetime="2026-12-05T09:00:00-08:00">Dec 05, 2026, 09:00</time>', markup)
         self.assertIn('data-for-you-partial role="status" hidden', markup)
         self.assertIn('data-for-you-sources role="status" hidden', markup)
         with patch.object(staff, "snapshot", return_value=members):
@@ -391,6 +392,19 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(row.card_kind.direction, "Type in the hana tab.")
         self.assertEqual(row.card_kind.close_line(row.machine), "You clear this card when it is done.")
 
+    def test_card_shows_the_original_request_time_in_the_users_zone(self) -> None:
+        key = self.add_action()
+        saved = replace(self.store.get(key), created_at="2026-11-19T01:00:00+00:00",
+                        updated_at="2026-11-20T01:00:00+00:00")
+        path = self.store.folder / f"{key.removeprefix('action/')}.json"
+        _ = path.write_text(json.dumps(saved.record_fields()), encoding="utf-8")
+        row, = self.read().open_rows
+
+        markup = for_you_page.card(row)
+
+        self.assertIn("<dt>Requested</dt>", markup)
+        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00</time>', markup)
+
     def complete_need(self, machine: need.Machine = "natedev", *, commit: str = "c" * 40,
                       reason: str = "Apply completed settings.", at: str = "2026-11-17T12:00:00Z") -> Path:
         need.add_need(machine, commit, reason, "console", "staff-a")
@@ -474,6 +488,7 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(snapshot.rows[0].requests, ())
         self.assertEqual(snapshot.rows[0].reason, "Update the editor · Update the shell")
         self.assertEqual(snapshot.rows[0].created_at, "")
+        self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", for_you_page.card(snapshot.rows[0]))
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
 
     def test_completed_needs_leave_for_you_and_do_not_set_the_age(self) -> None:
@@ -559,6 +574,9 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(row.created_at, "2026-11-19T01:00:00+00:00")
         self.assertEqual([request.created_at for request in row.requests],
                          ["2026-11-19T01:00:00+00:00", "2026-11-19T00:00:00-02:00"])
+        markup = for_you_page.card(row)
+        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00</time>', markup)
+        self.assertEqual(markup.count("<time "), 1)
 
     def test_damaged_open_record_keeps_valid_requests_and_marks_the_count(self) -> None:
         _ = self.add_action()

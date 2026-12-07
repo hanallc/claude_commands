@@ -7,11 +7,13 @@ import re
 import time
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import tzinfo
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from scripts.for_you.action import SERVICE_REQUESTER_KEYS, ActionListItem
 from scripts.lib import conf
+from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import producer_map, staff, the_list
 from scripts.review_links import change_browser, change_page, for_you, item_links, page_frame, page_version, staff_names
 
@@ -94,7 +96,7 @@ def _refusal_body(text: str) -> str:
 def card(row: for_you.ForYouRow, *,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT,
          targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
-         producers: producer_map.ProducerMapSnapshot | None = None) -> str:
+         producers: producer_map.ProducerMapSnapshot | None = None, zone: tzinfo | None = None) -> str:
     """Show the action details and the command in two columns."""
     if (decision := row.decision) is not None:
         sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
@@ -110,7 +112,7 @@ def card(row: for_you.ForYouRow, *,
         details = f'<p>{html.escape(reason)}</p>'
     body = f'<div><h2>{html.escape(row.title)}</h2>{details}'
     clear_attr = ""
-    metadata = ""
+    fields: list[tuple[str, str]] = []
     if row.kind == "action":
         names = staff_names.for_page(names, staff.StaffSnapshot(()))
         reference = row.requester_reference or row.requested_by
@@ -120,9 +122,14 @@ def card(row: for_you.ForYouRow, *,
                 chain = for_you.requester_chain(member, names.members, producers=producers)
                 row = replace(row, requester_chain=chain)
         fields = requester_fields(row, names, targets)
-        if fields:
-            metadata = '<dl class="for-you-requesters">' + "".join(
-                f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
+    requested = "Not recorded"
+    if row.created_at:
+        zone = zone or user_zone()
+        if (moment := row.request_time(zone)) is not None:
+            requested = f'<time datetime="{moment.isoformat()}">{shown_time(moment, zone)}</time>'
+    fields.append(("Requested", requested))
+    metadata = '<dl class="for-you-requesters">' + "".join(
+        f"<dt>{label}</dt><dd>{value}</dd>" for label, value in fields) + "</dl>"
     focus_attr = (f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
                   if row.is_question_card or isinstance(row.item, ActionListItem) else "")
     if row.is_question_card:
@@ -188,7 +195,8 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
                 producers = producer_map.read_rows()
             except (OSError, conf.Unusable):
                 producers = producer_map.ProducerMapSnapshot({})
-            cards = ''.join(card(row, names=names, targets=targets, producers=producers) for row in rows)
+            zone = user_zone() if any(row.created_at for row in rows) else None
+            cards = ''.join(card(row, names=names, targets=targets, producers=producers, zone=zone) for row in rows)
         show_empty = count.value == 0 and not show_partial
     else:
         heading = heading.replace('data-page-facts', f'data-page-facts data-read-error="{READ_ERROR}"', 1)
@@ -233,6 +241,7 @@ padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var
  margin:12px 0;color:var(--ink);font-size:13px}
 .for-you-requesters dt{color:var(--ink-3)}
 .for-you-requesters dd{margin:0;overflow-wrap:anywhere}
+.for-you-requesters dd:last-child{color:var(--ink-3);white-space:nowrap}
 .for-you-notice{margin:16px 0 0;color:var(--warn,var(--ink))}
 .for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin-top:5px;color:var(--ink-2);font-size:13px}
 .for-you-close button{min-height:0;margin:0;padding:3px 9px;border-radius:9px;line-height:18px;font-family:inherit;font-size:inherit;

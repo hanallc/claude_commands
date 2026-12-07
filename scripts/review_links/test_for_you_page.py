@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 from typing import cast
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
@@ -194,13 +195,15 @@ class ForYouPageTests(unittest.TestCase):
     def test_each_kind_shows_its_close_line_next_to_clear(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Restore GitHub access", "github-warmup", "mac", "",
                                "fixture", "GitHub access expired on the Mac.", "", "", "open", "manual", "")
-        auto = for_you_page.card(replace(row, card_kind=for_you.GITHUB_ACCESS_CARD))
+        zone = ZoneInfo("America/New_York")
+        auto = for_you_page.card(replace(row, created_at="2026-11-19T01:00:00+00:00",
+                                        card_kind=for_you.GITHUB_ACCESS_CARD), zone=zone)
         store = ActionStore(Path(self.enterContext(tempfile.TemporaryDirectory())))
         word = store.add(title="Hana waits for your word", command="yes (type in the hana tab)",
                          machine="natedev", cwd="/fixture/repo", requested_by="fixture",
                          reason="The user must answer.", waits="Release", concerns="hana",
                          dedupe_key="hana-word-release")
-        legacy = for_you_page.card(for_you.action_row(word, "fixture"))
+        legacy = for_you_page.card(for_you.action_row(word, "fixture"), zone=zone)
         manual = for_you_page.card(replace(row, title="Release waits for your Go", command="Go", tab="Release"))
         for markup, message in ((auto, "Closes by itself when GitHub access works on the Mac."),
                                 (legacy, "You clear this card when it is done."),
@@ -210,6 +213,7 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn("Type this in the Release tab.", manual)
         self.assertIn("<p>GitHub access expired on the Mac.</p>", manual)
         self.assertIn("Type in the hana tab.", legacy)
+        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 20:00</time>', auto)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
     def test_word_card_shows_the_decision_and_only_the_words_to_type(self) -> None:
