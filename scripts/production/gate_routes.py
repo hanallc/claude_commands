@@ -279,7 +279,7 @@ class GateRun:
 
     @property
     def eligible_for_pass_ledger(self) -> bool:
-        return self.passed and ModuleOutcome.FLAKE not in self.module_outcomes().values()
+        return self.passed and not self.reused_modules and ModuleOutcome.FLAKE not in self.module_outcomes().values()
 
 
 @dataclass(frozen=True)

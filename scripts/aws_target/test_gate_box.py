@@ -147,7 +147,9 @@ class GateBoxTests(unittest.TestCase):
         legacy_wire['jobs'] = [{key: value for key, value in item.items() if key != 'did_not_run'}
                                for item in ledger.rows(wire, 'jobs')]
         legacy = gate_box.decode_run(legacy_wire)
-        cloud_gate.validate_run_modules(legacy, request)
+        self.assertCountEqual(legacy.test_module_paths(), paths)
+        with self.assertRaisesRegex(ValueError, 'job without an execution'):
+            cloud_gate.validate_run_modules(legacy, request)
 
         decoded = gate_box.decode_run(wire)
         cloud_gate.validate_run_modules(decoded, request)
@@ -745,6 +747,9 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     + f'PAIRED_GUEST = {gate_box.PAIRED_GUEST!r}\n'
                     + f'CANDIDATE_GUEST = {candidate_guest!r}\n'
                     + inspect.getsource(gate_box.run_guest)
+                    + '\ndef requested_module_passes(request):\n'
+                    + '    assert "module_passes" not in request\n'
+                    + '    return ()\n'
                     + '\ndef encode_run(run): return {"passed": run.passed}\n'
                     + 'def completion_record(*args, **kwargs): return {"kind": "gate_run"}\n')
                 if candidate_change == 'rename':
@@ -1316,7 +1321,7 @@ esac
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             job = gate.GateJobResult("fixture", "test_one.py", 0, 2, "")
-            run = gate.GateRun((job,), 2, 0)
+            run = gate.GateRun((job,), 2, 0, executions=(job,))
             keys = {"attempt": "attempt", "commit": "commit", "tree": "tree"}
             guest_record = gate_box.completion_record(run, "attempt", "commit", "tree", "remote-host", 9, 15, "gate")
             self.assertEqual(guest_record["selection"], "full")

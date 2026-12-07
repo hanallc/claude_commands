@@ -2487,6 +2487,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     config_watch: module_run.ChildReadWatch | None = None
     reused_modules: tuple[gate_record.ReusedModule, ...] = ()
     full_local = shared and isinstance(selection, FullSuite) and not reused
+    reuse_local = full_local and isinstance(required, NoFullRunRequired)
     full_box = record_box and isinstance(selected, SelectedModules) and mode is SuiteMode.GATE
     record_inputs = False
     module_progress = machine.module_progress if isinstance(machine, WholeMachine) else None
@@ -2692,11 +2693,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                     record_inputs = checkout_watch.complete and clean_test_tree(repo) == tested_tree
                 except (GateRefused, OSError) as error:
                     print(f"Module reads unavailable: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
-        if (record_inputs and (full_local or full_box) and isinstance(input_tree, affected_modules.ModuleInputTree)
+        if (record_inputs and (reuse_local or full_box) and isinstance(input_tree, affected_modules.ModuleInputTree)
                 and isinstance(tool_profile, module_run.ModuleToolProfile)):
             module_paths = {path.relative_to(repo).as_posix() for _, path in modules}
             proof = (recorded_module_passes(sorted(module_paths), store.host_name(), refresh=True)
-                     if full_local else module_passes)
+                     if reuse_local else module_passes)
             if proof:
                 try:
                     if checkout_checks_all_tracked_files(repo):
@@ -2851,8 +2852,11 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             key = (request.kind, *name)
                             if key not in resolved:
                                 previous = attempted.get(key)
-                                results.append(previous if previous is not None else GateJobResult(
-                                    *name, 124, 0, time_limit_report, time_limit_report, kind=request.kind))
+                                if previous is not None:
+                                    results.append(previous)
+                                elif not box_gate:
+                                    results.append(GateJobResult(
+                                        *name, 124, 0, time_limit_report, time_limit_report, kind=request.kind))
                                 resolved.add(key)
                         pending.clear()
                         retries.clear()
@@ -4735,7 +4739,8 @@ def nightly(args: GateArguments, clone: Path) -> int:
                                         kind=GateJobKind.RUNNER_FAILURE),), 0, 0)
         marker = gate_state_dir() / "full-required"
         if run.passed:
-            marker.unlink(missing_ok=True)
+            if not run.reused_modules:
+                marker.unlink(missing_ok=True)
             result_sent = True
             push_nightly_result(args, run)
             record_main_red(clone, run)

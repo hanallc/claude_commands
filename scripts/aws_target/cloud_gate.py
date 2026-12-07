@@ -2051,6 +2051,9 @@ def validate_run_modules(run: gate.GateRun, request: dict[str, object]) -> None:
     if (len(tests) + len(checks) != len(run.jobs) or len(checks) > (1 if request.get('type_dirs') else 0)
             or len(modules) != len(set(modules)) or set(modules) != set(cast(list[str], request['modules']))):
         raise ValueError('The result has a different module list')
+    executed = {(job.kind, job.name) for job in run.executions}
+    if any((job.kind, job.name) not in executed for job in run.jobs):
+        raise ValueError('The result lists a job without an execution')
     if run.reused_modules:
         offered: set[gate_record.ReusedModule] = {
             gate_record.reused_module(row) for row in ledger.rows(request, 'module_passes')
@@ -2440,7 +2443,8 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
         # bob, List 643, Dec 1: used reads cost about 14% of the test CPU, so one merge gate each day records them.
         request['record_used_reads'] = True
         print('used reads: this run records them (no green merge gate run yet today)', flush=True)
-    if mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules) and not dirty:
+    if (mode is gate.SuiteMode.GATE and isinstance(selected, gate.AllModules) and not dirty
+            and isinstance(gate.full_required(), gate.NoFullRunRequired)):
         proof = gate.recorded_module_passes(modules, store.CLOUD_GATE_PLACE, refresh=False)
         if proof:
             request['module_passes'] = [entry.row() for entry in proof]
@@ -2460,6 +2464,8 @@ def read_saved_request(repo: Path, path: Path, tree: str,
     kept = kept_passes(request) if isinstance(request.get('modules'), list) else {}
     if not set(kept) <= set(modules) or request.get('modules') != [module for module in modules if module not in kept]:
         raise IncompatibleSavedGateRequest('The saved request has a different module list')
+    if request.get('module_passes') and not isinstance(gate.full_required(), gate.NoFullRunRequired):
+        raise IncompatibleSavedGateRequest('The nightly marker requires a full run')
     return request
 
 

@@ -1446,7 +1446,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.now += seconds
 
     def result(self, status: int = 0, *, commit: str = 'commit', tree: str = 'tree') -> dict[str, object]:
-        run = gate.GateRun((gate.GateJobResult('fixture', 'test_ok.py', status, 1, 'OK'),), 1, 2)
+        job = gate.GateJobResult('fixture', 'test_ok.py', status, 1, 'OK')
+        run = gate.GateRun((job,), 1, 2, executions=(job,))
         record = gate_box.completion_record(run, 'attempt', commit, tree, 'fixture-guest', self.now,
                                             self.now + 1, 'gate')
         return {'attempt': 'attempt', 'commit': commit, 'tree': tree, 'host': 'fixture-guest',
@@ -3811,8 +3812,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         """List 859: since 28a052da16 no sender gave the box module times, so it ran the modules in name order."""
         self.request['modules'] = ['scripts/fixture/test_fast.py', 'scripts/fixture/test_new.py', 'scripts/fixture/test_slow.py']
         cloud_gate.save(self.folder / 'request.json', self.request)
-        run = gate.GateRun(tuple(gate.GateJobResult('fixture', name, 0, 1, 'OK')
-                                 for name in ('test_fast.py', 'test_new.py', 'test_slow.py')), 1, 2)
+        jobs = tuple(gate.GateJobResult('fixture', name, 0, 1, 'OK')
+                     for name in ('test_fast.py', 'test_new.py', 'test_slow.py'))
+        run = gate.GateRun(jobs, 1, 2, executions=jobs)
         self.fake.result = {**self.result(), 'gate': gate_box.encode_run(run), 'record': gate_box.completion_record(
             run, 'attempt', 'commit', 'tree', 'fixture-guest', self.now, self.now + 1, 'gate')}
         _ = index.update()
@@ -4166,12 +4168,32 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         for jobs, request, accepted in (((test, check), typed, True), ((test,), typed, True),
                                         ((test, check), self.request, False), ((test, check, check), typed, False)):
             with self.subTest(jobs=len(jobs), type_dirs='type_dirs' in request):
-                run = gate.GateRun(jobs, 1, 1)
+                run = gate.GateRun(jobs, 1, 1, executions=jobs)
                 if accepted:
                     cloud_gate.validate_run_modules(run, request)
                 else:
                     with self.assertRaisesRegex(ValueError, 'The result has a different module list'):
                         cloud_gate.validate_run_modules(run, request)
+
+    def test_aws_result_refuses_a_job_without_an_execution(self) -> None:
+        first = gate.GateJobResult('fixture', 'test_ok.py', 0, 1, '')
+        second = gate.GateJobResult('fixture', 'test_other.py', 0, 1, '')
+        reused = gate_record.ReusedModule('fixture', 'test_reused.py', 'previous', '6:' + 'a' * 64)
+        proof = gate_record.ModulePass(reused, {'config_reads': [], 'used_reads': []})
+        row = self.result()
+        for reused_modules in ((), (reused,)):
+            with self.subTest(reused=bool(reused_modules)):
+                run = gate.GateRun((first, second), 1, 2, executions=(first, second), reused_modules=reused_modules)
+                request = {**self.request, 'modules': list(run.test_module_paths()), 'module_passes': [proof.row()]}
+                cloud_gate.validate_result({**row, 'gate': gate_box.encode_run(run),
+                                            'record': gate_box.completion_record(
+                                                run, 'attempt', 'commit', 'tree', 'fixture-guest',
+                                                self.now, self.now + 1, 'gate')}, request)
+                for executions in ((), (first,)):
+                    with (self.subTest(executions=len(executions)),
+                          self.assertRaisesRegex(ValueError, 'job without an execution')):
+                        incomplete = replace(run, executions=executions)
+                        cloud_gate.validate_result({**row, 'gate': gate_box.encode_run(incomplete)}, request)
 
     def test_missing_final_log_allows_local_fallback(self) -> None:
         self.fake.has_log = False
@@ -5487,7 +5509,8 @@ class GateDispatchJournalTests(unittest.TestCase):
                     report.reset_mock()
                     append_launch.reset_mock()
                     settle.return_value = settlement
-                    verdict = gate.GateRun((gate.GateJobResult('fixture', 'test_ok.py', status, 1, ''),), 1, 2)
+                    job = gate.GateJobResult('fixture', 'test_ok.py', status, 1, '')
+                    verdict = gate.GateRun((job,), 1, 2, executions=(job,))
                     dispatch.outcome = cloud_gate.CloudRunIncomplete()
                     run.return_value = cloud_gate.CloudCompleted(verdict)
 
@@ -5571,7 +5594,8 @@ class GateDispatchJournalTests(unittest.TestCase):
                     if stage == 'result import':
                         def interrupt_import(repo: Path, **options: object) -> cloud_gate.CloudDeclined | cloud_gate.CloudCompleted:
                             self.assertIs(options['dispatch'], dispatch)
-                            verdict = gate.GateRun((gate.GateJobResult('fixture', 'test_ok.py', 1, 1, ''),), 1, 2)
+                            job = gate.GateJobResult('fixture', 'test_ok.py', 1, 1, '')
+                            verdict = gate.GateRun((job,), 1, 2, executions=(job,))
                             return import_verdict(repo, verdict, KeyboardInterrupt())
                         run.side_effect = interrupt_import
                     if stage == 'before report':
@@ -6442,8 +6466,9 @@ print('200', end='')
             if lost_log and fake.state == 'shutting-down':
                 fake.log = lost_log
             requested = cast(list[str], request['modules'])
-            run = gate.GateRun(tuple(gate.GateJobResult('fixture', path.name, status, 1, '') for _, path in self.modules
-                                     if str(path.relative_to(self.repo)) in requested), 1, 1)
+            jobs = tuple(gate.GateJobResult('fixture', path.name, status, 1, '') for _, path in self.modules
+                         if str(path.relative_to(self.repo)) in requested)
+            run = gate.GateRun(jobs, 1, 1, executions=jobs)
             row: dict[str, object] = {key: request[key] for key in ('attempt', 'commit', 'tree')}
             row.update(host='fixture-guest', verdict='pass' if run.passed else 'fail', gate=gate_box.encode_run(run), gate_s=1,
                 record=gate_box.completion_record(run, ledger.text(request, 'attempt'), ledger.text(request, 'commit'),
@@ -6955,6 +6980,7 @@ print('200', end='')
         proof = gate_record.ModulePass(gate_record.ReusedModule(suite, filename, "source", "6:" + "a" * 64),
                                        {"config_reads": [], "used_reads": ["fixture.txt"]})
         with (mock.patch.object(gate, "used_reads_due", return_value=False),
+              mock.patch.object(gate, "gate_state_dir", return_value=self.root),
               mock.patch.object(gate, "recorded_module_passes", return_value=(proof,)) as previous):
             request = cloud_gate.prepare_request(self.repo, self.root / "full", gate.SuiteMode.GATE, 1800)
             previous.assert_called_once_with(request["modules"], store.CLOUD_GATE_PLACE, refresh=False)
@@ -6963,6 +6989,15 @@ print('200', end='')
             subset = cloud_gate.prepare_request(self.repo, self.root / "subset", gate.SuiteMode.GATE, 1800,
                                                 selected=selected)
             self.assertNotIn("module_passes", subset)
+            cloud_gate.save(self.root / "full/request.json", request)
+            _ = (self.root / "full-required").write_text('{"tree": "fixture", "at": "yesterday"}\n')
+            required = cloud_gate.prepare_request(self.repo, self.root / "required", gate.SuiteMode.GATE, 1800)
+            self.assertNotIn("module_passes", required)
+            previous.assert_called_once()
+            with self.assertRaisesRegex(cloud_gate.IncompatibleSavedGateRequest, "nightly marker"):
+                _ = cloud_gate.read_saved_request(self.repo, self.root / "full/request.json", str(request["tree"]),
+                                                  gate.ALL_MODULES)
+            (self.root / "full-required").unlink()
             _ = self.modules[0][1].write_text("# An uncommitted test change.\n")
             dirty = cloud_gate.prepare_request(self.repo, self.root / "dirty", gate.SuiteMode.GATE, 1800)
             self.assertNotIn("module_passes", dirty)
@@ -7093,7 +7128,8 @@ print('200', end='')
     def _finish_gate_for_resume(self, command: Sequence[str], *, status: int = 0) -> int:
         folder = Path(command[command.index('--worker') + 1])
         request = cloud_gate.read(folder / 'request.json')
-        run = gate.GateRun(tuple(gate.GateJobResult(suite, path.name, status, 1, '') for suite, path in self.modules), 1, 1)
+        jobs = tuple(gate.GateJobResult(suite, path.name, status, 1, '') for suite, path in self.modules)
+        run = gate.GateRun(jobs, 1, 1, executions=jobs)
         result = {key: request[key] for key in ('attempt', 'commit', 'tree')}
         result.update(host='fixture-guest', verdict='pass' if run.passed else 'fail', gate=gate_box.encode_run(run),
             record=gate_box.completion_record(run, folder.name, ledger.text(request, 'commit'),
@@ -7410,7 +7446,8 @@ print('200', end='')
             folder.name, now, ledger.instant(request, 'expires'), Decimal('.8'), Decimal('.02'))), ledger.GateReserved)
         book.resolve_gate(folder.name, ledger.GateRunning('i-fixture'), instance_type='m7a.8xlarge')
         fake = FakeGateAws()
-        run = gate.GateRun(tuple(gate.GateJobResult(suite, path.name, 0, 1, '') for suite, path in self.modules), 1, 1)
+        jobs = tuple(gate.GateJobResult(suite, path.name, 0, 1, '') for suite, path in self.modules)
+        run = gate.GateRun(jobs, 1, 1, executions=jobs)
         fake.result = {key: request[key] for key in ('attempt', 'commit', 'tree')}
         fake.result.update(host='fixture-guest', verdict='pass', gate=gate_box.encode_run(run), gate_s=1,
             record=gate_box.completion_record(run, folder.name, ledger.text(request, 'commit'),
@@ -7473,7 +7510,8 @@ print('200', end='')
                     ledger.GateReserved)
                 self.assertEqual(worker.launch(folder, request, deployment), 'i-fixture')
             if len(folders) == 3:
-                run = gate.GateRun(tuple(gate.GateJobResult(suite, path.name, 0, 1, '') for suite, path in self.modules), 1, 1)
+                jobs = tuple(gate.GateJobResult(suite, path.name, 0, 1, '') for suite, path in self.modules)
+                run = gate.GateRun(jobs, 1, 1, executions=jobs)
                 fake.result = {key: request[key] for key in ('attempt', 'commit', 'tree')}
                 fake.result.update(host='fixture-guest', verdict='pass', gate=gate_box.encode_run(run), gate_s=1,
                     record=gate_box.completion_record(run, folder.name, ledger.text(request, 'commit'),
@@ -7525,7 +7563,8 @@ print('200', end='')
         book = ledger.CostLedger(self.state)
         now = int(time.time())
         book.record_inventory(ledger.ResourceInventory(now, (), 'fixture', builder_removed=True))
-        run = gate.GateRun(tuple(gate.GateJobResult(suite, path.name, 0, 1, '') for suite, path in self.modules), 1, 1)
+        jobs = tuple(gate.GateJobResult(suite, path.name, 0, 1, '') for suite, path in self.modules)
+        run = gate.GateRun(jobs, 1, 1, executions=jobs)
 
         for legacy, expected in ((False, recorded_job), (True, unknown_job)):
             with self.subTest(legacy=legacy), redirect_stdout(StringIO()):
@@ -7915,7 +7954,8 @@ print('200', end='')
                     commands.append(list(command))
                     folder = Path(command[command.index('--worker') + 1])
                     request = cloud_gate.read(folder / 'request.json')
-                    run = gate.GateRun(tuple(gate.GateJobResult('fixture', path.name, 0, 1, '') for _, path in self.modules), 1, 1)
+                    jobs = tuple(gate.GateJobResult('fixture', path.name, 0, 1, '') for _, path in self.modules)
+                    run = gate.GateRun(jobs, 1, 1, executions=jobs)
                     row: dict[str, object] = {key: request[key] for key in ('attempt', 'commit', 'tree')}
                     row.update(host='remote-host', verdict='pass', gate=gate_box.encode_run(run), record=gate_box.completion_record(
                         run, ledger.text(request, 'attempt'), ledger.text(request, 'commit'), ledger.text(request, 'tree'),
@@ -8495,8 +8535,8 @@ print('200', end='')
                 def service(command: Sequence[str]) -> int:
                     folder = Path(command[command.index('--worker') + 1])
                     request = cloud_gate.read(folder / 'request.json')
-                    run = gate.GateRun(tuple(gate.GateJobResult('fixture', path.name, 0, 1, '')
-                                             for _, path in self.modules), 1, 1)
+                    jobs = tuple(gate.GateJobResult('fixture', path.name, 0, 1, '') for _, path in self.modules)
+                    run = gate.GateRun(jobs, 1, 1, executions=jobs)
                     fake.result = {key: request[key] for key in ('attempt', 'commit', 'tree')}
                     fake.result.update(host='fixture-guest', verdict='pass', gate=gate_box.encode_run(run),
                         record=gate_box.completion_record(run, ledger.text(request, 'attempt'),

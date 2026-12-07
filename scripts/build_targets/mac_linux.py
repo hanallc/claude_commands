@@ -465,6 +465,7 @@ class GuestRequest(GuestRunRequest):
     full: bool
     selection: list[str] | Literal['all']
     named_modules: NotRequired[bool]
+    module_passes: NotRequired[list[gate_record.ReusedModuleRow]]
     type_dirs: list[str]
     # natedev's basedpyright as a pip requirement; the guest installs it, as the AWS box does.
     type_checker: str
@@ -3437,6 +3438,10 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
         if row.get(key) != request[key]:
             raise GuestUnavailable(f'the guest result has a different {key}')
     run = gate_box.decode_run(row['gate'])
+    if run.reused_modules:
+        offered = {gate_record.reused_module(row) for row in request.get('module_passes', [])}
+        if not set(run.reused_modules) <= offered:
+            raise GuestUnavailable('the guest result changed the offered module passes')
     test_jobs = tuple(job for job in run.jobs if job.kind is GateJobKind.TEST_MODULE)
     modules = run.test_module_paths()
     if len(modules) != len(source.modules) or frozenset(modules) != source.modules:
@@ -3451,7 +3456,7 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
              if isinstance(job.times, dict)}
     return MacLinuxGateRun(run.jobs, run.seconds, run.peak_memory_mib, run.tests_reused, run.selection_certified,
                            run.executions, run.time_limit_report, coverage=source.coverage, red_stop=run.red_stop,
-                           deadline_waiting=run.deadline_waiting,
+                           deadline_waiting=run.deadline_waiting, reused_modules=run.reused_modules,
                            bundle_bytes=reply.bundle_bytes, bundle_form=reply.bundle_form,
                            bundle_reason=reply.bundle_reason, module_skips=skips)
 

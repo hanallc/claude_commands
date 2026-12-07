@@ -58,7 +58,7 @@ from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import ALL_MODULES, AllModules, GateJobKind, GateResultUnknown, GateRun, GuestGateBlocked, ModuleCoverage, NoGateRecord, RecordSelection, SuiteMode, TreeSelection
 from scripts.production.gate_routes import GateStoppedOnRed, ModuleDidNotRun, ModuleOutcome
 from scripts.production.test_checkpoint_gate import GatePlacementFixture
-from scripts.test_times.gate_record import NoGateTimeLimit, WallClockSpan
+from scripts.test_times.gate_record import NoGateTimeLimit, ReusedModule, WallClockSpan
 
 
 CHECKOUT = Path(__file__).resolve().parents[2]
@@ -853,6 +853,36 @@ class GuestCheckoutTests(unittest.TestCase):
 
 
 class GuestEntryTests(unittest.TestCase):
+    def test_guest_result_preserves_only_offered_reuse_with_exact_coverage(self) -> None:
+        executed = gate.GateJobResult('fixture', 'test_run.py', 0, 1, '')
+        reused = ReusedModule('fixture', 'test_reused.py', 'previous', '6:' + 'a' * 64)
+        run = GateRun((executed,), 1, 0, executions=(executed,), reused_modules=(reused,))
+        request = mac_linux.GuestRequest(attempt='attempt', commit='commit', tree='tree', origin_main='main',
+                                        runner_commit='runner', mode='gate', full=True, selection='all',
+                                        type_dirs=[], type_checker='', module_time_limit_s=10,
+                                        run_time_limit_seconds=20, jobs=2, unit='fixture')
+        source = mac_linux.CandidateSource('head', 'commit', 'tree', 'main', 'origin', 'runner',
+                                           frozenset(run.test_module_paths()), ModuleCoverage.COMPLETE)
+        keys = {key: request[key] for key in ('attempt', 'commit', 'tree', 'origin_main')}
+        data = {**keys, 'gate': gate_box.encode_run(run), 'verdict': 'pass'}
+        reply = mac_linux.GuestReply(json.dumps(data), 1, mac_linux.BundleForm.FIRST,
+                                     mac_linux.BundleReason.FIRST_RUN, '', True)
+        with self.assertRaisesRegex(mac_linux.GuestUnavailable, 'offered module passes'):
+            _ = mac_linux.reply_run(reply, request, source)
+        request['module_passes'] = [replace(reused, source_run='other').row()]
+        with self.assertRaisesRegex(mac_linux.GuestUnavailable, 'offered module passes'):
+            _ = mac_linux.reply_run(reply, request, source)
+        request['module_passes'] = [reused.row()]
+        result = mac_linux.reply_run(reply, request, source)
+        self.assertTrue(result.passed)
+        self.assertCountEqual(result.test_module_paths(), source.modules)
+        self.assertEqual(result.reused_modules, (reused,))
+        for jobs in ((), (executed, executed)):
+            with self.subTest(jobs=len(jobs)), self.assertRaisesRegex(mac_linux.GuestUnavailable, 'module list'):
+                malformed = replace(run, jobs=jobs, executions=jobs)
+                _ = mac_linux.reply_run(replace(reply, result=json.dumps({**data, 'gate': gate_box.encode_run(malformed)})),
+                                        request, source)
+
     def test_stopped_guest_gate_accepts_waiting_modules_and_preserves_the_result(self) -> None:
         failed = gate.GateJobResult('fixture', 'test_red.py', 1, 1.0, 'failed')
         stopped = gate.GateJobResult('fixture', 'test_busy.py', 1, 1.0, 'memory stop', memory_stopped=True)

@@ -1397,6 +1397,28 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
         self.assertEqual(len([call for call in self.calls() if call["tool"] == "basedpyright"]), 1)
         self.assertIn("types/test_x.py", gate.read_measures(self.state / "runner/module_seconds.json"))
 
+    @gate_suites("hooks")
+    def test_aws_deadline_keeps_a_type_check_without_a_start_out_of_jobs(self) -> None:
+        box_root = self.root / "box-gate"
+        box_root.mkdir()
+        now = 0.0
+
+        def compile_after_deadline(_repo: Path) -> None:
+            nonlocal now
+            now = 2.0
+
+        with (mock.patch.dict(os.environ, self.environment),
+              mock.patch.object(time, "monotonic", side_effect=lambda: now),
+              mock.patch.object(gate, "compile_bytecode", side_effect=compile_after_deadline),
+              mock.patch.object(gate, "typecheck_python", return_value=Path(sys.executable)),
+              contextlib.redirect_stdout(io.StringIO())):
+            run = gate.run_suites(self.checkout, type_dirs=("scripts",), machine=gate.WholeMachine(),
+                                  suite_location=gate.GateBoxParent(box_root), time_limit=gate_record.GateTimeLimit(1))
+        self.assertFalse(run.passed)
+        self.assertEqual(run.jobs, ())
+        self.assertEqual(run.executions, ())
+        self.assertEqual(run.test_module_paths(), ("scripts/hooks/test_first.py",))
+
     @gate_suites("hooks", "notify")
     def test_full_gate_runs_the_changed_module_and_reuses_the_other_pass(self) -> None:
         for runner in affected_modules.MODULE_RUNNER_FILES:
@@ -1411,6 +1433,7 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
             python_interpreter=module_run.LauncherIdentity("/bin/python", "b" * 64),
         )
         with mock.patch.dict(os.environ, self.environment):
+            pass_file = Path(self.environment["GATE_PASSED_DIR"], "passed-trees.jsonl")
             tree = affected_modules.ModuleInputTree.read(self.checkout, gate.head_test_tree(self.checkout).tree,
                                                          Path(self.environment["CONF_DIR"]))
             assert isinstance(tree, affected_modules.ModuleInputTree)
@@ -1428,7 +1451,7 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
 
             proof = previous_passes(profile)
             with (mock.patch.object(gate, "gate_module_tool_profile", return_value=profile),
-                  mock.patch.object(gate, "recorded_module_passes", return_value=proof),
+                  mock.patch.object(gate, "recorded_module_passes", return_value=proof) as recorded_passes,
                   contextlib.redirect_stdout(io.StringIO()) as output):
                 limit = gate_record.NoGateTimeLimit("fixture")
                 all_reused = gate.run_suites(self.checkout, type_dirs=("scripts",), full=True, time_limit=limit)
@@ -1438,6 +1461,7 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
                 self.assertEqual([job.kind for job in all_reused.executions], [gate.GateJobKind.TYPE_CHECK])
                 self.assertEqual(self.module_events(), [])
                 self.assertEqual(self.gate_run_records()[-1].get("reused_modules"), [entry.module.row() for entry in proof])
+                self.assertEqual(pass_file.read_text() if pass_file.exists() else "", "")
 
                 changed = self.checkout / paths[0]
                 self.write(changed, changed.read_text() + "\n# Change the module input.\n")
@@ -1449,6 +1473,19 @@ patch.object(gate, "shared_cpu_pool", side_effect=AssertionError("child requeste
                 self.assertEqual(mixed.reused_modules, (proof[1].module,))
                 self.assertIn("Gate module: hooks/test_first.py run", output.getvalue())
                 self.assertIn("Gate module: notify/test_first.py reused from prior-run", output.getvalue())
+                self.assertEqual(pass_file.read_text() if pass_file.exists() else "", "")
+
+                marker = Path(self.environment["GATE_STATE_DIR"], "full-required")
+                self.write(marker, '{"tree": "fixture", "at": "yesterday"}\n')
+                recorded_passes.reset_mock()
+                required = gate.run_suites(self.checkout, time_limit=limit)
+                self.assertTrue(required.passed, output.getvalue())
+                self.assertEqual(required.reused_modules, ())
+                self.assertCountEqual([job.name for job in required.executions],
+                                      ["hooks/test_first.py", "notify/test_first.py"])
+                recorded_passes.assert_not_called()
+                self.assertFalse(marker.exists())
+                self.assertEqual(json.loads(pass_file.read_text())["kind"], "full")
 
             box_root = self.root / "box-gate"
             box_root.mkdir()
