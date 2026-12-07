@@ -89,7 +89,7 @@ class NightlyCopySweepTests(unittest.TestCase):
                     self.assertEqual(gate.main(arguments), expected_status)
                     if expected_status == 0:
                         take.assert_called_once_with(expected_unit, Path(checkout).resolve(),
-                            copies.CommittedSource("fixture-commit"), step="test-nightly")
+                            copies.CommittedSource("fixture-commit"), step="test-nightly", hold_command=True)
                     else:
                         git.assert_not_called()
                         take.assert_not_called()
