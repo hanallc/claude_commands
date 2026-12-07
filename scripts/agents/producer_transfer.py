@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import os
+from contextlib import ExitStack
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
 from scripts.accounts import accounts
-from scripts.agents import member_account, pane_record, remote, restart, shutdown_record, stop_resume
+from scripts.agents import member_account, pane_record, remote, restart, set_model, shutdown_record, stop_resume
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import models_registry
 from scripts.production import staff
@@ -31,6 +33,7 @@ def _require_take(record: staff.StaffSnapshot, row: staff.StaffRow, caller: str)
     if machine != remote.local_machine():
         raise ValueError(f"{row.name} runs on {machine}; run the transfer there")
 
+
 def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
           entry: pane_launch.CurrentLaunch, native: staff.StaffId, home: staff.SessionHome,
           folder: staff.PresentWorktree) -> staff.StaffRow:
@@ -44,11 +47,24 @@ def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
         raise ValueError("this conversation has no herdr pane")
     kind = pane_launch.saved_kind(entry)
     account = member_account.resume_account(kind, row)
-    if isinstance(account, accounts.NamedAccount) and account.dir.resolve() != home.path.resolve():
+    configuration = models_registry.launch_snapshot() if is_test_role(row.name) else None
+    bound_profile = configuration is not None and models_registry.producer_profile_is_bound(row.name, configuration)
+    selected_home = account.dir if isinstance(account, accounts.NamedAccount) else account.home
+    if ((isinstance(account, accounts.NamedAccount) or bound_profile)
+            and selected_home.resolve() != home.path.resolve()):
         raise ValueError(f"{name} runs on {account.label}; first run: agents move {native} {account.label}")
-    settings = models_registry.producer_launch_settings()
+    settings = (models_registry.producer_launch_settings(name=row.name, configuration=configuration)
+                if configuration is not None else models_registry.producer_launch_settings())
     if settings.kind != kind:
         raise ValueError(f"producers use {settings.kind}; this conversation uses {kind}")
+    if bound_profile and configuration is not None:
+        observed = client.foreground_launch(entry["pane_id"], kind)
+        if (observed.pid != entry.get("pid") or observed.process.started != entry.get("proc_start")
+                or observed.process.current_identity != native):
+            raise ValueError(f"{name}: the native process changed before transfer")
+        set_model.verify_live_pane_profile(client, entry["pane_id"], native, settings)
+        if models_registry.current_launch_snapshot().revision != configuration.revision:
+            raise ValueError(f"{name}: the producer profile revision changed before transfer")
     expected_owner = None
     producer_start: staff.NativeOwnerStart | Literal["probe"] = "probe"
     if is_test_role(row.name) and isinstance(row.ownership, staff.RecordedOwnership):
@@ -67,11 +83,18 @@ def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
                                   producer_start=producer_start, expected_owner=expected_owner)
     entry["name"] = name
     # The pane record is a producer publication after the staff write: the row names this conversation.
-    with pane_launch.producer_launch_request(pane_launch.ProducerLaunchRequest(row.id, native, kind, folder.path, home.path)):
+    request = pane_launch.ProducerLaunchRequest(row.id, native, kind, folder.path, home.path)
+    with ExitStack() as publication:
+        if bound_profile and configuration is not None:
+            request = replace(pane_record.producer_launch_request(row, native, folder.path, home.path, settings, configuration),
+                              live_transfer=True)
+            publication.enter_context(pane_launch.producer_publication_configuration(configuration))
+        publication.enter_context(pane_launch.producer_launch_request(request))
         pane_record.write(client.session, entry)
         row = pane_launch.staff_admitted(row)
     binding = pane_record.read(client.session).get(entry["pane_id"])
-    if binding is None or binding.get("staff_id") != row.id or not binding.get("producer_binding", False):
+    if (binding is None or binding.get("staff_id") != row.id or not binding.get("producer_binding", False)
+            or (bound_profile and binding.get("profile_revision") != request.revision)):
         raise ValueError(f"{name}: the pane publication is unproved; run the transfer again")
     # The tab takes the producer name and the saved position of the producer's old tab.
     _ = client.retitle_row(str(row.id))
