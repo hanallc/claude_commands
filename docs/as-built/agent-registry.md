@@ -378,7 +378,19 @@ The output names preserved pinned functions and marks inactive rows.
 Invalid argument counts print usage and return 1.
 `commands/default_models.md` relays the script output and renders resolved rows as a table.
 
-`agents set-model ROLE MODEL [EFFORT]` saves a role default and checks the role's live sessions on both hosts.
+`agents set-model ROLE MODEL [EFFORT]` saves a role default.
+In the `[roles]` format, the command writes a `family:model:effort` value under the role key.
+For example, `agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh`.
+With plain `astra-designer` and `astra-reviewer` commands, it also updates live sessions for that role.
+The command reports each session that it cannot update.
+
+`--dry-run` prints a preview without changes.
+Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
+`--request-id` identifies the request.
+Use the same request ID with `--preview-id` to submit or retry a model change.
+Use `agents move` for an account change.
+
+The command checks the role's live sessions on both hosts when it applies a live update.
 It sends model and effort commands during a turn or while idle.
 The command never clears composer text.
 It reports each session with unsent text by name so Nate can repair it.
