@@ -27,6 +27,35 @@ class JudgmentCellsTests(LedgerTestCase):
         with self.ledger() as reopened:
             self.assertEqual(actual, self.coverage(reopened))
 
+    def test_tip_reads_migration_adds_a_missing_column_and_keeps_an_existing_column(self) -> None:
+        rule = self.rule("read")
+        self.set_tip(self.initial_tip)
+        self.record(rule, self.sources[0], self.initial_tip)
+        with self.ledger() as ledger:
+            _ = self.coverage(ledger)
+            database = ledger.database
+        for has_column in (False, True):
+            with self.subTest(has_column=has_column):
+                copy = self.root / f"refill-migration-{has_column}.sqlite"
+                with closing(sqlite3.connect(database)) as source, closing(sqlite3.connect(copy)) as target, target:
+                    source.backup(target)
+                    query = "SELECT tip_reads FROM refill_cells ORDER BY consumer_key"
+                    reads = cast(list[tuple[str]], target.execute(query).fetchall())
+                    witnesses = target.execute("SELECT * FROM refill_cell_ancestors").fetchall()
+                    self.assertTrue(any(value for (value,) in reads))
+                    self.assertTrue(witnesses)
+                    _ = target.execute("UPDATE schema_version SET version=53")
+                    if not has_column:
+                        _ = target.execute("ALTER TABLE refill_cells DROP COLUMN tip_reads")
+                        _ = target.execute("DROP TABLE refill_cell_ancestors")
+                with style_ledger.Ledger(self.repo, copy):
+                    pass
+                with closing(sqlite3.connect(copy)) as target:
+                    self.assertEqual(target.execute("SELECT version FROM schema_version").fetchone(), (54,))
+                    self.assertEqual(target.execute(query).fetchall(), reads if has_column else [("",)] * len(reads))
+                    self.assertEqual(target.execute("SELECT * FROM refill_cell_ancestors").fetchall(),
+                                     witnesses if has_column else [])
+
     def test_cell_states_match_after_source_and_membership_changes(self) -> None:
         read = self.rule("read")
         modules = self.rule("modules", "tier: C\nfamily: modules\ninput_scope: crate\n")

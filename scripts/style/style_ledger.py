@@ -2664,6 +2664,8 @@ def _ledger_revision_triggers(tables: Iterable[str]) -> str:
         for table in tables for event in ("INSERT", "UPDATE", "DELETE"))
 
 
+ADD_CELL_TIP_READS = "ALTER TABLE refill_cells ADD COLUMN tip_reads TEXT NOT NULL DEFAULT '';"
+
 MIGRATIONS = {
     1: """
         CREATE TABLE judgments (
@@ -3055,9 +3057,8 @@ MIGRATIONS = {
         DELETE FROM refill_findings;
         CREATE INDEX IF NOT EXISTS refill_finding_result ON refill_findings(result);
     """,
-    54: """
-        ALTER TABLE refill_cells ADD COLUMN tip_reads TEXT NOT NULL DEFAULT '';
-        CREATE TABLE refill_cell_ancestors (
+    54: ADD_CELL_TIP_READS + """
+        CREATE TABLE IF NOT EXISTS refill_cell_ancestors (
             object_store TEXT NOT NULL, judgment_commit TEXT NOT NULL, witness TEXT NOT NULL,
             PRIMARY KEY(object_store,judgment_commit)
         );
@@ -3359,7 +3360,9 @@ class Ledger:
                     for fragment in migration.split(";"):
                         statement += fragment + ";"
                         if sqlite3.complete_statement(statement):
-                            if statement.strip("; \n"):
+                            existing_tip_reads = statement.strip() == ADD_CELL_TIP_READS and self._connection.execute(
+                                "SELECT 1 FROM pragma_table_info('refill_cells') WHERE name='tip_reads'").fetchone() is not None
+                            if statement.strip("; \n") and not existing_tip_reads:
                                 _ = self._connection.execute(statement)
                             statement = ""
                     _ = self._connection.execute("DELETE FROM schema_version")
