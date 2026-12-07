@@ -48,6 +48,12 @@ from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file
 
 
+def _recorded_identities(record: Path) -> dict[str, list[int | str]]:
+    """Read the root record without the boot identity that a tmpfs root adds."""
+    fields = cast(dict[str, list[int | str]], json.loads(record.read_text()))
+    return {key: value[:2] for key, value in fields.items()}
+
+
 def _release_folder(path: Path) -> None:
     release = cast(Callable[[Path], None], getattr(folders, "_release_build_folder"))
     release(path)
@@ -331,9 +337,7 @@ class FolderFormTests(unittest.TestCase):
                             self.fail("the first caller holds the publication name")
         record, = (home / ".local/state/build-publication").glob("*/roots.json")
         info = root.stat()
-        # A tmpfs root record also names its boot.
-        fields = cast(dict[str, list[int | str]], json.loads(record.read_text()))
-        self.assertEqual({key: value[:2] for key, value in fields.items()}, {str(root): [info.st_dev, info.st_ino]})
+        self.assertEqual(_recorded_identities(record), {str(root): [info.st_dev, info.st_ino]})
 
     def test_private_config_with_live_build_root_uses_account_publication_state(self) -> None:
         home = self.root / "account-home"
@@ -491,7 +495,7 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             self.assertFalse(restored.exists())
             with folders.hold_publication_names(names):
                 info = output.stat()
-                self.assertEqual(json.loads(restored.read_text()), {str(output): [info.st_dev, info.st_ino]})
+                self.assertEqual(_recorded_identities(restored), {str(output): [info.st_dev, info.st_ino]})
                 self.assertEqual(folders.publication_removal_use(names), "")
 
     def test_gate_restore_excludes_saved_publication_state(self) -> None:
@@ -527,7 +531,7 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             with folders.hold_publication_names(names):
                 record, = publication.glob("*/*/roots.json")
                 info = output.stat()
-                self.assertEqual(json.loads(record.read_text()), {str(output): [info.st_dev, info.st_ino]})
+                self.assertEqual(_recorded_identities(record), {str(output): [info.st_dev, info.st_ino]})
                 self.assertEqual(folders.publication_removal_use(names), "")
 
     def test_gate_child_without_run_markers_shares_the_fixture_publication_state(self) -> None:
@@ -601,9 +605,7 @@ for root in (fixture / 'mounted', fixture / 'mounted' / 'output'):
             with folders.hold_publication_names(names):
                 record = state((root,)) / "roots.json"
                 info = root.stat()
-                # A tmpfs root record also names its boot.
-                fields = cast(dict[str, list[int | str]], json.loads(record.read_text()))
-                self.assertEqual({key: value[:2] for key, value in fields.items()}, {str(root): [info.st_dev, info.st_ino]})
+                self.assertEqual(_recorded_identities(record), {str(root): [info.st_dev, info.st_ino]})
 
     def test_a_gate_box_keeps_its_host_record_in_the_box_home(self) -> None:
         box_home = self.root / "box-home"
