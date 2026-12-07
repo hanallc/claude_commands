@@ -190,16 +190,7 @@
       "Read(~/.cargo/credentials.toml)",
       "Read(~/.config/pushover/env)",
       "Read(~/.claude*/.credentials.json)",
-      "Read(~/.codex*/auth.json)",
-      "Write(~/.local/state/prompt-ledger/**)",
-      "Edit(~/.local/state/prompt-ledger/**)",
-      "Write(~/.claude*/projects/**/*.jsonl)",
-      "Edit(~/.claude*/projects/**/*.jsonl)",
-      "Bash(herdr pane send-text*)",
-      "Bash(herdr pane send-keys*)",
-      "Bash(* herdr pane send-text*)",
-      "Bash(* herdr pane send-keys*)",
-      "Bash(gh api *actions/variables*)"
+      "Read(~/.codex*/auth.json)"
     ],
     "ask": [
       "Bash(gh gist *)",

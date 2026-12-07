@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Literal, cast
 from scripts.alerts import switch
 from scripts.buildlog import store
 from scripts.lib.display_text import display_field
-from scripts.production import hold_words
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
@@ -301,7 +300,6 @@ class IdleReservation:
     detail: str
     delivery: mac_test.MessageDelivery
     claims: tuple[mac_test.HeldClaim, ...] = ()
-    words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
 
 
 IdleMac = FreeMac | IdleReservation
@@ -387,7 +385,7 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
             return MacUnreachable(until)
         if failed_at is None:
             if not isinstance(block, mac_test.NoMacBlock):
-                return IdleReservation("blocked", block.holder, block.reason, block.delivery, live, words=block.words)
+                return IdleReservation("blocked", block.holder, block.reason, block.delivery, live)
             if live:
                 claim = live[0].record
                 holder = claim.get("holder_session", "")
@@ -405,7 +403,7 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
 
 
 def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
-    """Compare the saved state, cause, and block words with the live Mac state.
+    """Compare the saved state and cause with the live Mac state.
 
     The saved reading can be one sample old. In that time a block can end or a claim can start work.
     The live read uses only local files and never contacts the Mac.
@@ -420,9 +418,7 @@ def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
     if saved["state"] == "unreachable":
         return isinstance(live, MacUnreachable)
     if saved["cause"] in ("blocked", "claim_idle"):
-        if not isinstance(live, IdleReservation) or live.cause != saved["cause"]:
-            return False
-        return live.cause != "blocked" or live.words == hold_words.read_words(saved)
+        return isinstance(live, IdleReservation) and live.cause == saved["cause"]
     return isinstance(live, FreeMac)
 
 
@@ -588,8 +584,6 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                 write_record(idle_file, {"since": since})
             else:
                 saved["cause"], saved["detail"] = reading.cause, reading.detail
-                if isinstance(reading.words, hold_words.HoldWords):
-                    saved["words"] = hold_words.words_record(reading.words)
                 owner = {"holder": reading.holder,
                          "session": reading.delivery.name if isinstance(reading.delivery, mac_test.RecordedSession) else None}
                 if kept is not None and kept["cause"] == reading.cause and idle.get("owner") == owner:

@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 from scripts.buildlog import store
 from scripts.lib import conf
 from scripts.lib.display_text import display_field
-from scripts.production import hold_words
 
 if TYPE_CHECKING:
     from zoneinfo import ZoneInfo
@@ -77,7 +76,6 @@ class SavedAlert(TypedDict):
     kept_claims: NotRequired[int]
     mirror_busy: NotRequired[SavedMirrorBusy]
     since_first_failure: NotRequired[Literal[True]]
-    words: NotRequired[hold_words.HoldWordsRecord]
 
 
 @dataclass(frozen=True)
@@ -130,10 +128,6 @@ def read_alert(path: Path) -> SavedAlert | NoSavedAlert | UnreadableAlert:
             return UnreadableAlert("invalid mirror_busy")
     if type(row.get("messaged")) is not bool:
         return UnreadableAlert("invalid messaged")
-    try:
-        _ = hold_words.read_words(row)
-    except ValueError as error:
-        return UnreadableAlert(str(error))
     if row.get("since_first_failure") is not True:
         _ = row.pop("since_first_failure", None)
     return cast(SavedAlert, cast(object, row))
@@ -218,9 +212,8 @@ def _state_line(saved: SavedAlert, now: float, zone: ZoneInfo, block: BlockText,
     holder, detail = display_field(saved["holder"]), display_field(saved["detail"])
     suffix = f"; {query_reason}" if query_reason else ""
     if saved["cause"] == "blocked":
-        words = hold_words.words_line(hold_words.read_words(saved))
         return (f"MAC BLOCKED by {holder} since {clock_text(saved['since'], zone)} ({detail}): {waiting_steps_text(waiting)} "
-                + f"for the Mac, idle {int(elapsed // 60)} min; /build:mac unblock clears it{suffix}. | {words}")
+                f"for the Mac, idle {int(elapsed // 60)} min; /build:mac unblock clears it{suffix}.")
     if saved["cause"] == "claim_idle":
         cause = f"Claim of {holder} ({detail}) runs no build or test on the Mac"
     elif saved["cause"] == "disk":

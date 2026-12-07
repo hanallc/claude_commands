@@ -15,8 +15,6 @@ from string import Formatter
 from types import UnionType
 from typing import TYPE_CHECKING, Callable, Literal, NewType, NotRequired, TypeGuard, cast, get_args, get_origin, get_type_hints, is_typeddict, override
 
-from scripts.production import hold_words
-
 if TYPE_CHECKING:
     from scripts.message.unit_labels import UnitLabels
     from scripts.production.staff import StaffId, StaffSnapshot
@@ -150,8 +148,6 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             record = {**record, "cap": pinned_client_cap(record)}
         elif not writing and schema.__name__ == "QueueInputs":
             record = recover_slot_callers(record)
-        elif writing and schema.__name__ == "HomeHeld" and record["words"] == {"kind": "WordsNotRecorded"}:
-            del record["words"]
         elif schema.__name__ == "BetweenStepsSlot":
             if writing:
                 lifetime = cast(dict[str, object], record.pop("lifetime"))
@@ -508,8 +504,6 @@ def snapshot_value(value: object) -> object:
             result = str(item)
         elif isinstance(item, Enum) and _mac_outage_enum(kind):
             result = item.name
-        elif isinstance(item, hold_words.HoldWords):
-            result = hold_words.words_record(item)
         # The same test as is_dataclass on an instance, with no call.
         elif hasattr(kind, "__dataclass_fields__"):
             result = legacy_wait_shape(kind, legacy_pressure_shape(wire_record(kind,
@@ -583,8 +577,6 @@ def parse_snapshot_value(value: object, schema: object) -> object:
         return None
     if schema is Path:
         return Path(cast(str, parse_snapshot_value(value, str)))
-    if schema is hold_words.HoldWords:
-        return hold_words.read_words({"words": value})
     if _mac_outage_enum(schema):
         if not isinstance(value, str) or value not in schema.__members__:
             raise ValueError("invalid Mac outage evidence")
