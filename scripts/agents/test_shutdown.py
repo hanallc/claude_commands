@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import select
 import shlex
 import signal
 import subprocess
@@ -25,14 +26,13 @@ from scripts.agents import (
 from scripts.herdr import herdr, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.lib import atomic_file, conf, finished_output, git_exclude, waiting_rows
+from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, waiting_rows
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import roster, send as message_send, send_budget, sessions
 from scripts.production import (
     change_review, production_admission, production_doc, record_store, showrunners, staff, the_list, unit_move, worker,
 )
-from scripts.production.add_showrunner_test_support import write_guard_proof
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.production.test_production_doc import enrolled_document
 from scripts.whoami import quota_state
@@ -131,6 +131,50 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         self.assertTrue(self.git("branch", "--list", "integration"))
         self.assertTrue(self.git("ls-remote", "--heads", "origin", "integration"))
 
+    def test_retirement_git_keeps_the_checkout_prefix_after_its_parent_exits(self) -> None:
+        tools = self.root / "retirement-git-bin"
+        tools.mkdir()
+        ready = self.root / "git-ready"
+        resume = self.root / "git-resume"
+        for fifo in (ready, resume):
+            os.mkfifo(fifo)
+        git = tools / "git"
+        _ = git.write_text('#!/bin/sh\nprintf "ready\\n" > "$RETIRE_GIT_READY"\nread -r answer < "$RETIRE_GIT_RESUME"\n')
+        git.chmod(0o700)
+        settings = self.root / "production.conf"
+        _ = write_config_fixture(settings, "retire_command_timeout_seconds=15\n")
+        environment = {**self.environment, "PATH": str(tools) + os.pathsep + self.environment["PATH"],
+                       "RETIRE_GIT_READY": str(ready), "RETIRE_GIT_RESUME": str(resume)}
+        launch = """
+import sys
+from pathlib import Path
+from scripts.agents import shutdown
+from scripts.lib import build_folders, conf
+root, checkout, settings = map(Path, sys.argv[1:])
+name = build_folders.PublicationName(root, checkout)
+with build_folders.hold_publication_names((name,)):
+    shutdown.retirement_run(["git", "-C", str(root), "worktree", "remove", str(checkout)],
+                            settings=conf.read(settings))
+"""
+        command = [sys.executable, "-c", launch, str(self.root), str(self.integration), str(settings)]
+        with ExitStack() as scope:
+            ready_fd = os.open(ready, os.O_RDWR)
+            _ = scope.callback(os.close, ready_fd)
+            resume_fd = os.open(resume, os.O_RDWR)
+            _ = scope.callback(os.close, resume_fd)
+            with subprocess.Popen(command, env=environment) as parent:
+                try:
+                    self.assertTrue(select.select([ready_fd], [], [], 10)[0])
+                    self.assertEqual(os.read(ready_fd, 64), b"ready\n")
+                    parent.kill()
+                    _ = parent.wait(timeout=10)
+                    name = build_folders.PublicationName(self.root, self.integration)
+                    with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                            (name,), borrow=False):
+                        self.fail("the checkout prefix was free while Git could remove it")
+                finally:
+                    _ = os.write(resume_fd, b"continue\n")
+
     def test_retirement_moves_list_items_before_removal_and_keeps_them_on_retry(self) -> None:
         parent = self.owner
         worktree = self.root / "retiring"
@@ -227,9 +271,7 @@ class EnrolledProductionShutdownTests(StaffTestCase):
         excludes = self.repository / ".git/info/exclude"
         with excludes.open("a", encoding="utf-8") as output:
             _ = output.write(f"\n/{self.document.relative_to(self.repository).as_posix()}\n/docs/plans/fixture-log.md\n")
-        write_guard_proof(self.root, state, self.repository)
-        with (patch.object(showrunners, "SHOWRUNNER_STATE_DIR", state),
-              patch.object(production_doc, "GUARD_REPOSITORY", self.repository)):
+        with patch.object(showrunners, "SHOWRUNNER_STATE_DIR", state):
             production_admission.require_admission(production_doc.read_production(self.owner))
         tracked = production_doc.legacy_document_path(self.document)
         historical = self.repository / "former-proposals"

@@ -190,7 +190,7 @@ class ItemType(StrEnum):
 
 
 class NoItemType(Enum):
-    """Item 941: an item from before the type field shows no type until its producer picks one."""
+    """The record or title supplies no type."""
 
     ABSENT = "no type"
 
@@ -1173,9 +1173,15 @@ class ListItem:
 
     @property
     def repair_revision(self) -> RepairRevision | NoRepairRevision:
-        if not isinstance(self.report, ListReport) or self.state != ItemState.DELIVERED:
+        bug = item_type(self) is ItemType.BUG
+        if self.state is ItemState.CLOSED or (
+                not bug and (not isinstance(self.report, ListReport) or self.state is not ItemState.DELIVERED)):
             return NoRepairRevision.ABSENT
-        text = json.dumps((str(self.state_entered), self.next_step, self.owner, self.producer), ensure_ascii=False)
+        facts = (str(self.state_entered), self.next_step, self.owner, self.producer)
+        if bug:
+            schedule = self.schedule
+            facts = (*facts, self.state, "" if schedule is NoSchedule.UNSET else schedule_revision(schedule))
+        text = json.dumps(facts, ensure_ascii=False)
         return RepairRevision(hashlib.sha256(text.encode()).hexdigest())
 
     @property
@@ -2399,8 +2405,8 @@ def work_type(item: ListItem) -> bool:
     return isinstance(item.item_type, ItemType) and item.item_type is not ItemType.QUESTION
 
 
-def item_type(item: ListItem) -> ItemType | NoItemType:
-    """Read the one type of an item: the producer's pick, its report kind, or a question."""
+def _recorded_item_type(item: ListItem) -> ItemType | NoItemType:
+    """Read the type from the saved choice, report or native question."""
     if isinstance(item.item_type, ItemType):
         return item.item_type
     if isinstance(item.report, ListReport):
@@ -2408,6 +2414,15 @@ def item_type(item: ListItem) -> ItemType | NoItemType:
     if item.question_kind is not NoQuestionItem.ORDINARY:
         return ItemType.QUESTION
     return NoItemType.ABSENT
+
+
+def item_type(item: ListItem) -> ItemType | NoItemType:
+    """Recognize a legacy Bug title when the record supplies no type."""
+    kind = _recorded_item_type(item)
+    if (kind is NoItemType.ABSENT and item.keyless_question_kind is NoQuestionItem.ORDINARY
+            and title_type(item.title) is ItemType.BUG):
+        return ItemType.BUG
+    return kind
 
 
 def _is_question_type(item: ListItem) -> bool:
@@ -4033,7 +4048,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         item = _new_item(chosen, title, owner, keeper, source, changes, requested_by=requested_by,
                          new_item_draft_id=new_item_draft_id)
         # Item 753 (nate, 12-01): no new item is without a type. The title type word or the likely type fills it.
-        if isinstance(item_type(item), NoItemType):
+        if _recorded_item_type(item) is NoItemType.ABSENT:
             item = _new_item(chosen, title, owner, keeper, source, {**changes, "item_type": likely_type(title)},
                              requested_by=requested_by, new_item_draft_id=new_item_draft_id)
         marked = mark_edit.apply(item, item.state, changes)
@@ -5601,13 +5616,15 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         if isinstance(request, PageRequest):
             notice: PageFeedback | NoPageRequest = NoPageRequest.ABSENT
             if isinstance(page_action, PageItemNotice) and (
-                    entries or page_action.action == "park" and page_action.origin is PageNoticeOrigin.STUDIO):
+                    entries or page_action.action is ReportVerdict.NOT_FIXED
+                    or page_action.action == "park" and page_action.origin is PageNoticeOrigin.STUDIO):
                 notice = PageFeedback(page_action.request, page_action.words, action=page_action.action,
                                        form_words=request.form_words, parked_until=request.parked_until,
                                        recipient=page_action.recipient, origin=page_action.origin)
                 if page_action.action == ReportVerdict.NOT_FIXED:
-                    assert not isinstance(item.owner, UnassignedOwner)
-                    notice = replace(notice, recipient=item.producer, additional_recipient=item.owner)
+                    owner = item.owner
+                    additional = NoAdditionalRecipient.ABSENT if isinstance(owner, UnassignedOwner) else owner
+                    notice = replace(notice, recipient=item.producer, additional_recipient=additional)
             elif request.action == "read" and item.question_kind is not NoQuestionItem.ORDINARY:
                 if request.words:
                     recipient = (ListQuestionRouting(staff.snapshot()).item_followup_receiver(keeper, item).identity
@@ -5634,7 +5651,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 entries.append(ItemChange(moment, notice, PAGE_SOURCE))
             if action_words and not any(isinstance(entry.what, PageFeedback) and entry.what.carries_action_words
                                         for entry in entries):
-                entries.append(ItemChange(moment, _producer_words(item, request.request, item.producer, action_words),
+                entries.append(ItemChange(moment, _action_words_feedback(item, request.request, item.producer, action_words),
                                           PAGE_SOURCE))
         with (_assign_review_keys(store, identity, review_keys) if review_keys else nullcontext()):
             if not entries:
@@ -5675,37 +5692,52 @@ WORKS_CLOSING_WORDS = "Works"
 
 def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, words: str, *,
                  request: str, revision: RepairRevision | NoRepairRevision) -> ListItem:
-    """Save nate's verdict and the pending Not fixed message in one List write."""
+    """Save nate's verdict and any pending message in one List write."""
+    verdict_label = "Works" if verdict is ReportVerdict.WORKS else "Not fixed"
     if verdict is ReportVerdict.NOT_FIXED:
         words = words.strip(REPORT_WORD_WHITESPACE)
         if len(words) > 10000:
             raise RepairCheckRefused(request, "Use at most 10,000 characters for Not fixed.")
-    state = ItemState.CLOSED if verdict is ReportVerdict.WORKS else ItemState.WORKING
 
     def check(item: ListItem, moment: datetime) -> ListItem:
         if not isinstance(revision, RepairRevision) or revision != item.repair_revision:
             raise RepairCheckRefused(request, "The repair changed. Open the item and check it again.")
-        if verdict is ReportVerdict.NOT_FIXED and isinstance(item.owner, UnassignedOwner):
-            raise RepairCheckRefused(request, "Assign an owner before sending Not fixed.")
+        bug = item_type(item) is ItemType.BUG
+        if not bug and (words or verdict is ReportVerdict.NOT_FIXED) and isinstance(item.owner, UnassignedOwner):
+            raise RepairCheckRefused(request, f"Assign an owner before sending {verdict_label}.")
         if verdict is ReportVerdict.NOT_FIXED:
-            return replace(item, state=state, next_step="")
-        repaired = item.state_entered
-        facts = DeliveryFacts(item.next_step or item.title, "",
-                              f"nate pressed Works on {shown_time(moment, labeled=True)}")
-        live = repaired if isinstance(repaired, datetime) else moment
-        status = delivery_status(facts, f"Live since {shown_time(live, labeled=True)}")
-        return replace(item, state=state, closed=moment, closing_words=WORKS_CLOSING_WORDS, closed_by=PAGE_SOURCE, latest_status=status,
-                       next_step=NOTHING_OPEN, parked_until=NoTimestamp.UNSET)
+            if item.state is not ItemState.DELIVERED:
+                return item
+            return replace(item, state=ItemState.WORKING, next_step="")
+        status = item.latest_status
+        if item.state is ItemState.DELIVERED:
+            repaired = item.state_entered
+            facts = DeliveryFacts(item.next_step or item.title, "",
+                                  f"nate pressed Works on {shown_time(moment, labeled=True)}")
+            live = repaired if isinstance(repaired, datetime) else moment
+            status = delivery_status(facts, f"Live since {shown_time(live, labeled=True)}")
+        schedule = NoSchedule.UNSET if bug else item.schedule
+        if bug:
+            item = _archive_unanswered_questions(item, moment, PAGE_SOURCE)
+        return replace(item, state=ItemState.CLOSED, closed=moment, closing_words=WORKS_CLOSING_WORDS, closed_by=PAGE_SOURCE,
+                       latest_status=status, next_step=NOTHING_OPEN, parked_until=NoTimestamp.UNSET, schedule=schedule)
 
     def event(item: ListItem) -> FieldChange:
         if verdict is ReportVerdict.NOT_FIXED:
-            return FieldChange("Updated", {"state": state, "next_step": "", "eta": item.eta})
+            return FieldChange("Updated", {"state": item.state, "next_step": item.next_step, "eta": item.eta})
         return FieldChange("Closed", {"closing_words": item.closing_words, "latest_status": item.latest_status,
                                       "next_step": item.next_step})
 
+    def works_words(before: ListItem, _: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
+        if verdict is ReportVerdict.NOT_FIXED or not words:
+            return ()
+        recipient = before.producer if isinstance(before.owner, UnassignedOwner) else before.owner
+        notice = _action_words_feedback(before, request, recipient, words, label="Works")
+        return (ItemChange(moment, notice, PAGE_SOURCE),)
+
     action = (PageItemNotice(request, words, ReportVerdict.NOT_FIXED, origin=PageNoticeOrigin.STUDIO)
-              if verdict is ReportVerdict.NOT_FIXED else PageRequest(request, ReportVerdict.WORKS, ""))
-    result = _change(keeper, identity, check, event, PAGE_SOURCE, unread=False, page_action=action)
+              if verdict is ReportVerdict.NOT_FIXED else PageRequest(request, ReportVerdict.WORKS, words))
+    result = _change(keeper, identity, check, event, PAGE_SOURCE, unread=False, page_action=action, follow=works_words)
     return result.item
 
 
@@ -7581,7 +7613,8 @@ def start_eta_command(keeper: staff.StaffId, identity: str) -> str:
     """Give the ETA command that an owner can run from a staff session."""
     return f'{_LAUNCHER} start {identity} --keeper {shlex.quote(keeper)} --eta "<Mon D HH:MM ZONE>"'
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
-                           "owner", "related_to", "blocked_by", "evidence", "add_evidence", "needs_me_sentence",
+                           "owner", "producer", "related_to", "blocked_by", "evidence", "add_evidence",
+                           "needs_me_sentence",
                            "item_type", "description")
 _PRODUCER_SCHEDULE_FIELDS = ("start", "do", "repeat", "scope")
 _PRODUCER_MARK_OPTIONS = ("mark", "clear_mark")
@@ -8500,13 +8533,20 @@ def make_work_item(keeper: staff.StaffId, identity: str, kind: WorkItemKind, *, 
         _require_filed_close_before_conversion(keeper, item, question_source)
         tag = WORK_ITEM_TAGS.get(kind)
         tags = item.tags if tag is None or tag in item.tags else (*item.tags, tag)
+        typed = ItemType.BUG if kind is WorkItemKind.BUG else item.item_type
         return replace(item, title=work_item_title(item.title, kind), state=ItemState.WORKING,
+                       item_type=typed,
                        native_question=NoQuestionItem.ORDINARY, keyless_question_kind=NoQuestionItem.ORDINARY, tags=tags)
+
+    def event(item: ListItem) -> FieldChange:
+        fields: LogFields = {"title": item.title, "state": item.state}
+        if kind is WorkItemKind.BUG:
+            fields["item_type"] = ItemType.BUG
+        return FieldChange("Updated", fields)
 
     # The edit logs the tag change after this entry.
     with _lock_question_for_conversion(keeper, identity) as question_source:
-        return _change(keeper, identity, edit,
-                       lambda item: FieldChange("Updated", {"title": item.title, "state": item.state}), source,
+        return _change(keeper, identity, edit, event, source,
                        unread=False, question_move=QuestionMove.MAKE_WORK_ITEM).item
 
 
@@ -8588,6 +8628,13 @@ class ListCloseCaller:
     all_items: bool
 
 
+def _archive_unanswered_questions(item: ListItem, moment: datetime, source: str) -> ListItem:
+    answered = tuple(question for question in item.questions if question.answer is not None)
+    closed = tuple(ItemChange(moment, QuestionClosed(question), source)
+                   for question in item.questions if question.answer is None)
+    return replace(item, questions=answered, log=(*item.log, *closed))
+
+
 def _require_question_closer(item: ListItem, prompt: list_exchange.Exchange, caller: ListCloseCaller,
                              members: staff.StaffSnapshot,
                              *, producer_may_close: bool = False) -> None:
@@ -8618,12 +8665,9 @@ def _closed_item(item: ListItem, moment: datetime, words: str, source: str, sche
         if item.closing_words == words:
             return item
         raise ListError("the item is already Closed with different closing words")
-    answered = tuple(question for question in item.questions if question.answer is not None)
-    closed_questions = tuple(ItemChange(moment, QuestionClosed(question), source)
-                             for question in item.questions if question.answer is None)
+    item = _archive_unanswered_questions(item, moment, source)
     return replace(item, state=ItemState.CLOSED, closed=moment, closing_words=words, closed_by=source,
-                   parked_until=NoTimestamp.UNSET, questions=answered, log=(*item.log, *closed_questions),
-                   schedule=schedule)
+                   parked_until=NoTimestamp.UNSET, schedule=schedule)
 
 
 type QuestionCloseOnFiling = update_registration.ListQuestionWithdrawal | update_registration.NoListQuestionWithdrawal
@@ -9900,9 +9944,10 @@ def unpark_no_change_reason(item: ListItem, request: str) -> UnparkNoChangeReaso
     raise ListError("the List item has no Unpark receipt for this request")
 
 
-def _producer_words(item: ListItem, request: str, producer: staff.StaffId, words: str) -> PageFeedback:
-    message = new_item_dialog.append_feedback(f"Studio: feedback for item {item.number}.", words)
-    return PageFeedback(request + "-words", message, action="action-words", recipient=producer, form_words=words)
+def _action_words_feedback(item: ListItem, request: str, recipient: staff.StaffId, words: str, *,
+                           label: str = "feedback") -> PageFeedback:
+    message = new_item_dialog.append_feedback(f"Studio: {label} for item {item.number}.", words)
+    return PageFeedback(request + "-words", message, action="action-words", recipient=recipient, form_words=words)
 
 
 def action_words_notice(item: ListItem, request: str) -> PageFeedback | NoPageRequest:
@@ -9939,7 +9984,7 @@ def _prepare_priority_words(store: record_store.NumberedRecords, item: ListItem,
                             request: str, words: str) -> tuple[ListItem, PageFeedback]:
     from scripts.review_links import change_page
 
-    notice = _producer_words(item, request, item.producer, words)
+    notice = _action_words_feedback(item, request, item.producer, words)
     key = staff.PriorityRequestKey(change_page.review_delivery_key(store.path(item.id), item.id, notice.request))
     prepared = replace(notice, priority=PriorityWordsRequest(PriorityWordsSave.PREPARED, key))
     return _publish_priority_words(store, item, prepared, NoPageRequest.ABSENT), prepared
@@ -10616,7 +10661,7 @@ def type_move(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: boo
     moves: list[tuple[ListItem, ItemType]] = []
     for identity in _item_identities(_store(keeper)):
         item = load(keeper, identity)
-        if isinstance(item_type(item), NoItemType):
+        if _recorded_item_type(item) is NoItemType.ABSENT:
             moves.append((item, likely_type(item.title)))
     for item, kind in moves if write else ():
         def pick(current: ListItem, _moment: datetime, kind: ItemType = kind) -> ListItem:
@@ -11737,7 +11782,7 @@ def main(argv: list[str] | None = None) -> int:
                               schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED,
                               state_rules=StateRules.MODEL, mark_edit=mark_edit, members=record)
             _send_unpause_notice(keeper, changed)
-            if assigned_to is not AllItems.INCLUDED or isinstance(changed, UnchangedEdit):
+            if isinstance(changed, UnchangedEdit):
                 return 0
             return notify_producer_assignment(changed.item, changed.before.producer, keeper, caller=caller.id)
         if name == "deliver":

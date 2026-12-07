@@ -1,7 +1,7 @@
 """Real-Git acceptance tests for the standing gate checkout contract."""
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 import io
@@ -80,6 +80,20 @@ class ImportTests(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class GateCommandEnvironmentTests(unittest.TestCase):
+    def test_command_assignments_keep_the_supervisor_socket_and_run(self) -> None:
+        prefix = ["env", "ADMISSION_SOCKET=/tmp/other.sock", "BUILDLOG_RUN=other", "BUILDLOG_PLACEMENT_FILE=other",
+                  "BUILDLOG_GATE_TARGETS=natedev", "FIXTURE=value"]
+        self.assertEqual(copies.gate_assignments(prefix), {"BUILDLOG_GATE_TARGETS": "natedev", "FIXTURE": "value"})
+
+    def test_command_home_selects_its_default_configuration(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            home = checkout / "home"
+            with copies.gate_target_environment({"HOME": str(home)}, checkout):
+                self.assertEqual(os.environ["CONF_DIR"], str(home / ".claude/config"))
 
 
 class DetachRunTests(unittest.TestCase):
@@ -999,10 +1013,12 @@ class RunCopyTests(unittest.TestCase):
                     targets.append(gate_targets.names)
                     yield copies.AdmittedCommandCopy(tree, admitted)
 
+                override = "BUILDLOG_GATE_TARGETS=" + ",".join(requested)
                 with (mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                      mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(requested, ())),
+                      mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "aws"}),
                       mock.patch.object(copies, "_command_copy", side_effect=command_copy)):
-                    result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--", *command])
+                    result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD",
+                                          "env", override, "--", *command])
                 if placed is None:
                     self.assertEqual(targets, [])
                     self.assertIn("A gate outside the copy requires natedev or mac-linux", errors.getvalue())
@@ -1148,6 +1164,100 @@ class LeaseMaker:
 
 
 class RemoteMirrorLeaseTests(unittest.TestCase):
+    def test_fixed_receiver_passes_a_hold_that_survives_its_parent(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        scratch_root = root / "scratch"
+        mirror = scratch_root / "repo"
+        mirror.mkdir(parents=True)
+        args = copies.CopyArguments(owner="alpha", repository="repo", session="new")
+        name = build_folders.PublicationName(scratch_root, mirror)
+        inherited: list[int] = []
+        receiver = cast(Callable[..., int], getattr(copies, "_receive_mirror"))
+
+        def transfer(command: list[str], descriptors: tuple[int, ...], environment: dict[str, str]) -> int:
+            self.assertEqual(command[0], sys.executable)
+            self.assertTrue(environment[floor_claims.MIRROR_LEASE_FDS])
+            checkout = int(command[4])
+            for descriptor in descriptors:
+                if descriptor != checkout:
+                    inherited.append(os.dup(descriptor))
+            return 0
+
+        with mock.patch.dict(os.environ, {"TMPDIR": str(root), copy_record.ROOT_ENV: str(scratch_root)}):
+            try:
+                with (mock.patch.object(build_folders, "is_fixed_build_folder", return_value=True),
+                      mock.patch.object(copies, "run_mirror_receiver", side_effect=transfer)):
+                    self.assertEqual(receiver(mirror, args, ["rsync", "--server", ".", str(mirror)]), 0)
+                with (self.assertRaises(build_folders.PublicationNameHeld),
+                      build_folders.hold_publication_names((name,), borrow=False)):
+                    self.fail("the transfer retained no prefix descriptor")
+            finally:
+                for descriptor in inherited:
+                    os.close(descriptor)
+            with build_folders.hold_publication_names((name,)):
+                self.assertTrue(mirror.is_dir())
+
+    def test_receiver_releases_lower_locks_before_retrying_the_recovery_group(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        scratch_root = root / "scratch"
+        mirror = scratch_root / "repo"
+        mirror.mkdir(parents=True)
+        authority = floor_claims.removal_authority_path(mirror)
+        args = copies.CopyArguments(owner="alpha", repository="repo", session="new")
+        name = build_folders.PublicationName(scratch_root, mirror)
+        receiver = cast(Callable[..., int], getattr(copies, "_receive_mirror"))
+        events: list[str] = []
+
+        @contextmanager
+        def group(_path: Path, mode: build_folders.MacMirrorHold, **_: object) -> Generator[int]:
+            events.append(mode.name)
+            if mode is build_folders.MacMirrorHold.UPGRADE:
+                with build_folders.hold_publication_names((name,), borrow=False):
+                    self.assertEqual(events[-2:], ["SHARED", "UPGRADE"])
+            yield 0
+
+        @contextmanager
+        def legacy(*_args: object, **_kwargs: object) -> Generator[None]:
+            events.append("legacy")
+            _ = authority.write_text("{}\n")
+            try:
+                yield
+            finally:
+                events.append("release")
+
+        with (mock.patch.dict(os.environ, {"TMPDIR": str(root), copy_record.ROOT_ENV: str(scratch_root)}),
+              mock.patch.object(build_folders, "mac_mirror_hold", group),
+              mock.patch.object(copies, "local_mirror_lease", legacy),
+              mock.patch.object(build_folders, "is_fixed_build_folder", return_value=True),
+              mock.patch.object(copies, "run_mirror_receiver", return_value=0)):
+            self.assertEqual(receiver(mirror, args, ["true"]), 0)
+        self.assertEqual(events, ["SHARED", "legacy", "release", "SHARED", "UPGRADE", "legacy", "release"])
+
+    def test_mirror_removal_reserves_the_stage_before_the_legacy_lock(self) -> None:
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = temp / "scratch"
+        mirror = root / "repo"
+        mirror.mkdir(parents=True)
+        stage = root / ".removing-1-0123456789abcdef"
+        with (mock.patch.dict(os.environ, {"TMPDIR": str(temp), copy_record.ROOT_ENV: str(root)}),
+              mock.patch.object(build_folders, "removal_stage_path", return_value=stage),
+              mock.patch.object(copies, "_open_checked_mirror_lock") as legacy):
+            names = copies.mirror_publication_names(mirror, stage)
+            self.assertEqual(len(names), 1)
+            hold = build_folders.hold_publication_names
+
+            @contextmanager
+            def independent_hold(changes: Collection[build_folders.PublicationName], *,
+                                 extend: bool = False) -> Generator[build_folders.PublicationHold]:
+                with hold(changes, extend=extend, borrow=False) as acquired:
+                    yield acquired
+
+            with (hold(names), mock.patch.object(build_folders, "hold_publication_names", independent_hold),
+                  self.assertRaises(build_folders.PublicationNameHeld)):
+                _ = copies.remove_leased_mirror(mirror, copies.CopyArguments(owner="alpha", repository="repo"))
+        legacy.assert_not_called()
+        self.assertTrue(mirror.is_dir())
+
     def test_receive_recreates_the_mirror_and_clears_intent_in_the_checked_parent(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         _ = fixture_live_build_root(self, root)
@@ -1371,6 +1481,144 @@ class StandingTests(unittest.TestCase):
     head: str = ""
     published: str = ""
     owner_id: str = ""
+
+    def test_copy_step_passes_its_checkout_hold_from_before_the_maker_lease(self) -> None:
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        maker = build_folders.build_folder_creation
+        launcher = build_folders.run_build_command
+        held: dict[Path, tuple[int, ...]] = {}
+        launched: list[Path] = []
+
+        def check_maker(path: Path, **options: object) -> AbstractContextManager[tuple[int, ...]]:
+            require_prefix_before_legacy(path)
+            held[path] = build_folders.held_publication_descriptors()
+            return maker(path, publish_lease=options.get("publish_lease", False) is True)
+
+        def check_launch(command: Sequence[str], *, path: Path, environment: Mapping[str, str],
+                         pass_fds: Sequence[int], publication: build_folders.PublicationHold) -> int:
+            require_prefix_before_legacy(path)
+            self.assertTrue(publication.descriptors)
+            self.assertTrue(set(publication.descriptors).issubset(held[path]))
+            launched.append(path)
+            return launcher(command, path=path, environment=environment, pass_fds=pass_fds,
+                            publication=publication)
+
+        args = copies.CopyArguments()
+        args.tree = self.git(self.source, "rev-parse", "HEAD^{tree}")
+        args.command = ["sh", "-c", "exit 0"]
+        with (mock.patch.object(build_folders, "build_folder_creation", check_maker),
+              mock.patch.object(build_folders, "run_build_command", check_launch)):
+            self.assertEqual(copies.run_copy_step(self.source, args), 0)
+        self.assertEqual(len(launched), 1)
+
+    def test_run_reserves_the_command_names_before_the_maker_lease(self) -> None:
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        snapshot_root = self.base / "scratch"
+        snapshot_root.mkdir(exist_ok=True)
+        explicit_target = self.base / "build/other/main"
+        maker = build_folders.build_folder_creation
+        held: dict[Path, tuple[int, ...]] = {}
+        launched: list[Path] = []
+        published: list[Path] = []
+
+        def check_maker(path: Path, **options: object) -> AbstractContextManager[tuple[int, ...]]:
+            if path.parent == snapshot_root or path.parent == self.gates:
+                require_prefix_before_legacy(path)
+                held[path] = build_folders.held_publication_descriptors()
+            return maker(path, publish_lease=options.get("publish_lease", False) is True)
+
+        def inspect_child(arguments: Sequence[str], *, cwd: Path, pass_fds: tuple[int, ...],
+                          env: dict[str, str], text: bool) -> object:
+            self.assertTrue(text)
+            paths = copies.command_write_paths(cwd, env)
+            if cwd.parent == self.gates:
+                self.assertEqual(arguments[-1], str(explicit_target))
+                with build_folders.independent_publications():
+                    with build_folders.hold_path_changes((explicit_target,)):
+                        pass
+            names = build_folders.path_change_names(paths)
+            with build_folders.independent_publications(), self.assertRaises(build_folders.PublicationNameHeld):
+                with build_folders.hold_publication_names((), shared=names):
+                    pass
+            allocated = cwd.parent if "COPIES_STEP_OUTPUT" in env else cwd
+            self.assertTrue(set(held[allocated]).intersection(pass_fds))
+            self.assertTrue(set(build_folders.command_publication_hold(paths).descriptors).issubset(pass_fds))
+            launched.append(allocated)
+            return object()
+
+        def wait(start: Callable[[], subprocess.Popen[str]]) -> int:
+            with mock.patch.object(subprocess, "Popen", side_effect=inspect_child):
+                _ = start()
+            return 0
+
+        def check_publish(tree: Path, *_values: object, **_options: object) -> None:
+            require_prefix_before_legacy(tree)
+            published.append(tree)
+
+        with (mock.patch.object(build_folders, "inherited_temporary_parent", return_value=snapshot_root),
+              mock.patch.object(build_folders, "build_folder_creation", check_maker),
+              mock.patch.object(copies, "wait_command_child", wait), mock.patch.object(copies, "publish_files", check_publish)):
+            args = copies.CopyArguments(repo=str(self.source))
+            policy = copies.CommittedSource(self.head)
+            self.assertEqual(copies.run_copy(args, ("true", "--target-dir", str(explicit_target)), policy, copies.NO_MERGE), 0)
+            args.publish = ["target/result"]
+            self.assertEqual(copies.run_copy(args, ("bash", "verify.sh", "check"), policy, copies.NO_MERGE), 0)
+        self.assertEqual(len(launched), 2)
+        self.assertEqual(published, [launched[0], launched[1] / "source"])
+
+    def test_scratch_recorder_clones_a_snapshot_with_an_inherited_hold(self) -> None:
+        scratch_root = self.base / "scratch"
+        scratch_root.mkdir(exist_ok=True)
+        with mock.patch.object(build_folders, "inherited_temporary_parent", return_value=scratch_root):
+            with copies.requested_source(self.source, copies.CommittedSource(self.head), copies.NO_MERGE,
+                                         command_use=build_folders.AllocateCommandFolder()) as snapshot:
+                command = [sys.executable, str(Path(copies.__file__).resolve()), "hold", "--scratch", "--repo",
+                           str(snapshot), "--tree", self.git(snapshot, "rev-parse", "HEAD^{tree}"), "--", "true"]
+                environment = {**os.environ, "COPIES_STEP_SOURCE": str(snapshot), "COPIES_STEP_POOL": str(self.source)}
+                result = copies.launch_command(command, cwd=snapshot, pass_fds=(), env=environment, text=True)
+                self.assertEqual(result.returncode, 0)
+
+    def test_copy_retries_its_own_busy_name_on_a_case_insensitive_volume(self) -> None:
+        _ = staff.rename(staff.StaffId(self.owner_id), "MixedCase")
+        first = self.gates.parent / "MixedCase" / "1"
+        with (mock.patch.object(build_folders, "publication_case_sensitive", return_value=False),
+              build_folders.independent_publications(), build_folders.hold_path_changes((first,)),
+              build_folders.independent_publications()):
+            with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+                self.assertEqual(tree, first.with_name("2"))
+
+    def test_run_reports_a_command_publication_refusal_without_a_traceback(self) -> None:
+        output = self.base / "output-link"
+        output.symlink_to(self.source, target_is_directory=True)
+        result = self.run_cli(command=("true", "--target-dir", str(output)))
+        self.assertEqual(result.returncode, copies.COPY_ERROR_STATUS, result.stderr)
+        self.assertEqual(result.stderr, f"copies: {output}: the Cargo output path uses a symbolic link\n")
+
+    def test_clone_holds_its_destination_before_the_build_use_lock(self) -> None:
+        root = copy_record.root()
+        root.mkdir(parents=True, exist_ok=True)
+        destination = root / "planned"
+        probe = build_folders.path_change_names((destination,))
+        self.assertEqual(len(probe), 1)
+        real_use = cast(Callable[..., AbstractContextManager[None]], getattr(copies, "_build_folder_use"))
+        observed: list[Path] = []
+
+        @contextmanager
+        def checked_use(*paths: Path) -> Generator[None]:
+            self.assertEqual(paths[-1], destination)
+            with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                    probe, borrow=False):
+                self.fail("the destination was available")
+            observed.append(destination)
+            with real_use(*paths):
+                yield
+
+        with (mock.patch.object(scratch, "target", return_value=destination),
+              mock.patch.object(copies, "_build_folder_use", checked_use)):
+            self.assertEqual(copies.clone(self.source, "gate:publication"), destination)
+        self.assertEqual(observed, [destination])
 
     @classmethod
     @override

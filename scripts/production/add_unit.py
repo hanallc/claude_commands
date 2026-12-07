@@ -1262,6 +1262,12 @@ def admission_names(request: UnitLaunchConfiguration, record: staff.StaffSnapsho
             raise
         return build_folders.checkout_publication_names(request.worktree)
     output = worktrees.unit_checkout_output(request.worktree, word, request.unit_id)
+    if not preflight:
+        try:
+            repo = worktrees.main_checkout(request.production.checkout)
+            worktrees.check_output_repository(repo, output, root=build_folders.build_root())
+        except worktrees.UnknownRepoWord as error:
+            raise Refusal(str(error)) from error
     member = checked_unit_member(request.production, request.unit_id, record,
                                  identity=(session_staff.LiveSession(request.session.session_id)
                                            if isinstance(request.session, ResumedSession) else session_staff.NO_SESSION))

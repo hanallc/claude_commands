@@ -33,8 +33,7 @@ from scripts.accounts.accounts import NamedAccount
 from scripts.herdr import herdr
 from scripts.production import change_review, production_doc, staff
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.add_showrunner_test_support import write_guard_proof
-from scripts.production.production_names import GUARD_READY_FILE, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
+from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.lib import conf_fixture
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
@@ -71,8 +70,7 @@ elif name == "launch.py":
                   if "--doc" in arguments else read_production(production_name))
     doc = production.doc
     if "--doc" in arguments and os.environ.get("TEST_REQUIRE_ADMISSION"):
-        from scripts.production import production_admission, production_doc
-        production_doc.GUARD_REPOSITORY = Path.cwd()
+        from scripts.production import production_admission
         production_admission.require_new_document(production)
     if os.environ.get("TEST_BOOTSTRAP_AT_LAUNCH"):
         Path(os.environ["TEST_BOOTSTRAP_AT_LAUNCH"]).write_text(json.dumps({
@@ -108,10 +106,8 @@ import sys
 from pathlib import Path
 from unittest import mock
 
-from scripts.production import production_doc
 from scripts.style import add_style
 
-production_doc.GUARD_REPOSITORY = Path.cwd()
 real_run_script = add_style._run_script
 def run_script(script, *arguments):
     if script.name == "style_sync.py":
@@ -133,9 +129,7 @@ def run_stub_in_process(command: list[str], *, check: bool) -> subprocess.Comple
     """Run the fixture stub that `_run_script` names in this process, with its exit status."""
     assert not check and Path(command[1]).name in ("launch.py", "showrunners.py", "style_sync.py"), command
     status = 0
-    with mock.patch.object(sys, "argv", command[1:]), mock.patch.object(
-        production_doc, "GUARD_REPOSITORY", production_doc.GUARD_REPOSITORY,
-    ):
+    with mock.patch.object(sys, "argv", command[1:]):
         try:
             exec(STUB_CODE, {"__name__": "__main__"})
         except SystemExit as exit_status:
@@ -257,7 +251,6 @@ class AddStyleTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.env, clear=True)))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", rule_root))
         self.parent = self.parent_doc("parent")
-        write_guard_proof(self.root, Path(self.env["SHOWRUNNER_STATE_DIR"]), self.repo)
         self.checkout.parent.mkdir(parents=True)
         _ = self.git("worktree", "add", "-qb", self.style_branch, str(self.checkout), "main")
 
@@ -328,7 +321,6 @@ class AddStyleTests(unittest.TestCase):
             return run_stub_in_process(["py", str(add_style.LAUNCHER), *arguments], check=False).returncode
 
         with (
-            mock.patch.object(production_doc, "GUARD_REPOSITORY", self.repo),
             mock.patch.object(add_style, "LAUNCHER", Path(self.env["ADD_STYLE_LAUNCHER"])),
             mock.patch.object(add_style, "SHOWRUNNERS", Path(self.env["ADD_STYLE_SHOWRUNNERS"])),
             mock.patch.object(add_style, "_run_script", run_script),
@@ -562,16 +554,6 @@ class AddStyleTests(unittest.TestCase):
                                       self.initial_tip, "sample-style", "")
         worktrees.write_record(replace(record, layout=layout, stage=worktrees.MakeStage.MAKING))
         self.assertFalse(any(row.name == "sample-style" for row in staff.snapshot().find(kind="showrunner")))
-        proof = Path(self.env["SHOWRUNNER_STATE_DIR"]) / GUARD_READY_FILE
-        saved = proof.read_bytes()
-        proof.unlink()
-        with self.subTest(guard_proof=False):
-            result = self.run_bootstrap_process(success=False)
-            self.assertNotEqual(result.returncode, 0, result.stdout)
-            self.assertIn(GUARD_READY_FILE, result.stderr)
-            self.assertFalse(self.doc.exists())
-            self.assertEqual(self.calls(), [])
-        _ = proof.write_bytes(saved)
         _ = self.run_bootstrap_process()
 
         self.assertEqual(stat.S_IMODE(self.checkout.stat().st_mode), 0o700)

@@ -1475,6 +1475,7 @@ A requested type with no offer in a current regional snapshot shows `Not sold he
 If the current regional snapshot has no request record for a type, the card says `price not read yet`.
 The user approved the combined table on 2026-11-18.
 1. The sticky filter area shows Geography, Regions, Show, Types, Rows, and Runs in that order.
+   Geography shows one chip per configured geography. Regions includes the `all` and `none` chips.
    Show starts with Spot price, Cost per gate, and Quota on.
    Each Show chip toggles its columns.
    Types selects Standard or GPU, with Standard on the first view.
@@ -1522,7 +1523,8 @@ The user approved the combined table on 2026-11-18.
 The region filter shows all configured regions by default.
 The publisher resolves `spot_candidate_regions` from `cloud_gate.conf` once for each publication.
 The filters, regional tables and gate pricing use that list.
-The Geography row uses the groups in that list.
+The Geography row uses the groups in that list. It currently shows `us` and `eu`.
+A geography chip shows a mixed state when some of its regions are selected.
 On refresh, the page removes quota amount drafts for regions that left the list.
 Save keeps stored amounts for regions outside the list.
 Save removes an amount when the user clears its visible field.
@@ -1530,6 +1532,7 @@ The publisher leaves historical costs and account totals in the cost records.
 When the filters hide every price row, the table names the filters.
 It names Runs only when the price table has run-cost columns.
 **Show all items** restores all regions and the default Show, Types and Runs choices.
+It focuses the first geography chip.
 1. A chip for each region toggles it. `All` shows every region again.
    The chips show the groups `us`, `eu`, `ap`, `ca` and `sa` in that order, each A to Z; a region outside them comes last.
    `aws_page.region_filter_key` sets the order; the user asked for it on 2026-11-15 through sdlc and builds.

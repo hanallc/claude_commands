@@ -23,6 +23,7 @@ import unittest
 from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, redirect_stdout, redirect_stderr
+from contextvars import Context
 from pathlib import Path
 from threading import Event, current_thread
 from types import SimpleNamespace
@@ -33,7 +34,7 @@ from scripts.accounts import accounts
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
 from scripts.production.cli_fixture import ImmutableGitSeed
-from scripts.lib import build_folders, build_copies, cargo_output, copy_record, git_files, process_group, scratch, session_folder
+from scripts.lib import build_folder_lock, build_folders, build_copies, cargo_output, copy_record, git_files, process_group, scratch, session_folder
 from scripts.lint import sweep
 
 from scripts.lib import conf
@@ -94,6 +95,22 @@ class ScratchTests(unittest.TestCase):
         _ = self.unit_plan("maker", "### Phase 21 — Make a copy · status: todo\n")
         _ = self.unit_plan("next-unit", "### Phase 22 — Use a copy · status: todo\n")
         _ = self.unit_plan("builds", "### Phase 7 — Check a build · status: todo\n")
+
+    def test_record_update_refuses_a_folder_held_for_a_move_before_its_record_lock(self) -> None:
+        path = self.base / "scratch" / "test-record"
+        path.mkdir(parents=True)
+        _ = scratch.update_record(path, lambda _: {"task": "gate:record"})
+        record = path / copy_record.RECORD
+        previous = record.read_bytes()
+        names = build_folders.path_change_names((path,))
+        self.assertTrue(names)
+        with (build_folders.hold_publication_names(names),
+              build_folders.independent_publications(),
+              mock.patch.object(scratch, "directory_record_lock") as lock,
+              self.assertRaises(build_folders.PublicationNameHeld)):
+            _ = scratch.update_record(path, lambda _: {"task": "gate:new"})
+        lock.assert_not_called()
+        self.assertEqual(record.read_bytes(), previous)
 
     def unit_plan(self, unit: str, text: str) -> Path:
         plan = self.base / "registered-plans" / f"{unit}.md"
@@ -1051,6 +1068,77 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
 
         self.assertTrue(task.is_file())
         self.assertTrue(cargo.is_file())
+
+    def test_removal_holds_source_and_stage_through_git_cleanup_and_source_unlink(self) -> None:
+        root = build_folders.build_root()
+        source = root / "session/recovery/checkout"
+        source.parent.mkdir(parents=True)
+        stage = build_folders.removal_stage_path(source)
+        stage.mkdir()
+        info = stage.stat()
+        with stage.with_suffix(".lock").open("wb") as lock:
+            build_folder_lock.mark_lock(lock.fileno())
+        _ = build_folders.lease_path(stage).write_text(json.dumps({"device": info.st_dev, "inode": info.st_ino}))
+        saved = build_folders.StagedRemoval(stage.name, info.st_dev, info.st_ino)
+        registration = scratch.WorktreeRemoval(self.base / "repo/.git/worktrees/checkout", 1, 2, False)
+        mark = scratch.removal_mark(source)
+        scratch.atomic_record(mark, {"task": "gate:copy", **saved.fields(), "worktree_removal": registration.fields()})
+
+        def check_holds() -> None:
+            for path in (source, stage):
+                name = build_folders.PublicationName(root, path)
+                with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                        (name,), borrow=False):
+                    self.fail(f"{path}: no removal prefix hold.")
+
+        def finish_git(path: Path, record: scratch.WorktreeRemoval, parent: build_folders.AuthorizedRemovalParent,
+                       *, source_replaced: bool) -> None:
+            self.assertEqual((path, record, source_replaced), (source, registration, False))
+            self.assertFalse(parent.contains(stage.name))
+            check_holds()
+
+        with mock.patch.object(scratch, "finish_worktree_removal", finish_git):
+            scratch.finish_removal(source, cargo_cleaned=True)
+        self.assertFalse(mark.exists())
+        source.touch()
+        name = build_folders.PublicationName(root, source)
+        with (build_folders.hold_publication_names((name,), borrow=False),
+              build_folders.authorized_removal_parent(source) as parent):
+            result = Context().run(scratch.remove_folder, source, removal_parent=parent)
+        self.assertIsInstance(result, scratch.KeptFolder)
+        self.assertTrue(source.is_file())
+
+    def test_removal_reserves_source_and_stage_under_configured_scratch_and_session_roots(self) -> None:
+        for use_overrides in (False, True):
+            with self.subTest(use_overrides=use_overrides):
+                self.check_configured_removal_roots(use_overrides=use_overrides)
+
+    def check_configured_removal_roots(self, *, use_overrides: bool) -> None:
+        scratch_root = self.base / "configured-scratch"
+        session_root = self.base / "configured-session"
+        config = conf.path("build_folders")
+        overrides = (f"roots.scratch={scratch_root}\nroots.session={session_root}\n"
+                     + f"roots.session.natedev={session_root}\n")
+        _ = write_config_fixture(config, overrides)
+        with mock.patch.dict(os.environ):
+            for key in (copy_record.ROOT_ENV, session_folder.ROOT_ENV):
+                if use_overrides:
+                    os.environ[key] = str(self.base / key)
+                else:
+                    _ = os.environ.pop(key, None)
+            for root in (scratch_root, session_root):
+                source = root / "checkout"
+                source.mkdir(parents=True)
+                stage = build_folders.removal_stage_path(source)
+                with mock.patch.object(build_folders, "removal_stage_path", return_value=stage):
+                    for path in (source, stage):
+                        with self.subTest(path=path), build_folders.hold_publication_names((
+                                build_folders.PublicationName(root, path),)):
+                            with build_folders.authorized_removal_parent(source) as parent:
+                                result = Context().run(scratch.remove_folder, source, removal_parent=parent)
+                            self.assertIsInstance(result, scratch.KeptFolder)
+                            self.assertTrue(source.is_dir())
+                    self.assertEqual(scratch.remove_folder(source), scratch.RemovedCopy())
 
     def test_absent_sources_finish_cargo_recovery_before_task_evidence(self) -> None:
         for entry in ("task", "selected", "scan"):
@@ -3363,6 +3451,8 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
 
     def test_waiting_record_writer_relocks_a_replacement_and_preserves_its_hand_over(self) -> None:
         path = self.copy(task="gate:old")
+        retired = self.base / "retired"
+        replacement_folder = self.copy(name="replacement", task="gate:replacement")
         descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, descriptor)
         directory = os.fstat(descriptor)
@@ -3401,8 +3491,10 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
             transferred = False
             try:
                 self.assertTrue(waiting.wait(10), "writer did not open the old directory")
-                scratch.remove(path)
-                self.assertEqual(self.copy(task="gate:replacement"), path)
+                with self.assertRaises(build_folders.PublicationNameHeld):
+                    scratch.remove(path)
+                _ = path.rename(retired)
+                _ = replacement_folder.rename(path)
                 replacement = path.lstat()
                 replacement_identity = (replacement.st_dev, replacement.st_ino)
                 self.assertNotEqual(replacement_identity, old_identity)
@@ -3918,6 +4010,26 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
         self.assertIsInstance(record, copy_record.Registered)
         assert isinstance(record, copy_record.Registered)
         self.assertEqual(record.task, ROW)
+
+    def test_adopt_keeps_an_occupied_destination(self) -> None:
+        source = self.base / "loose-source"
+        source.mkdir()
+        _ = (source / "source-data").write_text("source")
+        destination = scratch.target(ROW, "occupied")
+        rename = build_folders.rename_checked
+
+        def occupy(old: Path, new: Path, identity: tuple[int, int], *, stage: Path | None = None) -> None:
+            self.assertEqual(new, destination)
+            new.mkdir()
+            _ = (new / "destination-data").write_text("keep")
+            rename(old, new, identity, stage=stage)
+
+        with (mock.patch.object(scratch, "target", return_value=destination),
+              mock.patch.object(build_folders, "rename_checked", occupy),
+              self.assertRaises(FileExistsError)):
+            _ = scratch.adopt(source, ROW, "occupied")
+        self.assertEqual((source / "source-data").read_text(), "source")
+        self.assertEqual((destination / "destination-data").read_text(), "keep")
 
     def test_adopt_refuses_build_roots_and_former_fixed_folders(self) -> None:
         root = build_folders.build_root()

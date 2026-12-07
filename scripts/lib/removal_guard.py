@@ -19,8 +19,8 @@ import secrets
 import stat
 import sys
 import time
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -266,8 +266,16 @@ class CheckedBuildRoot:
     expected: Identity
 
     def recheck(self) -> None:
-        if _build_root_identity(self.path, create=False) != self.expected:
-            raise ChangedEntry("the build root changed")
+        with self.open():
+            pass
+
+    @contextmanager
+    def open(self) -> Generator[int]:
+        """Hold the root that passed the check."""
+        with _open_build_root(self.path, create=False) as descriptor:
+            if identity(os.fstat(descriptor)) != self.expected:
+                raise ChangedEntry("the build root changed")
+            yield descriptor
 
 
 @dataclass(frozen=True)
@@ -276,10 +284,12 @@ class MissingBuildRoot:
 
     def create(self) -> CheckedBuildRoot:
         """Create the root that was absent during the check."""
-        return CheckedBuildRoot(self.path, _build_root_identity(self.path, create=True))
+        with _open_build_root(self.path, create=True) as descriptor:
+            return CheckedBuildRoot(self.path, identity(os.fstat(descriptor)))
 
 
-def _build_root_identity(path: Path, *, create: bool) -> Identity:
+@contextmanager
+def _open_build_root(path: Path, *, create: bool) -> Generator[int]:
     with ExitStack() as opened:
         parent = os.open(path.anchor, DIRECTORY_FLAGS)
         _ = opened.callback(os.close, parent)
@@ -302,7 +312,7 @@ def _build_root_identity(path: Path, *, create: bool) -> Identity:
                 directory = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
             _ = opened.callback(os.close, directory)
             parent = directory
-        return identity(os.fstat(parent))
+        yield parent
 
 
 @dataclass(frozen=True)
@@ -714,18 +724,31 @@ class RemovalPass(Enum):
 
 def remove(checked: CheckedEntry, *, account: Callable[[str, os.stat_result], None] | None = None) -> None:
     """Remove a checked build folder."""
-    _remove(checked, BuildRemoval.BY_FORM, account)
+    with _hold_cleanup_changes((checked.path,)):
+        _remove(checked, BuildRemoval.BY_FORM, account)
+
+
+class _PathChangeHolds(Protocol):
+    def hold_path_changes(self, paths: Iterable[Path]) -> AbstractContextManager[object]: ...
+
+
+def _hold_cleanup_changes(paths: Iterable[Path]) -> AbstractContextManager[object]:
+    from importlib import import_module
+
+    folders = cast(_PathChangeHolds, cast(object, import_module("scripts.lib.build_folders")))
+    return folders.hold_path_changes(paths)
 
 
 def remove_proved_copy(checked: CheckedCleanupPath, proof: ProvedCopyCleanup, approved_target: Path, *,
                        before_delete: Callable[[], None], after_copy_check: Callable[[], None]) -> None:
     """Remove only the checked source after verifying its approved copy."""
-    _remove(checked, proof, None, mode=RemovalPass.CHECK)
-    proof.require_unchanged_destination(approved_target)
-    before_delete()
-    proof.require_unchanged_destination(approved_target)
-    after_copy_check()
-    _delete_cleanup_entries(checked, proof, ())
+    with _hold_cleanup_changes((checked.path, approved_target)):
+        _remove(checked, proof, None, mode=RemovalPass.CHECK)
+        proof.require_unchanged_destination(approved_target)
+        before_delete()
+        proof.require_unchanged_destination(approved_target)
+        after_copy_check()
+        _delete_cleanup_entries(checked, proof, ())
 
 
 def remove_cleanup(checked: CheckedCleanupPath, approval: ApprovedCleanup, *additional: CleanupTarget,
@@ -733,12 +756,13 @@ def remove_cleanup(checked: CheckedCleanupPath, approval: ApprovedCleanup, *addi
     """Remove the exact entries approved for cleanup."""
     if any(isinstance(item, ProvedCopyCleanup) for item in (approval, *(target.approval for target in additional))):
         raise ChangedEntry("a copy proof requires removal with an approved move target")
-    _remove(checked, approval, None, mode=RemovalPass.CHECK)
-    for target in additional:
-        _remove(target.checked, target.approval, None, mode=RemovalPass.CHECK)
-    if before_delete is not None:
-        before_delete()
-    _delete_cleanup_entries(checked, approval, additional)
+    with _hold_cleanup_changes((checked.path, *(target.checked.path for target in additional))):
+        _remove(checked, approval, None, mode=RemovalPass.CHECK)
+        for target in additional:
+            _remove(target.checked, target.approval, None, mode=RemovalPass.CHECK)
+        if before_delete is not None:
+            before_delete()
+        _delete_cleanup_entries(checked, approval, additional)
 
 
 def _delete_cleanup_entries(checked: CheckedCleanupPath, approval: ApprovedCleanup | ProvedCopyCleanup,

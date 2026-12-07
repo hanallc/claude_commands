@@ -9,7 +9,7 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
@@ -25,6 +25,7 @@ import selectors
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 from sys import platform as HOST_PLATFORM
@@ -90,7 +91,8 @@ from scripts.mac_test.eligibility import (
     IneligibleMacStep,
     step_kind as step_kind,
 )
-from scripts.lib import build_folders
+from scripts.lib import build_folders, git_files
+from scripts.lib.atomic_file import sync_folder
 from scripts.lib import free_space
 from scripts.lib.mac_process_executable import MacProcessExecutable
 
@@ -970,6 +972,8 @@ if machine_id != sys.argv[5]:
 ''' + boot_guard + '''
 
 def check_leftovers():
+    if saved_folder and len(sys.argv) > 6 and sys.platform == "darwin" and isinstance(folder, RecordedOffloadCheckout):
+        return
     observation = bytes.fromhex(sys.argv[3]).decode()
     try:
         result = subprocess.run(["sh", "-c", observation], capture_output=True,
@@ -987,24 +991,20 @@ def check_leftovers():
         sys.stderr.buffer.write(result.stdout)
         sys.exit(1)
 
-def clear_folder(base):
-    record = base.with_suffix(".folder")
-    if os.path.lexists(record):
-        command = [
-            str(pathlib.Path.home() / ".claude/scripts/lib/py"), "-c",
-            "import sys; from pathlib import Path; from scripts.mac_test.offload import SavedOffloadFolder, clear_fixed_folder_record; "
-            "clear_fixed_folder_record(SavedOffloadFolder(Path(sys.argv[1])), fence_checked=True)",
-            str(record),
-        ]
-        try:
-            subprocess.run(command, check=True, timeout=remaining())
-        except (OSError, subprocess.SubprocessError):
-            sys.exit("the saved build folder could not be cleared")
+def clear_folder():
+    try:
+        if saved_folder:
+            clear_saved_folder(record, folder, timeout=remaining())
+        elif os.path.lexists(record_path):
+            raise BlockingIOError(f"{record_path}: a saved build folder appeared")
+    except (OSError, ValueError) as error:
+        print(error, file=sys.stderr)
+        sys.exit("the saved build folder could not be cleared")
 ''' if leftover_observation is not None else ""
         missing = ('''    check_leftovers()
     if os.path.lexists(path):
         sys.exit(1)
-    clear_folder(base)
+    clear_folder()
     print("dispatch_start_missing=" + sys.argv[2], flush=True)
     print("leftovers=0\\nrc=0", flush=True)
 ''' if leftover_observation is not None else '''    print("dispatch_start_settled=" + sys.argv[2], flush=True)
@@ -1012,14 +1012,11 @@ def clear_folder(base):
         remove = ('''    check_leftovers()
     if not os.path.samestat(path.lstat(), os.fstat(lock.fileno())):
         sys.exit(1)
-    clear_folder(base)
+    clear_folder()
     path.unlink()
 ''' if leftover_observation is not None else '''    path.unlink(missing_ok=True)
 ''')
-        program = (FENCE_HOLDER_PROGRAM if report_holders else "") + observation + '''import fcntl, pathlib, sys
-base = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
-path = base.with_suffix(".lock")
-try:
+        settle_program = '''try:
     lock = path.open("r")
 except FileNotFoundError:
 ''' + missing + '''\
@@ -1034,7 +1031,33 @@ with lock:
     print("dispatch_start_settled=" + sys.argv[2], flush=True)
 ''' + ('''    print("leftovers=0\\nrc=0", flush=True)
 ''' if leftover_observation is not None else "")
-        arguments = ["python3", "-c", program, encoded, key]
+        program = (FENCE_HOLDER_PROGRAM if report_holders else "") + '''import fcntl, pathlib, sys
+base = pathlib.Path.home() / bytes.fromhex(sys.argv[1]).decode()
+path = base.with_suffix(".lock")
+'''
+        if leftover_observation is not None:
+            from textwrap import indent
+
+            program += '''import os
+
+record_path = base.with_suffix(".folder")
+saved_folder = os.path.lexists(record_path)
+if saved_folder and sys.orig_argv[3:] == sys.argv[1:]:
+    shim = str(pathlib.Path.home() / ".claude/scripts/lib/py")
+    os.execv(shim, [shim, "-c", *sys.orig_argv[2:]])
+'''
+            program += observation + '''from contextlib import nullcontext
+
+scope = nullcontext(None)
+if saved_folder:
+    from scripts.mac_test.offload import RecordedOffloadCheckout, SavedOffloadFolder, clear_saved_folder, hold_saved_folder_names
+
+    record = SavedOffloadFolder(record_path)
+    scope = hold_saved_folder_names(record)
+with scope as folder:
+'''
+            settle_program = indent(settle_program, "    ")
+        arguments = ["python3", "-c", program + settle_program, encoded, key]
         if leftover_observation is not None:
             script, timeout, machine_id = leftover_observation
             arguments.extend((script.encode().hex(), str(timeout), machine_id))
@@ -1945,6 +1968,8 @@ class ProcessController:
         stdin: int | None = None,
         environment: Mapping[str, str] | None = None,
         errors: str = "strict",
+        pass_fds: tuple[int, ...] = (),
+        directory_fd: int | None = None,
     ) -> CapturedCommandResult:
         """Run one child and capture its output.
 
@@ -1957,6 +1982,10 @@ class ProcessController:
                 stall_seconds = conf.read("build_targets").whole(STALL_TIMEOUT_KEY)
                 stall_option = (f"--timeout={stall_seconds}",)
             arguments = [*arguments[:2], "--stats", *arguments[2:-2], *stall_option, *arguments[-2:]]
+        if directory_fd is not None:
+            launcher = "import os, sys; os.fchdir(int(sys.argv[1])); os.execvp(sys.argv[2], sys.argv[2:])"
+            arguments = [sys.executable, "-I", "-S", "-c", launcher, str(directory_fd), *arguments]
+            pass_fds = (*pass_fds, directory_fd)
         if isinstance(deadline, ClaimReleaseDeadline) and deadline.remaining() <= 0:
             return COMMAND_TIMED_OUT
         background = _CAPTURE_OWNER.get()
@@ -1967,14 +1996,16 @@ class ProcessController:
                 raise CaptureStopped
             process: subprocess.Popen[bytes] | None = None
             try:
-                process = subprocess.Popen(
-                    arguments,
-                    stdin=stdin,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    start_new_session=group,
-                    env=environment,
-                )
+                with build_folders.child_publication_descriptors((), pass_fds) as descriptors:
+                    process = subprocess.Popen(
+                        arguments,
+                        stdin=stdin,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        start_new_session=group,
+                        env=environment,
+                        pass_fds=descriptors,
+                    )
                 active = RunningProcessGroup(process) if group else RunningProcess(process)
                 owner.active = active
             except BaseException as error:
@@ -2404,8 +2435,9 @@ def write_result(
 
 def write_mirror_busy(config: OffloadConfig, repository: str, target: str) -> None:
     path = eligibility.mirror_busy_path(repository, target)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_text_atomic(path, f"{time.time() + config.mirror_busy_backoff_s:.6f}\n")
+    with build_folders.hold_path_changes((path,)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, f"{time.time() + config.mirror_busy_backoff_s:.6f}\n")
 
 
 def mirror_busy_refusal(line: str, key: str) -> MirrorBusyRefusal | NoMirrorBusyRefusal:
@@ -3600,6 +3632,7 @@ def remote_test_command(
     repository: KnownRepository,
     sent_tree_key: TreeKey = UNAVAILABLE_TREE_KEY,
     *, history_key: str = store.UNKNOWN_IDENTITY, native_verdict: NativeMacVerdictChannel | None = None,
+    fetch_prepared_by_mirror: bool = False,
 ) -> str:
     clear_environment = (result_environment.read_policy().clear_remote_environment()
                          if request.verb == "nextest" and request.environment else "")
@@ -3628,8 +3661,8 @@ def remote_test_command(
     if not custom_target:
         abandoned_sessions = removal_script(target, config.abandoned_session_minutes) + " && "
     forced_config = "LINT_CONFIG_FORCE=1 " if request.verb == "doc" else ""
-    remove_folder = ""
-    if isinstance(request.fetch, FetchFolder):
+    clear_fetch = ""
+    if isinstance(request.fetch, FetchFolder) and not fetch_prepared_by_mirror:
         program = "\n".join((
             "import sys",
             "from scripts.copies.copies import CopyError, clear_mirror_fetch_folder",
@@ -3638,7 +3671,7 @@ def remote_test_command(
             "except (CopyError, OSError, ValueError) as error:",
             '    sys.exit(f"mac_test: {error}")',
         ))
-        remove_folder = f'"$HOME/.claude/scripts/lib/py" -c {shlex.join([program, request.fetch.value])} && '
+        clear_fetch = f'"$HOME/.claude/scripts/lib/py" -c {shlex.join([program, request.fetch.value])} && '
     environment = "".join(f"{name}={shlex.quote(value)} " for name, value in request.environment)
     run_id = f"BUILDLOG_RUN={shlex.quote(request.run_id)} " if request.run_id else ""
     clear_environment = clear_environment + " && " if clear_environment else ""
@@ -3671,7 +3704,7 @@ def remote_test_command(
     cargo_output = f"CARGO_TARGET_DIR={target} CARGO_BUILD_BUILD_DIR={target} " if fixed else ""
     return (
         f"cd {shlex.quote(folder)} && {target_check}"
-        f"{abandoned_sessions}{remove_folder}{clear_environment}{capture}{environment}"
+        f"{abandoned_sessions}{clear_fetch}{clear_environment}{capture}{environment}"
         f'PATH="{MAC_CARGO_GATE_BIN}:$HOME/.cargo/bin:$PATH" '
         f"{mac_placement}{run_id}{cargo_output}"
         "BUILDLOG_CALLER=verify-mac "
@@ -3760,19 +3793,44 @@ def fetch_folder(
     fetched = eligibility.state_directory(request.target) / "fetched"
     destination = fetched / request.call_id
     partial = fetched / f"{request.call_id}.partial"
-    owns_partial = False
+    with ExitStack() as publication:
+        return fetch_into_folder(controller, config, request, repository, folder, destination, partial,
+                                 publication, fence_setup=fence_setup)
+
+
+def fetch_into_folder(controller: ProcessController, config: OffloadConfig, request: OffloadRequest,
+                      repository: KnownRepository, folder: FetchFolder, destination: Path, partial: Path,
+                      publication: ExitStack, *, fence_setup: str) -> FetchResult:
+    from scripts.lib import session_move
+
+    fetched = destination.parent
+    cleanup: tuple[int, int] | None = None
     try:
+        _ = publication.enter_context(build_folders.hold_path_changes((destination, partial)))
         fetched.mkdir(parents=True, exist_ok=True)
+        parent = publication.enter_context(session_move.open_directory(fetched.resolve(strict=True)))
+        mount = session_move.mount_identity(parent)
         oldest = time.time() - config.fetch_retention_days * 24 * 60 * 60
         with cancellation.deferred_stops():
-            for entry in fetched.iterdir():
+            for name in os.listdir(parent):
                 cancellation.check()
-                if entry.lstat().st_mtime < oldest:
-                    if entry.is_dir() and not entry.is_symlink():
-                        shutil.rmtree(entry)
-                    else:
-                        entry.unlink()
-        if destination.exists() or destination.is_symlink() or partial.exists() or partial.is_symlink():
+                observed = session_move.stat_at(parent, name)
+                if observed is None or observed.st_mtime >= oldest:
+                    continue
+                entry = fetched / name
+                with suppress(build_folders.PublicationNameHeld, FileNotFoundError):
+                    with build_folders.hold_path_changes((entry,)):
+                        session_move.require_parent_path(fetched.resolve(strict=True), parent)
+                        current = session_move.stat_at(parent, name)
+                        if current is None or not os.path.samestat(observed, current) or current.st_mtime >= oldest:
+                            continue
+                        if stat.S_ISDIR(current.st_mode):
+                            with session_move.child_directory(parent, name, mount=mount) as expired:
+                                if os.path.samestat(current, os.fstat(expired)):
+                                    session_move.remove_tree(parent, name, expired, mount)
+                        else:
+                            os.unlink(name, dir_fd=parent)
+        if any(session_move.stat_at(parent, name) is not None for name in (destination.name, partial.name)):
             return FetchDestinationOccupied("the fetched destination already exists")
         mirror = remote_mirror(repository, request.target, request.slot)
         mac = target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(request.target or "mac").platform)
@@ -3795,33 +3853,62 @@ def fetch_folder(
         kib = int(measured.group(1))
         if kib > config.fetch_limit_mib * 1024:
             return FetchTooLarge(kib, config.fetch_limit_mib)
-        partial.mkdir()
-        owns_partial = True
+        session_move.require_parent_path(fetched.resolve(strict=True), parent)
+        os.mkdir(partial.name, dir_fd=parent)
+        observed = os.stat(partial.name, dir_fd=parent, follow_symlinks=False)
+        opened = publication.enter_context(session_move.child_directory(parent, partial.name, mount=mount))
+        if not os.path.samestat(observed, os.fstat(opened)):
+            raise ValueError(f"{partial}: the partial folder changed")
+        cleanup = (parent, opened)
         landing = partial / folder.value
-        landing.mkdir(parents=True)
+        destination_fd = publication.enter_context(
+            session_move.destination_parent(opened, partial, landing / "entry", create=True))
+        child_landing = "." if sys.platform == "darwin" else str(git_files.descriptor_path(destination_fd))
+        check_fetch_partial(fetched, parent, partial.name, opened)
+        session_move.require_parent_path(landing.resolve(strict=True), destination_fd)
         arguments = [
             "rsync", "-rlp", "--compress", "--safe-links", "-e", shlex.join(["ssh", *ssh_options(config.connection)]),
-            f"{config.host}:{shlex.quote(mirror + '/' + folder.value)}/", f"{landing}/",
+            f"{config.host}:{shlex.quote(mirror + '/' + folder.value)}/", f"{child_landing}/",
         ]
         if mac:
             arguments = mac_floor_rsync(mirror, arguments, fence_setup=fence_setup)
         elif fence_setup:
             arguments.insert(-2, f"--rsync-path={fence_setup}exec rsync")
-        copied = controller.capture(arguments)
+        if sys.platform == "darwin":
+            copied = controller.capture(arguments, directory_fd=destination_fd)
+        else:
+            copied = controller.capture(arguments, pass_fds=(destination_fd,))
         if not isinstance(copied, CommandOutput) or copied.status != 0:
             return FetchFailed("the folder copy from the Mac failed")
-        if destination.exists() or destination.is_symlink():
+        check_fetch_partial(fetched, parent, partial.name, opened)
+        session_move.require_parent_path(landing.resolve(strict=True), destination_fd)
+        try:
+            session_move.rename_exclusive(parent, partial.name, parent, destination.name)
+        except FileExistsError:
             return FetchFailed("the fetched destination already exists")
-        os.replace(partial, destination)
+        cleanup = None
         return Fetched(destination / folder.value, kib)
     except (OSError, ValueError) as error:
         return FetchFailed(str(error))
     finally:
-        if owns_partial and partial.exists():
+        if cleanup is not None:
+            parent, opened = cleanup
             try:
-                shutil.rmtree(partial)
+                check_fetch_partial(fetched, parent, partial.name, opened)
+                session_move.remove_tree(parent, partial.name, opened, session_move.mount_identity(parent))
+            except FileNotFoundError:
+                pass
             except (OSError, ValueError) as error:
                 print(f"mac_test: kept {partial}: {error}", file=sys.stderr)
+
+
+def check_fetch_partial(fetched: Path, parent: int, name: str, partial: int) -> None:
+    from scripts.lib.session_move import require_parent_path
+
+    require_parent_path(fetched.resolve(strict=True), parent)
+    current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if not os.path.samestat(current, os.fstat(partial)):
+        raise ValueError(f"{fetched / name}: the partial folder changed")
 
 
 def return_fix(
@@ -3991,12 +4078,23 @@ class RecordedOffloadCheckout:
     path: Path
 
 
+@dataclass(frozen=True)
+class MissingSavedCheckout:
+    """The saved checkout record is absent."""
+
+
 def read_fixed_folder_record(record: SavedOffloadFolder) -> RecordedOffloadCheckout:
     """Read the exact folder that the recorded attempt held."""
     folder = Path(record.path.read_text().removesuffix("\n"))
     if not folder.is_absolute() or ".." in folder.parts or "\n" in str(folder):
         raise ValueError(f"{record.path}: the saved build folder is invalid")
     return RecordedOffloadCheckout(folder)
+
+
+def hold_fixed_folder_changes(checkout: Path, record: Path) -> AbstractContextManager[build_folders.PublicationHold]:
+    """Hold the fixed checkout, its keep file, and its dispatch record."""
+    return build_folders.hold_path_changes((checkout, build_folders.copy_keep_file(checkout),
+                                            record, record.with_suffix(".lock")))
 
 
 @contextmanager
@@ -4015,11 +4113,12 @@ def retire_fixed_offload_fence(fence: Path) -> Generator[None]:
         fence.unlink(missing_ok=True)
 
 
-def capture_fixed_folder_scan(command: list[str]) -> CommandOutput:
+def capture_fixed_folder_scan(command: list[str], *, timeout: float | None = None) -> CommandOutput:
     """Capture the scan receipt with its original line boundaries."""
     from scripts.lib import process_supervisor
 
-    timeout = eligibility.read_target_settings().number("leftover_timeout_s")
+    if timeout is None:
+        timeout = eligibility.read_target_settings().number("leftover_timeout_s")
     with process_supervisor.launch(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False,
                                   pass_fds=build_folders.held_build_folder_descriptors()) as scan:
         output, errors = scan.communicate(timeout=timeout)
@@ -4086,14 +4185,14 @@ def _mac_open_file_holders_remain(output: str) -> bool:
     return False
 
 
-def _scan_fixed_folder_clearance(checkout: Path) -> LeftoverCheckResult:
+def _scan_fixed_folder_clearance(checkout: Path, *, timeout: float | None = None) -> LeftoverCheckResult:
     selector = fixed_folder_selector_script(checkout, include_open_files=True)
     if HOST_PLATFORM == "darwin":
         checks = ('select_leftovers || exit "$?"\n'
                   + 'if [ -n "$command_pids" ]; then printf "command-match\\n"; fi\n')
     else:
         checks = SELECT_LEFTOVERS + COUNT_LEFTOVERS
-    result = capture_fixed_folder_scan(["sh", "-c", selector + "\n" + checks])
+    result = capture_fixed_folder_scan(["sh", "-c", selector + "\n" + checks], timeout=timeout)
     if result.status or result.stderr:
         return LeftoverCheckFailed(result.stderr)
     if HOST_PLATFORM == "darwin":
@@ -4104,10 +4203,10 @@ def _scan_fixed_folder_clearance(checkout: Path) -> LeftoverCheckResult:
     return LeftoverCheckFailed("") if isinstance(parsed, LeftoverCheckFailed) else parsed
 
 
-def check_fixed_folder_clearance(checkout: Path) -> None:
+def check_fixed_folder_clearance(checkout: Path, *, timeout: float | None = None) -> None:
     """Check open files while the caller holds the folder and fence locks."""
     try:
-        result = _scan_fixed_folder_clearance(checkout)
+        result = _scan_fixed_folder_clearance(checkout, timeout=timeout)
     except subprocess.TimeoutExpired as error:
         raise BlockingIOError(f"{checkout}: the clearance scan timed out") from error
     if not isinstance(result, LeftoversEnded):
@@ -4115,18 +4214,46 @@ def check_fixed_folder_clearance(checkout: Path) -> None:
         raise BlockingIOError(f"{checkout}: {detail or 'the checkout can still have work'}")
 
 
-def clear_fixed_folder_record(record: SavedOffloadFolder, *, fence_checked: bool = False) -> None:
-    """Clear the keep file for a saved attempt after confirmed clearance."""
+@contextmanager
+def hold_saved_folder_names(record: SavedOffloadFolder) -> Generator[RecordedOffloadCheckout | MissingSavedCheckout]:
+    """Hold the saved folder names through clearance and fence retirement."""
     try:
         folder = read_fixed_folder_record(record)
     except FileNotFoundError:
+        with build_folders.hold_path_changes((record.path, record.path.with_suffix(".lock"))):
+            if os.path.lexists(record.path):
+                raise BlockingIOError(f"{record.path}: the saved build folder changed")
+            yield MissingSavedCheckout()
+        return
+    with hold_fixed_folder_changes(folder.path, record.path):
+        if read_fixed_folder_record(record) != folder:
+            raise BlockingIOError(f"{record.path}: the saved build folder changed")
+        yield folder
+
+
+def clear_saved_folder(record: SavedOffloadFolder, folder: RecordedOffloadCheckout | MissingSavedCheckout, *,
+                       timeout: float | None = None) -> None:
+    """Clear a saved folder while the caller holds its prefix and fence."""
+    if isinstance(folder, MissingSavedCheckout):
         return
     with build_folders.fixed_folder_cleanup_lease(folder.path, record.path) as lease:
-        with nullcontext() if fence_checked else retire_fixed_offload_fence(record.path.with_suffix(".lock")):
-            if isinstance(lease, build_folders.HeldFixedFolderCleanup):
+        if read_fixed_folder_record(record) != folder:
+            raise BlockingIOError(f"{record.path}: the saved build folder changed")
+        if isinstance(lease, build_folders.HeldFixedFolderCleanup):
+            if timeout is None:
                 check_fixed_folder_clearance(folder.path)
-                lease.clear_keep()
-            record.path.unlink(missing_ok=True)
+            else:
+                check_fixed_folder_clearance(folder.path, timeout=timeout)
+            lease.clear_keep()
+            sync_folder(folder.path.parent)
+        record.path.unlink(missing_ok=True)
+        sync_folder(record.path.parent)
+
+
+def clear_fixed_folder_record(record: SavedOffloadFolder) -> None:
+    """Clear the keep file for a saved attempt after confirmed clearance."""
+    with hold_saved_folder_names(record) as folder, retire_fixed_offload_fence(record.path.with_suffix(".lock")):
+        clear_saved_folder(record, folder)
 
 
 class SavedFolderRecovery(Enum):
@@ -4153,6 +4280,8 @@ def recover_fixed_offload_folder(record: SavedOffloadFolder, checks: str, *,
     if isinstance(recovery, ReclaimIdleFixedFolder) and recovery.checkout != folder.path:
         raise BlockingIOError(f"{record.path}: the saved attempt names a different folder")
     with ExitStack() as locks:
+        if recovery is not SavedFolderRecovery.OBSERVE:
+            _ = locks.enter_context(hold_fixed_folder_changes(folder.path, record.path))
         lease = locks.enter_context(build_folders.fixed_folder_cleanup_lease(folder.path, record.path))
         fence = record.path.with_suffix(".lock")
         output = "leftovers=0\nrc=0\n"
@@ -4212,6 +4341,7 @@ def recover_idle_fixed_offload_folder(checkout: Path, target: str) -> bool:
 
 class LeftoverCheckMode(Enum):
     OBSERVE = "observe"
+    OBSERVE_RESTARTED_ATTEMPT = "observe-restarted-attempt"
     OBSERVE_RESTARTED_MIRROR = "observe-restarted-mirror"
     SIGNAL_MIRROR_PROCESSES = "signal-mirror-processes"
     STOP_FENCE_GROUPS = "stop-fence-groups"
@@ -4253,11 +4383,14 @@ except OSError as error:
         checks += r'''leftover_pids=$(printf '%s\n%s\n' "$leftover_pids" "$fence_pids" | awk '/^[0-9]+$/ && !seen[$0]++ { print }') || exit 1
 '''
     checks += COUNT_LEFTOVERS
-    if mode is LeftoverCheckMode.OBSERVE_RESTARTED_MIRROR:
-        # Fence cleanup checks the recorded checkout separately before it clears the keep file.
-        return mac_mirror_selector_script(repository, NO_FIXED_OFFLOAD_FOLDER, mirror_root=mirror_root,
-                                          include_open_files=True) + "\n" + checks
+    if (mode is LeftoverCheckMode.OBSERVE_RESTARTED_MIRROR
+            and target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform)):
+        selector = mac_mirror_selector_script(repository, NO_FIXED_OFFLOAD_FOLDER, mirror_root=mirror_root,
+                                              include_open_files=True)
+        return selector + "\n" + checks
     script = mirror_selector_script(repository, target, slot, mirror_root=mirror_root) + "\n" + checks
+    if mode in (LeftoverCheckMode.OBSERVE_RESTARTED_ATTEMPT, LeftoverCheckMode.OBSERVE_RESTARTED_MIRROR):
+        return script
     if isinstance(saved_folder, SavedOffloadFolder) and isinstance(offload_fixed_folder.get(), NoFixedOffloadFolder):
         program = """import sys
 from pathlib import Path
@@ -4615,10 +4748,10 @@ def settle_restarted_mac(controller: ProcessController, config: OffloadConfig,
         return LeftoverCheckFailed(f"cleanup settings unavailable: {error}")
     target, scope = request.target, controller.claim_scope_key
     relative = start_fence_relative(identity, target, scope_key=scope)
-    checks = leftover_check_script(repository, target, request.slot, mode=LeftoverCheckMode.OBSERVE,
+    checks = leftover_check_script(repository, target, request.slot, mode=LeftoverCheckMode.OBSERVE_RESTARTED_ATTEMPT,
                                    fence=relative.with_suffix(".lock"))
     command = start_fence_command(identity, target, settle=True, scope_key=scope,
-        leftover_observation=(checks, connection.leftover_timeout_s, boot.machine_id))
+        leftover_observation=(checks, connection.leftover_timeout_s, boot.machine_id), restart=restart)
     observed = read_leftovers(connection, config.host, command, target)
     if not isinstance(observed.result, LeftoversEnded):
         return observed.result
@@ -4869,7 +5002,7 @@ def claimed_run(
             history_key = evidence.repository_key
             step_command = remote_test_command(config, request, repository, copied.tree_key,
                 history_key=history_key if isinstance(history_key, str) else store.UNKNOWN_IDENTITY,
-                native_verdict=native_verdict)
+                native_verdict=native_verdict, fetch_prepared_by_mirror=True)
         except ValueError as error:
             evidence.execution = execution_identity.ExecutionNotStarted()
             return DeclinedMacRun("state", elapsed_seconds(started), str(error))
@@ -4934,7 +5067,10 @@ def claimed_run(
         release_allowed = False
         identity = controller.claim_identity
         mirror = request_remote_folder(config, request, repository)
-        command = copies.remote_use_command(mirror, step_command)
+        if isinstance(request.fetch, FetchFolder):
+            command = copies.remote_use_command(mirror, step_command, clear_fetch=request.fetch.value)
+        else:
+            command = copies.remote_use_command(mirror, step_command)
         controller.mirror_launch_refusal_key = uuid.uuid4().hex
         command = floor_claims.mirror_refusal_command(command, controller.mirror_launch_refusal_key)
         command = after_mac_floor_group(mirror.path, command)

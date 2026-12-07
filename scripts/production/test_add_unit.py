@@ -308,6 +308,10 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes(), self.doc.read_bytes()), before)
         self.assertFalse(self.unit_tree("alpha").exists())
         self.assertFalse((self.root / "build/origin").exists())
+        with patch.dict(os.environ, self.env):
+            affected = build_folders.checkout_publication_names(self.unit_tree("alpha"))
+            self.assertTrue(affected)
+            self.assertEqual(build_folders.publication_removal_use(affected), "")
 
     def test_plan_unit_type_controls_admission_and_repeated_launch(self) -> None:
         with patch.dict(os.environ, self.env):

@@ -17,6 +17,20 @@ from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 
+def require_prefix_before_legacy(*paths: Path) -> None:
+    """Prove the prefix is held when the caller takes a legacy lock."""
+    for path in paths:
+        names = build_folders.path_change_names((path,))
+        if not names:
+            raise AssertionError(f"{path}: the fixture has no managed prefix")
+        with build_folders.independent_publications():
+            try:
+                with build_folders.hold_publication_names(names):
+                    pass
+            except build_folders.PublicationNameHeld:
+                continue
+        raise AssertionError(f"{path}: the prefix must precede the legacy lock")
+
 if TYPE_CHECKING:
     from scripts.build_queue.admission_records import AdmissionPolicy, MemoryConfig
 

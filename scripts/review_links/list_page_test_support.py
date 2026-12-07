@@ -2506,9 +2506,10 @@ window.fixtureRefreshList=async()=>{
         _ = delivery.job.release()
         return path, change_page.read_question_attempt(path), saved
 
-    def file_repaired_report(self, title: str, instructions: str = "Open the menu.") -> the_list.ListItem:
+    def file_repaired_report(self, title: str, instructions: str = "Open the menu.", *,
+                             kind: the_list.ReportKind = the_list.ReportKind.BUG) -> the_list.ListItem:
         native = investigation.file(OWNER.id, title, "The menu hides choices.", waiting_why="sdlc checks the menu.")
-        report = the_list.ListReport(the_list.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
+        report = the_list.ListReport(kind, review_items.investigation_record_key(native), native.question)
         destination = the_list.file_report(MORTY.id, report, native.title, owner=OWNER.id, producer=DWIGHT.id,
                                            unit="", source="nate")
         identity = f"L{destination.number}"

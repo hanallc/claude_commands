@@ -200,8 +200,6 @@ class UnfinishedStyleCheckout:
 
 
 def _enrolled_style_checkout(standing: NoStyleProduction, log: staff.ShowrunnerLog) -> UnfinishedStyleCheckout:
-    from scripts.production.production_admission import require_guard_ready
-
     _require_bootstrap_destination(standing.doc, standing.repository)
     try:
         document = read_new_production(standing.doc, standing.name, log=log)
@@ -214,7 +212,6 @@ def _enrolled_style_checkout(standing: NoStyleProduction, log: staff.ShowrunnerL
     except ValueError as error:
         raise Refusal(f"{standing.doc}: {error}") from error
     _require_bootstrap_destination(document.log, standing.repository)
-    require_guard_ready()
     return UnfinishedStyleCheckout(document.checkout, document.doc, document.merge_branch)
 
 
@@ -262,9 +259,6 @@ def _request(name: str, log: staff.ShowrunnerLog | staff.ShowrunnerLogUnfilled =
         if route is not None:
             checkout, doc, branch = route.checkout, route.doc, route.branch
         else:
-            from scripts.production.production_lifecycle import require_guard_ready
-
-            require_guard_ready()
             merge_unit = staff.serving_merge_unit(parent.owner.id)
             if merge_unit is None:
                 raise Refusal(f"{parent.name}: add a serving merge unit before creating the style production")
@@ -356,14 +350,11 @@ def _require_bootstrap_destination(path: Path, repository: Path) -> None:
 
 def _enroll_legacy_bootstrap(style: StyleProduction, standing: NoStyleProduction) -> StyleProduction:
     """Plan publication of the unregistered bootstrap in the main checkout."""
-    from scripts.production.production_admission import require_guard_ready
-
     if any(row.name == style.name
            or isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))
            and row.doc.path.resolve() in (style.doc, standing.doc)
            for row in staff.snapshot().find(kind="showrunner")):
         raise Refusal(f"{style.name}: the legacy style bootstrap already has a staff row")
-    require_guard_ready()
     legacy = read_new_production(style.doc, style.name, log=style.log)
     if (not isinstance(legacy.enrolled_main, LegacyProduction) or legacy.checkout != style.checkout
             or legacy.doc != style.doc or not worktree_records.registered_checkout(style.checkout, style.repository, style.merge_branch)):

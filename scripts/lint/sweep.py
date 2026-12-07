@@ -66,7 +66,7 @@ from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
 from scripts.lib import build_folders, conf, finished_output, git_files, removal_guard
 from scripts.production import staff
-from scripts.worktree import finished_worktrees, worktree_records
+from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.lib.display_text import display_field
 from scripts.lib.free_space import free_bytes as free_bytes
 from scripts.lib.cancellation import CANCELLATION_SIGNALS
@@ -3930,18 +3930,29 @@ def observe_mac_output(output: MacBuildOutput) -> MacOutputObservation:
 
 
 @contextmanager
-def mac_output_locks(outputs: Mapping[MacBuildOutput, MacOutputObservation],
+def mac_output_locks(outputs: Mapping[MacBuildOutput, MacOutputObservation], *,
+                     stage: build_folders.PublicationName | None = None,
                      ) -> Generator[dict[Path, build_folders.AuthorizedFolderRemovalLease] | MacOutputRemoval]:
     """Hold the folder leases, busy marks, and all existing output locks."""
     paths = {output.path for output in outputs}
     folders = set(paths)
     roots = {output.path: output.root for output in outputs}
+    extra_names = tuple(build_folders.PublicationName(output.root, output.path)
+                        for output in outputs if output.location is MacOutputLocation.MIRROR)
+    if stage is not None:
+        extra_names = (*extra_names, stage)
     build = Path.home().resolve() / "build"
     for output in outputs:
         if output.location in (MacOutputLocation.BUILD, MacOutputLocation.NUMBERED_COPY):
             folders.update(parent for parent in output.path.parents if parent != build and parent.is_relative_to(build))
     leases: dict[Path, build_folders.AuthorizedFolderRemovalLease] = {}
     with ExitStack() as resources:
+        try:
+            # The caller holds the Mac group before the output locks.
+            _ = resources.enter_context(build_folders.hold_path_changes(paths, extra=extra_names))
+        except (OSError, ValueError):
+            yield MacOutputRemoval.REPOSITORY_BUSY
+            return
         for folder in sorted(folders):
             lease = resources.enter_context(build_folders.folder_removal_lease(
                 folder, children=folder in paths, wait=False, authorize_removal=folder in paths,
@@ -4054,7 +4065,8 @@ class MacTrimProcessClearance:
 
 def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObservation,
                               paths: Sequence[Path], lease: build_folders.AuthorizedFolderRemovalLease | LeasedCargoGroup,
-                              *, clearance: MacTrimProcessClearance | Literal[MacOutputProcessCheck.REQUIRED]
+                              *, reserved_stage: Path | None = None,
+                              clearance: MacTrimProcessClearance | Literal[MacOutputProcessCheck.REQUIRED]
                               = MacOutputProcessCheck.REQUIRED,
                               ) -> ConfirmedDeletion | MacOutputRemoval:
     """Verify every entry in the group before the shared guard removes any entry."""
@@ -4079,7 +4091,7 @@ def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObserva
                 return MacOutputRemoval.PROCESS_READ_EXPIRED
         for entry in checked:
             check_mac_floor_reader()
-            result = remove_checked_entry(entry, lease)
+            result = remove_checked_entry(entry, lease, reserved_stage=reserved_stage)
             freed += result.bytes
             removed += result.removed
             failures += result.failures
@@ -4205,7 +4217,7 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
                      check_batch: MacTrimBatchCheck = idle_mac_trim_groups) -> MacTrimOutcome:
     """Remove Cargo groups to meet the budget. Check the floor before each batch.
 
-    Record one row for each output that freed space.
+    Record budget takes once per output.
     """
     freed_by_output: dict[MacBuildOutput, int] = {}
     try:
@@ -4213,9 +4225,10 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
                                  floor_reached=floor_reached, deadline_expired=deadline_expired,
                                  remove_group=remove_group, check_batch=check_batch)
     finally:
-        for output, bytes_freed in freed_by_output.items():
-            if bytes_freed:
-                _ = record_sweep_removal(str(output.path), cause, bytes_freed, "partial", time.time())
+        if cause == "budget take":
+            for output, bytes_freed in freed_by_output.items():
+                if bytes_freed:
+                    _ = record_sweep_removal(str(output.path), cause, bytes_freed, "partial", time.time())
 
 
 def _trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], budget: int, recent_minutes: float,
@@ -4693,6 +4706,8 @@ def cull_mac_repository(
                 result = remove_mac_trim_group(output, observed, group, paths, clearance)
                 if result is MacOutputRemoval.REPOSITORY_BUSY:
                     busy.update(str(output.path) for output in available)
+                if isinstance(result, ConfirmedDeletion) and result.bytes:
+                    _ = record_sweep_removal(str(output.path), "floor take", result.bytes, "partial", time.time())
                 return result
 
     def trim_recent(observations: Mapping[MacBuildOutput, MacOutputObservation]) -> MacTrimOutcome:
@@ -4740,7 +4755,8 @@ def cull_mac_repository(
             if output not in current:
                 continue
             observed = {item: observe_mac_output(item) for item in current}
-            with mac_output_locks(observed) as locked:
+            stage = build_folders.removal_stage_path(output.path)
+            with mac_output_locks(observed, stage=build_folders.PublicationName(output.root, stage)) as locked:
                 if isinstance(locked, MacOutputRemoval):
                     busy.update(str(item.path) for item in current)
                     break
@@ -4759,7 +4775,8 @@ def cull_mac_repository(
                     break
                 if repository_is_held():
                     break
-                result = remove_mac_output_entries(output, checked[output], (output.path,), locked[output.path])
+                result = remove_mac_output_entries(output, checked[output], (output.path,), locked[output.path],
+                                                   reserved_stage=stage)
                 if isinstance(result, MacOutputRemoval):
                     busy.add(str(output.path))
                     break
@@ -5894,7 +5911,7 @@ def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.Sta
         return 0
     size = directory_blocks(str(row.path))
     try:
-        result = worktree_records.git(row.source, "worktree", "remove", str(row.path), check=False)
+        result = worktrees.git(row.source, "worktree", "remove", str(row.path), check=False)
     except (OSError, subprocess.SubprocessError) as error:
         detail = removal_guard.single_line(error)
     else:

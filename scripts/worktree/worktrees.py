@@ -26,6 +26,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stdout, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -55,7 +56,7 @@ from scripts.worktree.worktree_records import (
     moved_destination as _moved_destination,
     moved_launch_folder as moved_launch_folder,
     read_move as read_move,
-    write_move as write_move,
+    write_move as _write_move,
     MakeStage as MakeStage,
     RecordedWorktreeOutput as RecordedWorktreeOutput,
     Refused as Refused,
@@ -158,8 +159,14 @@ class CleanupReady:
 
 def git(repo: Path, *arguments: str, check: bool = True,
         input_text: str | None = None) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text,
-                            capture_output=True, text=True, check=False)
+    changing_checkout = len(arguments) >= 2 and arguments[0] == "worktree" and arguments[1] in {
+        "add", "move", "remove", "repair",
+    }
+    with build_folders.child_publication_descriptors(
+        (), repository=repo if changing_checkout else None, git_changes=(),
+    ) as descriptors:
+        result = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text,
+                                capture_output=True, text=True, check=False, pass_fds=descriptors)
     if check and result.returncode:
         raise Refused(1, failure_detail(result))
     return result
@@ -324,6 +331,7 @@ def _target_matches(target: Path, output: Path) -> bool:
 
 def ensure_target_link(checkout: Path, output: Path, *, save_existing: bool = True,
                        output_parent: int | None = None,
+                       saved_target: Path | None = None,
                        checked_root: removal_guard.CheckedBuildRoot | None = None) -> None:
     """Create the output and repair the checkout's target link."""
     names = build_folders.checkout_publication_names(checkout, output)
@@ -331,14 +339,15 @@ def ensure_target_link(checkout: Path, output: Path, *, save_existing: bool = Tr
         if build_folders.checkout_publication_names(checkout, output) != names:
             raise ValueError(f"{checkout}: the target changed during publication lock acquisition")
         _ensure_target_link(checkout, output, save_existing=save_existing, output_parent=output_parent,
-                            checked_root=checked_root)
+                            checked_root=checked_root, saved_target=saved_target)
 
 
-def _ensure_target_link(checkout: Path, output: Path, *, save_existing: bool, output_parent: int | None,
-                        checked_root: removal_guard.CheckedBuildRoot | None) -> None:
+def _ensure_target_link(checkout: Path, output: Path, *, save_existing: bool,
+                        output_parent: int | None, checked_root: removal_guard.CheckedBuildRoot | None,
+                        saved_target: Path | None = None) -> None:
     target = checkout / "target"
     if save_existing and not target.is_symlink() and target.exists():
-        _link_with_previous_target(checkout, output, target, checked_root=checked_root)
+        _link_with_previous_target(checkout, output, target, checked_root=checked_root, saved_target=saved_target)
         return
     if output_parent is None:
         ensure_output_folder(output, checked_root=checked_root)
@@ -403,14 +412,28 @@ def _saved_targets(checkout: Path) -> tuple[Path, ...]:
     return ()
 
 
+def _new_saved_target(checkout: Path) -> Path:
+    return checkout.with_name(_saved_target_prefix(checkout) + uuid4().hex[:8])
+
+
 def _link_with_previous_target(checkout: Path, output: Path, previous: Path, *,
-                               checked_root: removal_guard.CheckedBuildRoot | None = None) -> None:
+                               checked_root: removal_guard.CheckedBuildRoot | None = None,
+                               saved_target: Path | None = None) -> None:
     """Use or retain the previous target while holding the output lock."""
+    target = checkout / "target"
+    saved = (saved_target or _new_saved_target(checkout)) if previous == target else None
+    paths = (checkout, output, previous) if saved is None else (checkout, output, saved)
+    with build_folders.hold_path_changes(paths):
+        _link_with_held_target(checkout, output, previous, saved, checked_root)
+
+
+def _link_with_held_target(checkout: Path, output: Path, previous: Path, saved: Path | None,
+                           checked_root: removal_guard.CheckedBuildRoot | None) -> None:
     target = checkout / "target"
     if checked_root is not None:
         checked_root.recheck()
     git_exclude.ensure_excluded(checkout, "/target")
-    with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent, ExitStack() as locks:
+    with _output_parent(output, checked_root) as parent, ExitStack() as locks:
         try:
             descriptor = build_folders.build_folder_lock_fd(output)
         except StopIteration:
@@ -445,33 +468,34 @@ def _link_with_previous_target(checkout: Path, output: Path, previous: Path, *,
                         os.rename(output.name, previous, src_dir_fd=parent)
                         raise
                     return
-        if previous == target:
-            _save_target_and_link(target, output)
+        if saved is not None:
+            _save_target_and_link(target, output, saved)
         else:
             report_retained_folder(previous, _EARLIER_CARGO_TARGET)
             target.symlink_to(output, target_is_directory=True)
 
 
-def _save_target_and_link(target: Path, output: Path) -> None:
-    saved = Path(tempfile.mkdtemp(prefix=_saved_target_prefix(target.parent), dir=target.parent.parent)) / "target"
+def _save_target_and_link(target: Path, output: Path, folder: Path) -> None:
+    saved = folder / "target"
     with cancellation.defer_cleanup_signals():
+        folder.mkdir(mode=0o700)
         try:
             _ = target.rename(saved)
         except OSError:
-            report_retained_folder(saved.parent, "target move failed")
+            report_retained_folder(folder, "target move failed")
             raise
         try:
             target.symlink_to(output, target_is_directory=True)
         except OSError as error:
             if not os.path.lexists(target):
                 _ = saved.rename(target)
-                report_retained_folder(saved.parent, "target link creation failed")
+                report_retained_folder(folder, "target link creation failed")
             else:
-                report_retained_folder(saved.parent, _EARLIER_CARGO_TARGET)
+                report_retained_folder(folder, _EARLIER_CARGO_TARGET)
                 if isinstance(error, FileExistsError):
                     raise TargetReappeared(error, saved) from error
             raise
-    report_retained_folder(saved.parent, _EARLIER_CARGO_TARGET)
+        report_retained_folder(folder, _EARLIER_CARGO_TARGET)
 
 
 def _mkdir_output(output: Path, parent: int) -> None:
@@ -488,7 +512,7 @@ def ensure_output_folder(output: Path, *, checked_root: removal_guard.CheckedBui
     for _attempt in range(2):
         if checked_root is not None:
             checked_root.recheck()
-        with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent:
+        with _output_parent(output, checked_root) as parent:
             if checked_root is not None:
                 checked_root.recheck()
                 if not build_folder_lock.parent_current(output, parent):
@@ -504,6 +528,16 @@ def ensure_output_folder(output: Path, *, checked_root: removal_guard.CheckedBui
             if build_folder_lock.parent_current(output, parent):
                 return
     raise FileNotFoundError(f"{output}: the build folder parent changed")
+
+
+@contextmanager
+def _output_parent(output: Path, checked_root: removal_guard.CheckedBuildRoot | None) -> Generator[int]:
+    if checked_root is None:
+        with build_folder_lock.folder_parent(output, build_folders.build_root(), create=True) as parent:
+            yield parent
+    else:
+        with build_folders.authorized_removal_parent(output, root=checked_root.path, create=True) as parent:
+            yield parent.directory
 
 
 def worktree_output(path: Path, *, require_record: bool = False) -> RecordedWorktreeOutput | UnassignedOutput:
@@ -1120,6 +1154,15 @@ def checkout_publication_names(path: Path, layout: RecordedWorktreeOutput | Unas
     return build_folders.checkout_publication_names(path, *outputs)
 
 
+def check_output_repository(repo: Path, layout: RecordedWorktreeOutput, *, root: Path) -> None:
+    """Check repo approval and the output parent before allocation."""
+    word = build_folders.repo_word(repo)
+    if word not in build_folders.verified_main_checkouts():
+        raise UnknownRepoWord(f"repo name is not approved: {word}")
+    if layout.output.parent != build_folders.unit_folder(word, layout.unit, root=root):
+        raise ValueError(f"{layout.output}: invalid worktree output in the record")
+
+
 def create_checkout(path: Path, source: Path,
                     branch: build_folders.NewWorktreeBranch | build_folders.ExistingWorktreeBranch,
                     layout: RecordedWorktreeOutput | UnassignedOutput, *,
@@ -1135,32 +1178,27 @@ def create_checkout(path: Path, source: Path,
     path = path.absolute()
     repo = main_checkout(source)
     if isinstance(layout, RecordedWorktreeOutput):
-        word = build_folders.repo_word(repo)
-        if word not in build_folders.verified_main_checkouts():
-            raise UnknownRepoWord(f"repo name is not approved: {word}")
         root = planned_root.path if planned_root is not None else build_folders.build_root()
-        if layout.output.parent != build_folders.unit_folder(word, layout.unit, root=root):
-            raise ValueError(f"{layout.output}: invalid worktree output in the record")
-    checked_root = None
-    if planned_root is not None:
-        from scripts.lib.removal_guard import MissingBuildRoot
+        check_output_repository(repo, layout, root=root)
+    from scripts.lib.removal_guard import ChangedEntry, CheckedBuildRoot, MissingBuildRoot
 
-        if isinstance(planned_root, MissingBuildRoot):
-            # Create the root before the publication hold, so its names have a root to bind.
-            with move_lock():
-                checked_root = planned_root.create()
-        else:
-            checked_root = planned_root
     with ExitStack() as allocation:
-        if checked_root is not None:
-            allocation.enter_context(build_folders.use_build_root(checked_root.path))
+        if isinstance(planned_root, CheckedBuildRoot):
+            planned_root.recheck()
+        elif isinstance(planned_root, MissingBuildRoot):
+            if planned_root.path.resolve() != planned_root.path or os.path.lexists(planned_root.path):
+                raise ChangedEntry("the build root changed")
+        if planned_root is not None:
+            _ = allocation.enter_context(build_folders.use_build_root(planned_root.path))
         names = checkout_publication_names(path, layout)
         _ = allocation.enter_context(build_folders.hold_publication_names(names, wait=True))
-        allocation.enter_context(move_lock())
+        _ = allocation.enter_context(move_lock())
         if checkout_publication_names(path, layout) != names:
             raise ValueError(f"{path}: the worktree output changed during publication lock acquisition")
+        checked_root = planned_root.create() if isinstance(planned_root, MissingBuildRoot) else planned_root
         if checked_root is not None:
-            checked_root.recheck()
+            descriptor = allocation.enter_context(checked_root.open())
+            _ = allocation.enter_context(build_folders.hold_checked_build_root(checked_root.path, descriptor))
         record = checkout_record(path)
         exists = os.path.lexists(path)
         if record is not None:
@@ -1485,12 +1523,17 @@ class UnitFolderRename:
             if os.path.lexists(folder):
                 raise FileExistsError(f"{folder}: the unit rename destination is occupied")
 
-    def hold_copy_allocations(self) -> AbstractContextManager[None]:
+    @contextmanager
+    def hold_copy_allocations(self) -> Generator[None]:
         """Exclude copy allocation through the unit rename."""
-        return build_folders.unit_allocation_lock(self.old_build, exclusive=True)
+        names = build_folders.publication_names((self.source, self.destination, self.old_build, self.new_build))
+        with (build_folders.hold_publication_names(names),
+              build_folders.hold_publication_names(self._transcript_names(), extend=True),
+              build_folders.unit_allocation_lock(self.old_build, exclusive=True)):
+            yield
 
     @contextmanager
-    def hold_outputs(self) -> Generator[None]:
+    def hold_outputs(self, *, journal: Path | None = None) -> Generator[None]:
         """Hold both names for each named output during the move."""
         old, new = self.old_build, self.new_build
         if old.is_symlink() or new.is_symlink():
@@ -1513,46 +1556,111 @@ class UnitFolderRename:
                         or (name == entry.name and not entry.is_dir())):
                     raise ValueError(f"{entry}: cannot verify the output for the unit rename")
                 names.add(name)
-        old_leases: list[tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = []
+        fields, identities = self._output_move_evidence(journal)
+        names.update(identities)
+        old_leases: dict[str, tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = {}
+        destinations: dict[str, build_folders.HeldFolderRemovalLease] = {}
         with ExitStack() as locks:
             for folder in (old, new):
                 for name in sorted(names):
                     path = folder / name
+                    if folder == old:
+                        lease = locks.enter_context(build_folders.hold_move_name(path, build_folders.build_root()))
+                        if isinstance(lease, build_folders.HeldFolderRemovalLease):
+                            old_leases[name] = lease, lease.idle_sidecars()
+                        continue
                     lease = locks.enter_context(build_folders.folder_removal_lease(
                         path, root=build_folders.build_root(), create=True, wait=False))
                     if not isinstance(lease, build_folders.HeldFolderRemovalLease):
                         raise ValueError(f"{path}: the build folder lock is held. Rerun when idle")
-                    if folder == old:
-                        old_leases.append((lease, lease.idle_sidecars()))
+                    destinations[name] = lease
+            initial = identities.copy()
+            observed: set[str] = set()
+            for name, (lease, sidecars) in old_leases.items():
+                if os.path.lexists(lease.folder):
+                    found = FolderIdentity.read(lease.folder)
+                    if identities.setdefault(name, found) != found:
+                        raise ValueError(f"{lease.folder}: the output differs from the rename journal")
+                    observed.add(name)
+                elif name not in identities and (not lease.created or len(sidecars) > 1):
+                    raise ValueError(f"{lease.folder}: the old output has no move evidence")
+            for name, identity in initial.items():
+                if not os.path.lexists(old / name):
+                    _check_moved_output(destinations[name], identity)
+            if journal is not None and identities != initial:
+                fields["outputs"] = {name: [identity.device, identity.inode] for name, identity in identities.items()}
+                write_text_atomic(journal, json.dumps(fields, indent=2, sort_keys=True) + "\n")
             yield
-            for lease, sidecars in old_leases:
-                if not os.path.lexists(lease.folder):
-                    lease.release_moved_sidecars(sidecars)
+            for name, (lease, sidecars) in old_leases.items():
+                if name in identities and not os.path.lexists(lease.folder):
+                    _check_moved_output(destinations[name], identities[name])
+                    if name in observed:
+                        lease.release_moved_sidecars(sidecars)
             if old.is_dir():
                 report_retained_folder(old, "the unit name changed")
 
+    def _output_move_evidence(self, journal: Path | None) -> tuple[dict[str, object], dict[str, FolderIdentity]]:
+        if journal is None:
+            return {}, {}
+        fields = cast(object, json.loads(journal.read_text()))
+        if not isinstance(fields, dict):
+            raise ValueError(f"{journal}: invalid unit rename journal")
+        record = cast(dict[str, object], fields)
+        source, destination = record.get("source"), record.get("destination")
+        outputs = record.get("outputs", {})
+        if (record.get("kind") != "rename" or not isinstance(source, str) or not isinstance(destination, str)
+                or Path(source).parent != self.source or Path(destination).parent != self.destination
+                or not isinstance(outputs, dict)):
+            raise ValueError(f"{journal}: invalid unit rename journal")
+        identities: dict[str, FolderIdentity] = {}
+        for name, value in cast(dict[object, object], outputs).items():
+            if not isinstance(name, str) or not isinstance(value, list):
+                raise ValueError(f"{journal}: invalid moved output")
+            pair = cast(list[object], value)
+            path = self.new_build / name
+            if (path.parent != self.new_build or path.name != name or name in (".", "..")
+                    or len(pair) != 2 or type(pair[0]) is not int or type(pair[1]) is not int):
+                raise ValueError(f"{journal}: invalid moved output")
+            identities[name] = FolderIdentity(pair[0], pair[1])
+        return record, identities
+
+    def _checkout_names(self, sources: tuple[Path, ...]) -> set[str]:
+        checkouts = {item.name for item in sources if not item.is_symlink() and (item / ".git").is_file()}
+        if self.destination.is_dir():
+            for item in self.destination.iterdir():
+                old = self.source / item.name
+                journal = _existing_move(old)
+                if (journal is not None and journal.move.new == item and not os.path.lexists(old)
+                        and journal.destination.matches(item)):
+                    checkouts.add(item.name)
+        return checkouts
+
+    def _transcript_names(self) -> tuple[build_folders.PublicationName, ...]:
+        sources = tuple(self.source.iterdir()) if self.source.is_dir() else ()
+        return tuple(name for checkout in sorted(self._checkout_names(sources))
+                     for name in worktree_links.transcript_moves(
+                         self.source / checkout, self.destination / checkout).publication_names())
 
     def finish(self) -> None:
         """Move the remaining source folders and repair the new output paths."""
         if self.source.is_symlink() or self.destination.is_symlink():
             raise ValueError(f"{self.source}: expected real unit folders")
-        with move_lock(), ExitStack() as locks, ExitStack() as transcript_changes:
+        with (build_folders.hold_publication_names(self._transcript_names(), extend=True),
+              move_lock(), ExitStack() as locks, ExitStack() as transcript_changes):
             sources = tuple(sorted(self.source.iterdir())) if self.source.is_dir() else ()
-            checkouts = {item.name for item in sources if not item.is_symlink() and (item / ".git").is_file()}
-            if self.destination.is_dir():
-                for item in self.destination.iterdir():
-                    old = self.source / item.name
-                    journal = _existing_move(old)
-                    if (journal is not None and journal.move.new == item and not os.path.lexists(old)
-                            and journal.destination.matches(item)):
-                        checkouts.add(item.name)
+            observed = {item: item.lstat() for item in sources}
+            checkouts = self._checkout_names(sources)
             transcripts = [worktree_links.transcript_moves(self.source / name, self.destination / name)
                            for name in sorted(checkouts)]
+            transcript_names = tuple(name for change in transcripts for name in change.publication_names())
+            _ = locks.enter_context(build_folders.hold_publication_names(transcript_names, extend=True))
             for change in transcripts:
                 change.require_idle()
             leases: dict[str, tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = {}
             for name in sorted(checkouts):
                 old = self.source / name
+                if not os.path.lexists(old):
+                    continue
                 lease = locks.enter_context(build_folders.hold_move_name(old, Path(old.anchor)))
                 if isinstance(lease, build_folders.HeldFolderRemovalLease):
                     leases[name] = lease, lease.idle_sidecars()
@@ -1577,7 +1685,8 @@ class UnitFolderRename:
                         _ = git(item, "worktree", "move", *_linked_move_options(journal.git_entry),
                                 str(item), str(target))
                     else:
-                        _ = item.rename(target)
+                        entry = observed[item]
+                        build_folders.rename_checked(item, target, (entry.st_dev, entry.st_ino))
             for change in transcripts:
                 _ = transcript_changes.enter_context(change.renaming())
             if self.destination.is_dir():
@@ -1596,7 +1705,7 @@ class UnitFolderRename:
                 if current != target:
                     relocated = replace(relocated, stage=MoveStage.FINISHED)
                 if relocated != journal:
-                    write_move(relocated)
+                    _ = _advance_move(journal, relocated.stage)
                 if old.is_symlink() and old.readlink() == target:
                     old.unlink()
                 elif os.path.lexists(old):
@@ -1641,7 +1750,10 @@ class UnitFolderRename:
                 with ExitStack() as children:
                     if build_folders.hold_child_leases(path, children, rules=rules, wait=False) is not None:
                         raise ValueError(f"{path}: a child build folder prevents the unit rename")
+                    identity = os.stat(path.name, dir_fd=old_fd, follow_symlinks=False)
                     rename_exclusive(old_fd, path.name, new_fd, path.name)
+                    if not os.path.samestat(identity, os.stat(path.name, dir_fd=new_fd, follow_symlinks=False)):
+                        raise ValueError(f"{destination}: the moved output changed")
 
     def _publish_checkout(self, old: Path, new: Path) -> None:
         record = checkout_record(old) or checkout_record(new)
@@ -1665,7 +1777,19 @@ class UnitFolderRename:
         if journal is not None and journal.stage is MoveStage.PLANNED and journal.move.new == new:
             if os.path.lexists(old) or not journal.destination.matches(new):
                 raise ValueError(f"{old}: cannot verify the unit rename to {new}")
-            write_move(replace(journal, stage=MoveStage.FINISHED))
+            _ = _advance_move(journal, MoveStage.FINISHED)
+
+
+def _check_moved_output(lease: build_folders.HeldFolderRemovalLease, identity: FolderIdentity) -> None:
+    path = lease.folder
+    try:
+        current = os.stat(path.name, dir_fd=lease.directory, follow_symlinks=False)
+    except FileNotFoundError:
+        raise ValueError(f"{path}: the output from the rename journal is missing") from None
+    if (not build_folder_lock.parent_current(path, lease.directory)
+            or not build_folder_lock.lock_current(path, lease.directory, lease.descriptor)
+            or not stat.S_ISDIR(current.st_mode) or identity != FolderIdentity(current.st_dev, current.st_ino)):
+        raise ValueError(f"{path}: the output differs from the rename journal")
 
 
 class WorktreeBranchRequired(ValueError):
@@ -1776,8 +1900,11 @@ class WorktreeMoveLockHeld(Refused):
         self.lock: Path = lock
 
 
+_held_move_file: ContextVar[tuple[Path, int] | None] = ContextVar("held_move_file", default=None)
+
+
 @contextmanager
-def move_lock(*, create: bool = True) -> Generator[None]:
+def _move_file_lock(*, create: bool) -> Generator[None]:
     path = move_folder() / "move.lock"
     if create:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1793,7 +1920,27 @@ def move_lock(*, create: bool = True) -> Generator[None]:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise WorktreeMoveLockHeld(path) from error
+        token = _held_move_file.set((path, lock.fileno()))
+        try:
+            yield
+        finally:
+            _held_move_file.reset(token)
+
+
+@contextmanager
+def move_lock(*, create: bool = True) -> Generator[None]:
+    with _move_file_lock(create=create):
         yield
+
+
+@contextmanager
+def _migration_write_lock() -> Generator[None]:
+    """Check the operation lock after the caller acquires the mutation prefixes."""
+    held = _held_move_file.get()
+    path = move_folder() / "move.lock"
+    if held is None or held[0] != path or not os.path.samestat(path.stat(), os.fstat(held[1])):
+        raise WorktreeMoveLockHeld(path)
+    yield
 
 
 def _move_source(path: Path) -> Path:
@@ -1859,7 +2006,17 @@ def _worktree_copy_required(source: Path, destination: Path) -> bool:
         return os.fstat(old).st_dev != os.fstat(new).st_dev or mount_identity(old) != mount_identity(new)
 
 
-def _open_move(move: WorktreeMove, *, clone_members: tuple[Path, ...] = (), require_branch: bool = False) -> MoveJournal:
+def _open_move(move: WorktreeMove, *, clone_members: tuple[Path, ...] = (), require_branch: bool = False,
+               names: ExitStack | None = None) -> MoveJournal:
+    journal = _plan_move(move, clone_members=clone_members, require_branch=require_branch)
+    hold = build_folders.hold_publication_names(move_journal_names(journal), extend=True)
+    with ExitStack() as local:
+        _ = (local if names is None else names).enter_context(hold)
+        write_move(journal)
+    return journal
+
+
+def _plan_move(move: WorktreeMove, *, clone_members: tuple[Path, ...], require_branch: bool = False) -> MoveJournal:
     if move.new == move.old or move.new.is_relative_to(move.old) or move.old.is_relative_to(move.new):
         raise ValueError(f"{move.old}: invalid move destination {move.new}")
     if os.path.lexists(move.new):
@@ -1869,11 +2026,9 @@ def _open_move(move: WorktreeMove, *, clone_members: tuple[Path, ...] = (), requ
     entry = git_files.at(move.old)
     _ = _git_move_options(entry)
     copy_tag = uuid4().hex if _worktree_copy_required(move.old, move.new) else ""
-    journal = MoveJournal(move, before, before, copy_tag,
-                          entry.git_dir if entry.git_dir != entry.common_dir else Path(".git"), clone_members,
-                          require_branch=require_branch)
-    write_move(journal)
-    return journal
+    return MoveJournal(move, before, before, copy_tag,
+                       entry.git_dir if entry.git_dir != entry.common_dir else Path(".git"), clone_members,
+                       require_branch=require_branch)
 
 
 type MoveNameLease = build_folders.HeldFolderRemovalLease | build_folders.UnreservedRemovalFolder
@@ -1931,7 +2086,9 @@ def _copy_worktree_source(source: Path, stage: Path) -> None:
     """Copy the checkout and leave untracked Cargo artifacts at the source."""
     if not _is_real_target(source / "target"):
         if sys.platform == "linux":
-            _ = subprocess.run(["cp", "-a", "--reflink=auto", "--", str(source), str(stage)], check=True)
+            with build_folders.child_publication_descriptors((source, stage)) as descriptors:
+                _ = subprocess.run(["cp", "-a", "--reflink=auto", "--", str(source), str(stage)],
+                                   check=True, pass_fds=descriptors)
         else:
             _ = shutil.copytree(source, stage, symlinks=True)
         return
@@ -1946,8 +2103,9 @@ def _copy_worktree_source(source: Path, stage: Path) -> None:
             return b"/" + os.fsencode(name) + b"\0"
 
         includes = b"".join(map(include_pattern, entries))
-        _ = subprocess.run(["rsync", "-aHAXS", "--from0", "--include-from=-", "--exclude=/target/***", "--",
-                            f"{source}/", str(stage)], input=includes, check=True)
+        with build_folders.child_publication_descriptors((source, stage)) as descriptors:
+            _ = subprocess.run(["rsync", "-aHAXS", "--from0", "--include-from=-", "--exclude=/target/***", "--",
+                                f"{source}/", str(stage)], input=includes, check=True, pass_fds=descriptors)
         return
 
     def ignore(folder: str, names: list[str]) -> set[str]:
@@ -1957,17 +2115,22 @@ def _copy_worktree_source(source: Path, stage: Path) -> None:
     _ = shutil.copytree(source, stage, symlinks=True, ignore=ignore)
 
 
-def _rename_copy_directory(source: Path, destination: Path) -> None:
-    from scripts.lib.session_move import open_directory, rename_exclusive
-
-    with open_directory(destination.parent) as parent:
-        try:
-            rename_exclusive(parent, source.name, parent, destination.name)
-        except FileExistsError:
-            raise FileExistsError(f"{destination}: worktree destination already exists") from None
+def _rename_copy_directory(source: Path, destination: Path, identity: FolderIdentity) -> None:
+    try:
+        build_folders.rename_checked(source, destination, (identity.device, identity.inode))
+    except FileExistsError:
+        raise FileExistsError(f"{destination}: worktree destination already exists") from None
 
 
-def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_lease: MoveNameLease) -> MoveJournal:
+def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_lease: MoveNameLease,
+                             names: ExitStack, *, retry_tag: str = "") -> MoveJournal:
+    save_plan = not journal.copy_tag
+    if save_plan:
+        journal = replace(journal, copy_tag=retry_tag or uuid4().hex)
+    _ = names.enter_context(build_folders.hold_publication_names(
+        build_folders.path_change_names((journal.backup, journal.staging)), extend=True))
+    if save_plan:
+        write_move(journal)
     old, new = journal.move.old, journal.move.new
     stage = journal.staging
     published = os.path.lexists(new)
@@ -1989,7 +2152,7 @@ def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_
                 final_check()
                 if not journal.destination.matches(new):
                     raise ValueError(f"{new}: cannot verify the prior move destination")
-                _rename_copy_directory(new, stage)
+                _rename_copy_directory(new, stage, journal.destination)
             published = False
         if os.path.lexists(stage):
             if journal.destination == journal.source or not journal.destination.matches(stage):
@@ -1997,7 +2160,11 @@ def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_
             else:
                 reason = "the prior stage can differ from the current source"
             report_retained_folder(stage, reason)
-            journal = replace(journal, destination=journal.source, copy_tag=uuid4().hex)
+            if retry_tag and journal.copy_tag == retry_tag:
+                raise MigrationPlanChanged(f"{stage}: the reserved stage became occupied")
+            journal = replace(journal, destination=journal.source, copy_tag=retry_tag or uuid4().hex)
+            _ = names.enter_context(build_folders.hold_publication_names(
+                build_folders.path_change_names((journal.backup, journal.staging)), extend=True))
             write_move(journal)
             stage = journal.staging
         with protect(old, journal, source_lease) as final_check:
@@ -2023,12 +2190,12 @@ def _copy_across_filesystems(journal: MoveJournal, protect: RenameGuard, source_
             _check_planned_clone_members(journal)
             if os.path.lexists(new):
                 raise FileExistsError(f"{new}: worktree destination already exists")
-            _ = old.rename(journal.backup)
+            _rename_copy_directory(old, journal.backup, journal.source)
     prepared = new if published else stage
     if not journal.destination.matches(prepared):
         raise ValueError(f"{prepared}: prepared worktree identity changed")
     if not published:
-        _rename_copy_directory(stage, new)
+        _rename_copy_directory(stage, new, journal.destination)
     return journal
 
 
@@ -2047,25 +2214,24 @@ def _check_former_worktree_path(old: Path, new: Path) -> None:
 
 
 def _publish_move_source(journal: MoveJournal, protect: RenameGuard, source_lease: MoveNameLease,
-                          cleanup_names: RelocatedNames) -> MoveJournal:
+                          cleanup_names: RelocatedNames, names: ExitStack, *, retry_tag: str = "") -> MoveJournal:
     old, new = journal.move.old, journal.move.new
     new.parent.mkdir(parents=True, exist_ok=True)
     destination_exists = os.path.lexists(new)
-    if not journal.copy_tag and not destination_exists:
+    copy_required = bool(journal.copy_tag)
+    if not copy_required and not destination_exists:
         if not journal.source.matches(old):
             raise ValueError(f"{old}: source identity changed during the move")
-        if _worktree_copy_required(old, new):
-            journal = replace(journal, copy_tag=uuid4().hex)
-            write_move(journal)
+        copy_required = _worktree_copy_required(old, new)
     with ExitStack() as relocation:
-        if journal.copy_tag:
-            journal = _copy_across_filesystems(journal, protect, source_lease)
+        if copy_required:
+            journal = _copy_across_filesystems(journal, protect, source_lease, names, retry_tag=retry_tag)
         elif not destination_exists:
             if journal.git_entry == Path(".git"):
                 final_check = relocation.enter_context(protect(old, journal, source_lease))
                 final_check()
                 _check_planned_clone_members(journal)
-                _ = old.rename(new)
+                _rename_copy_directory(old, new, journal.source)
             else:
                 entry = git_files.at(old)
                 if entry.git_dir != journal.git_entry:
@@ -2144,18 +2310,37 @@ def _relocate_worktree_records(journal: MoveJournal) -> WorktreeRecord:
     return record
 
 
-def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard,
+def _finish_worktree_move(journal: MoveJournal, transcripts: worktree_links.TranscriptMoves, *, protect: RenameGuard,
                           source_lease: MoveNameLease = UNRESERVED_MOVE_NAME,
-                          cleanup_names: RelocatedNames = lambda _: None) -> MoveJournal:
+                          cleanup_names: RelocatedNames = lambda _: None, retry_tag: str = "",
+                          saved_target: Path | None = None) -> MoveJournal:
+    with build_folders.hold_publication_names(move_journal_names(journal), extend=True), ExitStack() as names:
+        return _finish_held_worktree_move(journal, transcripts, names, protect=protect, source_lease=source_lease,
+                                          cleanup_names=cleanup_names, retry_tag=retry_tag, saved_target=saved_target)
+
+
+def move_journal_names(journal: MoveJournal) -> tuple[build_folders.PublicationName, ...]:
+    """Include the checkout, its outputs and any saved copy names."""
+    move = journal.move
+    layout = output_record(move.repo, move.unit, move.short_name) if move.output is MoveOutput.LIVE_UNIT else UnassignedOutput()
+    stages = (journal.staging, journal.backup) if journal.copy_tag else ()
+    git_entry = (journal.git_entry,) if journal.git_entry != Path(".git") else ()
+    return (*checkout_publication_names(move.old, UnassignedOutput()), *checkout_publication_names(move.new, layout),
+            *build_folders.path_change_names((move.old, move.new, *journal.clone_members, *stages, *git_entry)))
+
+
+def _finish_held_worktree_move(journal: MoveJournal, transcripts: worktree_links.TranscriptMoves, names: ExitStack, *,
+                               protect: RenameGuard, source_lease: MoveNameLease,
+                               cleanup_names: RelocatedNames, retry_tag: str = "",
+                               saved_target: Path | None = None) -> MoveJournal:
     move = journal.move
     if journal.stage is not MoveStage.PLANNED:
         _check_former_worktree_path(move.old, move.new)
     if journal.stage is MoveStage.FINISHED:
         return journal
-    transcripts = worktree_links.transcript_moves(move.old, move.new)
     transcripts.require_idle()
     if journal.stage is MoveStage.PLANNED:
-        journal = _publish_move_source(journal, protect, source_lease, cleanup_names)
+        journal = _publish_move_source(journal, protect, source_lease, cleanup_names, names, retry_tag=retry_tag)
     elif journal.destination.matches(move.new):
         cleanup_names(journal)
     else:
@@ -2166,12 +2351,35 @@ def _finish_worktree_move(journal: MoveJournal, *, protect: RenameGuard,
         # An older journal can record the relocation before it moves the checkout record.
         record = _relocate_worktree_records(journal)
         if journal.stage is MoveStage.PLANNED:
-            journal = replace(journal, stage=MoveStage.RELOCATED)
-            write_move(journal)
-        return _finish_move_output(journal, record)
+            journal = _advance_move(journal, MoveStage.RELOCATED)
+        return _finish_move_output(journal, record, saved_target=saved_target)
 
 
-def _finish_move_output(journal: MoveJournal, record: WorktreeRecord) -> MoveJournal:
+def _advance_move(journal: MoveJournal, stage: MoveStage) -> MoveJournal:
+    updated = replace(journal, stage=stage)
+    write_move(updated)
+    return updated
+
+
+def write_move(journal: MoveJournal) -> None:
+    """Retain output retirement evidence when the journal advances."""
+    if journal.stage is not MoveStage.PLANNED:
+        path = move_file(journal.source_key)
+        try:
+            fields = cast(dict[str, object], json.loads(path.read_text()))
+        except FileNotFoundError:
+            pass
+        else:
+            if "output_retirement" in fields:
+                if replace(read_move(path), stage=journal.stage) != journal:
+                    raise ValueError(f"{path}: the move journal changed before the stage update")
+                fields["stage"] = journal.stage.value
+                write_text_atomic(path, json.dumps(fields, indent=2) + "\n")
+                return
+    _write_move(journal)
+
+
+def _finish_move_output(journal: MoveJournal, record: WorktreeRecord, *, saved_target: Path | None = None) -> MoveJournal:
     move = journal.move
     retained_copy = bool(journal.copy_tag) and journal.source.matches(journal.backup)
     if retained_copy:
@@ -2196,7 +2404,7 @@ def _finish_move_output(journal: MoveJournal, record: WorktreeRecord) -> MoveJou
         if has_backup_target and not os.path.lexists(target):
             _link_with_previous_target(move.new, output, backup_target)
         else:
-            ensure_target_link(move.new, output)
+            ensure_target_link(move.new, output, saved_target=saved_target)
     else:
         if has_backup_target:
             report_retained_folder(backup_target, _EARLIER_CARGO_TARGET)
@@ -2205,9 +2413,7 @@ def _finish_move_output(journal: MoveJournal, record: WorktreeRecord) -> MoveJou
             target.unlink()
     if record.layout != layout:
         write_record(replace(record, layout=layout))
-    journal = replace(journal, stage=MoveStage.FINISHED)
-    write_move(journal)
-    return journal
+    return _advance_move(journal, MoveStage.FINISHED)
 
 
 class MoveRepository(Enum):
@@ -2238,42 +2444,100 @@ def _move_old_output(lease: build_folders.HeldFolderRemovalLease,
     old = lease.folder
     if expected != lease.idle_sidecars():
         raise ValueError(f"{old}: the build folder lock is held. Rerun when idle")
+    record_path = move_file(journal.source_key)
+    fields = cast(dict[str, object], json.loads(record_path.read_text()))
+    value = fields.get("output_retirement")
+    saved = cast(list[object], value) if isinstance(value, list) else []
+    occupied = os.path.lexists(old)
+    if saved == [str(old), "empty"]:
+        if occupied:
+            report_retained_folder(old, "the move journal cannot verify the current output")
+        return
+    if len(saved) == 4 and saved[:2] == [str(old), str(output)]:
+        device, inode = saved[2:]
+        if type(device) is not int or type(inode) is not int:
+            raise ValueError(f"{record_path}: invalid moved output")
+        identity = FolderIdentity(device, inode)
+        if not identity.matches(old) or os.path.lexists(output):
+            with build_folders.hold_move_name(output, build_folders.build_root()) as destination:
+                if not isinstance(destination, build_folders.HeldFolderRemovalLease):
+                    raise ValueError(f"{output}: the output from the move journal is missing")
+                _check_moved_output(destination, identity)
+            if occupied:
+                report_retained_folder(old, "the move journal cannot verify the current output")
+            return
+    if not occupied:
+        if not lease.created or len(expected) > 1:
+            report_retained_folder(old, "the move journal cannot verify the old output sidecars")
+        return
+
+    def record_retirement(evidence: list[str | int]) -> None:
+        fields["output_retirement"] = evidence
+        write_text_atomic(record_path, json.dumps(fields, indent=2) + "\n")
+
     try:
-        os.rmdir(old.name, dir_fd=lease.directory)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        descriptor = os.open(old.name, flags, dir_fd=lease.directory)
+        try:
+            if not os.listdir(descriptor):
+                record_retirement([str(old), "empty"])
+                if not os.path.samestat(os.fstat(descriptor),
+                                        os.stat(old.name, dir_fd=lease.directory, follow_symlinks=False)):
+                    raise ValueError(f"{old}: the old output changed")
+                os.rmdir(old.name, dir_fd=lease.directory)
+                lease.release_moved_sidecars(expected)
+                return
+        finally:
+            os.close(descriptor)
     except FileNotFoundError:
-        pass
+        raise ValueError(f"{old}: the old output changed") from None
     except OSError as error:
         if error.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY, errno.ENOTDIR):
             raise
-        target = journal.move.new / "target"
-        if (error.errno in (errno.ENOTEMPTY, errno.EEXIST)
-                and _target_matches(target, old) and not _tracked_target_paths(journal.move.new)
-                and not (journal.move.repo == "claude" and _legacy_claude_present())
-                and not os.path.lexists(output) and build_folders.may_remove_folder_tree(old)):
-            with build_folders.folder_removal_lease(output, root=build_folders.build_root(), create=True,
-                                                    wait=False, transient_lock=True) as destination:
-                if not isinstance(destination, build_folders.HeldFolderRemovalLease):
-                    raise ValueError(f"{output}: the build folder lock is held. Rerun when idle")
-                _ = destination.idle_sidecars()
-                try:
-                    rename_exclusive(lease.directory, old.name, destination.directory, output.name)
-                except OSError as rename_error:
-                    if rename_error.errno not in (errno.EXDEV, errno.EEXIST, errno.ENOTEMPTY, errno.EBUSY):
-                        raise
-                else:
-                    lease.release_moved_sidecars(expected)
-                    return
-        report_retained_folder(old, "the move could not take the old build folder")
-        return
-    lease.release_moved_sidecars(expected)
+        if error.errno in (errno.EBUSY, errno.ENOTDIR):
+            report_retained_folder(old, "the move could not take the old build folder")
+            return
+    target = journal.move.new / "target"
+    if (_target_matches(target, old) and not _tracked_target_paths(journal.move.new)
+            and not (journal.move.repo == "claude" and _legacy_claude_present())
+            and not os.path.lexists(output) and build_folders.may_remove_folder_tree(old)):
+        with (build_folders.folder_removal_lease(output, root=build_folders.build_root(), create=True,
+                                                 wait=False, transient_lock=True) as destination,
+              ExitStack() as children):
+            if not isinstance(destination, build_folders.HeldFolderRemovalLease):
+                raise ValueError(f"{output}: the build folder lock is held. Rerun when idle")
+            _ = destination.idle_sidecars()
+            rules = build_folders.FixedFolderRemovalRules.read()
+            layout = build_folders.FixedFolderRemovalLayout.from_open_parent(old, lease.directory, rules)
+            if build_folders.hold_child_leases_at(old, lease.directory, children, layout, wait=False) is not None:
+                raise ValueError(f"{old}: a child build folder prevents the move")
+            identity = os.stat(old.name, dir_fd=lease.directory, follow_symlinks=False)
+            record_retirement([str(old), str(output), identity.st_dev, identity.st_ino])
+            try:
+                rename_exclusive(lease.directory, old.name, destination.directory, output.name)
+            except OSError as error:
+                if error.errno not in (errno.EXDEV, errno.EEXIST, errno.ENOTEMPTY, errno.EBUSY):
+                    raise
+            else:
+                _check_moved_output(destination, FolderIdentity(identity.st_dev, identity.st_ino))
+                lease.release_moved_sidecars(expected)
+                return
+    report_retained_folder(old, "the move could not take the old build folder")
 
 
-def _finish_managed_move(journal: MoveJournal, *, protect: RenameGuard) -> MoveJournal:
+def _finish_managed_move(journal: MoveJournal, transcripts: worktree_links.TranscriptMoves, *,
+                         protect: RenameGuard, retry_tag: str = "",
+                         saved_target: Path | None = None) -> MoveJournal:
     if journal.stage is MoveStage.FINISHED:
-        return _finish_worktree_move(journal, protect=protect)
+        return _finish_worktree_move(journal, transcripts, protect=protect)
     move = journal.move
-    with ExitStack() as names:
-        source = names.enter_context(build_folders.hold_move_name(move.old, Path(move.old.anchor)))
+    with (build_folders.hold_publication_names(
+              (*move_journal_names(journal), *transcripts.publication_names()), extend=True),
+          ExitStack() as names):
+        if worktree_links.transcript_moves(move.old, move.new) != transcripts:
+            raise MigrationPlanChanged(f"{move.old}: the transcript paths changed before the source lease")
+        source = (names.enter_context(build_folders.hold_move_name(move.old, Path(move.old.anchor)))
+                  if journal.source.matches(move.old) else UNRESERVED_MOVE_NAME)
         source_sidecars = source.idle_sidecars() if isinstance(source, build_folders.HeldFolderRemovalLease) else {}
         old_output = _former_move_output(move)
         output = build_folders.output_path(move.repo, move.unit, move.short_name)
@@ -2289,7 +2553,8 @@ def _finish_managed_move(journal: MoveJournal, *, protect: RenameGuard) -> MoveJ
             if isinstance(former, build_folders.HeldFolderRemovalLease):
                 _move_old_output(former, old_sidecars, relocated, output)
 
-        return _finish_worktree_move(journal, protect=protect, source_lease=source, cleanup_names=cleanup)
+        return _finish_worktree_move(journal, transcripts, protect=protect, source_lease=source, cleanup_names=cleanup,
+                                     retry_tag=retry_tag, saved_target=saved_target)
 
 
 def move_worktree(old: Path, repo: str | MoveRepository, unit: str, short_name: str) -> Path:
@@ -2301,9 +2566,13 @@ def move_worktree(old: Path, repo: str | MoveRepository, unit: str, short_name: 
     word = (saved.move.repo if saved is not None else build_folders.repo_word(main_checkout(old)))
     planned = _move_destination(word, unit, short_name)
     output = output_record(word, unit, short_name)
-    names = (*checkout_publication_names(old, UnassignedOutput()), *checkout_publication_names(planned, output))
-    with build_folders.hold_publication_names(names, wait=True), move_lock():
-        current = (*checkout_publication_names(old, UnassignedOutput()), *checkout_publication_names(planned, output))
+    def move_names() -> tuple[build_folders.PublicationName, ...]:
+        return (*checkout_publication_names(old, UnassignedOutput()), *checkout_publication_names(planned, output),
+                *build_folders.path_change_names((old, planned)))
+
+    names = move_names()
+    with build_folders.hold_publication_names(names, wait=True), move_lock(), ExitStack() as stages:
+        current = move_names()
         if current != names:
             raise ValueError(f"{old}: the output changed during move lock acquisition")
         journal = _existing_move(old)
@@ -2321,7 +2590,7 @@ def move_worktree(old: Path, repo: str | MoveRepository, unit: str, short_name: 
                 raise ValueError(f"{old}: the repo word differs from origin")
             new = _move_destination(origin_repo, unit, short_name)
             move = WorktreeMove(old, new, origin_repo, unit, short_name, MoveOutput.LIVE_UNIT)
-            journal = _open_move(move, require_branch=True)
+            journal = _open_move(move, require_branch=True, names=stages)
         else:
             request = journal.move
             repo = request.repo if isinstance(repo, MoveRepository) else repo
@@ -2333,7 +2602,9 @@ def move_worktree(old: Path, repo: str | MoveRepository, unit: str, short_name: 
             if journal.require_branch and journal.stage is MoveStage.PLANNED and journal.source.matches(old):
                 _ = _required_branch(git_files.at(old))
         try:
-            _ = _finish_managed_move(journal, protect=_direct_move_guard)
+            transcripts = (worktree_links.TranscriptMoves(()) if journal.stage is MoveStage.FINISHED
+                           else worktree_links.transcript_moves(journal.move.old, journal.move.new))
+            _ = _finish_managed_move(journal, transcripts, protect=_direct_move_guard)
         except (MigrationInUse, MigrationPlanChanged) as error:
             raise Refused(1, f"{old}: {error}") from error
     return new
@@ -2366,10 +2637,7 @@ ALL_OLD_LINKS = AllOldLinks()
 def old_worktree_links(*, remove_unused: bool = False,
                        scope: AllOldLinks | RestartedWorktrees = ALL_OLD_LINKS) -> tuple[OldWorktreeLink, ...]:
     """List old links and remove only links with no possible live session user."""
-    if remove_unused and move_folder().is_dir():
-        with move_lock():
-            return _old_worktree_links(scope, remove_unused=True)
-    return _old_worktree_links(scope, remove_unused=False)
+    return _old_worktree_links(scope, remove_unused=remove_unused)
 
 
 def _old_worktree_links(scope: AllOldLinks | RestartedWorktrees, *,
@@ -2397,9 +2665,13 @@ def _old_worktree_links(scope: AllOldLinks | RestartedWorktrees, *,
         removed = False
         if (remove_unused and journal.stage is MoveStage.FINISHED and not using and not evidence.unreadable
                 and destinations[move.old] is not None and dependent_paths == {move.old}):
-            if move.old.is_symlink() and move.old.readlink() == move.new:
-                move.old.unlink()
-                removed = True
+            with suppress(build_folders.PublicationNameHeld):
+                with build_folders.hold_path_changes((move.old, move.new)), move_lock():
+                    current = [read_move(path) for path in sorted(move_folder().glob("*.json"))]
+                    if (current == journals and _moved_destination(move.old, journal) is not None
+                            and move.old.is_symlink() and move.old.readlink() == move.new):
+                        move.old.unlink()
+                        removed = True
         result.append(OldWorktreeLink(move.old, move.new, using, evidence.unreadable, removed))
     return tuple(result)
 
@@ -3993,9 +4265,17 @@ def _migration_journals(selection: MigrationSelection, folders: MigrationFolders
                 if journal.require_branch:
                     kept[move.old] = kept[move.new] = "resume the pending managed move with worktrees.py move"
                 elif not dry_run and selection.includes(move.old):
-                    if journal.copy_tag and os.path.lexists(journal.staging):
-                        report_retained_folder(journal.staging, "a discarded move left a staged copy")
-                    path.unlink()
+                    try:
+                        with (build_folders.hold_publication_names(move_journal_names(journal), extend=True),
+                              _migration_write_lock()):
+                            if (read_move(path) != journal
+                                    or _migration_journal_state(journal, orphaned_link=False) != state):
+                                raise ValueError("the saved move changed")
+                            if journal.copy_tag and os.path.lexists(journal.staging):
+                                report_retained_folder(journal.staging, "a discarded move left a staged copy")
+                            path.unlink()
+                    except (OSError, ValueError) as error:
+                        kept[move.old] = kept[move.new] = str(error)
             case MigrationJournalState.PUBLISHED_COPY:
                 kept[move.old] = f"review the previously published copy at {move.new} before retry"
                 kept[move.new] = f"the saved copy of {move.old} needs review"
@@ -4006,7 +4286,17 @@ def _migration_journals(selection: MigrationSelection, folders: MigrationFolders
                 if selection.includes_journal(journal):
                     finished = replace(journal, stage=MoveStage.FINISHED)
                     if not dry_run:
-                        write_move(finished)
+                        try:
+                            with (build_folders.hold_publication_names(move_journal_names(journal), extend=True),
+                                  _migration_write_lock()):
+                                current_link = orphaned_link and move.old.is_symlink() and move.old.readlink() == move.new
+                                if (read_move(path) != journal
+                                        or _migration_journal_state(journal, orphaned_link=current_link) != state):
+                                    raise ValueError("the saved move changed")
+                                _ = _advance_move(journal, MoveStage.FINISHED)
+                        except (OSError, ValueError) as error:
+                            kept[move.old] = kept[move.new] = str(error)
+                            continue
                     relocated.append(finished)
                     closed.append(move)
                     if orphaned_link:
@@ -4077,7 +4367,7 @@ def migrate_worktrees(list_file: Path | None, *, dry_run: bool, scope: Migration
                     return _unknown_repo(repo, error)
             else:
                 selection = MigrationSelection(scope, listed)
-            _ = locks.enter_context(move_lock(create=not dry_run))
+            _ = locks.enter_context(_move_file_lock(create=not dry_run))
             try:
                 status = _apply_migration(selection, snapshot, folders, dry_run=dry_run)
             finally:
@@ -4137,8 +4427,28 @@ def _run_ssh(command: tuple[str, ...]) -> int:
         return subprocess.run(command, stdin=subprocess.DEVNULL, start_new_session=True, check=False).returncode
 
 
-def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *, dry_run: bool) -> bool:
+def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *, dry_run: bool,
+                   read_output: Callable[[], Path | str]) -> bool:
     """Link the checkout's target to the output when no lock or process holds the target."""
+    if dry_run:
+        return _switch_held_output(checkout, output, progress, dry_run=True)
+    try:
+        names = build_folders.checkout_publication_names(checkout, output)
+        common = git_files.at(checkout).common_dir
+        saved = _new_saved_target(checkout)
+        extra = build_folders.path_change_names((common, saved))
+        with build_folders.hold_publication_names((*names, *extra), extend=True), _migration_write_lock():
+            if (read_output() != output or build_folders.checkout_publication_names(checkout, output) != names
+                    or git_files.at(checkout).common_dir != common):
+                raise MigrationPlanChanged(f"{checkout}: the output names changed")
+            return _switch_held_output(checkout, output, progress, dry_run=False, saved_target=saved)
+    except (OSError, ValueError, MigrationPlanChanged) as error:
+        progress.kept[checkout] = str(error)
+        return False
+
+
+def _switch_held_output(checkout: Path, output: Path, progress: MigrationProgress, *, dry_run: bool,
+                        saved_target: Path | None = None) -> bool:
     common = git_files.at(checkout).common_dir
     if reason := _migration_target_lock(checkout, common, output):
         progress.kept[checkout] = reason
@@ -4159,7 +4469,7 @@ def _switch_output(checkout: Path, output: Path, progress: MigrationProgress, *,
                 progress.kept[checkout] = f"target in use ({reason})"
                 return False
         # A target that appears after this check is not moved; the link refuses it and keeps the checkout.
-        if not dry_run and (reason := _link_output(checkout, output, save_existing=real)):
+        if not dry_run and (reason := _link_output(checkout, output, save_existing=real, saved_target=saved_target)):
             progress.kept[checkout] = reason
             return False
     return True
@@ -4184,10 +4494,10 @@ def _moved_output(checkout: Path, publication: MigrationPublication) -> Path | s
     return output
 
 
-def _link_output(checkout: Path, output: Path, *, save_existing: bool) -> str:
+def _link_output(checkout: Path, output: Path, *, save_existing: bool, saved_target: Path | None) -> str:
     """Move the target to the output and link it, or give the reason to keep the checkout."""
     try:
-        ensure_target_link(checkout, output, save_existing=save_existing)
+        ensure_target_link(checkout, output, save_existing=save_existing, saved_target=saved_target)
     except TargetReappeared as error:
         return f"rerun: a new {checkout / 'target'} appeared after the move; the earlier target is in {error.kept}"
     except (OSError, ValueError) as error:
@@ -4207,6 +4517,33 @@ def _migration_locations(journals: MigrationJournalView) -> MigrationLocations:
             raise ValueError(f"{destination}: multiple unfinished move journals")
         active_journals[destination] = journal
     return MigrationLocations(active_journals)
+
+
+def _finish_migration_move(journal: MoveJournal, protect: RenameGuard, *, new: bool) -> MoveJournal:
+    move = journal.move
+    saved_target = _new_saved_target(move.new)
+    retry = replace(journal, copy_tag=uuid4().hex)
+    transcripts = worktree_links.transcript_moves(move.old, move.new)
+    if journal.git_entry == Path(".git"):
+        stores = (move.old / ".git", move.new / ".git")
+    else:
+        stores = (journal.git_entry.parent.parent,)
+    former = _former_move_output(move) if journal.require_branch else UnassignedOutput()
+    extra = (former,) if isinstance(former, Path) else ()
+    paths = (*stores, saved_target, retry.staging, retry.backup, *extra)
+    names = (*move_journal_names(journal), *transcripts.publication_names(), *build_folders.path_change_names(paths))
+    with build_folders.hold_publication_names(names, extend=True), _migration_write_lock():
+        current = _existing_move(journal.source_key)
+        if current != (None if new else journal) or (new and not journal.source.matches(move.old)):
+            raise MigrationPlanChanged(f"{move.old}: the move changed during publication lock acquisition")
+        if new:
+            if os.path.lexists(move.new):
+                raise MigrationPlanChanged(f"{move.new}: worktree destination already exists")
+            write_move(journal)
+        if not journal.require_branch and worktree_links.transcript_moves(move.old, move.new) != transcripts:
+            raise MigrationPlanChanged(f"{move.old}: the transcript paths changed before the source lease")
+        finish = _finish_managed_move if journal.require_branch else _finish_worktree_move
+        return finish(journal, transcripts, protect=protect, retry_tag=retry.copy_tag, saved_target=saved_target)
 
 
 def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapshot,
@@ -4286,8 +4623,13 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
                 and plan.protected_showrunners.isdisjoint((journal.move.old, journal.move.new, journal.source_key))):
             if not dry_run:
                 try:
-                    finish = _finish_managed_move if journal.require_branch else _finish_worktree_move
-                    locations.record_publication(finish(journal, protect=protect))
+                    locations.record_publication(_finish_migration_move(journal, protect, new=False))
+                except build_folders.PublicationNameHeld as error:
+                    progress.in_use[journal.move.new] = str(error)
+                    continue
+                except MigrationPlanChanged as error:
+                    progress.kept[journal.move.new] = str(error)
+                    continue
                 except WorktreeBranchRequired as error:
                     branch_blocked.add(journal.move.new)
                     print(str(error), file=sys.stderr)
@@ -4315,13 +4657,14 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
             progress.kept[source] = f"linked worktree {member} requires a branch"
             continue
         if not dry_run:
-            journal = _open_move(layout, clone_members=plan.clone_members.get(source, ()))
             try:
-                completed = _finish_worktree_move(journal, protect=protect)
+                members = plan.clone_members.get(source, ())
+                journal = _plan_move(layout, clone_members=members)
+                completed = _finish_migration_move(journal, protect, new=True)
             except MigrationPlanChanged as error:
                 progress.kept[source] = str(error)
                 continue
-            except MigrationInUse as error:
+            except (MigrationInUse, build_folders.PublicationNameHeld) as error:
                 progress.in_use[source] = str(error)
                 continue
             locations.record_publication(completed)
@@ -4336,7 +4679,8 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
         if not publication.places_output(main.repo):
             print(f"defer main output {main.checkout} -> {output}")
             continue
-        if _switch_output(main.checkout, output, progress, dry_run=dry_run):
+        if _switch_output(main.checkout, output, progress, dry_run=dry_run,
+                          read_output=partial(build_folders.main_output_path, main.repo)):
             print(f"main output {main.checkout} -> {output}")
     for checkout in plan.moved:
         recorded = _moved_output(checkout, publication)
@@ -4344,7 +4688,8 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
             # A missing target with no output to link stays as it is.
             if _is_real_target(checkout / "target"):
                 progress.kept[checkout] = recorded
-        elif _switch_output(checkout, recorded, progress, dry_run=dry_run):
+        elif _switch_output(checkout, recorded, progress, dry_run=dry_run,
+                            read_output=partial(_moved_output, checkout, publication)):
             _ = progress.kept.pop(checkout, None)
             print(f"output {checkout} -> {recorded}")
     progress.print_keeps(dry_run=dry_run)

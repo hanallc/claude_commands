@@ -46,7 +46,10 @@ class RemovalGuardTests(unittest.TestCase):
         self.target.mkdir(parents=True)
         self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home), "CONF_DIR": str(self.fixture),
                                                      "XDG_CONFIG_HOME": str(self.home / ".config")}))
-        _ = self.config.write_text(conf_fixture.worktree_build_root_settings(self.root))
+        _ = self.config.write_text(conf_fixture.worktree_build_root_settings(self.root)
+                                   + f"roots.workspace={self.home / 'worktrees'}\n"
+                                   + "# range: 0.001..60\nlocks.probe_wait_seconds=0.25\n"
+                                   + "# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")
 
     def guard(self, *mounts: Path) -> removal_guard.RemovalGuard:
         return removal_guard.read(mount_reader=lambda: (Path("/"), self.root, *mounts),
