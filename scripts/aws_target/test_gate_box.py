@@ -1390,7 +1390,8 @@ class GateResourcesTests(unittest.TestCase):
         self.assertEqual(rules[0]['ExpirationInDays'], {'Ref': 'GateArtifactDays'})
 
     def test_scaler_grants_have_workload_and_resource_scopes(self) -> None:
-        properties = ledger.mapping(ledger.mapping(self.resources()['GateScalerPolicy'])['Properties'])
+        resources = self.resources()
+        properties = ledger.mapping(ledger.mapping(resources['GateScalerPolicy'])['Properties'])
         everything = ledger.rows(ledger.mapping(properties['PolicyDocument']), 'Statement')
         # The regional image grant exists only when another gate region has an image.
         regional_images = [row for row in everything if 'Fn::If' in row]
@@ -1404,13 +1405,8 @@ class GateResourcesTests(unittest.TestCase):
         role = by_action[str(['iam:PassRole'])]
         self.assertEqual(role['Resource'], {'Fn::GetAtt': ['GateRole', 'Arn']})
         self.assertEqual(role['Condition'], {'StringEquals': {'iam:PassedToService': 'ec2.amazonaws.com'}})
-        image_reads = by_action[str(['ec2:DescribeImages', 'ec2:DescribeSnapshots'])]
-        self.assertEqual(image_reads['Effect'], 'Allow')
-        self.assertEqual(image_reads['Resource'], '*')
-        self.assertEqual(image_reads['Condition'], {
-            'StringEquals': {'aws:RequestedRegion': {'Ref': 'GateImageReadRegions'}}})
         for row in statements:
-            if row['Resource'] == '*' and row is not image_reads:
+            if row['Resource'] == '*':
                 self.assertIn(row['Action'], (['ec2:DescribeInstances'], ['ce:GetCostAndUsage']))
         launches = [row for row in statements if row['Action'] == ['ec2:RunInstances']]
         self.assertEqual(len(launches), 6)
@@ -1429,6 +1425,16 @@ class GateResourcesTests(unittest.TestCase):
         self.assertEqual(ledger.rows(by_action[str(['s3:GetObject'])], 'Resource'), (
             {'Fn::Sub': '${GateBucket.Arn}/artifacts/*'}, {'Fn::Sub': '${GateBucket.Arn}/source/*'},
             {'Fn::Sub': '${GateBucket.Arn}/requests/*'}))
+
+        image_policy = ledger.mapping(resources['GateImageReadScalerPolicy'])
+        self.assertEqual(image_policy['Type'], 'AWS::IAM::ManagedPolicy')
+        self.assertEqual(image_policy['Condition'], 'Gates')
+        image_properties = ledger.mapping(image_policy['Properties'])
+        self.assertEqual(image_properties['Users'], [{'Ref': 'ScalerUser'}])
+        self.assertEqual(ledger.rows(ledger.mapping(image_properties['PolicyDocument']), 'Statement'), ({
+            'Effect': 'Allow', 'Action': ['ec2:DescribeImages', 'ec2:DescribeSnapshots'], 'Resource': '*',
+            'Condition': {'StringEquals': {'aws:RequestedRegion': {'Ref': 'GateImageReadRegions'}}},
+        },))
 
     def test_guest_role_has_no_object_permissions(self) -> None:
         role = ledger.mapping(ledger.mapping(self.resources()['GateRole'])['Properties'])

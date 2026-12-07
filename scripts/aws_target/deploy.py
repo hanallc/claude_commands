@@ -37,6 +37,7 @@ from uuid import uuid4
 
 from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, control_lock, hana_command_lock
 from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, machines, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
+from scripts.aws_target.quota_amounts import REGION as REGION_NAME
 from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
 from scripts.aws_target.hana_provider import AwsHanaProvider
@@ -2435,7 +2436,7 @@ class Deployment:
                           if (key.startswith('Gate') or key == 'EnableGates') and key != 'GateImageReadRegions')
             # Older stacks have no previous value for this parameter.
             values.append({'ParameterKey': 'GateImageReadRegions',
-                           'ParameterValue': ','.join(_gate_spot_candidate_regions(cloud_gate.settings()))})
+                           'ParameterValue': _gate_image_read_regions(_gate_spot_candidate_regions(cloud_gate.settings()))})
         name = 'update-' + uuid4().hex
         started = self.clock()
         change: dict[str, object] = {}
@@ -3794,6 +3795,10 @@ def _gate_spot_candidate_regions(values: conf.ConfigRead) -> tuple[str, ...]:
     return tuple(dict.fromkeys(values.words('spot_candidate_regions')))
 
 
+def _gate_image_read_regions(candidates: tuple[str, ...]) -> str:
+    return ','.join(region for region in candidates if REGION_NAME.fullmatch(region))
+
+
 def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, partition: str, account: str,
                     deployment_id: str, networks: list[RegionalNetwork], gpu_types: list[str]) -> dict[str, str]:
     from scripts.aws_target.gpu_size_trial import GPU_TRIAL_REQUEST_PREFIX, gpu_bucket_prefix, is_gpu_bucket_region
@@ -3810,7 +3815,7 @@ def gate_parameters(settings: DeploymentSettings, values: conf.ConfigRead, parti
         'GateVpcs': ','.join([f'arn:{partition}:ec2:{settings.region}:{account}:vpc/{settings.vpc_id}',
                               *(f'arn:{partition}:ec2:{network.region}:{account}:vpc/{network.vpc}' for network in networks)]),
         'GateRegionImages': ','.join(f'arn:{partition}:ec2:{network.region}::image/{network.image}' for network in networks),
-        'GateImageReadRegions': ','.join(candidates),
+        'GateImageReadRegions': _gate_image_read_regions(candidates),
         'GateInstanceTypes': ','.join(machines.listed('cpu', values)),
         'GateGpuInstanceTypes': ','.join(gpu_types),
         'GateGpuBucketArns': ','.join(bucket_arns),

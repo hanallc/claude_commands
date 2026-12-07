@@ -230,7 +230,7 @@ If a preview fails or its removal is unconfirmed, all regions that share the sca
 The simulations exclude those policies and the live versions of the proposed gate scaler policies.
 If the plan cannot identify a policy to exclude, it names the policy and refuses.
 The simulations include the proposed gate policies and the proposed S3 bucket policy.
-The proposed scaler policy uses `GateImageReadRegions` for the image and snapshot reads.
+The proposed `GateImageReadScalerPolicy` uses `GateImageReadRegions` for the image and snapshot reads.
 The simulations use the regional VPC, image, and Spot request conditions.
 The plan simulates `ec2:GetSpotPlacementScores` in each gate region.
 The plan reports each region in configuration order.
@@ -1355,8 +1355,8 @@ The snapshot test derives IAM actions from every request in the real snapshot pa
 It checks the scaler policy for each action, all resources, and no regional condition.
 The scaler policy also allows `ec2:GetSpotPlacementScores` on all resources.
 The grant has no regional condition because a score request can name several target regions.
-`GateScalerPolicy` allows `ec2:DescribeImages` and `ec2:DescribeSnapshots` only in the regions listed in `spot_candidate_regions`.
-The home stack gets this list through the `GateImageReadRegions` parameter.
+`GateImageReadScalerPolicy` allows `ec2:DescribeImages` and `ec2:DescribeSnapshots` only in the regions listed in `spot_candidate_regions`.
+The home stack gets the region names through `GateImageReadRegions` and omits malformed entries.
 A missing deployed policy requires `deploy.py up --workload gates --approve-resources`.
 The table and snapshot commands never deploy a policy.
 The snapshot atomically writes prices and quota values together in `spot-prices.json`.
