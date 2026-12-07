@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
-from scripts.message import session_send
+from scripts.message import send, session_send
 from scripts.notify import gpu_xid, push_texts, pushover
 from scripts.notify.push_texts import ActionTemplate, PushExample, PushText, SessionTemplate
 from scripts.notify.user_action import ActionRequired, NO_SESSION_LINE, SessionLine
@@ -188,13 +188,20 @@ class PushTextTests(unittest.TestCase):
         self.assertEqual(push.need, "blocked")
         self.assertEqual(push.title, "Mac lock blocks a Hana app screenshot")
         self.assertEqual(push.action, ActionRequired("Unlock the Mac or log in. This clears the alert."))
-        self.assertEqual(push.body, "The phases session needs a Hana app screenshot to continue its task (a window layout test).")
+        self.assertEqual(push.session, SessionLine("phases"))
+        self.assertEqual(push.body, "This session needs a screenshot of the Hana app to continue its work.")
         self.assertLessEqual(len(push.phone_message), 150)
 
-        fallback = push_texts.render_entry(entry, {"owner": " "})
-        self.assertEqual(fallback.values, {"owner": "unknown", "purpose": "unknown"})
-        self.assertEqual(fallback.body, "The unknown session needs a Hana app screenshot to continue its task (unknown).")
-        self.assertEqual(fallback.action, push.action)
+    def test_mac_lock_alert_passes_send_validation_with_or_without_an_owner(self) -> None:
+        for owner, expected in (("search-type", "search-type"), (" ", "unknown")):
+            with self.subTest(owner=owner):
+                push = push_texts.render("hana_shot.mac_locked", owner=owner)
+                argv = push_texts.user_send_argv(push, key="mac-lock-test")
+                options = send.parse([*argv[2:], "--clears-when", "true", "--recipient-key", "user"])
+                self.assertEqual(push.values, {"owner": expected})
+                self.assertEqual(options.text, f"Session: {expected}\n{push.body}")
+                self.assertEqual(options.action, push.action)
+                self.assertEqual(options.need, "blocked")
 
     def test_every_catalog_example_has_current_approval(self) -> None:
         entries = push_texts.catalog()

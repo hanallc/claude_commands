@@ -3115,14 +3115,15 @@ class MacLaunchTests(HanaShotTest):
             mock.patch.object(push_texts, "send_user_push", side_effect=send_alert) as send,
             mock.patch.object(push_texts, "user_retire_argv", return_value=[sys.executable, "-c", ""]) as retire,
         ):
-            result = self.run_script(*arguments, "--port", str(self.port), "--launch", "--purpose", "console login",
+            result = self.run_script(*arguments, "--port", str(self.port), "--launch",
+                                     "--purpose", "verify users can type text into the search field",
                                      "--owner", "window-unit", "--worktree", str(self.scratch), "--binary", str(executable))
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(events, ["alert", "wait", "launch"])
         push = cast(push_texts.RenderedPush, send.call_args.args[0])
         self.assertEqual(push.id, "hana_shot.mac_locked")
-        self.assertEqual(push.values, {"owner": "window-unit", "purpose": "console login"})
+        self.assertEqual(push.values, {"owner": "window-unit"})
         retire.assert_called_once_with(send.call_args.kwargs["sender"], send.call_args.kwargs["key"])
         self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
         return result
@@ -3326,7 +3327,7 @@ class RemoteTests(HanaShotTest):
                 alert = send.call_args
                 push = cast(push_texts.RenderedPush, alert.args[0])
                 self.assertEqual(push.id, "hana_shot.mac_locked")
-                self.assertEqual(push.values, {"owner": "unknown", "purpose": "unknown"})
+                self.assertEqual(push.values, {"owner": "unknown"})
                 retire.assert_called_once_with(alert.kwargs["sender"], alert.kwargs["key"])
                 self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
 

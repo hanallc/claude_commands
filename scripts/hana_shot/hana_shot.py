@@ -951,12 +951,11 @@ def resolve_owner(owner: str) -> str:
 class Session:
     """One script run against one Hana: the camera, caches, and run-wide settings."""
 
-    def __init__(self, brp: Brp, remote: str | None = None, *, owner: str = "", purpose: str = "") -> None:
+    def __init__(self, brp: Brp, remote: str | None = None, *, owner: str = "") -> None:
         self.brp: Brp = brp
         self.settings: conf.ConfigRead = brp.settings
         self.remote: str | None = remote
         self.owner: str = owner
-        self.purpose: str = purpose
         self.remote_shots: int = 0
         # For a remote host, start_capture() checks the system.
         self.macos: bool = remote is None and sys.platform == "darwin"
@@ -1039,7 +1038,7 @@ class Session:
         probe = [sys.executable, str(Path(__file__).resolve()), "--mac-lock-cleared", str(pid), identity.start]
         if self.remote is not None:
             probe.append(self.remote)
-        rendered = push_texts.render(MAC_LOCK_TEXT, owner=resolve_owner(self.owner), purpose=self.purpose)
+        rendered = push_texts.render(MAC_LOCK_TEXT, owner=resolve_owner(self.owner))
         timeout = review.user_send_seconds() + self.settings.number("call_timeout_seconds")
         _ = push_texts.send_user_push(rendered, sender=rendered.sender, key=key, clears_when=shlex.join(probe),
                                       send_timeout_s=timeout)
@@ -3149,7 +3148,7 @@ def with_overrides(shot: Shot, args: Arguments, *,
 @contextmanager
 def capture_instance(args: Arguments, *, hana_shot_settings: conf.ConfigRead) -> Generator[Session]:
     """Use one session for the launch check and capture."""
-    session = Session(Brp(args.port, settings=hana_shot_settings), args.remote, owner=args.owner, purpose=args.purpose)
+    session = Session(Brp(args.port, settings=hana_shot_settings), args.remote, owner=args.owner)
     with instance(args.port, args.launch, args.shutdown, args.worktree, args.binary, args.purpose, args.owner,
                   scene=args.scene, hana_shot_settings=hana_shot_settings, capture_session=session):
         _ = session.start_capture()

@@ -25,10 +25,8 @@ def waiting_tests(count: int) -> str:
 
 
 def mac_lock_values(given: dict[str, str]) -> TemplateValues:
-    """Use one line for the owner and purpose."""
-    return display_values(given | {
-        field: display_field(given.get(field, "")) or "unknown" for field in ("owner", "purpose")
-    })
+    """Use one line for the owner."""
+    return display_values(given | {"owner": display_field(given.get("owner", "")) or "unknown"})
 
 
 def mac_idle_unreachable_values(given: dict[str, str]) -> TemplateValues:
@@ -394,10 +392,10 @@ ENTRIES = (
         agent_written=True, expand_values=decision_values),
     PushText("hana_shot.mac_locked", "Hana screenshot", "blocked", "Mac lock blocks a Hana app screenshot",
         ActionTemplate("Unlock the Mac or log in. This clears the alert."),
-        "The {owner} session needs a Hana app screenshot to continue its task ({purpose}).",
-        (PushExample("typical", {"owner": "phases", "purpose": "a window layout test"}),),
+        "This session needs a screenshot of the Hana app to continue its work.",
+        (PushExample("typical", {"owner": "phases"}),),
         purpose="A locked Mac blocks a session's Hana app screenshot.",
-        expand_values=mac_lock_values),
+        session=SessionTemplate("{owner}"), expand_values=mac_lock_values),
     PushText("mac_idle.unreachable", "Mac idle watch", "blocked", "Mac does not answer; {tests}",
         ActionTemplate("Wake the Mac or check its network."),
         "",
