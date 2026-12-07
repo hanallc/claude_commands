@@ -20,7 +20,6 @@ from unittest import mock
 from scripts.alerts import switch
 from scripts.aws_target import aws_target, ledger, plan_identity, price_days, run_cost, spot_table
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
-from scripts.aws_target.config import AwsOff
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
 from scripts.build_targets import target_config
@@ -101,7 +100,7 @@ class AwsServeTests(unittest.TestCase):
         pause = mock.Mock()
         keep_running = iter((True, False))
 
-        with mock.patch.object(aws_target, 'aws_switch', return_value=AwsOff()):
+        with mock.patch.object(aws_target, 'refresh_switch_on', return_value=False):
             self.assertEqual(aws_target.serve(settings, directory, run=run, pause=pause,
                 keep_running=keep_running.__next__, code_version=lambda: 'fixture-version'), 0)
 
@@ -559,7 +558,8 @@ class AccountChargeReadTests(unittest.TestCase):
 
 
 class AccountRefreshServiceTests(AwsSettingsFixture):
-    def tick_times(self, *, enabled: bool, enable_after: int | None = None) -> list[float]:
+    def tick_times(self, *, enabled: bool, enable_after: int | None = None,
+                   disable_in_first_tick: bool = False) -> list[float]:
         self.configure_targets(f'enabled.claude-aws={"on" if enabled else "off"}\nenabled.hana-gpu=off')
         elapsed = 0.0
         ticks: list[float] = []
@@ -576,6 +576,8 @@ class AccountRefreshServiceTests(AwsSettingsFixture):
             self.assertEqual(timeout, 45)
             self.assertFalse(check)
             self.assertTrue(text)
+            if disable_in_first_tick and not ticks:
+                self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=off')
             ticks.append(elapsed)
             return subprocess.CompletedProcess(arguments, 0, '', '')
 
@@ -596,6 +598,22 @@ class AccountRefreshServiceTests(AwsSettingsFixture):
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
                 self.assertEqual(self.tick_times(enabled=enabled), [0, 60])
+
+    def test_service_detects_activation_after_the_first_tick_turns_aws_off(self) -> None:
+        self.assertEqual(self.tick_times(enabled=True, enable_after=1, disable_in_first_tick=True), [0, 1])
+
+    def test_service_checks_a_missing_switch_file_without_recovery_or_warnings(self) -> None:
+        (self.root / 'build_targets.conf').unlink()
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        pause = mock.Mock()
+        keep_running = iter((True, False))
+        with (mock.patch.object(conf, '_committed_settings', return_value=()) as recovery,
+              redirect_stderr(StringIO()) as errors):
+            self.assertEqual(aws_target.serve(self.settings, self.state, run=run, pause=pause,
+                keep_running=keep_running.__next__, code_version=lambda: 'fixture'), 0)
+        self.assertEqual(recovery.call_count, 0)
+        self.assertEqual(errors.getvalue(), '')
+        self.assertEqual(pause.call_args_list, [mock.call(1)] * 60)
 
 
 class TurnOnPriceReadTests(CostFixture):
