@@ -134,18 +134,28 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 ### Phase 6b — Quota under manual family selection  · status: done
 
-**As built:** `docs/plans/item1716-plan-wednesday.md` Phase 6 specs 1, 6, 12, 13 and 15, on branch `pugsley-w6b` (`ab2bff120c`, brain repairs `e7e75a7565` and `c2191e5588`) from join `52d8c5eb2e`. Manual quota policy runs only when `QUOTA_TEST_ROLE` names a test role and both `HOME` and the quota state file are private; otherwise every path is main's. Live use of spec 1 waits for nate's go. The spec 15 verified-destination case is untested: no runtime record carries the assignment ID.
+**As built:** `docs/plans/item1716-plan-wednesday.md` Phase 6 specs 1, 6, 12, 13 and 15, on branch `pugsley-w6b` (`ab2bff120c`, brain repairs `e7e75a7565` and `c2191e5588`) from join `52d8c5eb2e`. Manual quota policy runs only when `QUOTA_TEST_ROLE` names a test role and both `HOME` and the quota state file are private; otherwise every path is main's. Live use of spec 1 waits for nate's go.
+
+**Open note (spec 15, brain 2026-12-07 17:54):** the workers-stay notice never names a destination. A staff delivery receipt records the delivery ID and `accepted_at` but not the native account, so a receipt is no proof of acceptance on an account (a unit moved from codex2 to codex3 keeps its old receipt). brain kept "no destination without proof" and added no runtime record. A test covers the codex2 to codex3 case. To name a destination later, the receipt must record the Codex account.
 
 ### Phase 6a — `/default_models` writes for the role tables  · status: done
 
 **As built:** Phase 6 specs 16 and 17, on branch `pugsley-w6a` (`1c278dfdb9`, brain text fix `547c93b16f`) from join `52d8c5eb2e`. Role-table writes apply only to tasks the role tables resolve; installed-format output matches main byte for byte. `commands/default_models.md` keeps main's text and adds only the after-migration lines; the full new text goes in with the 6b publication. The drain of stale operator editors (spec 16) is a publication step.
 
-### Phase 3 — Restore assignments and review artifacts  · status: todo
+### Phase 3 — Restore assignments and review artifacts  · status: done
 
-**Depends on:** Phase 2
+**As built:** specs 3–6 and the unfenced export, manifest and verification of spec 1 (familyplan split, 2026-12-07 16:17), on branch `pugsley-w3` (`dd8b54a5e4`) from `f895083bbe`. All paths are for test roles; live rows, live passes, the live AWS backup profile and the normal launcher behave as on main.
+- `scripts/backup/state_backup.py`, `config/state_backup.conf`: a separate peer profile exports test-role run records in order (claim, pass, stage, prompts, receipts, bindings, the phase `worktree` file, `frozen_called_agent` and `frozen_main_agent`). The peer's copy is verified by bytes and SHA-256; status reports the verified revision and lag, and copy resumes at the first missing or damaged revision. The work order must be the one the recorder pass names.
+- `scripts/direct/progress_history.py`, `pass_record.py`: restore relocates a pass under the recorder lock with its original IDs, launcher arguments, delivery line, prompt and stage-two digests, and keeps the first source's delivery record across repeated relocations. Every target is validated before any write. Evidence never moves backward: durable acceptance (recorder or staff) wins and is saved in the recorder; a start without proof stays pending with zero sends; prepared or rejected retries once. The restore interface returns `RestoredAssignment`, `NoVerifiedRevision` or `UncertainDispatch`.
+- `scripts/direct/assign.py`, `scripts/production/worker.py`: `assign.sh` resumes the saved pass and dispatch IDs with the saved model, effort, fix cause, claimed checkout and saved subdirectory. The target check runs before the start is recorded. A row renamed to a live name takes main's path.
+- `scripts/production/staff.py`, `scripts/herdr/turn_end.py`: delivery evidence imports under the staff authority lock for a current test row only.
+
+### Phase 3b — Fenced restore and catch-up context  · status: todo
+
+**Depends on:** Phase 3
 **Waits for:** gomez phase 2 on `familyplan-worktree`.
 
-gomez phase 2 supplies the admitted operation, frozen profile and ownership fence.
+gomez phase 2 supplies the admitted operation, frozen profile and ownership fence. Build spec 1's export under the recovery operation's fence, spec 2 and spec 7 below, with the acceptance rows that need the fence, the watchdog entry points or the catch-up reader. Specs 3–6 and the rest of spec 1 are built (Phase 3); keep their behavior. Files: `scripts/production/worker_admission.py`, `scripts/backup/state_backup.py`, `scripts/backup/test_state_backup.py` and the watchdog fixtures.
 
 #### Work Order
 
