@@ -5330,6 +5330,10 @@ window.fetch=()=>new Promise(resolve=>{
             _ = the_list.file_exchanges(source, (answered_prompt, answered, waiting), item.title,
                                         linked=investigation.ListDestination(MORTY.id, item.number),
                                         owner=DWIGHT.id, members=staff.snapshot())
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        _ = path.write_text(re.sub(r'^state: ".+"$', 'state: "Answered"', path.read_text(), count=1,
+                                   flags=re.MULTILINE))
+        self.assertIs(the_list.load(MORTY.id, item.id).state, the_list.ItemState.ANSWERED)
         # List 2495: a follow-up of nate that waits for its answer keeps the item open.
         self.assertIs(the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE).state,
                       the_list.ItemState.WORKING)
@@ -5404,7 +5408,8 @@ window.fetch=()=>new Promise(resolve=>{
                     else:
                         current = the_list.load(row.keeper, identity)
                         _ = list_page.submit(status.root, urlencode(self.rendered_list_read(current, status)), status)
-                        self.assertIs(the_list.load(row.keeper, identity).state, the_list.ItemState.WORKING)
+                        # List 2495: Mark read on the last read answer closes the question.
+                        self.assertIs(the_list.load(row.keeper, identity).state, the_list.ItemState.CLOSED)
         _ = path.write_text(working)
 
         with self.subTest(question="from nate"):
