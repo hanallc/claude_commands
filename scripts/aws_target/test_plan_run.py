@@ -684,10 +684,11 @@ class PlanSetupTests(CostFixture):
 GATE_HOME = 'us-east-2'
 GATE_REGION = 'us-west-2'
 GATE_LAST = 'eu-north-1'
+GATE_IMAGE_READ_REGIONS = (GATE_HOME, 'eu-west-1')
 GATE_USER = OWNER.iam('user/fixture-scaler')
 GATE_USER_ID = 'fixture-immutable-user'
 GATE_BUCKET = f'cloud-claude-gate-{DEPLOYMENT}'
-GATE_POLICY_NAMES = ('GateScalerPolicy', 'GateGpuTrialScalerPolicy')
+GATE_POLICY_NAMES = ('GateScalerPolicy', 'GateGpuTrialScalerPolicy', 'GateImageReadScalerPolicy')
 MANAGED_POLICY = 'AWS::IAM::ManagedPolicy'
 GATE_TRIAL_GPU_TYPE = 'g6.xlarge'
 GATE_HANA_GPU_TYPE = 'g6.2xlarge'
@@ -705,6 +706,7 @@ class GatePlanTests(CostFixture):
         self.failure_region = ''
         self.credentials_path = Path()
         self.template: dict[str, object] = {}
+        self.live_home_policies = GATE_POLICY_NAMES
         self.enable_gates = True
         self.displaced_policies: dict[str, dict[str, str]] = {}
         self.unresolved_policy = ''
@@ -750,6 +752,7 @@ class GatePlanTests(CostFixture):
     def write_gate_configuration(self) -> None:
         _ = conf.path('cloud_gate').write_text(f'''\
 regions={' '.join(self.regions)}
+spot_candidate_regions={' '.join(GATE_IMAGE_READ_REGIONS)}
 machines=m7a.8xlarge cpu 32
 packages=git python3
 credential_file={self.credentials_path}
@@ -845,12 +848,15 @@ shared_usd_per_month=1
                 'Parameters': [{'ParameterKey': key, 'ParameterValue': value} for key, value in parameters.items()]}]}
         elif operation == 'get-template':
             self.assertEqual((region, option('--stack-name')), (GATE_HOME, self.stack_id(GATE_HOME)))
-            reply = {'TemplateBody': self.template}
+            resources = ledger.mapping(self.template['Resources'])
+            live_resources = {key: value for key, value in resources.items()
+                              if key not in GATE_POLICY_NAMES or key in self.live_home_policies}
+            reply = {'TemplateBody': self.template | {'Resources': live_resources}}
         elif operation == 'describe-stack-resource':
             self.assertEqual(option('--stack-name'), self.stack_id(region))
             logical_id = option('--logical-resource-id')
             self.assertTrue(logical_id in self.displaced_policies.get(region, {})
-                            or region == GATE_HOME and logical_id in GATE_POLICY_NAMES)
+                            or region == GATE_HOME and logical_id in self.live_home_policies)
             reply = {'StackResourceDetail': {'ResourceType': MANAGED_POLICY, 'LogicalResourceId': logical_id}}
             if logical_id != self.unresolved_policy:
                 ledger.mapping(reply['StackResourceDetail'])['PhysicalResourceId'] = OWNER.iam('policy/fixture/' + logical_id)
@@ -888,7 +894,9 @@ shared_usd_per_month=1
                     self.assertEqual(by_name['DeploymentId'], {'ParameterKey': 'DeploymentId', 'UsePreviousValue': True})
                     self.assertEqual(by_name['BudgetName'], {'ParameterKey': 'BudgetName', 'UsePreviousValue': True})
                     self.assertEqual(by_name['EnableGates']['ParameterValue'], 'true')
+                    self.assertEqual(by_name['GateImageReadRegions']['ParameterValue'], ','.join(GATE_IMAGE_READ_REGIONS))
                 else:
+                    self.assertNotIn('GateImageReadRegions', by_name)
                     self.assertEqual(by_name['DeploymentId']['ParameterValue'], DEPLOYMENT)
                     self.assertEqual(by_name['GateImage']['ParameterValue'], 'ami-' + region)
                     self.assertEqual(by_name['VpcId']['ParameterValue'], 'vpc-' + region)
@@ -928,6 +936,9 @@ shared_usd_per_month=1
                     resources = [{'LogicalResourceId': logical_id, 'Action': 'Modify', 'ResourceType': 'AWS::EC2::LaunchTemplate'}]
                     resources.extend({'LogicalResourceId': policy_id, 'Action': action, 'ResourceType': MANAGED_POLICY,
                                       'Replacement': 'True'} for policy_id, action in self.displaced_policies.get(region, {}).items())
+                    if region == GATE_HOME:
+                        resources.extend({'LogicalResourceId': policy_id, 'Action': 'Add', 'ResourceType': MANAGED_POLICY}
+                                         for policy_id in GATE_POLICY_NAMES if policy_id not in self.live_home_policies)
                     reply = {'Status': 'CREATE_COMPLETE', 'ExecutionStatus': 'OBSOLETE' if failure == 'obsolete' else 'AVAILABLE',
                              'Changes': [{'ResourceChange': resource} for resource in resources]}
         elif (service, operation) == ('iam', 'simulate-principal-policy'):
@@ -939,7 +950,7 @@ shared_usd_per_month=1
 
     def simulation(self, region: str, request: dict[str, object]) -> dict[str, object]:
         self.assertEqual(request['PolicySourceArn'], GATE_USER)
-        active = GATE_POLICY_NAMES if self.enable_gates else ()
+        active = self.live_home_policies if self.enable_gates else ()
         exclusions = dict.fromkeys((*active, *(name for place in self.regions
                                                if self.failure != 'cleanup-fails' or place != self.failure_region
                                                for name in self.displaced_policies.get(place, {}))))
@@ -948,9 +959,13 @@ shared_usd_per_month=1
                              [{'PolicyArn': OWNER.iam('policy/fixture/' + name)} for name in exclusions])
         else:
             self.assertNotIn('PolicyExclusionList', request)
-        gate, gpu = cast(list[str], request['PolicyInputList'])
-        self.assertNotIn('Fn::', gate + gpu)
+        gate, gpu, image = cast(list[str], request['PolicyInputList'])
+        self.assertNotIn('Fn::', gate + gpu + image)
         self.assertIn('iam:PassRole', gate)
+        statements = ledger.rows(ledger.mapping(cast(object, json.loads(image))), 'Statement')
+        self.assertEqual(statements, ({'Effect': 'Allow', 'Action': ['ec2:DescribeImages', 'ec2:DescribeSnapshots'],
+                                      'Resource': '*', 'Condition': {'StringEquals': {
+                                          'aws:RequestedRegion': list(GATE_IMAGE_READ_REGIONS)}}},))
         self.assertIn('ec2:DescribeInstanceTypeOfferings', gpu)
         self.assertIn(OWNER.iam('instance-profile/' + GATE_BUCKET), gate)
         self.assertIn('arn:aws:ec2:us-east-2::image/ami-home', gate)
@@ -1003,7 +1018,7 @@ shared_usd_per_month=1
         home = [('sts', 'get-caller-identity'), ('cloudformation', 'describe-stacks'),
                 ('configure', 'export-credentials'), ('sts', 'get-caller-identity'), ('cloudformation', 'get-template'),
                 ('ec2', 'describe-images'), ('ec2', 'describe-route-tables'), ('ec2', 'describe-subnets')]
-        policies = [('cloudformation', 'describe-stack-resource')] * 2
+        policies = [('cloudformation', 'describe-stack-resource')] * 3
         regional = [('ec2', 'describe-vpcs'), ('ec2', 'describe-route-tables'), ('ec2', 'describe-subnets'),
                     ('ec2', 'describe-images'), ('cloudformation', 'describe-stacks')]
         reads = [('iam', action) for action in ('ec2:DescribeInstances', 'ec2:DescribeInstanceTypeOfferings',
@@ -1301,7 +1316,7 @@ shared_usd_per_month=1
                                    GATE_REGION: {'GateOldTrialPolicy': 'Modify'}}
         status, output = self.run_plan()
         self.assertEqual(status, 0, output)
-        self.assertEqual(self.calls_in(GATE_HOME).count(('cloudformation', 'describe-stack-resource')), 3)
+        self.assertEqual(self.calls_in(GATE_HOME).count(('cloudformation', 'describe-stack-resource')), 4)
         self.assertEqual(self.calls_in(GATE_REGION).count(('cloudformation', 'describe-stack-resource')), 1)
         self.assertIn(('iam', 'ec2:TerminateInstances'), self.calls_in(GATE_HOME))
         self.assertIn(('iam', 'ec2:TerminateInstances'), self.calls_in(GATE_REGION))
@@ -1324,6 +1339,12 @@ shared_usd_per_month=1
         self.assertEqual(status, 0, output)
         self.assertNotIn(('cloudformation', 'describe-stack-resource'), self.calls_in(GATE_HOME))
         self.assertTrue(output.endswith('plan run: pass\n'))
+
+    def test_existing_gate_stack_can_add_the_image_read_policy(self) -> None:
+        self.live_home_policies = ('GateScalerPolicy', 'GateGpuTrialScalerPolicy')
+        status, output = self.run_plan()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(self.calls_in(GATE_HOME).count(('cloudformation', 'describe-stack-resource')), 2)
 
     def test_unchanged_home_update_passes(self) -> None:
         self.failure, self.failure_region = 'no changes', GATE_HOME
