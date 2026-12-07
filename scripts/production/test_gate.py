@@ -1164,9 +1164,9 @@ class DirectGatePlacementTests(unittest.TestCase):
             assert isinstance(owned, first_step.OwnedGatePlacement)
             targets = caller_gate_targets(("mac-linux",))
 
-            def standing(_unit: str, repo: Path, policy: copies.SourcePolicy, **options: object) -> nullcontext[Path]:
+            def standing(_unit: str, repo: Path, policy: copies.SourcePolicy, **_options: object) -> nullcontext[Path]:
                 self.assertEqual(repo, source)
-                if "command" in options:
+                if policy == copies.CommittedSource(copies.commit_at(source, "HEAD")):
                     return nullcontext(source)
                 self.assertEqual(policy, copies.CommittedSource(commit))
                 return nullcontext(checkout)
