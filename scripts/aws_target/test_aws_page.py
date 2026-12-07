@@ -27,7 +27,7 @@ from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.aws_cli import AwsCli
 from scripts.lib import conf, conf_reads
 from scripts.review_links import page_frame, record_table
-from scripts.review_links.browser_test_support import chrome_page_dom
+from scripts.review_links.browser_test_support import chrome_page_dom, shared_chrome
 
 
 class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
@@ -162,8 +162,9 @@ class AwsImageStorageTests(PageCostFixture):
     def test_publisher_reads_image_copies_and_uses_recorded_snapshot_prices(self) -> None:
         now, api, calls = self.fixture_images()
 
-        def publish(at: int) -> aws_page.ImageStorageData:
-            page = aws_page.publish(self.state, at, self.root / 'page', settings_path=self.settings, image_api=api)
+        def publish(at: int, *, force: bool = False) -> aws_page.ImageStorageData:
+            page = aws_page.publish(self.state, at, self.root / 'page', settings_path=self.settings,
+                                    image_api=api, force_image_read=force)
             raw = page.read_text().split('<script id="aws-prices-data" type="application/json">', 1)[1]
             data = cast(aws_page.PageData, json.loads(raw.split('</script>', 1)[0]))
             assert 'image_storage' in data
@@ -183,9 +184,12 @@ class AwsImageStorageTests(PageCostFixture):
         self.assertEqual(gate['costs']['month'], [4, 4])
         self.assertEqual(data, publish(now + 1))
         self.assertEqual(len(calls), 6)
-        _ = (self.state / 'hana/image.json').write_text(json.dumps({'image': 'ami-hana-old'}))
-        updated = publish(now + 2)
+        updated = publish(now + 2, force=True)
         self.assertEqual(len(calls), 12)
+        self.assertEqual(updated['last_read_at'], '2026-02-02T12:00:02+00:00')
+        _ = (self.state / 'hana/image.json').write_text(json.dumps({'image': 'ami-hana-old'}))
+        updated = publish(now + 3)
+        self.assertEqual(len(calls), 18)
         self.assertFalse(any(row['replaced'] for row in updated['rows']))
 
     @unittest.skipUnless(shutil.which('google-chrome'), 'Chrome is required for the image table check')
@@ -211,6 +215,68 @@ document.body.dataset.imageTest = String(monthly && annual && errors &&
                                  arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
         result.check_returncode()
         self.assertIn('data-image-test="true"', result.stdout)
+
+    @unittest.skipUnless(shutil.which('google-chrome'), 'Chrome is required for the image table check')
+    def test_image_read_now_refreshes_the_table_and_keeps_the_period(self) -> None:
+        now, api, _ = self.fixture_images()
+        with mock.patch.dict(os.environ, {'USER_ZONE': 'America/New_York'}):
+            page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings, image_api=api)
+            _ = (self.state / 'hana/image.json').write_text(json.dumps({'image': 'ami-hana-old'}))
+            refreshed = aws_page.publish(self.state, now + 120, self.root / 'new', settings_path=self.settings,
+                                         image_api=api, force_image_read=True)
+        browser = shared_chrome(self)
+        session = browser.session
+        _ = browser.command('Network.enable', {}, session)
+        _ = browser.command('Network.setBlockedURLs', {'urls': ['http://*', 'https://*']}, session)
+        self.addCleanup(browser.command, 'Network.setBlockedURLs', {'urls': []}, session)
+        browser.navigate(page.as_uri())
+        expression = r"""
+(async refreshed => {
+  const button = document.getElementById("image-read-now");
+  const status = document.getElementById("image-read-status");
+  const card = document.getElementById("image-storage");
+  const stamp = card.querySelector("time");
+  const require = (condition, reason) => { if (!condition) throw new Error(reason); };
+  const click = () => new Promise(resolve => {
+    const observer = new MutationObserver(() => {
+      if (!button.disabled) { observer.disconnect(); resolve(); }
+    });
+    observer.observe(button, {attributes: true, attributeFilter: ["disabled"]});
+    button.focus();
+    button.click();
+    require(button.disabled && !status.hidden, "The read must show its progress.");
+    button.click();
+  });
+  const calls = [];
+  let fail = true;
+  window.fetch = async (path, options) => {
+    calls.push([path, options.method || "GET"]);
+    if (options.method === "POST") {
+      require(String(options.body) === "read_images=now", "The request must name the read action.");
+      return fail ? Response.json({reason: "Fixture read failure"}, {status: 503}) : Response.json({state: "read"});
+    }
+    return new Response(refreshed);
+  };
+  require(stamp.textContent === "Feb 02, 2026, 07:00 EST", "Show the saved time in EST.");
+  require(card.querySelector(".replaced"), "Show the saved replacement mark.");
+  card.querySelector('[data-period="year"]').click();
+  await click();
+  require(status.textContent === "Fixture read failure", "Show the server error.");
+  require(stamp.textContent === "Feb 02, 2026, 07:00 EST", "Keep the saved time on failure.");
+  fail = false;
+  await click();
+  require(status.hidden && !button.disabled, "Clear the error and enable Read now.");
+  require(document.activeElement === button, "Keep focus on Read now.");
+  require(stamp.textContent === "Feb 02, 2026, 07:02 EST", "Show the new read time.");
+  require(!card.querySelector(".replaced"), "Show the new image rows.");
+  require(card.querySelector('[data-period="year"]').getAttribute("aria-pressed") === "true", "Keep Year selected.");
+  return calls;
+})(""" + json.dumps(refreshed.read_text()) + ')'
+        result = browser.command('Runtime.evaluate', {'expression': expression, 'awaitPromise': True,
+                                                       'returnByValue': True}, session)
+        self.assertNotIn('exceptionDetails', result, result)
+        self.assertEqual(cast(dict[str, object], result['result'])['value'],
+                         [['/console/aws/image-read', 'POST'], ['/console/aws/image-read', 'POST'], [page.as_posix(), 'GET']])
 
 
 class AwsGpuQuotaSummaryTests(PageCostFixture):

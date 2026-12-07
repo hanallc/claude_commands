@@ -18873,6 +18873,33 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertEqual(quota_amounts.read(folder), document["amounts"])
             publish.assert_called_once_with()
 
+    def test_aws_image_read_requires_the_origin_and_one_read_action(self) -> None:
+        path = serve.AWS_IMAGE_READ_PATH
+        origin = f"http://127.0.0.1:{self.port}"
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(aws_page, "publish_configured", return_value=0) as publish):
+            self.assertEqual(self.request(path).status, 404)
+            for sent_origin in ("", "http://wrong.invalid"):
+                with self.subTest(origin=sent_origin):
+                    status, _ = self.post(path, "read_images=now", origin=sent_origin)
+                    self.assertEqual(status, 403)
+            for request, body, headers in (
+                (path + "?read_images=now", "read_images=now", {}),
+                (path, "read_images=now", {"Content-Type": "text/plain"}),
+                (path, "read_images=later", {}),
+                (path, "read_images=now&read_images=now", {}),
+            ):
+                with self.subTest(request=request, body=body, headers=headers):
+                    status, _ = self.post(request, body, origin=origin, headers=headers)
+                    self.assertEqual(status, 400)
+            publish.assert_not_called()
+            status, response = self.post(path, "read_images=now", origin=origin)
+            self.assertEqual((status, json.loads(response)), (200, {"state": "read"}))
+            publish.assert_called_once_with(force_image_read=True)
+            publish.side_effect = OSError("Private diagnostic")
+            status, response = self.post(path, "read_images=now", origin=origin)
+            self.assertEqual((status, json.loads(response)), (503, {"reason": "Image storage could not be read. Try again."}))
+
     def test_builds_tune_saves_only_existing_lane_settings_and_returns_the_live_value(self) -> None:
         document = "build_targets"
         config = conf.path(document)

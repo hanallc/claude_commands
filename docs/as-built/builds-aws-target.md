@@ -1505,7 +1505,8 @@ The page uses the scaler to read images with the deployment tag and their Standa
 It also reads legacy CPU gate images by their saved IDs.
 The publisher keeps the image read for 24 hours and reads again when the saved image IDs change.
 The hourly buildlog and image deployment commands start the publisher.
-The Last read time shows when the publisher read the images.
+Last read shows the time of the image read in the user's zone.
+Read now starts the same image read and refreshes the table.
 A failed read shows an error for that region.
 Day, Week, Month and Year show costs by UTC period.
 The estimate divides the monthly snapshot price by the days in each month.

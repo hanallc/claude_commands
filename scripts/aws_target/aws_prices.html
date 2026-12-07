@@ -164,8 +164,10 @@ __PAGE_TITLE__
     <h2 id="image-storage-heading">Image storage</h2>
     <div class="image-read">
       <span class="image-read-label">Last read <time></time></span>
+      <span class="filter"><button type="button" id="image-read-now">Read now</button></span>
     </div>
   </div>
+  <p class="note" id="image-read-status" role="status" hidden></p>
   <div class="image-period">
     <span class="regions-label" id="image-period-label">Period</span>
     <div class="filter" role="group" aria-labelledby="image-period-label" id="image-periods"></div>
@@ -1212,7 +1214,37 @@ async function loadAws(supersede = false, current = () => true) {
   draw();
   return {readAt: data.read_at, renderSeconds: data.render_seconds};
 }
-createPageRefresh(loadAws,()=>0,()=>'',{readAt:data.read_at,renderSeconds:data.render_seconds});
+const updates = createPageRefresh(loadAws,()=>0,()=>'',{readAt:data.read_at,renderSeconds:data.render_seconds});
+const imageReadButton = document.getElementById("image-read-now");
+const imageReadStatus = document.getElementById("image-read-status");
+
+function showImageReadStatus(text) {
+  imageReadStatus.textContent = text;
+  imageReadStatus.hidden = !text;
+}
+
+imageReadButton.addEventListener("click", async () => {
+  const focused = imageReadButton === document.activeElement;
+  imageReadButton.disabled = true;
+  showImageReadStatus("Reading images…");
+  updates.abandon();
+  try {
+    const response = await fetch("/console/aws/image-read", {method: "POST",
+      headers: {"Content-Type": "application/x-www-form-urlencoded"},
+      body: new URLSearchParams({read_images: "now"})});
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      throw new Error(result.reason || "Image storage could not be read. Try again.");
+    }
+    await updates.refresh(true);
+    showImageReadStatus("");
+  } catch (error) {
+    showImageReadStatus(error.message || "Image storage could not be read. Try again.");
+  } finally {
+    imageReadButton.disabled = false;
+    if (focused && document.activeElement === document.body) imageReadButton.focus({preventScroll: true});
+  }
+});
 </script>
 </body>
 </html>
