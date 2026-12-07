@@ -248,6 +248,44 @@ It preserves the existing lock and live claim checks.
 The builder controller and remote agent have been removed.
 Teardown still checks retained claims before deletion.
 
+## CPU machine trials
+
+Run one set of gate modules on one named CPU Spot box.
+
+```sh
+scripts/lib/py -m scripts.aws_target.aws_trial --repo REPO --commit SHA \
+  --cpu-trial-id TRIAL --cpu-box-type c7a.large --modules SUITE/test_one.py SUITE/test_two.py
+```
+
+The trial accepts configured CPU types and the two extra types, `c7a.large` and `c7a.xlarge`.
+The type must also appear in the deployed gate manifest.
+The trial uses only US and EU subnets.
+It uses the CPU gate image selection, tags, Spot price cap, and lifetime.
+The trial uses one cloud slot for the full module list.
+Use the same trial ID, commit, and module list for each comparison.
+Each command reports the verdict, timing, estimated cost, and total cost for the trial.
+The estimate uses the live offer for the box's type and zone.
+The estimate uses the reserved Spot price cap when no offer price exists.
+The trial stops if the booked cost and the new reservation would exceed $2.
+Normal gate placement does not use CPU trial launch events.
+The trial reports an incomplete result if a box ends before it returns a verdict.
+
+Nate can add the extra types with one approved stack update.
+
+```sh
+scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources \
+  --trial-instance-types-only --trial-instance-type c7a.large --trial-instance-type c7a.xlarge
+```
+
+The command changes only `GateInstanceTypes` in the home stack and `instance_types` in the manifest.
+The home scaler policy uses this parameter for the `ec2:InstanceType` condition on `ec2:RunInstances`.
+The normal gate still uses the CPU types in `cloud_gate.conf`.
+Omit both `--trial-instance-type` options to remove the temporary types.
+
+```sh
+scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources --trial-instance-types-only
+```
+
 ## Paired speed trials
 
 Run `python3 -m scripts.aws_target.aws_trial --base <ref> --changed <ref> --modules <folder>/<file.py> --rounds 3`.
@@ -1318,6 +1356,10 @@ Then it deletes copied images, the Ohio CPU gate image, and their snapshots.
 `remove-images` switches the home gates to the official image and deletes the Ohio CPU image and snapshot.
 It keeps regional stacks and copied images. The next approved `up` removes those CPU copies unless it selects replacements.
 Copied image records permit cleanup after an interrupted deployment.
+`down --workload hana` removes the old Hana machine from the identity in `hana/setup.json`. It never reads or changes the gate target.
+Without `--approve-destroy` it only lists the Spot request, box, data disk, stack, control bucket, and `nixos-hana-*` images with their live state.
+With approval it cancels the Spot request, ends the box, and deletes the disk, stack, bucket, images, and snapshots in that order.
+It then deletes the local `hana` records. A rerun skips each part that is already gone.
 
 ### Deploy the CPU gate image
 
