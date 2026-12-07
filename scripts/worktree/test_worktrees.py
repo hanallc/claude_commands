@@ -46,7 +46,7 @@ from scripts.agents import remote, restart, shutdown_record
 from scripts.build_hold import cargo_folder
 from scripts.build_queue import mac_run
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import build_folder_lock, build_folders, build_copies, cargo_output, conf, git_exclude, git_files, removal_guard, scratch
+from scripts.lib import build_folder_lock, build_folders, build_copies, cargo_output, conf, finished_output, git_exclude, git_files, removal_guard, scratch
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import sessions
 from scripts.lint import folder_audit, sweep, tmp_sweep
@@ -6227,7 +6227,12 @@ raise SystemExit(2)
             return read_guard(build_top=build, names=names, allow_missing_root=allow_missing_root,
                               mount_reader=lambda: (Path("/"), build))
 
-        with patch.object(removal_guard, "read", fixture_guard):
+        def no_build_use(_path: Path, _guard: removal_guard.RemovalGuard, *_rest: object, **_options: object) -> str:
+            return ""
+
+        # No build runs in the fixture output; the host process scan is outside this test.
+        with (patch.object(removal_guard, "read", fixture_guard),
+              patch.object(finished_output, "form_folder_use", no_build_use)):
             result = self.finish_worktree(tree)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

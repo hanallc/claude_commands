@@ -448,7 +448,8 @@ def make_refusal(repo: str, unit: str, short_name: str, snapshot: staff.StaffSna
     source = build_folders.verified_main_checkouts().get(repo)
     if source is None:
         return ""
-    finished = finished_worktrees(source, build_folders.worktree_path(repo, unit, short_name).resolve(), unit, snapshot)
+    finished = finished_worktrees(source, build_folders.worktree_path(repo, unit, short_name).resolve(), unit, snapshot,
+                                  read_directories=process_directories)
     return idle_refusal(unit, finished) if finished else ""
 
 
