@@ -6844,8 +6844,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                       OWNER.id if option == "--owner" else before.owner))
                     self.assertIs(the_list.unread_update(saved), the_list.NoUnreadUpdate.ABSENT)
 
-        _ = path.write_text(working.replace('state: "Working"\n', 'state: "Answered"\n', 1))
-        _ = the_list.mark_read(row.keeper, identity, source=the_list.PAGE_SOURCE)
+        _ = path.write_text(working)
         status = "The gate passed."
         updated = the_list.update(row.keeper, identity, {"latest_status": status}, source="nate")
         before_update = path.read_text().rpartition("\n- ")[0]

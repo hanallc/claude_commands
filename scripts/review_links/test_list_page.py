@@ -5280,17 +5280,17 @@ window.fetch=()=>new Promise(resolve=>{
                 self.assertIn(f'<h3>Question from nate · <time datetime="{time}">', card)
                 self.assertEqual(detail.count(f'<time datetime="{time}">'), 1)
 
-    def test_followup_button_stays_in_the_row_after_mark_read(self) -> None:
+    def test_followup_button_stays_in_the_row_until_mark_read_closes(self) -> None:
         item = self.answered_team_question()
         status = change_page.DeliveryStatus(self.root / "reviews")
+        form, _ = self.cut_question_form(item, status)
+        row = form.split('class="list-composer-bar"', 1)[1]
+        self.assertIn("Ask a follow-up", row)
+        self.assertIn('value="question"', row)
+        self.assertEqual(form.count('name="words"'), 1)
+        # List 2495: Mark read with no words on the last answer closes the question.
         read = the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE)
-        for current in (item, read):
-            with self.subTest(state=current.state):
-                form, _ = self.cut_question_form(current, status)
-                row = form.split('class="list-composer-bar"', 1)[1]
-                self.assertIn("Ask a follow-up", row)
-                self.assertIn('value="question"', row)
-                self.assertEqual(form.count('name="words"'), 1)
+        self.assertIs(read.state, the_list.ItemState.CLOSED)
 
     def test_open_followup_on_a_question_to_nate_shows_only_under_answering(self) -> None:
         item = self.studio_team_question()
@@ -5316,7 +5316,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertNotIn('value="read">Mark read</button>', saved.get("detail_html", ""))
         self.assertNotIn("Answered by", saved.get("detail_html", ""))
 
-    def test_mark_read_of_a_question_to_nate_returns_to_working_without_a_tooltip(self) -> None:
+    def test_mark_read_of_the_last_answer_to_nate_closes_without_a_tooltip(self) -> None:
         item = self.studio_team_question()
         prompt, = the_list.question_item_exchanges(item)
         answer = list_exchange.ExchangeAnswer("Use the wide layout.", NOW, list_exchange.AnswerRead.READ)
@@ -5346,8 +5346,9 @@ window.fetch=()=>new Promise(resolve=>{
         detail = saved.get("detail_html", "")
         self.assertIn('value="read">Mark read</button>', detail)
         self.assertNotIn('aria-description="Mark read closes this question."', detail)
+        # List 2495: nothing stays open, so Mark read closes the question.
         self.assertIs(the_list.mark_read(MORTY.id, item.id, source=the_list.PAGE_SOURCE).state,
-                      the_list.ItemState.WORKING)
+                      the_list.ItemState.CLOSED)
 
         key = "question/read-field-updates"
         exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
