@@ -867,7 +867,7 @@ class CommandTests(PrivateReleaseBroadcastTest):
                 fields = cast(dict[str, object], json.loads(path.read_text()))
                 self.assertEqual(fields["holder"], "slot one")
                 self.assertEqual(fields["for"], "the focused test")
-                self.assertTrue(cast(str, fields["release_eta"]).== "2099-12-31T23:59:00+00:00")
+                self.assertEqual(fields["release_eta"], "2099-12-31T23:59:00+00:00")
                 self.assertIsNotNone(datetime.fromisoformat(cast(str, fields["since"])).tzinfo)
                 if action == "drain":
                     self.assertEqual(result.stdout.splitlines()[-1], "drained; natedev stays held until release")
