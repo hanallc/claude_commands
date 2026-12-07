@@ -19,6 +19,7 @@ import hashlib
 import json
 import math
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -94,9 +95,17 @@ QUOTA_TEST_ROLE = "QUOTA_TEST_ROLE"
 
 
 def quota_test_role() -> str:
-    """Return the test role that selects manual quota policy, or an empty string."""
+    """Return the test role only when the quota state is private."""
     name = os.environ.get(QUOTA_TEST_ROLE, "")
-    return name if development_roles.is_test_role(name) else ""
+    if not development_roles.is_test_role(name):
+        return ""
+    try:
+        live_state = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/quota_alert.json"
+        if quota_state.state_path().resolve() == live_state.resolve():
+            return ""
+    except (KeyError, OSError, RuntimeError):
+        return ""
+    return name
 
 
 WORKER_OWNER_LOOKUP_SECONDS = 0.25

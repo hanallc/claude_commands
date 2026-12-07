@@ -586,56 +586,44 @@
     "codex_one": {
       "objections": [
         {
-          "quote": "codex1 is running on paid credits",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "about Fri 13:05",
-          "rule": "times-carry-zone"
-        },
-        {
-          "quote": "6,370 credits left; they run out about Fri 13:05.",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
           "quote": "6,370 credits left; they run out about Fri 13:05.",
           "rule": "push-only-what-the-user-must-do"
         },
         {
-          "quote": "codex1 is running on paid credits",
-          "rule": "title-names-the-stake"
+          "quote": "Fri 13:05",
+          "rule": "times-carry-zone"
+        },
+        {
+          "quote": "codex1",
+          "rule": "reader-starts-cold"
         }
       ],
-      "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; live text unchanged from main; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
       "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
-      "time": "2026-12-07T12:53:02.336839-05:00"
+      "time": "2026-11-24T14:20:22.121474-05:00"
     },
     "codex_two": {
       "objections": [
         {
-          "quote": "codex2 is running on paid credits",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "they run out about Fri 12:51",
-          "rule": "times-carry-zone"
-        },
-        {
-          "quote": "2,114 credits left; they run out about Fri 12:51.",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
           "quote": "2,114 credits left; they run out about Fri 12:51.",
           "rule": "push-only-what-the-user-must-do"
         },
         {
+          "quote": "Fri 12:51",
+          "rule": "times-carry-zone"
+        },
+        {
           "quote": "codex2 is running on paid credits",
-          "rule": "title-names-the-stake"
+          "rule": "reader-starts-cold"
+        },
+        {
+          "quote": "2,114 credits left; they run out about Fri 12:51.",
+          "rule": "what-happened-why-what-you-do"
         }
       ],
-      "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; live text unchanged from main; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
       "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
-      "time": "2026-12-07T12:53:13.020506-05:00"
+      "time": "2026-11-24T14:20:29.093981-05:00"
     },
     "manual_wait": {
       "objections": [
@@ -659,25 +647,25 @@
     "queued": {
       "objections": [
         {
-          "quote": "6,370 credits left; they run out about Fri 13:05.",
-          "rule": "push-only-what-the-user-must-do"
-        },
-        {
-          "quote": "codex1",
+          "quote": "codex1 is running on paid credits",
           "rule": "reader-starts-cold"
         },
         {
-          "quote": "Fri 13:05",
+          "quote": "they run out about Fri 13:05",
           "rule": "times-carry-zone"
         },
         {
           "quote": "6,370 credits left; they run out about Fri 13:05.",
           "rule": "what-happened-why-what-you-do"
+        },
+        {
+          "quote": "6,370 credits left; they run out about Fri 13:05.",
+          "rule": "push-only-what-the-user-must-do"
         }
       ],
-      "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; live text unchanged from main; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
       "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
-      "time": "2026-12-07T12:53:53.118276-05:00"
+      "time": "2026-11-24T14:21:13.386840-05:00"
     },
     "unknown_balance": {
       "objections": [
@@ -694,9 +682,9 @@
           "rule": "push-only-what-the-user-must-do"
         }
       ],
-      "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; live text unchanged from main; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
       "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
-      "time": "2026-12-07T12:53:33.384599-05:00"
+      "time": "2026-11-24T14:20:55.642136-05:00"
     },
     "unknown_use": {
       "objections": [
@@ -713,16 +701,12 @@
           "rule": "what-happened-why-what-you-do"
         }
       ],
-      "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; live text unchanged from main; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
       "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
-      "time": "2026-12-07T12:53:39.178058-05:00"
+      "time": "2026-11-24T14:21:04.692122-05:00"
     },
     "unlimited": {
       "objections": [
-        {
-          "quote": "Paid credits have no limit.",
-          "rule": "push-only-what-the-user-must-do"
-        },
         {
           "quote": "codex1 is running on paid credits",
           "rule": "reader-starts-cold"
@@ -730,11 +714,15 @@
         {
           "quote": "Paid credits have no limit.",
           "rule": "what-happened-why-what-you-do"
+        },
+        {
+          "quote": "Paid credits have no limit.",
+          "rule": "push-only-what-the-user-must-do"
         }
       ],
-      "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; live text unchanged from main; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
       "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
-      "time": "2026-12-07T12:53:25.206795-05:00"
+      "time": "2026-11-24T14:20:45.212171-05:00"
     },
     "zero_use": {
       "objections": [
@@ -747,9 +735,9 @@
           "rule": "reader-starts-cold"
         }
       ],
-      "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; live text unchanged from main; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
       "sha256": "ddaf7700f0c817c241a912056f2f0eade1c50be9a3ddfcc6163cf24b882e495e",
-      "time": "2026-12-07T12:53:19.274516-05:00"
+      "time": "2026-11-24T14:20:35.680432-05:00"
     }
   },
   "quota.codex_next_move": {
@@ -809,10 +797,9 @@
   },
   "quota.codex_refused": {
     "long_account": {
-      "objections": [],
-      "reviewer": "user-spec: unchanged from origin/main; prior approval opus 2026-10-14; text check proves byte equality; reviewer: claude-opus-5-5",
+      "reviewer": "opus",
       "sha256": "41e978baebc3d239df6473e59c15882f9ca14df5956da5ac8531e05b8580d89a",
-      "time": "2026-12-07T13:11:14.293686-05:00"
+      "time": "2026-10-14T17:25:03.862362-04:00"
     },
     "manual_no_workers": {
       "reviewer": "claude-opus-5-5",
@@ -825,10 +812,9 @@
       "time": "2026-12-07T12:54:02.359412-05:00"
     },
     "typical": {
-      "objections": [],
-      "reviewer": "user-spec: unchanged from origin/main; prior approval opus 2026-10-14; text check proves byte equality; reviewer: claude-opus-5-5",
+      "reviewer": "opus",
       "sha256": "41e978baebc3d239df6473e59c15882f9ca14df5956da5ac8531e05b8580d89a",
-      "time": "2026-12-07T13:11:08.934515-05:00"
+      "time": "2026-10-14T17:24:52.774397-04:00"
     }
   },
   "quota.codex_workers_moved": {
@@ -875,21 +861,17 @@
           "rule": "push-only-what-the-user-must-do"
         },
         {
-          "quote": "codex2",
+          "quote": "self-actualize mode",
           "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "codex2 is empty; we're in self-actualize mode; worker work moves to claude3",
-          "rule": "title-names-the-stake"
         },
         {
           "quote": "codex2 is empty; we're in self-actualize mode; worker work moves to claude3",
           "rule": "what-happened-why-what-you-do"
         }
       ],
-      "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; live text unchanged from main; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate typed in the accounts pane on 2026-11-22: approve push texts quota.codex_next_move, quota.codex_workers_stay and quota.claude_next_move; reviewer: claude-opus-5-5",
       "sha256": "05640216c819f3352253d1129a46e88fd5a219eb132c50480f398bffbff00905",
-      "time": "2026-12-07T12:52:29.652045-05:00"
+      "time": "2026-11-22T21:28:35.402291-05:00"
     },
     "manual_no_workers": {
       "objections": [
@@ -936,7 +918,7 @@
           "rule": "push-only-what-the-user-must-do"
         },
         {
-          "quote": "we're in self-actualize mode",
+          "quote": "self-actualize mode",
           "rule": "reader-starts-cold"
         },
         {
@@ -944,9 +926,9 @@
           "rule": "what-happened-why-what-you-do"
         }
       ],
-      "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; live text unchanged from main; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate typed in the accounts pane on 2026-11-22: approve push texts quota.codex_next_move, quota.codex_workers_stay and quota.claude_next_move; reviewer: claude-opus-5-5",
       "sha256": "05640216c819f3352253d1129a46e88fd5a219eb132c50480f398bffbff00905",
-      "time": "2026-12-07T12:52:22.978754-05:00"
+      "time": "2026-11-22T21:28:30.443575-05:00"
     },
     "queued": {
       "objections": [
@@ -957,15 +939,11 @@
         {
           "quote": "codex1",
           "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "codex1 is empty; workers wait for their queued move",
-          "rule": "title-names-the-stake"
         }
       ],
-      "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; live text unchanged from main; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate typed in the accounts pane on 2026-11-22: approve push texts quota.codex_next_move, quota.codex_workers_stay and quota.claude_next_move; reviewer: claude-opus-5-5",
       "sha256": "05640216c819f3352253d1129a46e88fd5a219eb132c50480f398bffbff00905",
-      "time": "2026-12-07T12:52:34.691562-05:00"
+      "time": "2026-11-22T21:28:41.382725-05:00"
     }
   },
   "quota.mac_token_login": {

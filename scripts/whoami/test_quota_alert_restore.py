@@ -3,21 +3,44 @@
 from __future__ import annotations
 
 import os
+import pwd
 import unittest
 from unittest import mock
 import json
 import shutil
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import cast
 from scripts.lib import conf
 from scripts.whoami import agent_accounts
 from scripts.whoami import quota_alert_test_support as support
-from scripts.whoami import quota_alert
+from scripts.whoami import quota_alert, quota_state
 
 setUpModule = support.setUpModule
 
 
 class QuotaAlertTests(support.SeededQuotaReminderFixture):
+    def test_marker_on_default_quota_state_path_preserves_live_refresh(self) -> None:
+        live_layout = self.root / ".local/state/quota_alert.json"
+        login = SimpleNamespace(pw_dir=str(self.root))
+        with (support.manual_quota_role(support.manual_role_name("unit")),
+              mock.patch.dict(os.environ, {"XDG_STATE_HOME": ""}),
+              mock.patch.object(pwd, "getpwuid", return_value=login),
+              mock.patch.object(quota_alert, "STATE", live_layout)):
+            self.assertEqual(quota_state.state_path(), live_layout)
+            _ = self.alert([self.note("codex1.md", "active", "0")], self.now)
+            self.assertIn("switched to claude", self.refuse())
+            self.assertEqual(self.assignments()["direct"], "claude")
+            self.sent.clear()
+            lines = self.refresh([self.note("codex1.md", "active", "100")], "natedev",
+                                 self.now + timedelta(minutes=3))
+            self.assertIn("switch to claude undone: moved back from Claude to Codex: direct, design_roles", lines)
+            self.assertEqual(self.assignments()["direct"], "codex")
+            self.assertEqual([row["kind"] for row in self.routing_entries()], ["routed to claude", "routed back"])
+            self.assertEqual(self.sent, [])
+            saved = cast(quota_alert.StoredState, json.loads(live_layout.read_text()))
+            self.assertNotIn("closed_family_changes", saved)
+
     def test_manual_refresh_reports_allowance_and_closes_legacy_state_silently(self) -> None:
         note = self.note("codex1.md", "active", "80")
         owner = self.alert_readings([note], self.now).selected_account

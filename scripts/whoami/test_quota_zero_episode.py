@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.production.staff_test_support import foreign_hostname
+from scripts.production.staff_test_support import fixture_member, fixture_session, foreign_hostname
 
 import hashlib
 import io
@@ -25,7 +25,7 @@ from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import codex_hard_stop
+from scripts.production import codex_hard_stop, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
 
 from scripts.whoami import quota_alert_test_support as support
@@ -91,14 +91,19 @@ class ManualQuotaNoticeTests(unittest.TestCase):
                 case = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
                 role = support.manual_role_name("unit")
                 _ = scope.enter_context(support.manual_quota_role(role))
+                runner = fixture_member("showrunner", name=support.manual_role_name("runner"))
+                unit = fixture_member("unit", name=role, parent=runner.id,
+                    worktree=staff.PresentWorktree("natedev", case.root))
+                with mock.patch.dict(os.environ):
+                    fixture_session(str(unit.current_session), staff.CodexBackend(case.root / ".codex3"))
                 case.select_units("claude3")
                 _ = case.note(1, "off")
                 reset = (case.now + timedelta(days=2)).isoformat()
                 stamp = case.now.isoformat(timespec="seconds")
-                saved: dict[str, object] = {"accepted_unit_work": [{
-                    "source_account": "codex1", "weekly_reset": reset, "assignment_id": "fixture-unrelated-work",
-                    "unit": role, "native_session": "fixture-unrelated-session", "native_account": "codex3",
-                }]}
+                receipt = {"source_account": "codex1", "weekly_reset": reset,
+                    "assignment_id": f"{role}-other-assignment", "unit": role,
+                    "native_session": str(unit.current_session), "native_account": "codex3"}
+                saved: dict[str, object] = {"accepted_unit_work": [receipt]}
                 if saved_outcome is not None:
                     saved["codex_zero"] = {"codex1": quota_alert.CodexZeroEpisode(since=stamp,
                         weekly_reset=reset, credits="off", phone="due", forecast_at=stamp,
@@ -123,6 +128,9 @@ class ManualQuotaNoticeTests(unittest.TestCase):
                     episode["notice"] = {"id": "quota.codex_workers_stay",
                                          "values": {"account": "codex1", "wait_until": reset}}
 
+                saved = cast(dict[str, object], json.loads(quota_alert.STATE.read_text()))
+                saved["accepted_unit_work"] = [receipt]
+                _ = quota_alert.STATE.write_text(json.dumps(saved))
                 retried = support.run_quota_entry(case, "natedev", "timer")
                 self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
                 self.assertIn(f"phone {current.id}: {current.title}", retried.stdout)

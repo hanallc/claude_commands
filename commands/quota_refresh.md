@@ -2,12 +2,8 @@
 description: Refresh notes after the user resets quota.
 ---
 
-Send no notices.
+Send no message to other sessions.
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/whoami/agent_notes.py refresh`.
-2. Report the observed account state and remaining usage in two or three lines.
-3. Include any restoration that the command reports.
-4. State whether the command sent a notice.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/whoami/agent_notes.py refresh` and report in two or three lines: each account in use's remaining usage, what moved back to Codex if anything did, and that nobody was told. Protocol: `~/.claude/docs/quota_alerts.md`.
 
-With a test role in `QUOTA_TEST_ROLE`, refresh keeps the saved family and sends no notices.
-See `~/.claude/docs/quota_alerts.md`.
+With a test role in `QUOTA_TEST_ROLE` and private quota state, refresh keeps the saved family and sends no notices.
