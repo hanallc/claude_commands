@@ -16471,6 +16471,33 @@ assert not hasattr(place, 'repository')
             self.assertEqual(queue_lines.age(reading.view.waiting[0].since, reading.explanation.now), 0)
 
 
+class AdmissionStartupTests(unittest.TestCase):
+    def test_start_serves_a_fresh_queue_with_repository_settings(self) -> None:
+        settings = Path(__file__).resolve().parents[2] / "config"
+        for name in ("build_admission.conf", "build_targets.conf"):
+            self.assertTrue((settings / name).is_file(), f"Missing committed configuration: {name}")
+        with tempfile.TemporaryDirectory(prefix="admission-start-") as temporary:
+            root = Path(temporary)
+            _ = shutil.copytree(settings, root, dirs_exist_ok=True)
+            unavailable = placement.TemporaryExclusion("The startup fixture has no AWS transport.")
+            spending: Future[service.ScalerEligibility] = Future()
+            spending.set_result(unavailable)
+            with (mock.patch.object(service.InProcessScalerReader, "read", return_value=unavailable),
+                  mock.patch.object(service.InProcessScalerReader, "spending", return_value=spending),
+                  AdmissionFixture(root=root) as fixture):
+                started = fixture.clock.now()
+                peer = fixture.connect(wire.ViewRequest())
+                reply, = peer.replies()
+                self.assertIsInstance(reply, wire.ViewReply, wire.encode_reply(reply))
+                assert isinstance(reply, wire.ViewReply)
+                self.assertEqual(reply.reading.diagnostics, ())
+                snapshot = queue_snapshot.read_queue_snapshot(fixture.state_dir)
+                self.assertIsInstance(snapshot, queue_snapshot.QueueSnapshot)
+                assert isinstance(snapshot, queue_snapshot.QueueSnapshot)
+                self.assertGreaterEqual(snapshot.written_at, started)
+                self.assertGreaterEqual(reply.reading.view.now, snapshot.written_at)
+
+
 class AdmissionConfigurationTests(unittest.TestCase):
     def test_admission_fixture_leaves_an_inherited_config_folder_untouched(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

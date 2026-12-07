@@ -18,12 +18,14 @@ import bisect
 import fcntl
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
@@ -31,7 +33,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, 
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path, PurePath, PurePosixPath
 from types import FrameType
 from typing import IO, NamedTuple, Never, cast, override
@@ -1380,6 +1382,51 @@ def checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...], che
                                 checkpoint=checkpoint, base_tip=before_merge_tip if has_base else "", ledger=ledger)
 
 
+AWS_START_TEST = "scripts.aws_target.test_aws_target.AwsServeTests.test_serve_runs_one_tick_with_repository_settings"
+ADMISSION_START_TEST = ("scripts.build_queue.test_admission_service.AdmissionStartupTests."
+                        + "test_start_serves_a_fresh_queue_with_repository_settings")
+START_TEST_PROGRAM = """
+import sys
+import unittest
+
+sys.path.insert(0, sys.argv[1])
+suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[2:])
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+raise SystemExit(not (result.wasSuccessful() and result.testsRun == len(sys.argv[2:]) and not result.skipped))
+"""
+
+
+@lru_cache(maxsize=8)
+def require_service_starts(checkout: Path, tip: str) -> None:
+    """Start both services from a private export of the tested revision."""
+    code_paths = ("scripts/aws_target/aws_target.py", "scripts/build_queue/admission_service.py")
+    if not good(local_git(checkout, "ls-tree", tip, "--", *code_paths), "service start"):
+        return
+    started = time.monotonic()
+    try:
+        with tempfile.TemporaryDirectory(prefix="merge-start-") as temporary:
+            root = Path(temporary)
+            tree = root / "tip"
+            tree.mkdir()
+            archive = root / "tip.tar"
+            _ = subprocess.run(["git", "archive", f"--output={archive}", tip, "scripts", "config"],
+                               cwd=checkout, capture_output=True, text=True, check=True, timeout=30)
+            with tarfile.open(archive) as files:
+                files.extractall(tree, filter="data")
+            result = subprocess.run([sys.executable, "-I", "-B", "-c", START_TEST_PROGRAM, str(tree),
+                                     AWS_START_TEST, ADMISSION_START_TEST], cwd=tree, capture_output=True,
+                                    text=True, check=False, timeout=30,
+                                    env={"PATH": os.environ.get("PATH", os.defpath), "HOME": str(root),
+                                         "TMPDIR": str(root), "CONF_DIR": str(tree / "config")})
+            if result.returncode:
+                raise checkpoint_gate.Stop("service start", "failed", (result.stdout + result.stderr).strip(),
+                                           "repair the service start before dispatching the gate")
+    except (OSError, subprocess.SubprocessError, tarfile.TarError) as error:
+        raise checkpoint_gate.Stop("service start", "failed", str(error),
+                                   "repair the service start before dispatching the gate") from error
+    checkpoint_gate.report("service start", "ok", f"AWS and admission started on {tip[:12]} in {time.monotonic() - started:.2f} s")
+
+
 def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
                          merge_tests: tuple[tuple[str, ...], ...], flakes: frozenset[str], flaky_tests: frozenset[str],
                          log: Path, merge_head: str, before_merge_tip: str, *, checkpoint: str, base_tip: str,
@@ -1389,6 +1436,7 @@ def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
     With a base tip, check a red on that tip with the tested main merge.
     """
     try:
+        require_service_starts(production.checkout, merge_head)
         return checkpoint_gate.run_checkpoint_test_steps(production, paths, merge_tests, flakes, flaky_tests, log,
                                                          ledger=ledger, merge_head=merge_head)
     except checkpoint_gate.RedCheckpointTests as error:
@@ -1690,7 +1738,8 @@ def tested_main_push(production: ProductionDocument, tested_tip: str,
                 merge_main_commit(production, main_commit, batch_checkout=batch_checkout)
                 tip = good(git(checkout, "rev-parse", "HEAD"), "test")
                 if settings_only_merge:
-                    checkpoint_gate.report("test", "ok", f"main moved only by settings commits; merged at {tip} with no retest")
+                    cancellation.interruptible(partial(require_service_starts, checkout, tip))
+                    checkpoint_gate.report("test", "ok", f"main moved only by settings commits; package tests were skipped at {tip}")
                 else:
                     paths = tuple(good(git(checkout, "diff", "--name-only", tested_tip, tip), "test").splitlines())
                     cancellation.interruptible(partial(retest, paths, tip))
@@ -1699,6 +1748,7 @@ def tested_main_push(production: ProductionDocument, tested_tip: str,
         require_closed_merge(checkout)
         if isinstance(batch_checkout, BatchGateRun):
             require_drop_absent(batch_checkout, tested_tip)
+        require_service_starts(checkout, tested_tip)
         yield MainPushCandidate(tested_tip, settings_only_merge)
 
 
@@ -1860,6 +1910,8 @@ def push_validate(production: ProductionDocument, fix_commit: str, log: Path, ca
     environment = main_push_lock.held_environment(production.checkout)
     environment["PRODUCTION_INTEGRATION_PUSH"] = promotion.integration_push_script(production)
     tip = validate_checkpoint_copy(production, base, command, log)
+    if tip != base:
+        require_service_starts(production.checkout, tip)
     push = ["bash", str(Path(script).resolve().with_name("push_direct.sh"))]
     environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
                        CANCEL_PRIOR=str(cancel_prior).lower())
@@ -2960,6 +3012,7 @@ def run_batch_tests(reference: MergeRequest, paths: tuple[str, ...],
     main = git(reference.production.checkout, "rev-parse", "--verify", "refs/remotes/origin/main")
     main_tip = main.stdout.strip() if main.returncode == 0 else ""
     try:
+        require_service_starts(reference.production.checkout, rollback.expected_tip)
         return checkpoint_gate.run_test_steps(reference.parent_production, steps, reference.flakes,
                                               reference.flaky_tests, log, retry_failed_steps=False,
                                               merge_head=rollback.expected_tip)
@@ -4155,6 +4208,168 @@ def run_handoff(request: ChildHandoffRequest) -> int:
     return 0
 
 
+AWS_SERVICE = "aws-target.service"
+ADMISSION_UNITS = ("build-admission.socket", "build-admission.service")
+
+
+def revert_service_command(*arguments: str) -> None:
+    result = subprocess.run(["systemctl", *arguments], capture_output=True, text=True, check=False, timeout=30)
+    if result.returncode:
+        raise Refusal(f"systemctl {' '.join(arguments)}: {failure_detail(result)}")
+
+
+def admission_start_error() -> str:
+    from scripts.build_queue import admission_client, admission_protocol
+
+    try:
+        reading = admission_client.view()
+    except (OSError, ValueError, admission_protocol.AdmissionUnavailable) as error:
+        return str(error) or "The queue did not answer."
+    return "\n".join(item.diagnostic for item in reading.diagnostics)
+
+
+def require_revert_admission() -> None:
+    if not admission_start_error():
+        return
+    errors: list[str] = []
+    for action in ("reset-failed", "start"):
+        try:
+            revert_service_command(action, *ADMISSION_UNITS)
+        except (Refusal, OSError, subprocess.TimeoutExpired) as error:
+            errors.append(str(error))
+    if reason := admission_start_error():
+        detail = "\n".join([reason, *errors])
+        raise checkpoint_gate.Stop("revert gate", "blocked", f"Admission could not start: {detail}",
+                                   "repair admission before running the revert gate")
+
+
+def revert_gate(checkout: Path) -> None:
+    result = subprocess.run([PYTHON, str(Path(__file__).with_name("gate.py")), "--repo", str(checkout),
+                             "--tests-only", "--full"], cwd=checkout, check=False)
+    if result.returncode:
+        raise Refusal(f"The revert gate exited with status {result.returncode}.")
+
+
+def revert_head(checkout: Path, bad: str) -> str:
+    parents = good(git(checkout, "rev-list", "--parents", "-n", "1", bad), "revert").split()[1:]
+    mainline = ("--mainline", "1") if len(parents) > 1 else ()
+    _ = good(git(checkout, "revert", "--no-edit", *mainline, bad), "revert")
+    return good(git(checkout, "rev-parse", "HEAD"), "revert")
+
+
+def wait_for_revert_health(tip: str, since: float, *, restarted_aws: bool) -> None:
+    from scripts.aws_target import aws_target
+    from scripts.build_queue import queue_snapshot
+    from scripts.build_targets.target_config import ssh_target_state_directory
+    from scripts.lib import inotify
+
+    aws = ssh_target_state_directory("aws")
+    admission = build_store.root() / "admission"
+    settings = conf.read_or_repository("aws_target")
+    limit = settings.whole("refresh_interval_s") + settings.whole("refresh_timeout_s")
+    deadline = time.monotonic() + limit
+    watch = inotify.open_watch()
+    try:
+        for folder in {aws, admission}:
+            _ = inotify.add_watch(watch, folder, inotify.IN_MOVED_TO | inotify.IN_CLOSE_WRITE)
+        while True:
+            tick = aws_target.read_tick_health(aws)
+            finished = tick.get("finished_at")
+            if isinstance(finished, (int, float)) and finished >= since and (not restarted_aws or tick.get("commit") == tip):
+                failure = tick.get("failure")
+                if isinstance(failure, str) and failure:
+                    raise Refusal(f"AWS tick: {failure}")
+                if failure == "":
+                    snapshot = queue_snapshot.read_queue_snapshot(admission)
+                    if (isinstance(snapshot, queue_snapshot.QueueSnapshot) and snapshot.written_at >= since
+                            and not admission_start_error()):
+                        return
+            if (remaining := deadline - time.monotonic()) <= 0 or not select.select([watch], [], [], remaining)[0]:
+                raise Refusal("No fresh successful AWS tick and usable admission pass before the recovery deadline.")
+            _ = inotify.events(watch)
+    finally:
+        os.close(watch)
+
+
+def recover_reverted_services(tip: str, paths: tuple[str, ...], actor: str) -> None:
+    from scripts.build_queue import admission_client, admission_protocol
+
+    aws_paths = ("scripts/aws_target/", "config/aws_target.conf")
+    admission_paths = ("scripts/build_queue/", "config/build_admission.conf")
+    restart_aws = not all(path.startswith(admission_paths) for path in paths)
+    reload_admission = not all(path.startswith(aws_paths) for path in paths)
+    if restart_aws:
+        revert_service_command("--user", "reset-failed", AWS_SERVICE)
+        revert_service_command("--user", "restart", AWS_SERVICE)
+    if reload_admission:
+        revert_service_command("reset-failed", *ADMISSION_UNITS)
+        answer = admission_client.reload_service(actor, f"Load revert {tip[:12]}")
+        if isinstance(answer, admission_protocol.Refused):
+            raise Refusal(f"Admission reload refused: {answer.reason}")
+    wait_for_revert_health(tip, time.time(), restarted_aws=restart_aws)
+
+
+def revert_on_main(checkout: Path, bad_commit: str, actor: str) -> None:
+    from scripts.lib import main_sync
+
+    _ = good(git(checkout, "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"), "revert")
+    base = good(git(checkout, "rev-parse", "refs/remotes/origin/main"), "revert")
+    bad = good(git(checkout, "rev-parse", "--verify", "--end-of-options", f"{bad_commit}^{{commit}}"), "revert")
+    if git(checkout, "merge-base", "--is-ancestor", bad, base).returncode:
+        raise Refusal(f"{bad} is absent from current main.")
+    with land_main.exact_hook_checkout(checkout, base) as candidate:
+        tip = revert_head(candidate, bad)
+        paths = merge_paths(candidate, base, tip)
+        require_revert_admission()
+        require_service_starts(candidate, tip)
+        revert_gate(candidate)
+        with main_push_lock.main_push_lock(checkout, "merge_checkpoint.revert"):
+            if land_main.remote_branch_commit(candidate, "origin", "main") != base:
+                raise Refusal("Main moved during the revert gate. Run the revert again.")
+            require_live_files_clear(checkout, tip, "revert")
+            landed = land_main.land(candidate, tip, retry_source=checkout)
+            checkpoint_gate.report("revert push", "ok", f"main pushed at {tip}")
+            try:
+                installed = main_sync.sync(checkout)
+                if installed.blocked or good(git(checkout, "rev-parse", "HEAD"), "revert install") != tip:
+                    raise Refusal(f"Could not install {tip}: {installed.detail}")
+                recover_reverted_services(tip, paths, actor)
+            except (Refusal, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                raise checkpoint_gate.Stop("revert recovery", "failed", f"{tip} is on main. {error}",
+                                           "inspect the installed revision and service health") from error
+            if isinstance(landed.hook, land_main.HookFailed):
+                checkpoint_gate.report("post-push", "warning", land_main.hook_report(landed.hook))
+    checkpoint_gate.report("revert recovery", "ok", "AWS completed a fresh tick and admission completed a fresh pass.")
+
+
+def revert_command(arguments: Sequence[str]) -> int:
+    from scripts.build_queue.admission_records import queue_command_actor
+
+    parser = argparse.ArgumentParser(prog="merge_checkpoint.py revert")
+    _ = parser.add_argument("bad_commit", metavar="bad-commit")
+    bad = cast(str, parser.parse_args(arguments).bad_commit)
+    actor = queue_command_actor()
+    try:
+        record = staff.local_snapshot()
+        owner = record.by_member_reference(actor)
+        if owner is None or owner.kind != "showrunner":
+            raise Refusal("Run the revert from the merge showrunner session.")
+        production = read_production(owner, record)
+        checkout = worktree_records.main_checkout(production.checkout)
+        if checkout != (Path.home() / ".claude").resolve():
+            raise Refusal("The showrunner does not own the installed commands repository.")
+        with checkpoint_stop_signal(), merge_lock(production.checkout, production.name):
+            revert_on_main(checkout, bad, actor)
+        return 0
+    except BatchStopped:
+        checkpoint_gate.report("revert", "stopped", "The showrunner stopped the revert.")
+    except checkpoint_gate.Stop as error:
+        checkpoint_gate.report(error.step, error.state, error.detail)
+    except (Refusal, staff.StaffRefused, OSError, ValueError, land_main.LandError, subprocess.SubprocessError) as error:
+        checkpoint_gate.report("revert", "failed", str(error))
+    return 1
+
+
 class SavedBatchItemParser(argparse.ArgumentParser):
     @override
     def error(self, message: str) -> Never:
@@ -4223,6 +4438,8 @@ def batch_requests(path: Path, production: str, daily_limit_words: str) -> tuple
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["revert"]:
+        return revert_command(sys.argv[2:])
     parser = checkpoint_parser()
     args = parser.parse_args()
     batch = cast(Path | None, args.batch)
