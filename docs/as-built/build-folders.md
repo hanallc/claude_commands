@@ -336,11 +336,6 @@ A lease marked `removing` stays a pending removal record, because its Git direct
 
 The Nix environment check uses the lease to verify the numbered copy's `.envrc` against the recorded commit in a trusted source. Style lint passes its copy lease to the verifier. Legacy temporary cleanup excludes these folders and their lock and lease files.
 
-The Hana AWS guest fetches verified bundles into its main checkout at `~/rust/hana`.
-The command uses its assigned copy number under `~/build/hana/aws-hana`.
-Each copy keeps its Cargo output under `target`.
-The guest keeps the shell cache under `~/build/hana/main/shells` and holds the main output lock during use.
-
 `lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents.
 The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
 After a successful push to `main` through `land_main.push_to_origin`, the helper checks the effective push URLs of `origin`.
@@ -366,9 +361,9 @@ Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
 A worktree that exists keeps its output, because the next phase of the unit builds there.
 The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.
-The removal guard reads the repository names from producer and unit worktrees in the staff record.
-It uses the Git files to find the shared Git directory for each worktree.
-It reads the origin once per shared Git directory and applies the configured alias.
+The removal guard, the worktree maker and the phase reservation read the approved repository names from `build_folders.verified_main_checkouts()`.
+The main checkouts are `~/.claude`, each Git checkout in `~/rust`, and each `main_checkout.<repo>` setting; a setting replaces the `~/rust` path.
+A checkout gives its name only when it is the main worktree of its repository and its origin gives the same repo word, with the configured alias.
 The origin lookup clears inherited Git variables and uses the configured Git timeout.
 The guard applies the same build forms to `claude` as to other repositories.
 The `<unit>` part accepts current and former names from unit rows.

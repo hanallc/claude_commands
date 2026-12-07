@@ -1007,8 +1007,10 @@ def _publication_name(name: PublicationName, *, allow_leaf_mount: bool = False) 
             ancestor /= component
         components = relative if publication_case_sensitive(directory) else tuple(
             normalize("NFC", component).casefold() for component in relative)
-        return VerifiedPublicationName(PublicationKey(root, components), root_info.st_dev,
-                                       root_info.st_ino if existing_root == root else 0,
+        root_identity = (root_info.st_dev, root_info.st_ino if existing_root == root else 0)
+        if isinstance(guest, GuestRemovalRoot) and existing_root == root:
+            root_identity = guest.publication_root_identity(root, root_info)
+        return VerifiedPublicationName(PublicationKey(root, components), *root_identity,
                                        mount, ancestor, info.st_dev, info.st_ino)
 
 
@@ -1069,6 +1071,19 @@ def inherited_guest_publication_home() -> AbstractContextManager[None]:
     """Use the host home supplied by the guest suite."""
     home = os.environ.get(_MAC_LINUX_HOST_HOME)
     return use_guest_publication_home(Path(home)) if home else nullcontext()
+
+
+@contextmanager
+def without_guest_publication_home() -> Generator[None]:
+    """Keep the guest runner's host home from test code and the gates that a test starts."""
+    token = _gate_publication_home.set(None)
+    previous = os.environ.pop(_MAC_LINUX_HOST_HOME, None)
+    try:
+        yield
+    finally:
+        _gate_publication_home.reset(token)
+        if previous is not None:
+            os.environ[_MAC_LINUX_HOST_HOME] = previous
 
 
 @contextmanager
@@ -1268,13 +1283,38 @@ def _publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
             os.close(descriptor)
 
 
-def _recorded_root_exists(root: Path, fields: Mapping[str, list[int]]) -> bool:
+type _RootRecord = list[int | str]
+
+
+def _recorded_root_exists(root: Path, fields: Mapping[str, _RootRecord]) -> bool:
     """A removed root, or one whose inode another folder now uses, no longer holds its record."""
     try:
         info = os.stat(root, follow_symlinks=False)
     except OSError:
         return False
-    return [info.st_dev, info.st_ino] == fields[str(root)]
+    return [info.st_dev, info.st_ino] == fields[str(root)][:2] and not _record_from_an_earlier_boot(fields[str(root)])
+
+
+def _memory_root_boot(root: Path) -> str | None:
+    """The boot identity for a root on a Linux tmpfs, which the next boot makes new."""
+    if sys.platform != "linux":
+        return None
+    with suppress(OSError, ValueError):
+        mount = max((item for item in linux_mounts() if root.is_relative_to(item.point)),
+                    key=lambda item: (len(item.point.parts), item.mount_id), default=None)
+        if mount is not None and mount.filesystem == b"tmpfs":
+            return _current_boot()
+    return None
+
+
+@cache
+def _current_boot() -> str:
+    return boot_identity()
+
+
+def _record_from_an_earlier_boot(recorded: _RootRecord) -> bool:
+    """A tmpfs root record names its boot. After a restart, no holder or name of that root remains."""
+    return len(recorded) == 3 and recorded[2] != _current_boot()
 
 
 def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationName], *, bind: bool) -> None:
@@ -1285,13 +1325,22 @@ def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationN
             if bind else nullcontext())
     with lock:
         try:
-            fields = cast(dict[str, list[int]], json.loads(path.read_text(encoding="utf-8")))
+            fields = cast(dict[str, _RootRecord], json.loads(path.read_text(encoding="utf-8")))
         except FileNotFoundError:
             fields = {}
         changed = False
         for root, identity in roots.items():
             recorded = fields.get(str(root))
-            if recorded == list(identity):
+            if recorded is not None and _record_from_an_earlier_boot(recorded):
+                recorded = None
+                if bind:
+                    del fields[str(root)]
+                    changed = True
+            if recorded is not None and recorded[:2] == list(identity):
+                if bind and len(recorded) == 2 and (boot := _memory_root_boot(root)) is not None:
+                    # Name the boot in a tmpfs root record that an earlier version wrote.
+                    fields[str(root)] = [*recorded, boot]
+                    changed = True
                 continue
             if recorded is not None:
                 raise ValueError(
@@ -1306,12 +1355,13 @@ def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationN
                 continue
             conflict = next((other for other in map(Path, fields)
                              if (root.is_relative_to(other) or other.is_relative_to(root)
-                                 or list(identity) == fields[str(other)]) and _recorded_root_exists(other, fields)),
+                                 or list(identity) == fields[str(other)][:2]) and _recorded_root_exists(other, fields)),
                             None)
             if conflict is not None:
                 raise ValueError(f"{root}: the publication root overlaps a recorded root {conflict}")
             if identity[1]:
-                fields[str(root)] = list(identity)
+                boot = _memory_root_boot(root)
+                fields[str(root)] = [*identity] if boot is None else [*identity, boot]
                 changed = True
         if changed:
             atomic_file.write_locked_atomic(path, json.dumps(fields, sort_keys=True), mode=0o600)
@@ -2395,6 +2445,15 @@ def repo_word(repository: Path) -> str:
     return word_from_checkout(repository)
 
 
+def _rust_checkouts(rust: Path) -> list[Path]:
+    """List the folders in ~/rust that hold a Git folder; a missing ~/rust gives none."""
+    try:
+        entries = sorted(rust.iterdir())
+    except OSError:
+        return []
+    return [entry for entry in entries if not entry.is_symlink() and (entry / ".git").is_dir()]
+
+
 def verified_main_checkouts() -> dict[str, Path]:
     """Read the repo words and registered main checkouts on this host."""
     prefix = "main_checkout."
@@ -2409,7 +2468,10 @@ def verified_main_checkouts() -> dict[str, Path]:
             continue
         keys.add(prefix + word)
     configured = settings.values(*sorted(keys)) if keys else {}
-    sources = {"claude": str(Path.home() / ".claude")}
+    # A repo word with no key for this host has its main checkout at ~/rust/<word>.
+    rust = Path.home() / "rust"
+    sources = {entry.name: str(entry) for entry in _rust_checkouts(rust)}
+    sources["claude"] = str(Path.home() / ".claude")
     sources.update((key.removeprefix(prefix), value)
                    for key, value in configured.items() if value)
     verified: dict[str, Path] = {}
@@ -5389,14 +5451,35 @@ def _removal_entry(path: Path, directory: int, mount: str, snapshot: RemovalMoun
 
 
 @dataclass(frozen=True)
+class HostGateRoot:
+    """The host gate root above the guest bind, with the identity that the host process saw."""
+
+    path: Path
+    identity: tuple[int, int]
+
+    def text(self) -> str:
+        device, inode = self.identity
+        return f"{device}:{inode}:{self.path}"
+
+    @classmethod
+    def parse(cls, text: str) -> HostGateRoot:
+        device, inode, path = text.split(":", 2)
+        return cls(Path(path), (int(device), int(inode)))
+
+
+@dataclass(frozen=True)
 class GuestRemovalRoot:
     path: Path
     identity: tuple[int, int]
     mount: str
+    host_root: HostGateRoot | None = None
 
     def environment(self) -> dict[str, str]:
         device, inode = self.identity
-        return {"GUEST_REMOVAL_ROOT": str(self.path), "GUEST_REMOVAL_IDENTITY": f"{device}:{inode}:{self.mount}"}
+        fields = {"GUEST_REMOVAL_ROOT": str(self.path), "GUEST_REMOVAL_IDENTITY": f"{device}:{inode}:{self.mount}"}
+        if self.host_root is not None:
+            fields["GUEST_REMOVAL_HOST_ROOT"] = self.host_root.text()
+        return fields
 
     @classmethod
     def from_environment(cls) -> GuestRemovalRoot | NoGuestRemovalRoot:
@@ -5404,7 +5487,15 @@ class GuestRemovalRoot:
         if path is None:
             return NoGuestRemovalRoot.UNSET
         device, inode, mount = os.environ["GUEST_REMOVAL_IDENTITY"].split(":")
-        return cls(Path(path), (int(device), int(inode)), mount)
+        host = os.environ.get("GUEST_REMOVAL_HOST_ROOT")
+        return cls(Path(path), (int(device), int(inode)), mount, HostGateRoot.parse(host) if host else None)
+
+    def publication_root_identity(self, root: Path, seen: os.stat_result) -> tuple[int, int]:
+        """The suite sandbox can mount its own file system at the host gate root; use the host identity there."""
+        host = self.host_root
+        if host is not None and root == host.path and self.path.is_relative_to(root) and seen.st_dev != self.identity[0]:
+            return host.identity
+        return seen.st_dev, seen.st_ino
 
 
 class NoGuestRemovalRoot(Enum):
@@ -5426,7 +5517,8 @@ def use_guest_removal_root(root: GuestRemovalRoot) -> Generator[None]:
 
 
 @contextmanager
-def verified_guest_removal_root(path: Path, identity: tuple[int, int]) -> Generator[None]:
+def verified_guest_removal_root(path: Path, identity: tuple[int, int], *,
+                                host_root: HostGateRoot | None = None) -> Generator[None]:
     """Verify the guest bind and publish its mount ID to module subprocesses."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     descriptor = os.open(path, flags)
@@ -5434,7 +5526,7 @@ def verified_guest_removal_root(path: Path, identity: tuple[int, int]) -> Genera
         info = os.fstat(descriptor)
         if (info.st_dev, info.st_ino) != identity:
             raise RemovalTreeChanged(f"{path}: the guest gate parent changed")
-        root = GuestRemovalRoot(path, identity, _removal_mount(descriptor))
+        root = GuestRemovalRoot(path, identity, _removal_mount(descriptor), host_root)
         fields = root.environment()
         previous = {name: os.environ[name] for name in fields if name in os.environ}
         os.environ.update(fields)

@@ -186,14 +186,17 @@ class TheListTests(unittest.TestCase):
         self.list_config = self.root / ".claude/config/the_list.conf"
         self.list_config.parent.mkdir(parents=True)
         _ = self.list_config.with_name("console.conf").write_text(f"page.list.owner={MORTY.id}\n")
-        settings = {**LIST_TEXT_LIMITS, "series_run_limit": 730, "confirm_wait_minutes": 15, "max_tags": 3}
+        settings = {**LIST_TEXT_LIMITS, "series_run_limit": 730, "confirm_wait_minutes": 15, "max_tags": 3,
+                    "question_answer.owner_minutes": 10, "question_answer.producer_minutes": 10}
         _ = self.list_config.write_text("".join(f"# whole: 1..\n{key}={limit}\n" for key, limit in settings.items()))
         _ = self.enterContext(patch.object(the_list, "now", return_value=START))
         self.enterContext(accepting_console_text())
         _ = self.send_patch.start()
         self.addCleanup(self.send_patch.stop)
 
-    def record_notice(self, recipient: staff.StaffRow, text: str, *, accept_deferred: bool = False) -> None:
+    def record_notice(self, recipient: staff.StaffRow, text: str, *, urgent: bool = False,
+                      accept_deferred: bool = False, once_key: str = "") -> None:
+        del urgent, once_key
         if accept_deferred:
             self.assertIn("name an ETA", text)
         self.notices.append((recipient.id, text))
@@ -219,6 +222,61 @@ class TheListTests(unittest.TestCase):
         rows = the_list.display_list_records(include_closed=True, only_items=selected)
         self.assertEqual([row.item for row in rows], [second])
         self.assertEqual(the_list.display_list_records(include_closed=True, only_items=frozenset()), [])
+
+    def test_unanswered_question_orders_the_owner_then_the_producer(self) -> None:
+        """List 2495: the owner gets an urgent order first. The producer wait starts at the owner order."""
+        item = self.add("Answer nate")
+        asked = question_record.Question("Q1", START.isoformat(), "Why did the run stop?")
+        store = the_list._store(MORTY.id)  # pyright: ignore[reportPrivateUsage]
+        the_list._save(store, replace(item, producer=BOB.id, questions=(asked,)))  # pyright: ignore[reportPrivateUsage]
+        members = staff.snapshot()
+        owner_wait, producer_wait = 10, 15
+        _ = self.enterContext(patch.object(the_list, "question_wait_minutes", return_value=(owner_wait, producer_wait)))
+        sent: list[tuple[staff.StaffId, bool]] = []
+
+        def record(recipient: staff.StaffRow, text: str, *, urgent: bool = False, once_key: str = "",
+                   accept_deferred: bool = False) -> None:
+            del accept_deferred
+            self.assertIn(f"answer {item.id} --keeper {MORTY.id} --question Q1", text)
+            self.assertTrue(once_key)
+            sent.append((recipient.id, urgent))
+
+        # The first run comes after both waits, as for an old question: only the owner gets an order.
+        first = owner_wait + producer_wait + 30
+        owner, both = [(RUNNER.id, True)], [(RUNNER.id, True), (BOB.id, True)]
+        with patch.object(the_list, "_send_assignment_notice", side_effect=record):
+            for minutes, expected in ((owner_wait - 1, []), (first, owner), (first + producer_wait - 1, owner),
+                                      (first + producer_wait, both), (first + 3 * producer_wait, both)):
+                with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
+                    the_list.remind_unanswered_questions(store, members)
+                self.assertEqual(sent, expected, minutes)
+                # The Late mark shows only after the producer order.
+                late = the_list.question_late(the_list.load(MORTY.id, item.id), MORTY.id)
+                self.assertEqual(late, expected == both, minutes)
+            current = the_list.load(MORTY.id, item.id)
+            answered = replace(asked, answer=question_record.Answer("It ran out of disk.", START.isoformat()))
+            the_list._save(store, replace(current, questions=(answered,)))  # pyright: ignore[reportPrivateUsage]
+            sent.clear()
+            with patch.object(the_list, "now", return_value=START + timedelta(hours=2)):
+                the_list.remind_unanswered_questions(store, members)
+            self.assertEqual(sent, [])
+
+    def test_question_reminder_reads_a_time_with_no_offset_as_utc_and_skips_a_parked_item(self) -> None:
+        """List 2495: a time with no offset never stops the run, and a Parked item gets no order."""
+        item = self.add("Answer nate")
+        naive = question_record.Question("Q1", START.replace(tzinfo=None).isoformat(), "Why did the run stop?")
+        store = the_list._store(MORTY.id)  # pyright: ignore[reportPrivateUsage]
+        the_list._save(store, replace(item, questions=(naive,)))  # pyright: ignore[reportPrivateUsage]
+        owner_wait = 10
+        _ = self.enterContext(patch.object(the_list, "question_wait_minutes", return_value=(owner_wait, 10)))
+        moment = START + timedelta(minutes=owner_wait)
+        due = the_list.due_question_reminders(store, moment)
+        self.assertEqual([(question.question_id, reminder) for _, question, reminder in due],
+                         [("Q1", the_list.QuestionReminder.OWNER)])
+        self.assertEqual(the_list.due_question_reminders(store, moment - timedelta(minutes=1)), [])
+        current = the_list.load(MORTY.id, item.id)
+        the_list._save(store, replace(current, parked_until=moment + timedelta(days=1)))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(the_list.due_question_reminders(store, moment), [])
 
     def old_record(self, title: str = "Deliver the page", *,
                    changes: the_list.ItemChanges | None = None) -> the_list.ListItem:
@@ -5185,11 +5243,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
             reader.side_effect = reject
             result = self.command("answer", item.id, "--question", "Q1", "--text", reply)
-            self.assertEqual(result[0], 1)
-            self.assertIn("console-standard-5: Step B", result[2])
+            # List 2495: the failed reply still saves at the first call.
+            self.assertEqual(result[0], 0, result[2])
             key = review.QuestionKey(f"reply/list/{MORTY.id}/{item.id}/Q1", "")
-            reader.assert_called_once_with(key, reply, console_kind="reply")
-            self.assertEqual(the_list.load(MORTY.id, item.id), before)
+            reader.assert_any_call(key, reply, console_kind="reply")
+            self.assertNotEqual(the_list.load(MORTY.id, item.id), before)
 
     def test_answer_refusals_leave_the_record_unchanged(self) -> None:
         item = self.add()

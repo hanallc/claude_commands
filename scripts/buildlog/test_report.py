@@ -140,7 +140,12 @@ class ReportSpeedTests(unittest.TestCase):
                            "BUILDLOG_TRANSCRIPTS": str(transcripts), "TZ": "America/Los_Angeles", "USER_ZONE": "America/Los_Angeles"}
             with mock.patch.dict(os.environ, environment):
                 time.tzset()
-                midnight = datetime.combine(datetime.now().date(), datetime.min.time()).astimezone(UTC)
+                now = datetime.now(UTC)
+                span = timedelta(seconds=call_count * 2 + 5)
+                report_day = (now - span).astimezone().date()
+                # Keep all calls in the local day that the report reads.
+                day_end = datetime.combine(report_day + timedelta(days=1), datetime.min.time()).astimezone(UTC)
+                start = min(now, day_end) - span
                 path = root / "natedev" / "timing.jsonl"
                 quarter_path = Path(temporary) / "quarter.jsonl"
                 path.parent.mkdir(parents=True)
@@ -148,7 +153,7 @@ class ReportSpeedTests(unittest.TestCase):
                 # Write both fixtures in one pass. Keep the quarter log outside the index root.
                 with path.open("wb") as full_log, quarter_path.open("wb") as quarter_log:
                     for number in range(call_count):
-                        at = midnight + timedelta(seconds=number * 2)
+                        at = start + timedelta(seconds=number * 2)
                         started_at = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
                         ended_at = (at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
                         timestamps.append((started_at, ended_at))
@@ -177,7 +182,7 @@ class ReportSpeedTests(unittest.TestCase):
                         _ = full_log.write(row)
                         if number % stride == 0:
                             _ = quarter_log.write(row)
-                    hold_rows = timed_hold_events(midnight, datetime.now(UTC))
+                    hold_rows = timed_hold_events(start, now)
                     for hold_row in hold_rows:
                         row = encode(hold_row)
                         _ = full_log.write(row)
@@ -185,10 +190,10 @@ class ReportSpeedTests(unittest.TestCase):
                 quarter_size = len(range(0, call_count, stride)) + len(range(0, step_count, stride)) + len(hold_rows)
                 full_size = call_count + step_count + len(hold_rows)
                 self.assertEqual(index.update(), full_size)
-                full_runs = [measure_cli_work("report", environment, full_size) for _ in range(3)]
+                full_runs = [measure_cli_work("report", environment, full_size, report_day.isoformat()) for _ in range(3)]
                 _ = quarter_path.replace(path)
                 _ = index.reindex()
-                quarter_runs = [measure_cli_work("report", environment, quarter_size) for _ in range(3)]
+                quarter_runs = [measure_cli_work("report", environment, quarter_size, report_day.isoformat()) for _ in range(3)]
                 for size, measurements in ((quarter_size, quarter_runs), (full_size, full_runs)):
                     for measured in measurements:
                         result = measured.result

@@ -11,9 +11,22 @@ export MODELS_CONFIG_PUBLISH=0
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/../lib/test_models_registry.sh"
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-exec.XXXXXX")"
-trap 'rm -rf "$TEST_DIR"' EXIT
+
+clean_fixture() {
+    local status="$1"
+    if (( status != 0 )); then
+        printf 'agent_exec fixture failed (exit %s)\n' "$status" >&2
+        if [[ -n "${LOG_FILE:-}" && -s "$LOG_FILE" ]]; then
+            printf 'Last agent log\n' >&2
+            cat "$LOG_FILE" >&2
+        fi
+    fi
+    rm -rf "$TEST_DIR"
+}
+trap 'clean_fixture "$?"' EXIT
 
 export HOME="$TEST_DIR/home"
+export SESSION_TEMP_ROOT="$TEST_DIR/session"
 export PYTHONDONTWRITEBYTECODE=1
 export XDG_CACHE_HOME="$TEST_DIR/cache"
 export XDG_STATE_HOME="$TEST_DIR/state"

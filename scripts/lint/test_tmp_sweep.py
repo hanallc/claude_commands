@@ -1162,6 +1162,39 @@ class ProcessUseTests(TmpSweepCase):
         self.assertEqual(used, tmp_sweep.ProcessUsesKnown(
             [], unreadable_cwd_pids=(17,), kernel_hidden=(tmp_sweep.KernelHiddenProcess(17, "fixture-capable"),)))
 
+    def test_removal_scan_is_complete_beside_system_and_capable_processes(self) -> None:
+        fake_caller_capabilities(self.proc, 0b1010)
+        system = 17
+        fake_process(self.proc, system, cwd=str(self.tmp))
+        other = os.geteuid() + 1
+        _ = (self.proc / str(system) / "status").write_text(
+            f"State:\tS\nUid:\t{other}\t{other}\t{other}\t{other}\nCapPrm:\t0\nThreads:\t1\n")
+        capable = 18
+        fake_process(self.proc, capable, cwd=str(self.tmp))
+        fake_process_status(self.proc / str(capable), "S", capabilities=0b0011)
+        _ = (self.proc / str(capable) / "comm").write_text("fixture-capable\n")
+        user = 19
+        fake_process(self.proc, user, cwd=str(self.tmp / "other"))
+        fake_process_status(self.proc / str(user), "S")
+        read_link = os.readlink
+        hidden = tuple(os.fsencode(self.proc / str(pid)) + b"/" for pid in (system, capable))
+
+        def denied(path: AnyStr) -> AnyStr:
+            if os.fsencode(path).startswith(hidden):
+                raise PermissionError(EACCES, "denied")
+            return read_link(path)
+
+        with (mock.patch.object(tmp_sweep, "PROC_DIR", str(self.proc)), mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(os, "readlink", side_effect=denied)):
+            self.assertEqual(tmp_sweep.process_scan_failure(tmp_sweep.process_paths(str(self.proc), str(self.tmp))),
+                             tmp_sweep.PROCESS_SCAN_INCOMPLETE)
+            uses = tmp_sweep.removal_process_paths(str(self.tmp / "folder"))
+        self.assertEqual(uses, tmp_sweep.ProcessUsesKnown(
+            [], unreadable_cwd_pids=(capable,), kernel_hidden=(tmp_sweep.KernelHiddenProcess(capable, "fixture-capable"),)))
+        self.assertEqual(tmp_sweep.removal_process_scan_failure(uses), "")
+        self.assertEqual(tmp_sweep.removal_process_scan_failure(
+            tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(user,))), tmp_sweep.PROCESS_SCAN_INCOMPLETE)
+
     def test_process_scan_distinguishes_denied_paths_from_vanished_paths(self) -> None:
         fake_caller_capabilities(self.proc, 0b1010)
         fake_process(self.proc, 17)
