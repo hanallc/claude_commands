@@ -3031,8 +3031,8 @@ def _staff_transaction(
         publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE,
         publication_outcome: PublicationOutcome = PublicationOutcome.COMMITTED,
         before_replace: Callable[[], None] | None = None, report_unchanged: bool = True,
-        defer_publication: Callable[[_Result], bool] | None = None,
-        profile_operation: str = "", check_profile_fence: Callable[[], bool] | None = None) -> _Result:
+        profile_operation: str = "", check_profile_fence: Callable[[], bool] | None = None,
+        publication_ready: Callable[[_Result], bool] | None = None) -> _Result:
     from scripts.lib import atomic_file
     from scripts.agents import worker_lifecycle
 
@@ -3049,16 +3049,18 @@ def _staff_transaction(
             cleanup = dict(original.retirement_cleanup)
             proofs = dict(original.priority_request_proofs)
             receipts = dict(original.publication_receipts)
-            prior_publication = receipts.get(publication.operation) if isinstance(publication, StaffPublication) else None
-            if (isinstance(publication, StaffPublication) and prior_publication is not None
-                    and prior_publication != StaffPublicationReceipt(publication.purpose, publication_outcome)):
-                raise StaffRefused(f"{publication.operation}: staff publication was {prior_publication.outcome}")
+            if isinstance(publication, StaffPublication):
+                receipt = StaffPublicationReceipt(publication.purpose, publication_outcome)
+                prior_publication = receipts.setdefault(publication.operation, receipt)
+                if prior_publication != receipt:
+                    raise StaffRefused(f"{publication.operation}: staff publication was {prior_publication.outcome}")
             result = edit(proposed, pending, cleanup, proofs)
             if isinstance(publication, StaffPublication):
-                if prior_publication is not None and proposed != list(original.all_rows):
-                    raise StaffRefused(f"{publication.operation}: a replay cannot change the staff record")
-                if defer_publication is None or not defer_publication(result):
-                    receipts[publication.operation] = StaffPublicationReceipt(publication.purpose, publication_outcome)
+                if publication.operation in original.publication_receipts:
+                    if proposed != list(original.all_rows):
+                        raise StaffRefused(f"{publication.operation}: a replay cannot change the staff record")
+                elif publication_ready is not None and not publication_ready(result):
+                    del receipts[publication.operation]
             if proposed != list(original.all_rows) and (check_profile_fence is None or check_profile_fence()):
                 _require_unfenced_staff(original.all_rows, proposed, profile_operation)
             _require_unclaimed_worktrees(proposed, original, cleanup)
@@ -3317,15 +3319,16 @@ def _publish_staff_location(command: list[str], destination: PresentWorktree | R
                             prepare: Callable[[], object] | None = None,
                             recover: Callable[[StaffSnapshot], StaffRow | None] | None = None,
                             lock_row: StaffId | None = None, wait: bool = True,
-                            owner_write: Callable[[StaffPublication | OrdinaryStaffWrite], StaffRow] | None = None,
-                            remote_write: Callable[[list[str]], StaffRow] = _remote_row) -> StaffRow:
+                            remote_write: Callable[[list[str]], StaffRow] = _remote_row,
+                            local_write: Callable[[StaffPublication | OrdinaryStaffWrite], StaffRow] | None = None
+                            ) -> StaffRow:
     """Fence a location change before the owner takes the record lock."""
     from scripts.agents import remote
 
     def write(publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> StaffRow:
         with row_operation(lock_row) if lock_row is not None else nullcontext():
-            if owner_write is not None:
-                return owner_write(publication)
+            if local_write is not None:
+                return local_write(publication)
             return _transaction(edit, publication=publication)
 
     purpose = _publication_purpose(command)
@@ -4604,7 +4607,7 @@ class ProfileOperationReceipt:
                    tuple(ProfileRowTransition(section, key, profile_row_presence(before), profile_row_presence(after))
                          for section, key, before, after in
                          cast(list[tuple[str, str, str | None, str | None]], fields["profiles"])),
-                   stage, ProfileNoticeState.UNSENT if notice == "started" else ProfileNoticeState(str(notice)))
+                   stage, ProfileNoticeState(str(notice)))
 
 
 def _profile_receipt_directory() -> Path:
@@ -4866,10 +4869,12 @@ def _profile_staff_after(rows: Sequence[StaffRow], receipt: ProfileOperationRece
             if (after := changes.get(row.id)) is not None else row for row in rows]
 
 
-def _apply_profile_staff(
-        receipt: ProfileOperationReceipt, publication: StaffPublication | OrdinaryStaffWrite) -> StaffRow:
+def _apply_profile_staff(receipt: ProfileOperationReceipt,
+                         publication: StaffPublication | OrdinaryStaffWrite) -> StaffRow:
     def edit(rows: list[StaffRow]) -> StaffRow:
         if not _profile_state(rows, receipt, after=True):
+            if isinstance(receipt.stage, ProfileComplete):
+                _require_profile_state(rows, receipt, after=True)
             _require_profile_state(rows, receipt, after=False)
             rows[:] = _profile_staff_after(rows, receipt)
         return _required(rows, receipt.member_ids[0])
@@ -4878,9 +4883,8 @@ def _apply_profile_staff(
                               publication=publication, profile_operation=receipt.identity, report_unchanged=False)
 
 
-def _recover_profile_operation(
-        receipt: ProfileOperationReceipt,
-        publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> StaffRow:
+def _recover_profile_operation(receipt: ProfileOperationReceipt,
+                               publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> StaffRow:
     registry = _profile_registry()
     path = _profile_receipt_path(receipt.identity)
     receipt = _read_profile_receipt(path)
@@ -4981,9 +4985,8 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
         return receipt
 
     result = _staff_transaction(lambda rows, pending, cleanup, _proofs: prepare(rows, pending, cleanup),
-                                publication=publication,
-                                defer_publication=lambda result: isinstance(result, ProfileOperationReceipt),
-                                check_profile_fence=lambda: not legacy)
+                                publication=publication, check_profile_fence=lambda: not legacy,
+                                publication_ready=lambda result: isinstance(result, StaffRow))
     return _recover_profile_operation(result, publication) if isinstance(result, ProfileOperationReceipt) else result
 
 
@@ -5260,16 +5263,21 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *
                        if child.parent == ReportsTo(identity) and child.kind in {"unit", "showrunner"}
                        else child for child in rows]
         return changed
-    def write(publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> StaffRow:
+
+    def convert_profile(publication: StaffPublication | OrdinaryStaffWrite = ORDINARY_STAFF_WRITE) -> StaffRow:
         return _profile_edit(identity, ProfileConversion(destination), edit, operation=profile_operation,
                              expected_children=profile_children, publication=publication)
 
+    local_write = convert_profile if is_test_role(destination.name) else None
     if isinstance(destination, UnitRole):
         return _publish_staff_location(arguments, destination.worktree, edit, previous=previous, prepare=prepare,
-                                       owner_write=write)
+                                       local_write=local_write)
     if isinstance(previous, PresentWorktree):
-        return _publish_staff_location(arguments, previous, edit, owner_write=write)
-    return write() if is_owner() else _remote_row(arguments)
+        return _publish_staff_location(arguments, previous, edit, prepare=prepare if local_write else None,
+                                       local_write=local_write)
+    if not is_owner():
+        return _remote_row(arguments)
+    return convert_profile() if local_write else _transaction(edit)
 
 
 def promote_unit(identity: StaffId, *, name: str, parent: StaffId, doc: LiveDoc,
@@ -6587,12 +6595,12 @@ class _MoveCommand(Protocol):
 
 
 class _Arguments:
-    publication: str = ""
-    publication_request: str = ""
-    publication_purpose: str = ""
     profile_action: str = ""
     profile_id: str = ""
     profile_children: str = ""
+    publication: str = ""
+    publication_request: str = ""
+    publication_purpose: str = ""
     expected_row: str = ""
     expected_workers: str = ""
     cleanup_action: str = ""

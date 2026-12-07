@@ -9,31 +9,107 @@ import os
 import tomllib
 import unittest
 from contextlib import redirect_stderr
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
+from uuid import uuid4
+from subprocess import CompletedProcess
 
 from scripts.production import add_unit
-from scripts.lib import autocompact
-from scripts.lib.test_models_registry import write_registry
+from scripts.lib import autocompact, models_registry
+from scripts.lib.test_models_registry import registry_text, write_registry
 from scripts.agents import inventory, member_launch, pane_record
 from scripts.accounts import accounts, role_map, worker_names
 from scripts.herdr import herdr, pane_launch
 from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.message import sessions
+from scripts.whoami import agent_accounts
 from scripts.whoami.account_test_support import write_codex_auth
 
 
 from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone
 from scripts.production import staff
-from scripts.production.cli_fixture import invoke_cli
+from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 
 
 def setUpModule() -> None:
     configure_test_zone()
+
+
+PILOT_PROFILE = "codex:astra:xhigh"
+
+
+@dataclass(frozen=True)
+class PilotLaunchFixture:
+    name: str
+    parent: staff.StaffRow
+    registry: Path
+    remote: Path
+    account_home: Path
+    account_note: Path
+    workers: Path
+
+
+def prepare_pilot_launch(case: AddUnitTestCase) -> PilotLaunchFixture:
+    prefix = f"i1716-{uuid4().hex[:12]}-9"
+    parent_name = prefix + "-parent"
+    path = case.checkout / "docs/plans" / f"{parent_name}-production.md"
+    _ = path.write_bytes(case.doc.read_bytes())
+    _ = case.git("add", str(path))
+    _ = case.git("commit", "-m", "Add the test production")
+    _ = case.git("push", "origin", "HEAD")
+    parent = case.staff.record_production(parent_name, path, log=Path(f"docs/plans/{parent_name}-log.md"))
+    case.production_name = parent_name
+
+    registry = ImmutableGitSeed.create(case.root / "pilot-models", "main", "Pilot Test", "pilot@example.invalid", {
+        "config/models.conf": registry_text({"roles": {"unit": "claude:opus:high"}},
+                                            base_text=case.agent_config.read_text()),
+    })
+    model_file = registry.checkout / "config/models.conf"
+    case.env.update(MODELS_CONFIG_FILE=str(model_file), MODELS_CONFIG_PUBLISH="1", MODELS_CONFIG_TIER_ONLY="1")
+    _ = case.enterContext(patch.object(models_registry, "DEFAULT_PATH", model_file))
+    _ = case.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
+    codex, note, workers = write_pilot_account(case.env)
+    logins = {codex: "pilot@example.invalid", codex.with_name(".codex3"): "other@example.invalid"}
+
+    def pilot_login(home: Path | None = None) -> str | None:
+        return logins.get(home) if home is not None else None
+
+    _ = case.enterContext(patch.object(agent_accounts, "codex_email_on_disk", side_effect=pilot_login))
+    return PilotLaunchFixture(prefix + "-pilot", parent, model_file, registry.origin, codex, note, workers)
+
+
+def write_pilot_account(environment: dict[str, str]) -> tuple[Path, Path, Path]:
+    home = Path(environment["HOME"])
+    codex = home / ".codex2"
+    codex.mkdir()
+    catalog_home = home / ".codex"
+    catalog_home.mkdir(exist_ok=True)
+    (codex / "models_cache.json").symlink_to(catalog_home / "models_cache.json")
+    write_pilot_account_catalog(codex, "gpt-6-astra", "xhigh")
+    notes = Path(environment["AGENT_NOTES_DIR"])
+    note = notes / "codex2.md"
+    _ = note.write_text("---\nlogin: pilot@example.invalid\nsessions: 1\n---\n")
+    workers = worker_names.migrated_accounts_state(home).file
+    workers.parent.mkdir(parents=True, exist_ok=True)
+    _ = workers.write_text('{"workers":"codex2"}')
+    return codex, note, workers
+
+
+def write_pilot_account_catalog(home: Path, model: str, effort: str) -> None:
+    _ = (home / "models_cache.json").write_text(json.dumps({"models": [{
+        "slug": model, "visibility": "list", "supported_reasoning_levels": [{"effort": effort}],
+    }]}) + "\n")
+
+
+def pilot_cli(case: AddUnitTestCase, name: str, *options: str, profile: str = PILOT_PROFILE) -> CompletedProcess[str]:
+    case.prepare_herdr_launch(name, *options)
+    command = ["--production", case.production_name, name, *options, "--profile", profile]
+    return invoke_cli(add_unit, lambda: add_unit.main(command), command, case.env, case.checkout, production_state=True)
 
 
 @final
@@ -431,6 +507,62 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(result.stderr.strip().splitlines(), [
             "add_unit: unit directors launch only on claude; production.director resolves to codex (gpt-test)"])
         self.assert_no_launch_change(document, head)
+
+    def test_pilot_refuses_three_unfit_accounts_before_writing_or_starting(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        other = pilot.account_home.with_name(".codex3")
+        other.mkdir()
+        catalog = other / "models_cache.json"
+        other_note = pilot.account_note.with_name("codex3.md")
+        _ = other_note.write_text("---\nlogin: other@example.invalid\nsessions: 1\n---\n")
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+        intent_path = add_unit.unit_intent_path(production, pilot.name)
+        quota = self.root / "state/quota_alert.json"
+        quota.parent.mkdir(exist_ok=True)
+        account_files = (pilot.account_note, other_note, pilot.workers,
+                         pilot.account_home / "models_cache.json", catalog, quota)
+        unsupported = "does not support gpt-6-astra at xhigh"
+        for label, login, model, effort, full, other_support, problem in (
+            ("claude2", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, False, "not a numbered codex account"),
+            ("codex3", "pilot@example.invalid", "gpt-6-astra", "xhigh", False, False, "selected codex account is codex2"),
+            ("codex2", "wrong@example.invalid", "gpt-6-astra", "xhigh", False, False, "logged in as pilot@example.invalid, not codex2"),
+            ("codex2", "pilot@example.invalid", "gpt-6-sol", "xhigh", False, False, unsupported),
+            ("codex2", "pilot@example.invalid", "gpt-6-astra", "high", False, False, unsupported),
+            ("codex2", "pilot@example.invalid", "gpt-6-astra", "xhigh", True, False, "pilot start deferred: no-worker mode"),
+            ("codex2", "pilot@example.invalid", "gpt-6-sol", "xhigh", False, True, unsupported),
+            ("codex2", "pilot@example.invalid", "gpt-6-astra", "high", False, True, unsupported),
+        ):
+            with self.subTest(label=label, model=model, effort=effort, full=full, other_support=other_support):
+                _ = pilot.account_note.write_text(f"---\nlogin: {login}\nsessions: 1\n---\n")
+                write_pilot_account_catalog(pilot.account_home, model, effort)
+                other_model, other_effort = ("gpt-6-astra", "xhigh") if other_support else (model, effort)
+                write_pilot_account_catalog(other, other_model, other_effort)
+                _ = quota.write_text(json.dumps({"no_worker_mode": full}))
+                before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in account_files}
+                account_homes = [sorted(home.iterdir()) for home in (pilot.account_home, other)]
+                registry = pilot.registry.read_bytes(), pilot.registry.stat().st_mtime_ns
+                tip = self.git("--git-dir", str(pilot.remote), "rev-parse", "main")
+                repository = self.repository_state()
+                staff_before = self.staff.staff_file.read_bytes()
+                launches = self.herdr_calls()
+                refused = pilot_cli(self, pilot.name, "--standby", "--account", label)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn(problem, refused.stderr)
+                self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in account_files}, before)
+                self.assertEqual([sorted(home.iterdir()) for home in (pilot.account_home, other)], account_homes)
+                self.assertEqual((pilot.registry.read_bytes(), pilot.registry.stat().st_mtime_ns), registry)
+                self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), tip)
+                self.assertEqual((self.repository_state(), self.staff.staff_file.read_bytes()), (repository, staff_before))
+                self.assertEqual(self.herdr_calls(), launches)
+                self.assertFalse(intent_path.exists())
+                self.assertFalse(add_unit.opening_record(production, pilot.name).exists())
+                self.assertFalse(self.unit_tree(pilot.name).exists())
+                self.assertFalse(production.log.exists())
+
+        _ = self.successful("fixture-claude-control", "--standby")
+        self.assert_director_flags("opus", "high")
+        self.assertEqual(Path(self.pane_environment()["CLAUDE_CONFIG_DIR"]), pilot.account_home.with_name(".claude2"))
 
     def test_named_codex_unit_reuses_its_pending_account_after_authority_returns(self) -> None:
         name = "i1716-00e4a339-5-codex-director"

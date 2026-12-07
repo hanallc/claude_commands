@@ -1,30 +1,157 @@
 """A stopped add-unit command finishes on the same row and session."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from dataclasses import replace
 import json
 import os
 from pathlib import Path
-from typing import override
-from uuid import UUID
+from subprocess import CompletedProcess
+from typing import cast, override
+from uuid import UUID, uuid4
 from unittest.mock import patch
 
 from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, fixture_claude_pane_launch
-from scripts.production import add_unit
-from scripts.herdr import herdr
+from scripts.production import add_showrunner, add_unit, showrunners
+from scripts.production import add_showrunner_test_support
+from scripts.accounts import accounts, role_map
+from scripts.agents import member_launch, pane_record
+from scripts.herdr import herdr, pane_launch, turn_end, worker_panes
+from scripts.direct import pass_record
+from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import unit_lookup
 from scripts.message import sessions
-from scripts.lib import atomic_file, build_folders
-from scripts.lint.memory_test_support import write_main_checkout_fixture
+from scripts.lib import atomic_file, build_folders, main_push_lock
+from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.test_models_registry import write_registry
+from scripts.lint.memory_test_support import config_environment, write_main_checkout_fixture
+from scripts.production.cli_fixture import invoke_cli
 from scripts.production.production_doc import Refusal, read_production
 from scripts.production import staff, unit_config
-from scripts.production.staff_test_support import unit_membership
+from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
+from scripts.production.test_add_unit_accounts import PILOT_PROFILE, pilot_cli, prepare_pilot_launch, write_pilot_account
+from scripts.whoami import agent_accounts
 from scripts.worktree import worktree_records, worktrees
 
 
 def setUpModule() -> None:
     configure_test_zone()
+
+
+class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
+    def test_codex_showrunner_saves_its_pane_before_identity_is_available(self) -> None:
+        prefix = f"i1716-{uuid4().hex[:12]}-9-showrunner"
+        cases = {
+            "same-foreground": ("pilot-terminal", False),
+            "replacement-foreground": ("", True),
+        }
+        parent = staff.by_path("top")
+        assert parent is not None
+        _ = staff.rename(parent.id, prefix + "-parent")
+        home, _, _ = write_pilot_account(self.env)
+
+        def pilot_login(directory: Path | None = None) -> str | None:
+            return "pilot@example.invalid" if directory == home else None
+
+        _ = self.enterContext(patch.object(agent_accounts, "codex_email_on_disk", side_effect=pilot_login))
+        self.env.update(config_environment(self.root / "config"))
+        registry = write_registry(self.root / "pilot-models.conf", {
+            "roles": {f"showrunner.{prefix}-{case}": PILOT_PROFILE for case in cases},
+        })
+        cache = self.root / "pilot-models-cache.json"
+        _ = cache.write_text(json.dumps({"models": [{"slug": "gpt-6-astra", "visibility": "list",
+                                                     "supported_reasoning_levels": [{"effort": "xhigh"}]}]}) + "\n")
+        self.env.update(MODELS_CONFIG_FILE=str(registry), MODELS_LAUNCH_CONFIGURATION="", MODELS_CONFIG_TIER_ONLY="1")
+        self.env["CODEX_MODELS_CACHE_FILE"] = str(cache)
+        for case, (saved_terminal, replacement_foreground) in cases.items():
+            with self.subTest(case=case):
+                self.assert_pending_codex_recovery(f"{prefix}-{case}", home, saved_terminal, replacement_foreground)
+
+    def assert_pending_codex_recovery(self, name: str, home: Path, saved_terminal: str,
+                                      replacement_foreground: bool) -> None:
+        identity, pane, pid = fixture_runtime_id(name), "w1:p1", 199101
+        doc = self.doc(name)
+        environment: dict[str, str] = {}
+        arguments: list[str] = []
+        starting = True
+        foreground_identity = identity
+        foreground_pid = pid
+        foreground_started = "fixture-start"
+
+        def launch(host: str, space: str, title: str, cwd: str, _environment: dict[str, str], *,
+                   kind: str, agent: str, agent_arguments: list[str], opening: object,
+                   timeout_ms: int, configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+            del agent, timeout_ms
+            self.assertEqual((space, title, Path(cwd), kind), (name, name, doc.parent, "codex"))
+            self.assertIsInstance(opening, herdr.NoOpeningPrompt)
+            self.assertNotIn("--remote-control", agent_arguments)
+            environment.update(accounts.configured_launch_environment(configured), HERDR_SESSION=host, HERDR_PANE_ID=pane)
+            arguments.extend(("codex", *configured.arguments()))
+            return herdr.AgentLaunched(pane, herdr.PromptSubmissionNotRequired())
+
+        def foreground(_pane: str) -> pane_launch.CurrentLaunch:
+            if starting:
+                raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
+            entry = pane_launch.launch(pane, foreground_identity, str(doc.parent), environment, arguments, kind="codex")
+            entry.update(pid=foreground_pid, proc_start=foreground_started)
+            return entry
+
+        def native_process(observed_pid: int, kind: str) -> herdr.NativeAgentProcess:
+            self.assertEqual((observed_pid, kind), (foreground_pid, "codex"))
+            return herdr.NativeAgentProcess(herdr.EnvironmentThread(foreground_identity), foreground_started, environment)
+
+        def process_arguments(_pid: int) -> list[str]:
+            return arguments
+
+        def submit(_pane: str, prompt: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitted:
+            self.assertEqual(prompt.transcript, herdr.SessionTranscript(home, foreground_identity))
+            self.assertIn(str(doc), prompt.text)
+            return herdr.PromptSubmitted(at)
+
+        with (patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=launch) as started,
+              patch.object(herdr.Herdr, "command_terminal", return_value=saved_terminal),
+              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
+              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+              patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
+              patch.object(herdr, "native_process", side_effect=native_process),
+              patch.object(pane_record, "process_arguments", side_effect=process_arguments),
+              patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit) as submitted,
+              patch.object(add_showrunner, "running", return_value=False),
+              patch.object(add_showrunner, "showrunner_appeared", return_value=True),
+              patch.object(showrunners, "main", return_value=0)):
+            first = self.run_command(name)
+            self.assertIn("identity is unavailable", first.stderr)
+            [claim] = list((Path(self.env["SHOWRUNNER_STATE_DIR"]) / "pending-codex").glob("*.json"))
+            fields = add_unit.read_opening(claim)
+            self.assertEqual((fields["pane"], fields["terminal"], fields["home"], fields["profile"]),
+                             (pane, saved_terminal, str(home), PILOT_PROFILE))
+            self.assertIsNone(staff.by_path(name))
+            submitted.assert_not_called()
+            claim_before = claim.read_bytes()
+            staff_before = self.staff.staff_file.read_bytes()
+            starting = False
+            if replacement_foreground:
+                foreground_identity = fixture_runtime_id(name + "-replacement")
+                foreground_pid = pid + 1
+                foreground_started = "replacement-start"
+            retry = self.run_command(name)
+            started.assert_called_once()
+            if replacement_foreground:
+                self.assertEqual(retry.returncode, 2, retry.stdout + retry.stderr)
+                self.assertIn("the pending Codex launch has no saved terminal ID", retry.stderr)
+                submitted.assert_not_called()
+                self.assertEqual(claim.read_bytes(), claim_before)
+                self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
+                self.assertIsNone(staff.by_path(name))
+                return
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            submitted.assert_called_once()
+            self.assertFalse(claim.exists())
+        owner = staff.by_path(name)
+        assert owner is not None
+        self.assertEqual((owner.current_session, owner.home), (identity, staff.SessionHome(home)))
 
 
 class AddUnitRerunTests(AddUnitTestCase):
@@ -241,6 +368,285 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual([command for command in self.herdr_calls()[len(calls):]
                           if fixture_claude_pane_launch(command) or command[2:4] in (["pane", "close"], ["tab", "create"])], [])
+
+    def test_pilot_retry_keeps_its_publication_and_pending_native_pane(self) -> None:
+        pilot = prepare_pilot_launch(self)
+        identity, pane, pid = fixture_runtime_id(pilot.name), "w1:p1", 199100
+        worktree = self.unit_tree(pilot.name)
+        options = ("--standby", "--account", "codex2")
+        with patch.dict(os.environ, self.env):
+            production = read_production(pilot.parent.name)
+            authority = role_map.read_authoritative_role_map()
+            with (patch.object(role_map, "is_role_map_host", return_value=False),
+                  patch.object(role_map, "ssh_role_map", return_value=role_map.encode_role_map(authority))):
+                self.assertEqual(role_map.read_role_map(fresh=True).workers, "codex2")
+        intent = add_unit.unit_intent_path(production, pilot.name)
+        opening = add_unit.opening_record(production, pilot.name)
+        registry_checkout = pilot.registry.parent.parent
+        staff_before = self.staff.staff_file.read_bytes()
+
+        def assert_authority_refuses(saved_intent: bytes | None, tip: str) -> None:
+            configuration = pilot.registry.read_bytes()
+            for problem in ("changed selection", "offline"):
+                with self.subTest(problem=problem, published=saved_intent is not None), \
+                        patch.object(role_map, "is_role_map_host", return_value=False):
+                    changed = role_map.encode_role_map(replace(authority, workers="codex3"))
+                    with patch.object(role_map, "ssh_role_map", return_value=changed,
+                                      side_effect=OSError("fixture authority is offline") if problem == "offline" else None):
+                        refused = pilot_cli(self, pilot.name, *options)
+                    expected = ("selected codex account is codex3" if problem == "changed selection"
+                                else "fixture authority is offline")
+                    self.assertIn(expected, refused.stderr)
+                    self.assertEqual(intent.read_bytes() if intent.is_file() else None, saved_intent)
+                    self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
+                    self.assertEqual(pilot.registry.read_bytes(), configuration)
+                    self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), tip)
+                    self.assertFalse(worktree.exists())
+                    self.assertEqual(self.herdr_calls(), [])
+
+        assert_authority_refuses(None, self.git("--git-dir", str(pilot.remote), "rev-parse", "main"))
+        with patch.object(add_unit, "reserve_admission", side_effect=OSError("interrupted before enrollment")):
+            interrupted = pilot_cli(self, pilot.name, *options)
+        self.assertIn("interrupted before enrollment", interrupted.stderr)
+        saved = cast(dict[str, object], json.loads(intent.read_text()))
+        saved_intent = intent.read_bytes()
+        commit = self.git("--git-dir", str(pilot.remote), "rev-parse", "main")
+        self.assertEqual((saved["parent_id"], saved["name"], saved["account"], saved["profile"], saved["profile_commit"]),
+                         (pilot.parent.id, pilot.name, "codex2", PILOT_PROFILE, commit))
+        self.assertIs(saved["pilot_expected_absent"], True)
+        self.assertEqual(saved["pilot_publication"], "confirmed")
+        self.assertEqual(saved["key"], f"unit.{pilot.name}")
+        self.assertIn(f"unit.{pilot.name}={PILOT_PROFILE}",
+                      self.git("--git-dir", str(pilot.remote), "show", f"{commit}:config/models.conf"))
+        self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
+        self.assertFalse(worktree.exists())
+        self.assertEqual(self.herdr_calls(), [])
+
+        with self.subTest(operation="drop confirmed pilot intent"):
+            configuration = pilot.registry.read_bytes()
+            arguments = ["--production", pilot.parent.name, pilot.name, "--drop-launch-intent"]
+            refused = invoke_cli(add_unit, lambda: add_unit.main(arguments), arguments, self.env, self.checkout,
+                                 production_state=True)
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            self.assertIn("cannot drop a launch intent with a confirmed pilot publication", refused.stderr)
+            self.assertEqual(intent.read_bytes(), saved_intent)
+            self.assertEqual(pilot.registry.read_bytes(), configuration)
+            self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), commit)
+            self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
+            self.assertFalse(worktree.exists())
+            self.assertEqual(self.herdr_calls(), [])
+
+        with main_push_lock.merge_lock(registry_checkout, "pilot-retry-test"):
+            pending_publication = pilot_cli(self, pilot.name, *options)
+        self.assertIn("publication is pending", pending_publication.stderr)
+        self.assertIn("merge", pending_publication.stderr)
+        self.assertEqual(intent.read_bytes(), saved_intent)
+        self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
+        self.assertFalse(worktree.exists())
+
+        assert_authority_refuses(saved_intent, commit)
+
+        published_text = pilot.registry.read_text()
+        with self.subTest(problem="a local draft masks a changed shared profile"):
+            _ = write_registry(pilot.registry, {"roles": {f"unit.{pilot.name}": "codex:astra:high"}}, update=True)
+            _ = self.git("commit", "-qam", "Change the shared pilot profile", cwd=registry_checkout)
+            _ = self.git("push", "origin", "main", cwd=registry_checkout)
+            changed = self.git("--git-dir", str(pilot.remote), "rev-parse", "main")
+            _ = pilot.registry.write_text(published_text)
+            refused = pilot_cli(self, pilot.name, *options)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertIn("published pilot row changed", refused.stderr)
+            self.assertEqual(intent.read_bytes(), saved_intent)
+            self.assertEqual(pilot.registry.read_text(), published_text)
+            self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), changed)
+            self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
+            self.assertFalse(worktree.exists())
+            self.assertEqual(self.herdr_calls(), [])
+        _ = self.git("reset", "--hard", commit, cwd=registry_checkout)
+        _ = self.git("push", "--force-with-lease", "origin", "main", cwd=registry_checkout)
+
+        arguments: list[str] = []
+        environment: dict[str, str] = {}
+        starts: list[herdr.ExistingPane] = []
+        starting = True
+
+        def start(host: str, destination: herdr.ExistingPane, prepared: herdr.PreparedAgentEnvironment,
+                  kind: str, options: list[str], prompt: object, timeout_ms: int, *, agent: str,
+                  client: herdr.Herdr, configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+            del timeout_ms, agent, client
+            starts.append(destination)
+            self.assertEqual(kind, "codex")
+            self.assertIsInstance(prompt, herdr.NoOpeningPrompt)
+            self.assertNotIn("--remote-control", options)
+            self.assertEqual(Path(prepared.env[member_launch.UNIT_LAUNCH_INTENT_ENV]), intent)
+            self.assertEqual((configured.account.label, configured.model, configured.effort),
+                             ("codex2", "gpt-6-astra", "xhigh"))
+            arguments[:] = ["codex", *configured.arguments()]
+            environment.update(accounts.configured_launch_environment(configured), HERDR_SESSION=host, HERDR_PANE_ID=pane)
+            return herdr.AgentLaunched(pane, herdr.PromptSubmissionNotRequired())
+
+        def foreground(_pane: str) -> pane_launch.CurrentLaunch:
+            if starting:
+                raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
+            entry = pane_launch.launch(pane, identity, str(worktree), environment, arguments, kind="codex")
+            entry.update(pid=pid, proc_start="pilot-start")
+            return entry
+
+        def submit(_pane: str, prompt: herdr.OpeningPrompt, at: datetime, _timeout: int) -> herdr.PromptSubmitted:
+            self.assertEqual(prompt.transcript, herdr.SessionTranscript(pilot.account_home, identity))
+            self.assertEqual(add_unit.read_opening(opening)["session_id"], identity)
+            owner = staff.authority_snapshot().by_current_session(identity)
+            assert owner is not None
+            self.assertEqual((owner.name, owner.parent), (pilot.name, staff.ReportsTo(pilot.parent.id)))
+            return herdr.PromptSubmitted(at)
+
+        def process_arguments(_pid: int) -> list[str]:
+            return arguments
+
+        with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_prepared_agent", side_effect=start),
+              patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
+              patch.object(herdr.Herdr, "command_terminal", return_value="pilot-terminal"),
+              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
+              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+              patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
+              patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
+                  herdr.EnvironmentThread(identity), "pilot-start", environment)),
+              patch.object(pane_record, "process_arguments", side_effect=process_arguments),
+              patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit) as submitted):
+            pending = pilot_cli(self, pilot.name, *options)
+            self.assertIn("identity is unavailable", pending.stderr)
+            receipt = add_unit.read_opening(opening)
+            self.assertEqual((receipt["pane"], receipt["terminal"], receipt["session_id"]), (pane, "pilot-terminal", ""))
+            self.assertEqual(intent.read_bytes(), saved_intent)
+            self.assertEqual(self.staff.staff_file.read_bytes(), staff_before)
+            submitted.assert_not_called()
+            starting = False
+            resumed = pilot_cli(self, pilot.name, *options)
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            opened.assert_called_once()
+            submitted.assert_called_once()
+        self.assertEqual(starts, [herdr.ExistingPane(pane, "pilot-terminal")])
+        self.assertEqual(environment["CODEX_HOME"], str(pilot.account_home))
+        owner = staff.authority_snapshot().by_current_session(identity)
+        assert owner is not None
+        self.assertEqual((owner.current_session, owner.home, owner.ownership),
+                         (identity, staff.SessionHome(pilot.account_home), staff.RecordedOwnership(1, "codex", "natedev")))
+        self.assertEqual([row for row in staff.find(kind="unit") if row.name == pilot.name], [owner])
+        self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), commit)
+        self.assertFalse(opening.exists())
+        self.assertFalse(intent.exists())
+
+        with self.subTest(problem="interruption before parent acknowledgment"):
+            self.assert_pilot_acknowledgment(pilot.name)
+
+        with self.subTest(problem="the unit default changes before publication"):
+            name = pilot.name + "-before-publication"
+            pending_intent = add_unit.unit_intent_path(production, name)
+            before_staff = self.staff.staff_file.read_bytes()
+            before_launches = self.herdr_calls()
+            with main_push_lock.merge_lock(registry_checkout, "pilot-before-publication-test"):
+                deferred = pilot_cli(self, name, *options)
+            self.assertNotEqual(deferred.returncode, 0, deferred.stdout)
+            self.assertIn("publication is pending", deferred.stderr)
+            self.assertIn("merge", deferred.stderr)
+            initial_intent = pending_intent.read_bytes()
+            fields = cast(dict[str, object], json.loads(initial_intent))
+            self.assertEqual(fields["pilot_publication"], "pending")
+            self.assertNotIn("profile_commit", fields)
+            self.assertIn(["roles", "unit", "claude:opus:high"], cast(list[object], fields["pilot_preconditions"]))
+            self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), commit)
+
+            _ = write_registry(pilot.registry, {"roles": {"unit": "claude:sonnet:high"}}, update=True)
+            _ = self.git("commit", "-qam", "Change the shared unit default", cwd=registry_checkout)
+            _ = self.git("push", "origin", "main", cwd=registry_checkout)
+            changed_default = pilot.registry.read_bytes()
+            tip = self.git("--git-dir", str(pilot.remote), "rev-parse", "main")
+            refused = pilot_cli(self, name, *options)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertIn("changed after preview", refused.stderr)
+            self.assertEqual(pending_intent.read_bytes(), initial_intent)
+            self.assertEqual(pilot.registry.read_bytes(), changed_default)
+            self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), tip)
+            self.assertEqual(self.staff.staff_file.read_bytes(), before_staff)
+            self.assertFalse(self.unit_tree(name).exists())
+            self.assertEqual(self.herdr_calls(), before_launches)
+
+    def assert_pilot_acknowledgment(self, pilot_name: str) -> None:
+        with ExitStack() as scope:
+            fixture = set_up_fixture(scope.callback, AssignLauncherFixture())
+            unit = fixture.native.fixture.parent
+            prior_parent = staff.local_snapshot().parent_of(unit)
+            assert prior_parent is not None
+            parent = staff.rename(prior_parent.id, pilot_name + "-parent")
+            unit = staff.rename(unit.id, pilot_name)
+            worker_name = pilot_name + "-worker"
+            worker = fixture.native.opened(worker_name, "review").row
+            worktree, run = fixture.project, fixture.session_dir
+            assignment_id = uuid4().hex
+            receipt = worktree / "pilot-assignment.json"
+            worker_result = receipt.with_suffix(".worker-result.json")
+            parent_ack = receipt.with_suffix(".parent-ack.json")
+            result_file = worktree / "pilot-result.json"
+            result = "The pilot finished the fixture task."
+            fixture.native.agent.final = json.dumps({"parent_assignment_id": assignment_id, "result": result})
+            fixture.write_phase_prompt("7", "Assignment core", f"Return the result for parent assignment {assignment_id}.")
+
+            def assignment_cli(action: str, caller: staff.StaffRow, *flags: str) -> CompletedProcess[str]:
+                command = ["--pilot-assignment", action, "--receipt", str(receipt), "--parent", parent.name,
+                           "--unit", unit.name, "--worker", worker.name, "--parent-assignment-id", assignment_id, *flags]
+                environment = {**os.environ, "CODEX_THREAD_ID": caller.current_session, "CLAUDE_CODE_SESSION_ID": ""}
+                return invoke_cli(add_unit, lambda: add_unit.main(command), command, environment, worktree,
+                                  production_state=True)
+
+            reserved = assignment_cli("reserve", unit)
+            self.assertEqual(reserved.returncode, 0, reserved.stderr)
+            launched = fixture.launch("review", "--to", worker.name)
+            self.assertEqual(launched.returncode, 0, launched.stdout + launched.stderr)
+            self.assertEqual(fixture.native.finish(worker.name), turn_end.TurnOutcome.DONE)
+            [started] = [event for event in fixture.events() if event["event_type"] == "pass_started"]
+            dispatch_id = str(started["pass_instance_id"])
+            [finished] = [event for event in fixture.events() if event["event_type"] == "pass_finished"]
+            self.assertEqual((finished["pass_instance_id"], finished["status"]), (dispatch_id, "completed"))
+            passed = worker_panes.worker_pass(worker, run)
+            self.assertIn(assignment_id, Path(str(passed["prompt_file"])).read_text())
+            completion = pass_record.hook_completion(passed)
+            assert isinstance(completion, pass_record.HookCompletion)
+            reply = Path(completion.reply_file)
+            self.assertIn("DONE " + pass_record.dispatch_delivery(passed).completion_id, reply.read_text())
+            recorded = assignment_cli("worker-result", unit, "--run", str(run), "--result-file", str(reply))
+            self.assertEqual(recorded.returncode, 0, recorded.stderr)
+            envelope = cast(dict[str, object], json.loads(recorded.stdout))
+            self.assertEqual((envelope["parent_assignment_id"], envelope["worker_dispatch_id"], envelope["result"]),
+                             (assignment_id, dispatch_id, result))
+            accepted_by_worker = worker_result.read_bytes()
+            saved_assignment = receipt.read_bytes()
+            self.assertFalse(parent_ack.exists())
+
+            for changed_id, reason in (("parent_assignment_id", "does not match the saved pilot assignment"),
+                                       ("worker_dispatch_id", "does not match the accepted worker dispatch")):
+                with self.subTest(changed_id=changed_id):
+                    _ = result_file.write_text(json.dumps({**envelope, changed_id: uuid4().hex}))
+                    refused = assignment_cli("acknowledge", parent, "--result-file", str(result_file))
+                    self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                    self.assertIn(reason, refused.stderr)
+                    self.assertFalse(parent_ack.exists())
+                    self.assertEqual(worker_result.read_bytes(), accepted_by_worker)
+                    self.assertEqual(receipt.read_bytes(), saved_assignment)
+
+            _ = result_file.write_text(recorded.stdout)
+            accepted = assignment_cli("acknowledge", parent, "--result-file", str(result_file))
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            ack_before = parent_ack.read_bytes(), parent_ack.stat().st_mtime_ns
+            self.assertEqual(json.loads(ack_before[0]), envelope)
+            before_history = fixture.events()
+            retry = assignment_cli("acknowledge", parent, "--result-file", str(result_file))
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(retry.stdout, accepted.stdout)
+            self.assertEqual((parent_ack.read_bytes(), parent_ack.stat().st_mtime_ns), ack_before)
+            self.assertEqual(worker_result.read_bytes(), accepted_by_worker)
+            self.assertEqual(receipt.read_bytes(), saved_assignment)
+            self.assertEqual(fixture.events(), before_history)
+            self.assertEqual(fixture.turn_starts, 1)
 
     def test_live_resumed_session_finishes_its_pending_opening_without_second_start(self) -> None:
         prior = self.root / "prior-session"

@@ -219,19 +219,19 @@ def restore(path: Path) -> int:
     fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
     source = staff.StaffRow.from_json(fields["source"])
     assert isinstance(source.parent, staff.ReportsTo) and isinstance(source.doc, staff.LiveDoc)
+    children = tuple(staff.StaffId(identity) for identity in cast(list[str], fields["directors"]))
+    profile_operation = cast(str, fields.get("profile_operation", ""))
     current = staff.initial_snapshot().by_id(source.id)
     recorded = fields.get("worktree")
     previous = (current.worktree if current is not None and isinstance(current.worktree, staff.PresentWorktree)
                 else staff.PresentWorktree(remote.local_machine(), Path(recorded))
                 if isinstance(recorded, str) and Path(recorded).is_absolute() else staff.WORKTREE_UNFILLED)
     paths = (previous.path,) if isinstance(previous, staff.PresentWorktree) else ()
-    children = tuple(staff.StaffId(identity) for identity in cast(list[str], fields["directors"]))
-    profile_operation = cast(str, fields.get("profile_operation", ""))
     with build_folders.hold_checkout_publication(*paths), staff.operation():
-        from scripts.production.development_roles import is_test_role
-
         if staff.initial_snapshot().by_id(source.id) != current:
             raise ValueError(f"{source.name}: the director changed before restore")
+        from scripts.production.development_roles import is_test_role
+
         test_group = bool(profile_operation) or is_test_role(source.name) and staff.test_director_group(
             staff.authority_snapshot(), source, source.parent.id, children)
         session = source.current_session
@@ -328,10 +328,10 @@ def _apply_demotion(request: Demotion, path: Path, fields: dict[str, object], re
             save(path, fields, Step.STOPPED)
         role = staff.UnitRole(request.child.name, request.parent.owner.id,
                               staff.PresentWorktree(remote.local_machine(), request.worktree), request.unit_type)
-        _ = staff.change_director(request.child.owner.id, role, profile_operation=profile_operation,
-                                  profile_children=children,
+        _ = staff.change_director(request.child.owner.id, role,
                                   prepare=lambda: add_unit.git(replace(request.child, checkout=request.worktree),
-                                                               "switch", request.branch))
+                                                               "switch", request.branch),
+                                  profile_operation=profile_operation, profile_children=children)
         save(path, fields, Step.CONVERTED)
     if completed < Step.STARTED:
         try:
