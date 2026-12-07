@@ -1495,10 +1495,11 @@ def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> mo
 
 def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_registry.LaunchSettings, account: str,
                    operation: str, revision: str, original: models_registry.LaunchSettings, *,
-                   publish_profile: Callable[[], object], verify_profile: Callable[[], None], pin_account: bool = False
+                   publish_profile: Callable[[], object], verify_profile: Callable[[], None],
+                   restore_profile: Callable[[], None], pin_account: bool = False
                    ) -> ProfileSwitchConfirmed | ProfileSwitchPending | ProfileSwitchRolledBack:
     """Fence one admitted test owner and reconcile its destination and work receipt."""
-    from scripts.agents import catch_up, restart
+    from scripts.agents import restart
     from scripts.production import worker_admission
 
     path = _profile_switch_path(operation, row.id)
@@ -1511,16 +1512,16 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
             if current is not None and current.current_session == journal.destination:
                 admitted = moves.read_member_move_claims(row.id).admitted
                 if isinstance(admitted, moves.MemberMoveClaim) and admitted.request.operation == operation:
-                    _ = moves.finish_member_move(row.id, admitted)
+                    if not moves.finish_member_move(row.id, admitted):
+                        return ProfileSwitchPending("the profile move claim changed before completion")
                 return (ProfileSwitchRolledBack(current, journal.reason) if journal.step is ProfileSwitchStep.ROLLED_BACK
                         else ProfileSwitchConfirmed(current))
             return ProfileSwitchPending("the confirmed destination changed")
         request = moves.MemberMoveRequest(operation, revision, account, moves.ProfileFamilyMove.SWITCH)
-        history_path = path.with_suffix(".history")
         work_path = path.with_suffix(".work.json")
         if journal.step is ProfileSwitchStep.ROLLBACK_RESERVED:
             claim = _admit_profile_switch(source, request)
-            return _recover_profile_source(record, original, operation, path, journal, claim)
+            return _recover_profile_source(record, original, settings.kind, operation, path, journal, claim, restore_profile)
         launch = restart.prepare_profile_switch(row, record, settings, account, operation)
         if journal.step is ProfileSwitchStep.ADMITTED:
             if not isinstance(source.ownership, staff.RecordedOwnership):
@@ -1530,7 +1531,6 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                 source = staff.publish_owner(source, source.current_session, before, remote.local_machine(),
                                              started_at=journal.started)
                 journal = replace(journal, source=source)
-            _ = restart.profile_switch_history(source, before)
             journal.save(path)
         claim = _admit_profile_switch(source, request)
         if journal.step is ProfileSwitchStep.ADMITTED:
@@ -1562,7 +1562,6 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                 return ProfileSwitchPending(stopped.reason if isinstance(stopped, StopFailed) else "source stop is unproved")
             if not isinstance(herdr.read_conversation(fenced.current_session, before), herdr.StoppedConversation):
                 return ProfileSwitchPending("source stop is unproved")
-            write_text_atomic(history_path, restart.profile_switch_history(fenced, before), new_file_mode=0o600)
             journal = replace(journal, step=ProfileSwitchStep.STOPPED)
             journal.save(path)
         current = staff.authority_snapshot().by_id(fenced.id)
@@ -1588,14 +1587,21 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
                 launch = restart.resume_proved_profile_destination(launch, journal.destination)
             destination = restart.start_profile_destination(launch, journal.pane, client, started_at=journal.started)
         except restart.ProfileDestinationNotStarted as error:
-            return _recover_profile_source(record, original, operation, path, replace(journal, reason=str(error)), claim)
+            return _recover_profile_source(record, original, settings.kind, operation, path,
+                                           replace(journal, reason=str(error)), claim, restore_profile)
+        except restart.ProfileDestinationRejected as error:
+            if error.identity == fenced.current_session or (journal.destination and error.identity != journal.destination):
+                raise ValueError("the failed destination does not match the saved switch") from error
+            return _recover_profile_source(record, original, settings.kind, operation, path,
+                replace(journal, destination=error.identity, reason=str(error)), claim, restore_profile)
         except herdr_types.HerdrFailure as error:
             if error.code != "pane_not_found":
                 raise
             if journal.destination and not isinstance(herdr.read_conversation(journal.destination, settings.kind),
                                                       herdr.StoppedConversation):
                 return ProfileSwitchPending("the missing destination pane has no stop proof")
-            return _recover_profile_source(record, original, operation, path, replace(journal, reason=str(error)), claim)
+            return _recover_profile_source(record, original, settings.kind, operation, path,
+                                           replace(journal, reason=str(error)), claim, restore_profile)
         if destination.identity == fenced.current_session or (journal.destination and destination.identity != journal.destination):
             raise ValueError("the destination does not match the saved switch")
         journal = replace(journal, destination=destination.identity, step=ProfileSwitchStep.DESTINATION_PROVED)
@@ -1609,8 +1615,8 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
         work = cast(restart.ProfileWorkState, json.loads(work_path.read_text(encoding="utf-8")))
         restart.restore_profile_work(launch, fenced, published, work)
         moves.transfer_profile_move_request(fenced.current_session, published.current_session)
-        outcome = restart.resume_profile_work(launch, published, journal.pane, history_path.read_text(encoding="utf-8"),
-                                              operation, journal.started, client)
+        outcome = restart.resume_profile_work(launch, published, journal.pane, source, before, operation,
+                                              journal.started, client)
         if isinstance(outcome, herdr.PromptNotSubmitted):
             return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
         shutdown_record.forget_moved(published.id)
@@ -1618,13 +1624,14 @@ def switch_profile(row: StaffRow, record: StaffSnapshot, settings: models_regist
         if not moves.finish_member_move(row.id, claim):
             return ProfileSwitchPending("the profile move claim changed before completion")
         return ProfileSwitchConfirmed(published)
-    except (OSError, ValueError, staff.StaffRefused, catch_up.NoSavedTranscript, herdr_types.HerdrFailure,
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure,
             worker_admission.AdmissionRefused, subprocess.SubprocessError) as error:
         return ProfileSwitchPending(str(error))
 
 
-def _recover_profile_source(record: StaffSnapshot, original: models_registry.LaunchSettings, operation: str, path: Path,
-                            journal: ProfileSwitchJournal, claim: moves.MemberMoveClaim
+def _recover_profile_source(record: StaffSnapshot, original: models_registry.LaunchSettings, failed_family: staff.NativeFamily,
+                            operation: str, path: Path, journal: ProfileSwitchJournal, claim: moves.MemberMoveClaim,
+                            restore_profile: Callable[[], None],
                             ) -> ProfileSwitchRolledBack | ProfileSwitchPending:
     """Recover the original native session after a definite destination failure."""
     from scripts.agents import restart
@@ -1637,46 +1644,62 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     current = staff.authority_snapshot().by_id(source.id)
     if current is None or current.current_session not in (source.current_session, journal.destination):
         return ProfileSwitchPending("the original profile owner changed")
-    launch = restart.prepare_profile_switch(current, record, original, label, operation, resume_source=True)
+    if journal.step is not ProfileSwitchStep.ROLLBACK_RESERVED:
+        expected = source if current.current_session == source.current_session else current
+        journal = replace(journal, step=ProfileSwitchStep.ROLLBACK_RESERVED, pane="", rollback_owner=expected)
+        journal.save(path)
+    expected = journal.rollback_owner if isinstance(journal.rollback_owner, staff.StaffRow) else source
+    if expected.current_session != source.current_session and current.current_session == expected.current_session:
+        expected = staff.fence_switch_owner(expected)
+        current = expected
+    if journal.destination:
+        destination = herdr.read_conversation(journal.destination, failed_family)
+        if isinstance(destination, herdr.LiveConversation):
+            owner = staff.authority_snapshot().by_current_session(journal.destination)
+            if owner is not None and owner.id != source.id:
+                return ProfileSwitchPending("the failed destination belongs to another member")
+            stopped = stop(journal.destination, failed_family, exact_native=True)
+            if isinstance(stopped, (Stopped, NotRunning)):
+                destination = herdr.read_conversation(journal.destination, failed_family)
+        if not isinstance(destination, herdr.StoppedConversation):
+            return ProfileSwitchPending("the failed destination has no stop proof")
+    launch = restart.prepare_profile_switch(replace(current, home=source.home), record, original, label, operation,
+                                            resume_source=True)
     if current.current_session != source.current_session:
         launch = restart.resume_proved_profile_destination(launch, source.current_session)
     client = herdr.Herdr(herdr.shared_session())
-    if journal.step is not ProfileSwitchStep.ROLLBACK_RESERVED:
-        rollback_owner = source
-        if current.current_session != source.current_session:
-            if (not isinstance(current.ownership, staff.RecordedOwnership)
-                    or not isinstance(herdr.read_conversation(current.current_session, current.ownership.family),
-                                      herdr.StoppedConversation)):
-                return ProfileSwitchPending("the failed destination has no stop proof")
-            rollback_owner = staff.fence_switch_owner(current)
+    if not journal.pane:
         pane = restart.profile_switch_pane(launch, client)
-        journal = replace(journal, step=ProfileSwitchStep.ROLLBACK_RESERVED, pane=pane, rollback_owner=rollback_owner)
+        journal = replace(journal, pane=pane, rollback_owner=expected)
         journal.save(path)
     recovered = restart.start_profile_destination(launch, journal.pane, client, started_at=journal.started)
     if recovered.identity != source.current_session:
         return ProfileSwitchPending("the rollback did not resume the original native ID")
-    expected = journal.rollback_owner if isinstance(journal.rollback_owner, staff.StaffRow) else source
     published = staff.publish_switch_owner(expected, recovered.identity, recovered.proof, home=launch.home)
     _ = pane_launch.staff_admitted(published)
+    restore_profile()
     work = cast(restart.ProfileWorkState, json.loads(path.with_suffix(".work.json").read_text(encoding="utf-8")))
     restart.restore_profile_work(launch, source, published, work)
     if journal.destination:
         moves.transfer_profile_move_request(journal.destination, published.current_session)
-    outcome = restart.resume_profile_work(launch, published, journal.pane, path.with_suffix(".history").read_text(encoding="utf-8"),
-                                          operation, journal.started, client)
+    outcome = restart.resume_profile_work(launch, published, journal.pane, source, original.kind, operation,
+                                          journal.started, client)
     if isinstance(outcome, herdr.PromptNotSubmitted):
         return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
     shutdown_record.forget_moved(published.id)
     replace(journal, step=ProfileSwitchStep.ROLLED_BACK, destination=recovered.identity).save(path)
-    _ = moves.finish_member_move(source.id, claim)
+    if not moves.finish_member_move(source.id, claim):
+        return ProfileSwitchPending("the profile move claim changed before completion")
     return ProfileSwitchRolledBack(published, journal.reason)
 
 
 def stop(session: str, kind: str = "", *, deadline: float = math.inf,
-         codex: herdr.CodexConversations | None = None) -> StopResult:
+         codex: herdr.CodexConversations | None = None, exact_native: bool = False) -> StopResult:
     try:
         with operation_deadline.within(deadline), staff.row_operation(session):
             shared: StopReadArguments = {"codex": codex} if codex is not None else {}
+            if exact_native:
+                return _stop(staff.native_id(session), kind, exact_native=True, **shared)
             return _stop_recorded(session, kind, **shared)
     except TimeoutError as error:
         reason = str(error)
@@ -1744,7 +1767,8 @@ def _stop_recorded(session: str, kind: str = "", *,
         result: StopResult = NotRunning(str(before.row.current_session))
     else:
         _record_launches([session])
-        result = _stop(session, kind, **({"codex": codex} if codex is not None else {}))
+        shared: StopReadArguments = {"codex": codex} if codex is not None else {}
+        result = _stop(session, kind, **shared)
         after = (None if codex is None else herdr.CodexConversations(
             {identity: pids for identity, pids in codex.live.items() if identity != result.session_id},
             codex.unknown)) if isinstance(result, (Stopped, NotRunning)) else codex
@@ -1880,7 +1904,7 @@ def stop_target(session: str, *, strict: bool = False) -> str | SessionNotFound 
 
 
 def _stop(session: str, kind: str = "", *,
-          codex: herdr.CodexConversations | None = None) -> StopResult:
+          codex: herdr.CodexConversations | None = None, exact_native: bool = False) -> StopResult:
     """Signal only the process that proves the current conversation."""
     from scripts.message import review_hold, send
 
@@ -1895,7 +1919,9 @@ def _stop(session: str, kind: str = "", *,
         stop_grace, kill_grace = stop_grace_seconds(), float(settings.text("kill_grace_seconds"))
         attempt = _move_stop_target.get()
         pinned = attempt.target if isinstance(attempt, MoveStopAttempt) else attempt
-        if isinstance(pinned, MoveStopTarget):
+        if exact_native:
+            target = session
+        elif isinstance(pinned, MoveStopTarget):
             target = (pinned.identity if isinstance(pinned.member.owner, pane_launch.StaffLaunchReference)
                       else stop_target(pinned.identity, strict=True))
         else:
@@ -5266,7 +5292,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
                             raise moves.GroupAdmissionClosed("The hand move no longer owns this request.")
                     else:
                         _ = moves.pin_member(row.id, moves.member_group(row), label.label, test_pin=test_pin)
-                except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
                     failures[session] = StopFailed(plan.identity, f"could not record the account pin: {error}")
         move_deadline = worker_lifecycle.effective_deadline()
         stops = {session: pool.submit(_stop_move, attempt, move_deadline)

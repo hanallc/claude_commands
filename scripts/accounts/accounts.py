@@ -4564,21 +4564,33 @@ def _finish_group_startup(startup: moves.HandMoveWait) -> None:
         finish_group_batch(group, record, startup=startup)
 
 
-def _start_test_group_pin_cleanup(group: ClaudeGroup, selection_id: str, members: tuple[staff.StaffId, ...], *,
-                                  before: int) -> str:
-    """Start cleanup outside the lifetime of the group command."""
-    arguments = ["expire-test-group-pins", group, selection_id, "--stale", "--before", str(before), *members]
+def _test_pin_cleanup_failure(selection_id: str, arguments: list[str], error: Exception) -> str:
+    """Save a diagnostic only after test pin cleanup fails."""
     retry = shlex.join(["accounts", *arguments])
+    message = f"Test pin cleanup pending: {error}. Retry with {retry}."
     path = moves.store_file().parent / "test-pin-expiry" / f"{moves.native_row_key(selection_id)}.log"
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as output:
-            child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *arguments], stdin=subprocess.DEVNULL,
-                                     stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+            _ = output.write(message + "\n")
+    except OSError:
+        pass
+    return message
+
+
+def _start_test_group_pin_cleanup(group: ClaudeGroup, selection_id: str, members: tuple[staff.StaffId, ...], *,
+                                  before: int) -> str:
+    """Start cleanup outside the lifetime of the group command."""
+    command = ["expire-test-group-pins", group, selection_id]
+    arguments = ["--stale", "--before", str(before), *members]
+    try:
+        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *command, "--record-failure", *arguments],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                                 start_new_session=True)
     except OSError as error:
-        return f"Test pin cleanup pending: {error}. Retry with {retry}."
+        return _test_pin_cleanup_failure(selection_id, [*command, *arguments], error)
     Thread(target=child.wait, daemon=True).start()
-    return f"Test pin cleanup pending. Read {path}. Retry with {retry}."
+    return ""
 
 
 @role_map.role_map_command
@@ -4665,7 +4677,8 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
         test_ids = tuple(row.id for row in (*rows, *members.inactive) if development_roles.is_test_role(row.name))
         if test_ids:
             cleanup = _start_test_group_pin_cleanup(group, intent.selection_id, test_ids, before=int(now.timestamp() * 1_000_000_000))
-            result = replace(result, stdout="\n".join(filter(None, (result.stdout, cleanup))))
+            if cleanup:
+                result = replace(result, stderr="\n".join(filter(None, (result.stderr, cleanup))))
     return result
 
 
@@ -9612,6 +9625,10 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
 
         match argv[1:]:
             case ["units" | "showrunners" | "producers" as group, selection_id, *members]:
+                record_failure = members[:1] == ["--record-failure"]
+                if record_failure:
+                    members = members[1:]
+                arguments = members
                 mode = moves.TestPinExpiryMode.CURRENT
                 if members[:1] == ["--stale"]:
                     mode = moves.TestPinExpiryMode.STALE
@@ -9622,7 +9639,9 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                         tuple(staff.StaffId(member) for member in members if moves.development_move_member(member)),
                         mode=mode, before=before)
                 except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
-                    print(f"Test pin cleanup pending: {error}", file=sys.stderr)
+                    message = (_test_pin_cleanup_failure(selection_id, [*argv[:3], *arguments], error) if record_failure
+                               else f"Test pin cleanup pending: {error}")
+                    print(message, file=sys.stderr)
                     return 1
                 if mode is moves.TestPinExpiryMode.STALE:
                     print("Test pin cleanup complete.")

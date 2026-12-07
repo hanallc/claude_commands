@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import socket
+import subprocess
 import sys
 import time
 from collections.abc import Collection, Generator, Sequence
@@ -815,7 +816,7 @@ def read_profile_submission(request_id: str, inputs: str, preview_id: str) -> Pr
         return None
     saved_id, saved_inputs, saved_preview_id = fields.get("request_id"), fields.get("inputs"), fields.get("preview_id")
     if (saved_id, saved_inputs, saved_preview_id) != (request_id, inputs, preview_id):
-        raise ValueError("the request ID already belongs to a different submission")
+        raise ValueError("the request ID already belongs to a different submission or preview")
     operation, preview, result = fields.get("operation_id"), fields.get("preview"), fields.get("result", "")
     progress = fields.get("progress", "")
     pid, start = fields.get("pid"), fields.get("start")
@@ -829,6 +830,18 @@ def read_profile_submission(request_id: str, inputs: str, preview_id: str) -> Pr
     else:
         raise ValueError("invalid profile move owner")
     return ProfileSubmission(request_id, inputs, preview_id, operation, preview, result, owner, progress)
+
+
+def find_open_profile_submission(operation: str, inputs: str) -> ProfileSubmission | None:
+    """Find the submitted command for an admitted profile switch."""
+    for path in _profile_submission_path("").parent.glob("*.json"):
+        fields = _read_stop_document(path)
+        if fields.get("operation_id") != operation or fields.get("inputs") != inputs or fields.get("result"):
+            continue
+        request_id, preview_id = fields.get("request_id"), fields.get("preview_id")
+        if isinstance(request_id, str) and isinstance(preview_id, str) and path == _profile_submission_path(request_id):
+            return read_profile_submission(request_id, inputs, preview_id)
+    return None
 
 
 def _write_profile_submission(saved: ProfileSubmission) -> None:
@@ -2262,12 +2275,16 @@ def clear_moves(batch_id: str | None) -> int:
                 for member in development:
                     try:
                         claim = read_authority_group_claim(member, path.stem)
-                    except role_map.RemoteCommandRefused:
+                    except (OSError, subprocess.SubprocessError):
                         continue
                     if claim is not None:
                         peer_admissions[member] = claim.admission
                 _ = lock.enter_context(file_lock.exclusive(directory / ".lock"))
-                if read_tracked_move(path.stem) != record:
+                try:
+                    current = read_tracked_move(path.stem)
+                except FileNotFoundError:
+                    continue
+                if current != record:
                     if batch_id is not None:
                         raise ValueError("the move changed before Clear")
                     continue

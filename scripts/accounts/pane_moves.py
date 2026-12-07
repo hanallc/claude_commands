@@ -14,7 +14,7 @@ from scripts.agents.worker_lifecycle import WorkerStateUnreadable
 from scripts.accounts.accounts import SessionMoveOutcome
 from scripts.herdr import herdr, herdr_types, worker_panes
 from scripts.direct import progress_history
-from scripts.lib import conf
+from scripts.lib import conf, operation_deadline
 from scripts.lib.resume_message import AccountMove, BusyPass, NO_OWN_PASS, resume_message
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
 from scripts.message import session_records
@@ -131,11 +131,14 @@ def _continuation_received(move: WorkerMove, opened: worker_panes.OpenWorker, pr
         home = opened.row.home
         if not isinstance(home, staff.SessionHome):
             raise ValueError("The continuation transcript has no saved Codex home.")
-        paths = [worker_admission.codex_transcript_source(move.row.current_session, home.path)]
+        try:
+            paths = [worker_admission.codex_transcript_source(move.row.current_session, home.path)]
+        except ValueError as error:
+            raise FileNotFoundError(str(error)) from error
     else:
         paths = session_records.transcript_locations(move.row.current_session)
     if not paths:
-        raise ValueError("The continuation transcript is unavailable.")
+        raise FileNotFoundError("The continuation transcript is unavailable.")
     unreadable = False
     for path in paths:
         for entry in worker_admission.transcript_entries(path, set()):
@@ -146,6 +149,21 @@ def _continuation_received(move: WorkerMove, opened: worker_panes.OpenWorker, pr
     if unreadable:
         raise ValueError("The continuation transcript has unreadable records.")
     return False
+
+
+def _wait_for_continuation(move: WorkerMove, opened: worker_panes.OpenWorker, prompt: str) -> bool:
+    timeout = conf.read_or_repository("shutdown", missing_keys_from_repository=True).number("start_seconds")
+    deadline = time.monotonic() + operation_deadline.remaining(timeout)
+    while True:
+        try:
+            if _continuation_received(move, opened, prompt):
+                return True
+        except FileNotFoundError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(herdr.PANE_POLL_SECONDS, remaining))
 
 
 def _continue_pass(move: WorkerMove, opened: worker_panes.OpenWorker, source: str, target: str,
@@ -179,7 +197,7 @@ def _continue_pass(move: WorkerMove, opened: worker_panes.OpenWorker, source: st
     claim = moves.record_member_move_submission(move.row.id, claim)
     try:
         move.client.prompt(opened.pane, prompt, target=str(move.row.current_session))
-        if not _continuation_received(move, opened, prompt):
+        if not _wait_for_continuation(move, opened, prompt):
             return False
     except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure):
         return False
@@ -431,7 +449,7 @@ def _admit_worker_move(needed: WorkerMoveNeedsAdmission
     if authority_generation:
         claim = moves.bind_authority_member_move(member, claim, authority_generation)
     pinned = moves.pin_member(member, move.account_role, move.target, expected_revision=request.revision, test_pin=True)
-    if needed.idle_close and not pinned:
+    if not pinned:
         return moves.NoAdmittedMemberMove.NONE
     return claim
 

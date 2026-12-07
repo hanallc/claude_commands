@@ -38,7 +38,7 @@ from scripts.production import staff, session_staff, worker_admission
 from scripts.production.development_roles import is_test_role
 from scripts.accounts import accounts, moves
 from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, session_folder, session_footer, unit_runs, resume_message
-from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
+from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
 from scripts.agents import code_mode, member_account, member_launch, shutdown_record, pane_record
@@ -147,6 +147,14 @@ class ProfileDestinationNotStarted(ValueError):
     """The reserved destination has no running agent."""
 
 
+class ProfileDestinationRejected(ValueError):
+    """The destination runs with settings that fail native proof."""
+
+    def __init__(self, identity: staff.StaffId, reason: str) -> None:
+        super().__init__(reason)
+        self.identity: staff.StaffId = identity
+
+
 class ProfileWorkState(TypedDict):
     run: str
     dispatch_id: str
@@ -231,7 +239,14 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
 
         if phase_reservation.session_reservation(directory, row.current_session) is not None:
             raise ValueError("an open phase reservation cannot switch here")
-    account = accounts.check_profile_switch_account(settings.kind, label)
+    account: accounts.AccountSelection
+    if resume_source:
+        if not isinstance(row.home, staff.SessionHome):
+            raise ValueError("the original account is unproved")
+        account = (accounts.CodexWorkersAccount(label, row.home.path) if settings.kind == "codex"
+                   else accounts.NamedAccount(label, row.home.path))
+    else:
+        account = accounts.check_profile_switch_account(settings.kind, label)
     configuration = models_registry.current_launch_snapshot()
     admission: worker_admission.WorkerStartAllowed | DirectorSwitchAdmission = DirectorSwitchAdmission()
     identity = str(row.current_session) if resume_source else ""
@@ -272,19 +287,6 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     environment = configuration.environment(environment)
     return ProfileSwitchLaunch(row, settings, account, directory, herdr.row_workspace(row, record, row.name),
                                f"{row.name} profile {operation_member.hex[:12]}", environment, tuple(arguments), admission)
-
-
-def profile_switch_history(row: staff.StaffRow, family: staff.NativeFamily) -> str:
-    """Read one source history through the compaction reader."""
-    from scripts.agents import catch_up
-    from scripts.lib.user_zone import user_zone
-
-    prefix = "session" if family == "claude" else "codex"
-    path = catch_up.find_transcript(f"{prefix}:{row.current_session}")
-    limits = conf.read("catch_up")
-    blocks = catch_up.blocks_since_compaction(path, limits.whole("blocks"), limits.whole("window_bytes"))
-    zone = user_zone()
-    return "\n".join(catch_up.render(block, max(1, len(block.text)), limits.whole("tool_chars"), zone) for block in blocks)
 
 
 def profile_switch_pane(launch: ProfileSwitchLaunch, client: herdr.Herdr) -> str:
@@ -362,11 +364,14 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
         if isinstance(started.outcome, herdr.PromptNotSubmitted):
             raise ValueError(started.outcome.reason)
     native = client.foreground_launch(pane, launch.settings.kind)
-    pane_record.verify_native_profile(launch.settings, native.arguments, native.process.environment, launch.home.path)
-    if _switch_permissions(native.arguments) != _switch_permissions(launch.arguments):
-        raise ValueError("the destination has different role permissions")
     identity = staff.native_id(native.process.current_identity)
-    verify_live_pane_profile(client, pane, identity, launch.settings)
+    try:
+        pane_record.verify_native_profile(launch.settings, native.arguments, native.process.environment, launch.home.path)
+        if _switch_permissions(native.arguments) != _switch_permissions(launch.arguments):
+            raise ValueError("the destination has different role permissions")
+        verify_live_pane_profile(client, pane, identity, launch.settings)
+    except ValueError as error:
+        raise ProfileDestinationRejected(identity, str(error)) from error
     return ProvedSwitchDestination(identity, pane,
                                    staff.NativeOwnerStart(launch.settings.kind, remote.local_machine(), started_at))
 
@@ -432,15 +437,23 @@ def _codex_profile_prompt(client: herdr.Herdr, pane: str, row: staff.StaffRow, h
     return herdr.PromptSubmitted(datetime.now(timezone.utc))
 
 
-def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, pane: str, history: str,
-                        operation: str, since: datetime, client: herdr.Herdr) -> herdr.PromptSubmitOutcome:
-    """Place the history with the destination and seek a receipt before repeating work."""
-    folder = session_folder.launch_folder(session_folder.member_for(published, staff.local_snapshot()), published.current_session)
-    if folder is None:
-        raise ValueError("the destination session folder is unavailable")
-    path = folder / f"profile-switch-{operation}.txt"
-    if not path.exists():
-        write_text_atomic(path, history, new_file_mode=0o600)
+def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, pane: str, source: staff.StaffRow,
+                        source_family: staff.NativeFamily, operation: str, since: datetime,
+                        client: herdr.Herdr) -> herdr.PromptSubmitOutcome:
+    """Give the destination the source reference and seek a work receipt."""
+    history = ""
+    if published.current_session != source.current_session:
+        root = Path(__file__).resolve().parents[2]
+        prefix = "codex" if source_family == "codex" else "session"
+        read_history = shlex.join([str(root / "scripts/lib/py"), str(root / "scripts/agents/catch_up.py"),
+                                   f"{prefix}:{source.current_session}", "--since-compaction"])
+        file = f"profile-switch-{operation}.txt"
+        folder = session_folder.launch_folder(session_folder.member_for(published, staff.local_snapshot()),
+                                              published.current_session)
+        output = str(folder / file) if folder is not None else f"{file} in your session folder"
+        history = (f"Run `{read_history}` and save its output to {output}.\n"
+                   "Read the file in parts with offset and limit. Read one tool result at a time.\n"
+                   "If the source transcript is missing, continue with the saved work.\n")
     work = export_profile_work(launch)
     command = ""
     if published.kind == "unit":
@@ -453,7 +466,7 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
         command = f"Continue the saved dispatch {work['dispatch_id']}."
     run = f"Use the saved run at {work['run']}.\n" if work["run"] else ""
     text = (
-        f"Profile move {operation}. Read {path} with offset and limit. Read one tool result at a time until the file ends.\n" +
+        f"Profile move {operation}.\n{history}" +
         f"{command}\n{run}Check build, push and acceptance receipts before issuing work.\n" +
         "Use the saved dispatch and message IDs. Continue the last unfinished authorized work.")
     timeout = conf.read("shutdown").number("start_seconds")

@@ -25,10 +25,11 @@ from scripts.agents import member_launch, pane_record, remote, restart, set_mode
 from scripts.herdr import herdr, herdr_types
 from scripts.lib import conf_fixture, models_registry, registry_rows
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import codex_daemon
 from scripts.production import session_staff, staff, unit_lookup
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 REGISTRY = """[producer_defaults]
@@ -863,19 +864,40 @@ class SetModelTests(unittest.TestCase):
                     with self.subTest(approved=approved, change=change):
                         self.check_group_submission_conflict(member, pane, args, initial, concurrent)
 
-    def test_empty_test_worker_submission_leaves_the_live_default(self) -> None:
-        _ = self.registry.write_text(REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES.replace(":xhigh", ":high"))
-        live = self.member("live-worker", "worker")
-        request = ("workers", "sol", "medium", "--request-id", PROFILE_FIXTURE + "empty-group")
-        before = self.registry.read_bytes()
+    def test_worker_default_submission_updates_the_live_default_and_pane(self) -> None:
         routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex2")
-        with (patch.object(accounts, "read_authoritative_role_map", return_value=routes),
-              patch.object(set_model, "_update_sessions", side_effect=AssertionError("changed a live session"))):
-            preview = self.profile_preview(*request, "--dry-run", members=(live,))
-            self.assertEqual((preview.get("members"), preview["eligible"]), ([], False))
-            code, _, errors = self.invoke(*request, "--preview-id", preview["preview_id"], absent=(live,))
-            self.assertEqual(code, 2, errors)
-            self.assertIn("no eligible test worker", errors)
+        cases: tuple[tuple[str, staff.WorkerRole], ...] = (
+            ("workers", "impl"), ("impl", "impl"), ("test", "test"), ("fix", "fix"), ("review", "review"),
+        )
+        for role, task in cases:
+            with self.subTest(role=role), patch.object(accounts, "read_authoritative_role_map", return_value=routes):
+                _ = self.registry.write_text(REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES.replace(":xhigh", ":high"))
+                FakeHerdr.calls.clear()
+                name = "live-worker"
+                live = replace(self.member(name, "worker"), role=staff.KnownWorkerRole(task))
+                pane = self.row(name, FakePane("codex", "Fixture history", status="gpt-6.1-sol high"), member=live)
+                request = (role, "sol", "medium", "--request-id", PROFILE_FIXTURE + role)
+                before = self.registry.read_bytes()
+                with patch.object(staff, "initial_snapshot", side_effect=AssertionError("read staff during the default preview")):
+                    preview = self.profile_preview(*request, "--dry-run", members=(live,))
+                self.assertTrue(preview["eligible"], preview)
+                self.assertNotIn("members", preview)
+                self.assertEqual(self.registry.read_bytes(), before)
+                self.assert_panes(self.invoke(*request, "--preview-id", preview["preview_id"], panes=(pane,)), 0, "100 percent\n")
+                key = "worker.implement" if task == "impl" else f"worker.{task}"
+                self.assertEqual(registry_rows.values(self.registry.read_text())[("roles", key)], "codex:sol:medium")
+                self.assertEqual(FakeHerdr.calls, [(name, f"native-{name}", "/model gpt-6.1-sol --reasoning=medium")])
+
+    def test_live_uuid_submission_uses_base_member_validation(self) -> None:
+        identity = staff.native_id(fixture_runtime_id("live-model-member"))
+        member = replace(self.member("live-model-member"), id=identity)
+        before = self.registry.read_bytes()
+        with patch.object(moves, "store_file", side_effect=AssertionError("read a saved submission")):
+            code, output, error = self.invoke("producers", "opus", "high", "--member", identity,
+                                             "--request-id", "fixture-request", "--preview-id", "fixture-preview",
+                                             absent=(member,))
+        self.assertEqual((code, output), (2, ""))
+        self.assertEqual(error, "set-model: live-model-member: --member requires a test role\n")
         self.assertEqual(self.registry.read_bytes(), before)
 
     def check_group_submission_conflict(self, member: staff.StaffRow,
@@ -960,6 +982,56 @@ class SetModelTests(unittest.TestCase):
         self.assertEqual(models_registry.parse_registry(self.registry.read_text())["roles"]["designer"],
                          "codex:sol:medium")
         self.assertEqual(FakeHerdr.calls, [])
+
+    def test_checkpoint_rollback_restores_an_override_equal_to_the_default(self) -> None:
+        name = "i1716-gomez-8-explicit-rollback"
+        member = replace(self.member(name), id=staff.StaffId(name),
+                         ownership=staff.RecordedOwnership(1, "claude", remote.local_machine()))
+        key = f"producer.{name}"
+        _ = write_registry(self.registry, {"roles": {key: "claude:fable:high"}},
+                           base_text=REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES)
+        original = self.registry.read_text()
+        scope = set_model.ProfileMoveScope("producers", member.id)
+        target = set_model.ProfileMoveTarget("sol", "high", "codex2")
+        request = name + "-request"
+        record = staff.StaffSnapshot((member,))
+        routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex2")
+        interrupted = False
+
+        def switch(row: staff.StaffRow, _record: staff.StaffSnapshot, _settings: models_registry.LaunchSettings,
+                   _account: str, _operation: str, _revision: str, _before: models_registry.LaunchSettings, *,
+                   publish_profile: Callable[[], object], restore_profile: Callable[[], None],
+                   **_options: object) -> stop_resume.ProfileSwitchRolledBack:
+            nonlocal interrupted
+            if not interrupted:
+                _ = publish_profile()
+                interrupted = True
+                raise SystemExit("Fixture exit after profile publication.")
+            restore_profile()
+            return stop_resume.ProfileSwitchRolledBack(row, "Fixture destination failed.")
+
+        with (staff.supplied_snapshot(record),
+              patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+              patch.object(restart, "prepare_profile_switch"),
+              patch.object(stop_resume, "switch_profile", side_effect=switch)):
+            preview = accounts.preview_move(scope, target, request)
+            self.assertTrue(preview["eligible"], preview)
+            with self.assertRaisesRegex(SystemExit, "Fixture exit after profile publication"):
+                _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+            self.assertEqual(registry_rows.values(self.registry.read_text())[("roles", key)], "codex:sol:high")
+            submission, = (self.root / "profile-move-requests").glob("*.json")
+            fields = cast(dict[str, object], json.loads(submission.read_text()))
+            self.assertEqual(fields["request_id"], request)
+            del fields["progress"]
+            _ = submission.write_text(json.dumps(fields))
+            result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
+        self.assertEqual((result.exit_code, result.report.get("status")), (1, "rolled back"))
+        restored = self.registry.read_text()
+        self.assertEqual(registry_rows.rows(restored), registry_rows.rows(original))
+        _ = self.registry.write_text(restored.replace("producer=claude:fable:high", "producer=claude:opus:medium"))
+        owner = models_registry.resolve_profile_owner("producer", member.id, record)
+        profile = models_registry.resolve_owned_profile(owner, models_registry.preview_snapshot())
+        self.assertEqual((profile.key, profile.settings.model, profile.settings.effort), (key, "fable", "high"))
 
     def test_f007_update_live_codex_directors_and_showrunners(self) -> None:
         roles: tuple[tuple[str, staff.Kind, str], ...] = (

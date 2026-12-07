@@ -219,7 +219,7 @@ Phase 2 supplies the transfer claim and verified destination. It already include
 6. Remove each `is_test_role` gate that pugsley's repair adds; pugsley names them in its as-built doc (brain). No second path stays.
 7. Before live claim traffic starts, remove each `member-move-claims` file of an `i1716-` row, and the folder when it is empty. Today no code removes a claim file or the folder: `finish_member_move` writes the file back with no admitted move.
 8. Own every `is_test_role` gate listed in `docs/as-built/staff-accessors.md`, including the gates pugsley phases 3-5 add. Remove the packaged predicate only after all callers are gone.
-9. Close three rare-timing minors from the Phase 2 code review, before the single path serves live members: a pane Retry resends when a delayed transcript write has not yet shown the receipt (`pane_moves.py` near 157 and 178); a profile edit between the last profile check and the source stop (`stop_resume.py` near 1520-1536); a same-account hand move removes a newer request whose target matches (`accounts.py` near 4704). Pass 2 added four more: rollback after the destination fence but before the rollback journal strands both sessions (`stop_resume.py` near 1573 and 1644); a hand move clears a group start reservation after its last check (`moves.py` near 1805, `restart.py` near 1909); Retry of a saved account request checks only the native ID, not the owner generation (`set_model.py` near 982 and 1031); the Codex receipt path resends while a first receipt is late (`restart.py` near 423). Pass 3 added one: an exit between the idle pane close and the `scheduled` save leaves exact Retry pending with `nothing to move` (`set_model.py` near 1094, `pane_moves.py` near 327).
+9. Close three rare-timing minors from the Phase 2 code review, before the single path serves live members: a pane Retry resends when a delayed transcript write has not yet shown the receipt (`pane_moves.py` near 157 and 178); a profile edit between the last profile check and the source stop (`stop_resume.py` near 1520-1536); a same-account hand move removes a newer request whose target matches (`accounts.py` near 4704). Pass 2 added three more: a hand move clears a group start reservation after its last check (`moves.py` near 1805, `restart.py` near 1909); Retry of a saved account request checks only the native ID, not the owner generation (`set_model.py` near 982 and 1031); the Codex receipt path resends while a first receipt is late (`restart.py` near 423). Pass 3 added one: an exit between the idle pane close and the `scheduled` save leaves exact Retry pending with `nothing to move` (`set_model.py` near 1094, `pane_moves.py` near 327). Phase 8 review pass 3 added three bad-input or rare minors: a test member named by UUID takes the base path, so a model-only change publishes before the in-place switch (`set_model.py` near 1424 and 745); a saved UUID submission for a test member cannot be retried by name (`shutdown.py` near 913, `set_model.py` near 1189); rollback of an old checkpoint with no saved row deletes an explicit default-equal override when the old row has an inline comment (`set_model.py` near 1215).
 
 **Files:**
 
@@ -284,3 +284,37 @@ Phase 2 supplies the transfer claim and verified destination. It already include
 - `scripts/accounts/test_moves.py`, `scripts/agents/test_stop_resume.py` — staff-read, Clear, pin order, slow peer preflight and `accounts.main` pin expiry tests.
 
 **Binds later work:** none beyond Phase 6.
+### Phase 8 — Repair the phase 2 producer review  · status: done
+
+**Depends on:** Phase 2
+
+brain did not approve checkpoint c9293566a5 (through familyplan, 15:11 and 15:12 EST Dec 7).
+
+#### Work Order
+
+**Goal:** Restore base behavior for live roles in the Phase 2 code and close brain's recovery findings.
+
+**Test roles.** `i1716-` test members and live-named controls in private fixtures.
+
+**Spec:**
+
+1. Live roles take main's path in `set_model.py` group scope, the `--account` CLI forms in `shutdown.py` and `set_model.py`, and the live hand-move pin except in `stop_resume.py`.
+2. Remove the pre-stop history read and the `profile-switch-<operation>.txt` file. The new session runs `catch_up.py --since-compaction` for the source itself, saves the output to one file in its session folder and reads it in parts. A missing transcript never stops or delays a switch.
+3. Rollback saves its journal before it acts and skips the destination account checks; a failed profile proof stops the destination and rolls back; the same command without a request ID resumes the member's open journal; rollback reverts the registry publish; correct the `moves.py:818` text.
+4. A live group move with one test member prints nothing new and makes no folder unless cleanup fails. A Clear never depends on the other host.
+5. Test roles: the continuation receipt waits within the start timeout; a non-idle move refuses after a failed pin, as base does; rollback or the resumed journal clears the switch fence.
+
+**Files:**
+
+- `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py`, `scripts/agents/restart.py`, `scripts/agents/shutdown.py`, `scripts/accounts/moves.py`, `scripts/accounts/accounts.py`, `scripts/accounts/pane_moves.py` — impl.
+- `scripts/agents/test_set_model.py`, `scripts/agents/test_shutdown_cli.py` — impl.
+- `scripts/accounts/test_moves.py`, `scripts/agents/test_stop_resume.py`, `scripts/accounts/test_stop_move.py` — test.
+
+**Workers:** 2 writers
+
+- `impl` — hub: `scripts/agents/set_model.py`. Own the files marked impl.
+- `test` — opens as impl. Own the files marked test.
+
+**Constraints from prior phases:** Live members keep the exact base reads, writes, order and output. Add no check or refusal.
+
+**Acceptance gate:** Live controls for each Spec 1 and Spec 4 path match 471fb46106. Tests for each switch crash point, `pane_not_found`, a publish failure after proof, and the worker path. Run the Phase 2 nine modules and the affected gate.
