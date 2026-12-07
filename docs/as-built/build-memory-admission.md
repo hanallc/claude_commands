@@ -833,7 +833,7 @@ The feed uses local files for AWS launch timing and prices.
 The Cost cell shows `—` when the launch time or price is missing.
 A named module gate that uses a parent reservation reports `GateTargets` from the gate process.
 The parent row shows natedev while the reporting socket is open.
-The Because field shows `the gate uses its parent reservation` for Mac Linux and AWS.
+The Because field shows `runs on the machine of its main run` for Mac Linux and AWS.
 The queue restores the parent's targets and reasons when the socket closes.
 The queue groups a wait for one remote gate target with that target.
 When memory holds the first step in line, its hover adds a `First in line` table.
